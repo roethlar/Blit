@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- A destination file of the source's size whose modification time could
+  not be read was written over by a copy, while `blit check` called the
+  same pair an error. It is now one outcome: the file is not sent, the
+  destination's is left as it is, and it is reported as failed.
 - `mirror` could delete, at the destination, a file whose source had failed
   to be sent — when its name was not valid text, or when more files failed
   than the run's report names — and could stop while removing the directory

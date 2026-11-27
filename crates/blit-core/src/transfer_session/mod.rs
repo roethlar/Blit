@@ -5318,6 +5318,7 @@ async fn destination_session_inner(
                 .is_some_and(|filter| filter.files_from_left),
         },
         kept: std::sync::Mutex::new(Vec::new()),
+        uncompared: std::sync::Mutex::new(Vec::new()),
         // A remote destination has no local-phase probe; ls-1 measures the
         // local route only, so the probe comes from `LocalApply` when one is
         // present and is inert otherwise.
@@ -6326,6 +6327,17 @@ async fn destination_session_inner(
                         true,
                     );
                 }
+                // cr-r50-4: an entry the comparison could not compare is a
+                // failure of that entry, its destination left as it stands —
+                // by its exact name, as the manifest gave it.
+                for (path, raw, kind) in std::mem::take(
+                    &mut *attribute_repair
+                        .uncompared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ) {
+                    contained_failures.record_known_failure(path, raw, kind.reason());
+                }
                 // Review cr-jl4fix2-1: each failure, and its left-in-place
                 // status, by the exact bytes the manifest granted its text.
                 let contained_failures =
@@ -6830,6 +6842,19 @@ async fn diff_chunk_verdicts(
                 NeedVerdict::Transfer { resume_eligible } => {
                     Ok(Some((header.clone(), resume_eligible)))
                 }
+                // cr-r50-4: not asked for; the session records it a failure.
+                NeedVerdict::Uncomparable(kind) => {
+                    repair
+                        .uncompared
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((
+                            header.relative_path.clone(),
+                            header.raw_relative_path.clone(),
+                            kind,
+                        ));
+                    Ok(None)
+                }
             }
         };
 
@@ -6890,7 +6915,13 @@ async fn diff_chunk_verdicts(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NeedVerdict {
     Skip,
-    Transfer { resume_eligible: bool },
+    Transfer {
+        resume_eligible: bool,
+    },
+    /// cr-r50-4: the one comparison could not compare the entry with what
+    /// stands at its destination — neither needed nor skipped as up to
+    /// date, but failed as itself.
+    Uncomparable(crate::manifest::Uncomparable),
 }
 
 /// The compare's verdict BEFORE the destination's in-place attribute
@@ -6923,6 +6954,11 @@ struct AttributeRepair {
     /// The entries of such a list at whose path a file stood and was kept
     /// — failures of this session, recorded with the rest when it ends.
     kept: std::sync::Mutex<Vec<(String, Option<Vec<u8>>)>>,
+    /// cr-r50-4: the entries the one comparison could not compare with
+    /// what stands at their destination (a time it needs could not be
+    /// read), by their exact names and why — failures of this session,
+    /// recorded with the rest when it ends.
+    uncompared: std::sync::Mutex<Vec<(String, Option<Vec<u8>>, crate::manifest::Uncomparable)>>,
     /// ls-1: repairs run inside the diff, so their cost is timed here and
     /// subtracted from the enclosing compare span rather than being folded
     /// into it. The field check's 5445 repairs are the reason this is a
@@ -6989,9 +7025,10 @@ fn resolve_destination_target(
             #[cfg(not(windows))]
             let stat_attributes: Option<u32> = None;
             let target = match stat_result {
-                Ok(meta) if meta.is_file() => {
-                    Some((meta.len(), crate::wire_metadata::mtime_seconds(&meta)))
-                }
+                Ok(meta) if meta.is_file() => Some((
+                    meta.len(),
+                    crate::wire_metadata::mtime_seconds_at(dst, &meta),
+                )),
                 _ => None,
             };
             (target, stat_attributes, link)
@@ -7118,8 +7155,10 @@ fn destination_needs(
     };
     // TRANSFER_RULINGS T1: the one comparison — up to date only at the
     // source's size and second; a newer destination is copied like any
-    // other, and one whose time cannot be read cannot be shown up to date.
-    let status = header_transfer_status(
+    // other. cr-r50-4: and one of the source's size whose time cannot be
+    // read cannot be compared: that entry's own failure, not copied (it was
+    // copied over), recorded when the session ends.
+    let status = match header_transfer_status(
         header,
         target.map(|(size, mtime_seconds)| FileFacts {
             size,
@@ -7127,7 +7166,10 @@ fn destination_needs(
             checksum: target_hash.as_slice(),
         }),
         opts,
-    );
+    ) {
+        Ok(status) => status,
+        Err(kind) => return Ok(NeedVerdict::Uncomparable(kind)),
+    };
     let metadata = match status {
         FileStatus::Unchanged => {
             // Reached for EVERY file on a converged tree, which is the
@@ -9047,6 +9089,7 @@ mod tests {
                 repaired: AtomicU64::new(0),
                 left_listed: false,
                 kept: std::sync::Mutex::new(Vec::new()),
+                uncompared: std::sync::Mutex::new(Vec::new()),
                 phase_probe: LocalPhaseProbe::disabled(),
             },
             &dir_stat::DirStatCache::default(),
@@ -11218,6 +11261,99 @@ mod tests {
         }
     }
 
+    /// One in-stream wire session of `open` from `source` into `dst_root`,
+    /// the roles laid out as `open.initiator_role` says.
+    async fn run_in_stream_session(
+        open: SessionOpen,
+        source: Arc<dyn TransferSource>,
+        dst_root: &Path,
+    ) -> (Result<TransferSummary>, Result<DestinationOutcome>) {
+        let (source_endpoint, dest_endpoint) = match open.initiator_role() {
+            TransferRole::Source => (SessionEndpoint::initiator(open), SessionEndpoint::Responder),
+            _ => (SessionEndpoint::Responder, SessionEndpoint::initiator(open)),
+        };
+        let source_cfg = SourceSessionConfig {
+            instruments: Default::default(),
+            hello: HelloConfig::default(),
+            endpoint: source_endpoint,
+            plan_options: PlanOptions::default(),
+            data_plane_host: None,
+        };
+        let destination_cfg = DestinationSessionConfig {
+            hello: HelloConfig::default(),
+            endpoint: dest_endpoint,
+            data_plane_host: None,
+            receiver_capacity: None,
+            instruments: Default::default(),
+            local_apply: None,
+        };
+        let (source_transport, destination_transport) = transport::in_process_pair();
+        tokio::join!(
+            run_source(source_cfg, source_transport, source),
+            run_destination(
+                destination_cfg,
+                destination_transport,
+                DestinationTarget::Fixed(dst_root.to_path_buf())
+            )
+        )
+    }
+
+    /// cr-r50-4, on the wire in both layouts (a push's and a pull's): a
+    /// destination file of the source's size whose time cannot be read is
+    /// that entry's failure — not asked for, left as it stands, counted
+    /// and named with the session's failures — where it was copied over.
+    #[tokio::test]
+    async fn a_destination_whose_time_cannot_be_read_fails_on_the_wire() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = tmp.path().canonicalize().expect("canonical tempdir");
+            let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+            std::fs::create_dir_all(&src_root).unwrap();
+            std::fs::create_dir_all(&dst_root).unwrap();
+            std::fs::write(src_root.join("good.txt"), b"good").unwrap();
+            std::fs::write(src_root.join("untimed.txt"), b"source").unwrap();
+            std::fs::write(dst_root.join("untimed.txt"), b"theirs").unwrap();
+            let _unread = crate::wire_metadata::time_unreadable_at(dst_root.join("untimed.txt"));
+            let open = SessionOpen {
+                initiator_role: initiator_role as i32,
+                compare_mode: ComparisonMode::SizeMtime as i32,
+                in_stream_bytes: true,
+                mirror_enabled: true,
+                mirror_kind: MirrorMode::All as i32,
+                ..Default::default()
+            };
+            let (source_result, destination_result) = run_in_stream_session(
+                open,
+                Arc::new(FsTransferSource::new(src_root.clone())),
+                &dst_root,
+            )
+            .await;
+            let source_summary =
+                source_result.unwrap_or_else(|e| panic!("{initiator_role:?}: source: {e:#}"));
+            let summary = destination_result
+                .unwrap_or_else(|e| panic!("{initiator_role:?}: destination: {e:#}"))
+                .summary;
+            assert_eq!(source_summary, summary, "{initiator_role:?}");
+            assert_eq!(
+                (summary.files_transferred, summary.files_failed),
+                (1, 1),
+                "{initiator_role:?}: {summary:?}"
+            );
+            assert_eq!(summary.failed_paths, ["untimed.txt"], "{initiator_role:?}");
+            assert_eq!(
+                summary.failures[0].reason,
+                crate::manifest::Uncomparable::DestinationTimeUnread.reason(),
+                "{initiator_role:?}"
+            );
+            assert_eq!(
+                std::fs::read(dst_root.join("untimed.txt")).unwrap(),
+                b"theirs",
+                "{initiator_role:?}: left as it stands, by a mirror too"
+            );
+            assert_eq!(std::fs::read(dst_root.join("good.txt")).unwrap(), b"good");
+        }
+    }
+
     /// otp-11b: plan-only mode (the local carrier's dry-run) counts
     /// the full plan without deleting anything.
     #[test]
@@ -13039,6 +13175,7 @@ mod own_incomplete_copy_tests {
             repaired: AtomicU64::new(0),
             left_listed,
             kept: std::sync::Mutex::new(Vec::new()),
+            uncompared: std::sync::Mutex::new(Vec::new()),
             phase_probe: LocalPhaseProbe::disabled(),
         }
     }

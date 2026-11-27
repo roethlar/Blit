@@ -28,6 +28,9 @@ fn comparable(dst: &Path) -> Option<std::fs::Metadata> {
 /// ([`compare_file`]), the facts gathered here. Nothing comparable at
 /// `dst` (nothing, or no file) is copied to. `hash_source` gives the
 /// source's hash, asked for only when the comparison reads one.
+/// cr-r50-4: a pair the comparison cannot compare (a time it needs could
+/// not be read) is an error — the [`crate::manifest::Uncomparable`] kind
+/// itself, for a caller to find by its type — and is not copied.
 fn needs_copy(
     src_meta: &std::fs::Metadata,
     hash_source: impl FnOnce() -> Result<Vec<u8>>,
@@ -38,7 +41,7 @@ fn needs_copy(
         return Ok(true);
     };
     let source = FileFacts::of_metadata(src_meta);
-    let target = FileFacts::of_metadata(&dst_meta);
+    let target = FileFacts::of_file(dst, &dst_meta);
     let (src_hash, dst_hash) = if needs_checksums(source.size, target.size, mode) {
         (
             hash_source()?,
@@ -48,11 +51,13 @@ fn needs_copy(
     } else {
         (Vec::new(), Vec::new())
     };
-    Ok(compare_file(
+    let status = compare_file(
         &source.with_checksum(&src_hash),
         &target.with_checksum(&dst_hash),
         mode,
-    ) != FileStatus::Unchanged)
+    )
+    .map_err(eyre::Report::new)?;
+    Ok(status != FileStatus::Unchanged)
 }
 
 /// Check if a file needs to be copied (for mirror mode): by its hash with
@@ -196,5 +201,48 @@ mod tests {
         assert!(!file_needs_copy(&src, &copy, true).unwrap());
         // And nothing there needs copying.
         assert!(file_needs_copy(&src, &tmp.path().join("missing"), false).unwrap());
+    }
+
+    /// cr-r50-4: the local sink's second look gives the one comparison's
+    /// answer for a destination of the source's size whose time cannot be
+    /// read: it cannot be compared — an error of the kind itself, which the
+    /// sink makes that file's failure, nothing written — where it said
+    /// "copy". The modes that read no time answer as ever.
+    #[test]
+    fn a_destination_whose_time_cannot_be_read_is_not_compared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (src, dst) = (root.join("source"), root.join("destination"));
+        std::fs::write(&src, b"source").unwrap();
+        std::fs::write(&dst, b"theirs").unwrap();
+        let src_meta = std::fs::metadata(&src).unwrap();
+        let _unread = crate::wire_metadata::time_unreadable_at(dst.clone());
+        let by_path = file_needs_copy_with_mode(&src, &dst, ComparisonMode::SizeMtime)
+            .expect_err("not compared");
+        let mut opened = std::fs::File::open(&src).unwrap();
+        let by_handle = file_needs_copy_with_mode_opened(
+            &mut opened,
+            &src_meta,
+            &dst,
+            ComparisonMode::SizeMtime,
+        )
+        .expect_err("not compared");
+        for error in [by_path, by_handle] {
+            assert_eq!(
+                error.downcast_ref::<crate::manifest::Uncomparable>(),
+                Some(&crate::manifest::Uncomparable::DestinationTimeUnread)
+            );
+        }
+        assert!(!file_needs_copy_with_mode(&src, &dst, ComparisonMode::SizeOnly).unwrap());
+        for mode in [
+            ComparisonMode::Checksum,
+            ComparisonMode::IgnoreTimes,
+            ComparisonMode::Force,
+        ] {
+            assert!(
+                file_needs_copy_with_mode(&src, &dst, mode).unwrap(),
+                "{mode:?}"
+            );
+        }
     }
 }

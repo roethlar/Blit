@@ -46,6 +46,52 @@ pub fn mtime_seconds(metadata: &Metadata) -> Option<i64> {
     metadata.modified().ok().map(unix_seconds)
 }
 
+/// [`mtime_seconds`] of the file at `path`, of whose look `metadata` is:
+/// how a comparison reads a destination's time (and both of `check`'s).
+/// cr-r50-4: in this crate's tests a path can be made one whose time cannot
+/// be read ([`time_unreadable_at`]) — no filesystem this suite runs on has
+/// such a file. (A source scan reads its times through a seam of its own,
+/// `remote::transfer::source::time_unreadable_at`.)
+pub(crate) fn mtime_seconds_at(path: &std::path::Path, metadata: &Metadata) -> Option<i64> {
+    #[cfg(test)]
+    if time_unread_in_tests(path) {
+        return None;
+    }
+    let _ = path;
+    mtime_seconds(metadata)
+}
+
+#[cfg(test)]
+static TIME_UNREADABLE_IN_TESTS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Whether a test made `path` one whose time cannot be read.
+#[cfg(test)]
+pub(crate) fn time_unread_in_tests(path: &std::path::Path) -> bool {
+    TIME_UNREADABLE_IN_TESTS
+        .lock()
+        .is_ok_and(|paths| paths.iter().any(|unread| unread == path))
+}
+
+/// Test seam: while the guard lives, a look at `path` through
+/// [`mtime_seconds_at`] reads no time.
+#[cfg(test)]
+pub(crate) fn time_unreadable_at(path: std::path::PathBuf) -> impl Drop {
+    struct Readable(std::path::PathBuf);
+    impl Drop for Readable {
+        fn drop(&mut self) {
+            if let Ok(mut paths) = TIME_UNREADABLE_IN_TESTS.lock() {
+                paths.retain(|unread| unread != &self.0);
+            }
+        }
+    }
+    TIME_UNREADABLE_IN_TESTS
+        .lock()
+        .expect("time-unreadable paths")
+        .push(path.clone());
+    Readable(path)
+}
+
 /// Return the Unix permission mode carried by transfer headers.
 ///
 /// Non-Unix peers carry zero; Windows attributes use the separate Windows

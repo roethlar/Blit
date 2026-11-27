@@ -142,8 +142,8 @@ pub fn compare_trees(
                 // TRANSFER_RULINGS T1: the verdict is the one comparison's
                 // — `check` agrees with what `copy` would do, a file of the
                 // source's size one second apart differing.
-                let source = FileFacts::of_metadata(&src_entry.metadata);
-                let target = FileFacts::of_metadata(&dst_entry.metadata);
+                let source = FileFacts::of_file(&src_entry.absolute_path, &src_entry.metadata);
+                let target = FileFacts::of_file(&dst_entry.absolute_path, &dst_entry.metadata);
                 let (mode, reason) = if use_checksum {
                     (CompareMode::Checksum, "hash mismatch")
                 } else {
@@ -165,31 +165,24 @@ pub fn compare_trees(
                 };
                 // A time that cannot be read is no time: the comparison
                 // cannot be made, and is said to be so — never "the same
-                // as 1970".
-                if mode == CompareMode::Default {
-                    let unread = [(&source, "source"), (&target, "destination")]
-                        .into_iter()
-                        .find(|(facts, _)| facts.mtime_seconds.is_none());
-                    if let Some((_, side)) = unread {
-                        result.errors.push((
-                            rel.to_string_lossy().into_owned(),
-                            format!("cannot read the {side}'s modification time"),
-                        ));
-                        continue;
-                    }
-                }
+                // as 1970". cr-r50-4: the one comparison says so, as it
+                // does to every transfer.
                 match compare_file(
                     &source.with_checksum(&src_hash),
                     &target.with_checksum(&dst_hash),
                     mode,
                 ) {
-                    FileStatus::Unchanged => result.matching += 1,
-                    _ => result.differing.push(DiffEntry {
+                    Ok(FileStatus::Unchanged) => result.matching += 1,
+                    Ok(_) => result.differing.push(DiffEntry {
                         path: rel.to_string_lossy().into_owned(),
                         reason: reason.into(),
                         src_size,
                         dst_size,
                     }),
+                    Err(uncomparable) => result.errors.push((
+                        rel.to_string_lossy().into_owned(),
+                        uncomparable.reason().to_string(),
+                    )),
                 }
             }
         }
@@ -403,7 +396,9 @@ mod tests {
                 &FileFacts::of_metadata(&fs::metadata(src.join("f.txt")).unwrap()),
                 &FileFacts::of_metadata(&fs::metadata(dst.join("f.txt")).unwrap()),
                 CompareMode::Default,
-            ) != FileStatus::Unchanged;
+            )
+            .expect("both times are read")
+                != FileStatus::Unchanged;
             answers.insert(copies);
             let result = compare_trees(&src, &dst, false, false, FileFilter::default()).unwrap();
             assert_eq!(
@@ -415,6 +410,45 @@ mod tests {
             );
         }
         assert_eq!(answers.len(), 2, "the pairs hold both answers");
+    }
+
+    /// cr-r50-4: `check` and every transfer give one outcome for a file of
+    /// the source's size whose time cannot be read — the one comparison's
+    /// [`Uncomparable`](crate::manifest::Uncomparable), here an error of that
+    /// entry, on either side. `--checksum` reads no time.
+    #[test]
+    fn a_time_that_cannot_be_read_is_an_error_of_that_entry() {
+        use crate::manifest::Uncomparable;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (src, dst) = (root.join("src"), root.join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("f.txt"), b"same bytes").unwrap();
+        fs::write(dst.join("f.txt"), b"same bytes").unwrap();
+        for (side, kind) in [
+            (&dst, Uncomparable::DestinationTimeUnread),
+            (&src, Uncomparable::SourceTimeUnread),
+        ] {
+            let _unread = crate::wire_metadata::time_unreadable_at(side.join("f.txt"));
+            let result = compare_trees(&src, &dst, false, false, FileFilter::default()).unwrap();
+            assert_eq!(
+                (result.matching, result.differing.len()),
+                (0, 0),
+                "{kind:?}: {result:?}"
+            );
+            assert_eq!(
+                result.errors,
+                [("f.txt".to_string(), kind.reason().to_string())],
+                "{kind:?}"
+            );
+            let hashed = compare_trees(&src, &dst, true, false, FileFilter::default()).unwrap();
+            assert_eq!(
+                (hashed.matching, hashed.errors.len()),
+                (1, 0),
+                "{kind:?}: {hashed:?}"
+            );
+        }
     }
 
     /// cr-ecm10-4: two single files are one entry, known by the SOURCE's

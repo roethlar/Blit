@@ -3553,4 +3553,89 @@ mod tests {
             "the extraneous file goes"
         );
     }
+
+    /// cr-r50-4: a destination file of the source's size whose time cannot
+    /// be read cannot be compared, and is that entry's failure — not copied,
+    /// left as it stands, reported with the run's failures (exit 2), never
+    /// "up to date"; a mirror keeps it. It was copied over. The modes that
+    /// read no time are what they were.
+    #[tokio::test]
+    async fn a_destination_whose_time_cannot_be_read_is_not_compared() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+        let reset = || {
+            let _ = std::fs::remove_dir_all(&src_root);
+            let _ = std::fs::remove_dir_all(&dst_root);
+            std::fs::create_dir_all(&src_root).expect("mkdir src");
+            std::fs::create_dir_all(&dst_root).expect("mkdir dst");
+            std::fs::write(src_root.join("good.txt"), b"good").expect("write");
+            std::fs::write(src_root.join("untimed.txt"), b"source").expect("write");
+            std::fs::write(dst_root.join("untimed.txt"), b"theirs").expect("write");
+        };
+        let _unread = crate::wire_metadata::time_unreadable_at(dst_root.join("untimed.txt"));
+        let run = |compare_mode: LocalCompareMode, mirror: bool| {
+            run_local_session(
+                &src_root,
+                &dst_root,
+                LocalMirrorOptions {
+                    compare_mode,
+                    checksum: compare_mode == LocalCompareMode::Checksum,
+                    mirror,
+                    perf_history: false,
+                    ..Default::default()
+                },
+            )
+        };
+
+        for mirror in [false, true] {
+            reset();
+            let summary = run(LocalCompareMode::SizeMtime, mirror)
+                .await
+                .expect("the run completes; the entry fails alone");
+            assert_eq!(summary.files_failed, 1, "mirror {mirror}: {summary:?}");
+            assert_eq!(summary.failures[0].relative_path, "untimed.txt");
+            assert_eq!(
+                summary.failures[0].reason,
+                crate::manifest::Uncomparable::DestinationTimeUnread.reason(),
+                "mirror {mirror}"
+            );
+            assert_eq!(
+                std::fs::read(dst_root.join("untimed.txt")).expect("read"),
+                b"theirs",
+                "mirror {mirror}: the destination is left as it stands"
+            );
+            assert_eq!(
+                std::fs::read(dst_root.join("good.txt")).expect("read"),
+                b"good"
+            );
+            assert_ne!(summary.outcome, TransferOutcome::UpToDate, "{summary:?}");
+        }
+
+        // `--size-only` reads no time: of one size, up to date.
+        reset();
+        let summary = run(LocalCompareMode::SizeOnly, false)
+            .await
+            .expect("size-only");
+        assert_eq!(summary.files_failed, 0, "{summary:?}");
+        assert_eq!(
+            std::fs::read(dst_root.join("untimed.txt")).expect("read"),
+            b"theirs"
+        );
+        // `--checksum`, `--ignore-times`, `--force` read no time: copied.
+        for mode in [
+            LocalCompareMode::Checksum,
+            LocalCompareMode::IgnoreTimes,
+            LocalCompareMode::Force,
+        ] {
+            reset();
+            let summary = run(mode, false).await.expect("a mode that reads no time");
+            assert_eq!(summary.files_failed, 0, "{mode:?}: {summary:?}");
+            assert_eq!(
+                std::fs::read(dst_root.join("untimed.txt")).expect("read"),
+                b"source",
+                "{mode:?}"
+            );
+        }
+    }
 }

@@ -403,6 +403,11 @@ fn judge_entry(entry: &std::fs::DirEntry) -> SweptEntry {
     // TRANSFER_RULINGS T1: the time by the one conversion — the per-file
     // stat's too, so the two resolutions cannot drift. One that cannot be
     // read is no time at all; only the stat speaks to it.
+    // cr-r50-4: and one a test made unreadable is so here too.
+    #[cfg(test)]
+    if crate::wire_metadata::time_unread_in_tests(&entry.path()) {
+        return SweptEntry::NeedsStat;
+    }
     let Some(mtime) = crate::wire_metadata::mtime_seconds(&meta) else {
         return SweptEntry::NeedsStat;
     };

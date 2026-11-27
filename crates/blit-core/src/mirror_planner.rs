@@ -6,7 +6,9 @@ use crate::checksum::{self, ChecksumType};
 use crate::copy::file_needs_copy_with_checksum_type;
 use crate::enumeration::{EntryKind, EnumeratedEntry, FileEnumerator};
 use crate::fs_enum::{CopyJob, FileEntry, FileFilter};
-use crate::manifest::{compare_file, needs_checksums, CompareMode, FileFacts, FileStatus};
+use crate::manifest::{
+    compare_file, needs_checksums, CompareMode, FileFacts, FileStatus, Uncomparable,
+};
 
 /// Planner responsible for deciding whether files should be transferred and for
 /// computing mirror deletion plans.
@@ -119,16 +121,33 @@ impl MirrorPlanner {
         self.checksum.is_some()
     }
 
-    fn should_copy(&self, src: &Path, dest: &Path) -> bool {
+    fn should_copy(&self, src: &Path, dest: &Path) -> Result<bool, Uncomparable> {
         if !dest.exists() {
-            return true;
+            return Ok(true);
         }
-        file_needs_copy_with_checksum_type(src, dest, self.checksum).unwrap_or(true)
+        match file_needs_copy_with_checksum_type(src, dest, self.checksum) {
+            Ok(copies) => Ok(copies),
+            // cr-r50-4: a pair the one comparison cannot compare, by the
+            // kind it gave — never copied over.
+            Err(error) => match error.downcast_ref::<Uncomparable>() {
+                Some(kind) => Err(*kind),
+                None => Ok(true),
+            },
+        }
     }
 
-    pub fn should_copy_entry(&self, job: &CopyJob, src_root: &Path, dest_root: &Path) -> bool {
+    /// Whether the source file of `job` is to be copied over its
+    /// counterpart below `dest_root` — the one comparison's answer.
+    /// cr-r50-4: `Err` where it cannot compare the two (a time it needs
+    /// could not be read): that entry's failure, not a copy.
+    pub fn should_copy_entry(
+        &self,
+        job: &CopyJob,
+        src_root: &Path,
+        dest_root: &Path,
+    ) -> Result<bool, Uncomparable> {
         if job.entry.is_directory {
-            return true;
+            return Ok(true);
         }
         let rel = job
             .entry
@@ -453,18 +472,20 @@ impl MirrorPlanner {
     /// described by `remote_state` — the one comparison's answer
     /// ([`compare_file`], TRANSFER_RULINGS T1), the local hash read only
     /// when it would be read. A local hash that cannot be computed shows
-    /// nothing equal: copied.
+    /// nothing equal: copied. cr-r50-4: `Err` where the comparison cannot
+    /// compare the two (a time it needs could not be read): that entry's
+    /// failure, not a copy.
     pub fn should_copy_remote_entry(
         &self,
         entry: &EnumeratedEntry,
         remote_state: Option<&RemoteEntryState>,
-    ) -> bool {
+    ) -> Result<bool, Uncomparable> {
         match &entry.kind {
-            EntryKind::Directory => false,
-            EntryKind::Symlink { .. } => remote_state.is_none(),
+            EntryKind::Directory => Ok(false),
+            EntryKind::Symlink { .. } => Ok(remote_state.is_none()),
             EntryKind::File { size } => {
                 let Some(remote) = remote_state else {
-                    return true;
+                    return Ok(true);
                 };
                 let source = FileFacts {
                     size: *size,
@@ -477,8 +498,10 @@ impl MirrorPlanner {
                 } else {
                     Vec::new()
                 };
-                compare_file(&source.with_checksum(&local_hash), &remote.facts(), mode)
-                    != FileStatus::Unchanged
+                Ok(
+                    compare_file(&source.with_checksum(&local_hash), &remote.facts(), mode)?
+                        != FileStatus::Unchanged,
+                )
             }
         }
     }
@@ -490,23 +513,23 @@ impl MirrorPlanner {
         &self,
         dest_path: &Path,
         remote_state: &RemoteEntryState,
-    ) -> bool {
+    ) -> Result<bool, Uncomparable> {
         // Nothing there, or no file there: fetched (cr-ecm12-3's rule).
         let Some(metadata) = dest_path.metadata().ok().filter(std::fs::Metadata::is_file) else {
-            return true;
+            return Ok(true);
         };
-        let target = FileFacts::of_metadata(&metadata);
+        let target = FileFacts::of_file(dest_path, &metadata);
         let mode = self.compare_mode();
         let local_hash = if needs_checksums(remote_state.size, target.size, mode) {
             checksum::hash_file(dest_path, ChecksumType::Blake3).unwrap_or_default()
         } else {
             Vec::new()
         };
-        compare_file(
+        Ok(compare_file(
             &remote_state.facts(),
             &target.with_checksum(&local_hash),
             mode,
-        ) != FileStatus::Unchanged
+        )? != FileStatus::Unchanged)
     }
 }
 
@@ -820,6 +843,55 @@ fn is_shielded(rel: &Path, shield_set: &HashSet<CasefoldKey>) -> bool {
         current = path.parent();
     }
     false
+}
+
+#[cfg(test)]
+mod comparison_tests {
+    use super::*;
+
+    /// cr-r50-4: the public planner's comparisons give the one comparison's
+    /// answer for a destination of the source's size whose time cannot be
+    /// read — it cannot be compared — where they said "copy".
+    #[test]
+    fn a_destination_whose_time_cannot_be_read_is_not_compared() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (src_root, dest_root) = (root.join("src"), root.join("dest"));
+        std::fs::create_dir_all(&src_root).unwrap();
+        std::fs::create_dir_all(&dest_root).unwrap();
+        let (src, dest) = (src_root.join("f.txt"), dest_root.join("f.txt"));
+        std::fs::write(&src, b"source").unwrap();
+        std::fs::write(&dest, b"theirs").unwrap();
+        let src_meta = std::fs::metadata(&src).unwrap();
+        let _unread = crate::wire_metadata::time_unreadable_at(dest.clone());
+        let planner = MirrorPlanner::new(false);
+        let job = CopyJob {
+            entry: FileEntry {
+                path: src.clone(),
+                size: src_meta.len(),
+                is_directory: false,
+            },
+        };
+        assert_eq!(
+            planner.should_copy_entry(&job, &src_root, &dest_root),
+            Err(Uncomparable::DestinationTimeUnread)
+        );
+        let remote = RemoteEntryState {
+            size: src_meta.len(),
+            mtime: crate::wire_metadata::mtime_seconds(&src_meta).unwrap(),
+            hash: None,
+        };
+        assert_eq!(
+            planner.should_fetch_remote_file(&dest, &remote),
+            Err(Uncomparable::DestinationTimeUnread)
+        );
+        // `--checksum` reads no time: the bytes differ, copied.
+        let hashing = MirrorPlanner::new(true);
+        assert_eq!(
+            hashing.should_copy_entry(&job, &src_root, &dest_root),
+            Ok(true)
+        );
+    }
 }
 
 #[cfg(test)]

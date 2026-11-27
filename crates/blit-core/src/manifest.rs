@@ -106,6 +106,20 @@ impl<'a> FileFacts<'a> {
         }
     }
 
+    /// [`Self::of_metadata`] for the file at `path`, its time read by
+    /// [`crate::wire_metadata::mtime_seconds_at`] (where this crate's tests
+    /// can make it one that cannot be read).
+    pub(crate) fn of_file(
+        path: &std::path::Path,
+        metadata: &std::fs::Metadata,
+    ) -> FileFacts<'static> {
+        FileFacts {
+            size: metadata.len(),
+            mtime_seconds: crate::wire_metadata::mtime_seconds_at(path, metadata),
+            checksum: &[],
+        }
+    }
+
     /// The same facts, with `checksum` as the file's hash.
     pub fn with_checksum(self, checksum: &[u8]) -> FileFacts<'_> {
         FileFacts {
@@ -115,6 +129,41 @@ impl<'a> FileFacts<'a> {
         }
     }
 }
+
+/// Why [`compare_file`] cannot compare two files (cr-r50-4): a time it needs
+/// could not be read. A time that cannot be read is no time — never one
+/// that passes for 1970, and never a difference that permits an overwrite:
+/// the entry is not compared, and each caller makes this that entry's own
+/// failure (not copied, the destination left as it is, reported with the
+/// run's failures). A kind, for the caller to act on; the words are for
+/// people (D-2026-11-24-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Uncomparable {
+    /// The source file's time could not be read.
+    SourceTimeUnread,
+    /// The destination file's time could not be read.
+    DestinationTimeUnread,
+}
+
+impl Uncomparable {
+    /// For people.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Uncomparable::SourceTimeUnread => "cannot read the source's modification time",
+            Uncomparable::DestinationTimeUnread => {
+                "cannot read the destination's modification time"
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Uncomparable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.reason())
+    }
+}
+
+impl std::error::Error for Uncomparable {}
 
 /// Whether [`compare_file`] would read a hash of these two files under
 /// `mode` — so a caller hashes them only then: `--checksum`, and files of
@@ -128,17 +177,18 @@ pub fn needs_checksums(source_size: u64, target_size: u64, mode: CompareMode) ->
 /// doesn't. The unified `transfer_session` destination diff (which stats
 /// its own filesystem per entry instead of materializing a full target
 /// manifest) calls it for every manifest entry, on every route; the
-/// verdict itself is [`compare_file`]'s.
+/// verdict itself is [`compare_file`]'s, an entry it cannot compare among
+/// them.
 pub fn header_transfer_status(
     src: &FileHeader,
     target: Option<FileFacts<'_>>,
     options: &CompareOptions,
-) -> FileStatus {
+) -> Result<FileStatus, Uncomparable> {
     match target {
-        None => FileStatus::New,
+        None => Ok(FileStatus::New),
         // `--ignore-existing`: whatever stands there is kept, whatever
         // its size or time.
-        Some(_) if options.ignore_existing => FileStatus::SkippedExisting,
+        Some(_) if options.ignore_existing => Ok(FileStatus::SkippedExisting),
         Some(target) => compare_file(&FileFacts::of_header(src), &target, options.mode),
     }
 }
@@ -149,13 +199,17 @@ pub fn header_transfer_status(
 /// caller's, before it asks.
 ///
 /// - Default: [`FileStatus::Unchanged`] exactly when the two sizes are
-///   equal AND the two times are known and the same whole second — compared
-///   exactly, with no allowance for a filesystem that keeps coarser times
-///   (FAT keeps even seconds: its rounded files are copied again on each
-///   run, and `--size-only` is the option for such a destination). Every
-///   other pair is [`FileStatus::Modified`]: a destination that is OLDER or
-///   NEWER alike, one second apart either way, and a time that could not
-///   be read on either side.
+///   equal AND the two times are the same whole second — compared exactly,
+///   with no allowance for a filesystem that keeps coarser times (FAT keeps
+///   even seconds: its rounded files are copied again on each run, and
+///   `--size-only` is the option for such a destination). Sizes that
+///   differ are [`FileStatus::Modified`], times unread; of equal sizes,
+///   times that differ are Modified too — a destination that is OLDER or
+///   NEWER alike, one second apart either way. cr-r50-4: of equal sizes,
+///   a time that could not be read, on either side, is
+///   [`Uncomparable`] — the pair cannot be compared, the source's side
+///   named first. It was Modified, and the destination was written over
+///   (while `blit check` called it an error of that entry).
 /// - `SizeOnly`: Unchanged when the sizes are equal; times are not read.
 /// - `Checksum`: Unchanged when the sizes are equal and both hashes are
 ///   present and equal; a missing hash transfers. Times are not read.
@@ -167,16 +221,22 @@ pub fn compare_file(
     source: &FileFacts<'_>,
     target: &FileFacts<'_>,
     mode: CompareMode,
-) -> FileStatus {
+) -> Result<FileStatus, Uncomparable> {
     let same = match mode {
         // R58-F9: Force means "transfer regardless of target state" per
         // the proto contract — the comparison never second-guesses it.
         CompareMode::IgnoreTimes | CompareMode::Force => false,
         CompareMode::SizeOnly => source.size == target.size,
         CompareMode::Default => {
-            source.size == target.size
-                && source.mtime_seconds.is_some()
-                && source.mtime_seconds == target.mtime_seconds
+            if source.size != target.size {
+                false
+            } else {
+                match (source.mtime_seconds, target.mtime_seconds) {
+                    (None, _) => return Err(Uncomparable::SourceTimeUnread),
+                    (_, None) => return Err(Uncomparable::DestinationTimeUnread),
+                    (Some(source), Some(target)) => source == target,
+                }
+            }
         }
         // Checksums not available (a daemon run without server checksums)
         // cannot show the bytes are the same: transferred.
@@ -186,11 +246,11 @@ pub fn compare_file(
                 && source.checksum == target.checksum
         }
     };
-    if same {
+    Ok(if same {
         FileStatus::Unchanged
     } else {
         FileStatus::Modified
-    }
+    })
 }
 
 #[cfg(test)]
@@ -222,6 +282,7 @@ mod tests {
 
     fn status(src: &FileHeader, target: Option<&FileHeader>, opts: &CompareOptions) -> FileStatus {
         header_transfer_status(src, target.map(FileFacts::of_header), opts)
+            .expect("a header's time is always read")
     }
 
     fn mode_opts(mode: CompareMode) -> CompareOptions {
@@ -287,56 +348,61 @@ mod tests {
     /// tested as one: under the default a destination file is up to date
     /// exactly when its size and its time, in whole seconds compared
     /// exactly, are the source's. Older or newer, one second either way,
-    /// at 1970, before it, or unread: copied. Every other place that
+    /// at 1970 or before it: copied. cr-r50-4: of one size, a time that
+    /// could not be read on either side cannot be compared — it was
+    /// copied; of two sizes the time is not needed. Every other place that
     /// compares is held to giving `compare_file`'s answer, not this table.
     #[test]
     fn the_default_is_up_to_date_only_at_the_same_size_and_second() {
+        use FileStatus::{Modified, Unchanged};
+        use Uncomparable::{DestinationTimeUnread, SourceTimeUnread};
         let facts = |size: u64, seconds: Option<i64>| FileFacts {
             size,
             mtime_seconds: seconds,
             checksum: &[],
         };
         let year = 365 * 86_400;
-        // (source, destination, up to date)
-        let pairs: &[((u64, Option<i64>), (u64, Option<i64>), bool)] = &[
-            ((5, Some(1_700_000_000)), (5, Some(1_700_000_000)), true),
-            ((5, Some(1_700_000_000)), (5, Some(1_700_000_001)), false),
-            ((5, Some(1_700_000_001)), (5, Some(1_700_000_000)), false),
-            ((5, Some(1_700_000_000)), (5, Some(1_700_003_600)), false),
-            ((5, Some(1_700_003_600)), (5, Some(1_700_000_000)), false),
+        // (source, destination, the answer)
+        type Answer = Result<FileStatus, Uncomparable>;
+        let (same, copy): (Answer, Answer) = (Ok(Unchanged), Ok(Modified));
+        let pairs: &[((u64, Option<i64>), (u64, Option<i64>), Answer)] = &[
+            ((5, Some(1_700_000_000)), (5, Some(1_700_000_000)), same),
+            ((5, Some(1_700_000_000)), (5, Some(1_700_000_001)), copy),
+            ((5, Some(1_700_000_001)), (5, Some(1_700_000_000)), copy),
+            ((5, Some(1_700_000_000)), (5, Some(1_700_003_600)), copy),
+            ((5, Some(1_700_003_600)), (5, Some(1_700_000_000)), copy),
             // FAT keeps even seconds: 21 read back as 20 is not 21.
-            ((5, Some(21)), (5, Some(20)), false),
-            ((5, Some(21)), (5, Some(22)), false),
-            ((5, Some(1_700_000_000)), (6, Some(1_700_000_000)), false),
-            ((6, Some(1_700_000_000)), (5, Some(1_700_000_000)), false),
+            ((5, Some(21)), (5, Some(20)), copy),
+            ((5, Some(21)), (5, Some(22)), copy),
+            ((5, Some(1_700_000_000)), (6, Some(1_700_000_000)), copy),
+            ((6, Some(1_700_000_000)), (5, Some(1_700_000_000)), copy),
             // 1970 itself, the second before it, a year before it.
-            ((5, Some(0)), (5, Some(0)), true),
-            ((5, Some(-1)), (5, Some(-1)), true),
-            ((5, Some(-year)), (5, Some(-year)), true),
-            ((5, Some(0)), (5, Some(-1)), false),
-            ((5, Some(-1)), (5, Some(0)), false),
-            ((5, Some(-year)), (5, Some(-year + 1)), false),
-            ((5, Some(-year)), (5, Some(-year - 1)), false),
-            // A time that could not be read is no time — never 1970.
-            ((5, Some(0)), (5, None), false),
-            ((5, None), (5, Some(0)), false),
-            ((5, None), (5, None), false),
-            ((0, Some(7)), (0, Some(7)), true),
-            ((0, Some(7)), (0, Some(8)), false),
+            ((5, Some(0)), (5, Some(0)), same),
+            ((5, Some(-1)), (5, Some(-1)), same),
+            ((5, Some(-year)), (5, Some(-year)), same),
+            ((5, Some(0)), (5, Some(-1)), copy),
+            ((5, Some(-1)), (5, Some(0)), copy),
+            ((5, Some(-year)), (5, Some(-year + 1)), copy),
+            ((5, Some(-year)), (5, Some(-year - 1)), copy),
+            // A time that could not be read is no time — never 1970, and
+            // never a difference: of one size, the pair is not compared.
+            ((5, Some(0)), (5, None), Err(DestinationTimeUnread)),
+            ((5, None), (5, Some(0)), Err(SourceTimeUnread)),
+            ((5, None), (5, None), Err(SourceTimeUnread)),
+            // Of two sizes the time is not needed: copied.
+            ((5, Some(0)), (6, None), copy),
+            ((6, None), (5, Some(0)), copy),
+            ((0, Some(7)), (0, Some(7)), same),
+            ((0, Some(7)), (0, Some(8)), copy),
         ];
-        for &((src_size, src_time), (dst_size, dst_time), up_to_date) in pairs {
+        for &((src_size, src_time), (dst_size, dst_time), answer) in pairs {
             let verdict = compare_file(
                 &facts(src_size, src_time),
                 &facts(dst_size, dst_time),
                 CompareMode::Default,
             );
             assert_eq!(
-                verdict,
-                if up_to_date {
-                    FileStatus::Unchanged
-                } else {
-                    FileStatus::Modified
-                },
+                verdict, answer,
                 "source ({src_size}, {src_time:?}) against destination ({dst_size}, {dst_time:?})"
             );
         }
@@ -359,27 +425,28 @@ mod tests {
             mtime_seconds: None,
             ..a
         };
-        for target in [newer, unread] {
+        // cr-r50-4: and a time unread on either side does not stop them.
+        for (source, target) in [(a, newer), (a, unread), (unread, a)] {
             assert_eq!(
-                compare_file(&a, &target, CompareMode::SizeOnly),
-                FileStatus::Unchanged
+                compare_file(&source, &target, CompareMode::SizeOnly),
+                Ok(FileStatus::Unchanged)
             );
             assert_eq!(
-                compare_file(&a, &target, CompareMode::Checksum),
-                FileStatus::Unchanged
+                compare_file(&source, &target, CompareMode::Checksum),
+                Ok(FileStatus::Unchanged)
             );
             assert_eq!(
-                compare_file(&a, &target, CompareMode::IgnoreTimes),
-                FileStatus::Modified
+                compare_file(&source, &target, CompareMode::IgnoreTimes),
+                Ok(FileStatus::Modified)
             );
             assert_eq!(
-                compare_file(&a, &target, CompareMode::Force),
-                FileStatus::Modified
+                compare_file(&source, &target, CompareMode::Force),
+                Ok(FileStatus::Modified)
             );
         }
         assert_eq!(
             compare_file(&a, &a, CompareMode::IgnoreTimes),
-            FileStatus::Modified
+            Ok(FileStatus::Modified)
         );
         assert!(needs_checksums(5, 5, CompareMode::Checksum));
         assert!(!needs_checksums(5, 6, CompareMode::Checksum));

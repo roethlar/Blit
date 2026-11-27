@@ -3739,6 +3739,7 @@ mod tests {
             repaired: AtomicU64::new(0),
             left_listed: false,
             kept: StdMutex::new(Vec::new()),
+            uncompared: StdMutex::new(Vec::new()),
             phase_probe: super::super::LocalPhaseProbe::disabled(),
         });
         let dir_stats = Arc::default();

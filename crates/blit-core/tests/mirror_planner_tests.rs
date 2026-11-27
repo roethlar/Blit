@@ -36,7 +36,7 @@ fn planner_skips_identical_files() -> Result<()> {
     let job = CopyJob { entry };
 
     let planner = MirrorPlanner::new(false);
-    assert!(!planner.should_copy_entry(&job, &src_root, &dest_root));
+    assert!(!planner.should_copy_entry(&job, &src_root, &dest_root)?);
 
     Ok(())
 }
@@ -62,7 +62,7 @@ fn planner_marks_changed_files() -> Result<()> {
     let job = CopyJob { entry };
 
     let planner = MirrorPlanner::new(false);
-    assert!(planner.should_copy_entry(&job, &src_root, &dest_root));
+    assert!(planner.should_copy_entry(&job, &src_root, &dest_root)?);
 
     Ok(())
 }
@@ -83,7 +83,7 @@ fn planner_keeps_directories() -> Result<()> {
     let job = CopyJob { entry };
 
     let planner = MirrorPlanner::new(false);
-    assert!(planner.should_copy_entry(&job, &src_root, &dest_root));
+    assert!(planner.should_copy_entry(&job, &src_root, &dest_root)?);
 
     Ok(())
 }
@@ -176,7 +176,7 @@ fn planner_remote_missing_requires_copy() -> Result<()> {
     let entry = first_file_entry(enumerator.enumerate_local(&src_root)?);
 
     let planner = MirrorPlanner::new(false);
-    assert!(planner.should_copy_remote_entry(&entry, None));
+    assert!(planner.should_copy_remote_entry(&entry, None)?);
     Ok(())
 }
 
@@ -200,7 +200,7 @@ fn planner_remote_identical_skips_copy() -> Result<()> {
     };
 
     let planner = MirrorPlanner::new(false);
-    assert!(!planner.should_copy_remote_entry(&entry, Some(&remote)));
+    assert!(!planner.should_copy_remote_entry(&entry, Some(&remote))?);
     Ok(())
 }
 
@@ -224,7 +224,7 @@ fn planner_remote_mtime_delta_triggers_copy() -> Result<()> {
     };
 
     let planner = MirrorPlanner::new(false);
-    assert!(planner.should_copy_remote_entry(&entry, Some(&remote)));
+    assert!(planner.should_copy_remote_entry(&entry, Some(&remote))?);
     Ok(())
 }
 
@@ -248,11 +248,11 @@ fn planner_remote_checksum_mismatch_triggers_copy() -> Result<()> {
     };
 
     let planner = MirrorPlanner::new(true);
-    assert!(planner.should_copy_remote_entry(&entry, Some(&remote)));
+    assert!(planner.should_copy_remote_entry(&entry, Some(&remote))?);
 
     let mut remote_same = remote;
     remote_same.hash = Some(blit_core::checksum::hash_file(&file, ChecksumType::Blake3)?);
-    assert!(!planner.should_copy_remote_entry(&entry, Some(&remote_same)));
+    assert!(!planner.should_copy_remote_entry(&entry, Some(&remote_same))?);
     Ok(())
 }
 
@@ -269,7 +269,7 @@ fn planner_fetch_remote_file_when_dest_missing() -> Result<()> {
         hash: None,
     };
     let planner = MirrorPlanner::new(false);
-    assert!(planner.should_fetch_remote_file(&dest_path, &remote));
+    assert!(planner.should_fetch_remote_file(&dest_path, &remote)?);
     Ok(())
 }
 
@@ -294,7 +294,7 @@ fn planner_skips_fetch_when_dest_matches_remote() -> Result<()> {
         hash: None,
     };
     let planner = MirrorPlanner::new(false);
-    assert!(!planner.should_fetch_remote_file(&dest_path, &remote));
+    assert!(!planner.should_fetch_remote_file(&dest_path, &remote)?);
     Ok(())
 }
 
@@ -312,7 +312,7 @@ fn planner_fetches_when_size_differs() -> Result<()> {
         hash: None,
     };
     let planner = MirrorPlanner::new(false);
-    assert!(planner.should_fetch_remote_file(&dest_path, &remote));
+    assert!(planner.should_fetch_remote_file(&dest_path, &remote)?);
     Ok(())
 }
 
@@ -337,14 +337,14 @@ fn planner_checksum_fetch_logic() -> Result<()> {
         hash: Some(vec![0u8; 32]),
     };
     let planner = MirrorPlanner::new(true);
-    assert!(planner.should_fetch_remote_file(&dest_path, &remote_mismatch));
+    assert!(planner.should_fetch_remote_file(&dest_path, &remote_mismatch)?);
 
     let mut remote_match = remote_mismatch;
     remote_match.hash = Some(blit_core::checksum::hash_file(
         &dest_path,
         ChecksumType::Blake3,
     )?);
-    assert!(!planner.should_fetch_remote_file(&dest_path, &remote_match));
+    assert!(!planner.should_fetch_remote_file(&dest_path, &remote_match)?);
     Ok(())
 }
 
@@ -450,7 +450,11 @@ fn planner_mirror_parity_across_modes() -> Result<()> {
     let local_copy: HashSet<String> = copy_jobs
         .iter()
         .filter_map(|job| {
-            if !job.entry.is_directory && planner.should_copy_entry(job, &src_root, &dest_root) {
+            if !job.entry.is_directory
+                && planner
+                    .should_copy_entry(job, &src_root, &dest_root)
+                    .expect("times are read")
+            {
                 let rel = job.entry.path.strip_prefix(&src_root).unwrap();
                 Some(normalize_path(rel))
             } else {
@@ -497,7 +501,10 @@ fn planner_mirror_parity_across_modes() -> Result<()> {
             if let EntryKind::File { .. } = &entry.kind {
                 let key = normalize_path(&entry.relative_path);
                 let state = remote_states.get(&key);
-                if planner.should_copy_remote_entry(entry, state) {
+                if planner
+                    .should_copy_remote_entry(entry, state)
+                    .expect("times are read")
+                {
                     Some(key)
                 } else {
                     None
@@ -542,7 +549,10 @@ fn planner_mirror_parity_across_modes() -> Result<()> {
                 .cloned()
                 .unwrap_or_else(|| rel_path.clone());
             let dest_path = dest_root.join(rel);
-            if planner.should_fetch_remote_file(&dest_path, state) {
+            if planner
+                .should_fetch_remote_file(&dest_path, state)
+                .expect("times are read")
+            {
                 Some(key.clone())
             } else {
                 None
@@ -646,7 +656,7 @@ fn the_planners_comparisons_are_the_one_comparison() -> Result<()> {
             &FileFacts::of_metadata(&src_meta),
             &FileFacts::of_metadata(&dst_meta),
             CompareMode::Default,
-        ) != FileStatus::Unchanged;
+        )? != FileStatus::Unchanged;
         answers.insert(copies);
 
         let planner = MirrorPlanner::new(false);
@@ -658,7 +668,7 @@ fn the_planners_comparisons_are_the_one_comparison() -> Result<()> {
             },
         };
         assert_eq!(
-            planner.should_copy_entry(&job, &src_root, &dest_root),
+            planner.should_copy_entry(&job, &src_root, &dest_root)?,
             copies,
             "should_copy_entry, {name}: {:?}",
             times[n]
@@ -673,7 +683,7 @@ fn the_planners_comparisons_are_the_one_comparison() -> Result<()> {
             hash: None,
         };
         assert_eq!(
-            planner.should_copy_remote_entry(entry, Some(&destination_state)),
+            planner.should_copy_remote_entry(entry, Some(&destination_state))?,
             copies,
             "should_copy_remote_entry, {name}: {:?}",
             times[n]
@@ -684,7 +694,7 @@ fn the_planners_comparisons_are_the_one_comparison() -> Result<()> {
             hash: None,
         };
         assert_eq!(
-            planner.should_fetch_remote_file(&dest_file, &source_state),
+            planner.should_fetch_remote_file(&dest_file, &source_state)?,
             copies,
             "should_fetch_remote_file, {name}: {:?}",
             times[n]
