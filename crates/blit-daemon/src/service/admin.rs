@@ -1302,6 +1302,96 @@ mod rm_tests {
         }
     }
 
+    /// cr-r46-7, on a daemon: a source that is no longer what the move
+    /// read is a failure of the removal, said; only one that is gone is
+    /// nothing to remove. `src/`, read and then replaced by a file, was
+    /// left — rightly — with no failure told, and the move ended well. And
+    /// cr-r46-6 with it: a module's root, read and then replaced by
+    /// another directory, is not emptied.
+    #[test]
+    fn a_source_put_in_place_of_the_one_read_is_a_failure_of_the_removal() {
+        use blit_core::moved::{Account, Version, REPLACED_SOURCE_STAYS};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap().join("module");
+        let seen = |at: &Path| Version::of(&fs::symlink_metadata(at).unwrap());
+        let held = |account: Account| {
+            let ticket = blit_core::moved::keep(account);
+            blit_core::moved::confirm(&ticket, &[]);
+            blit_core::moved::held(&[ticket]).expect("kept")
+        };
+        let remove = |module: &Path, operand: &str, sent: &[std::sync::Arc<_>]| {
+            let operands =
+                read_operands_of(vec![operand.to_string()], Vec::new(), true).expect("operands");
+            let mut failures = Vec::new();
+            let removed = remove_each(
+                module,
+                module,
+                &operands,
+                blit_core::deletion::RmOptions {
+                    recursive: true,
+                    force: true,
+                },
+                Some(sent),
+                &|| false,
+                &mut |failure| {
+                    failures.push((failure.relative_path, failure.reason));
+                    Ok(())
+                },
+            )
+            .expect("an answer");
+            (removed, failures)
+        };
+
+        // `src/` read, then a file in its place.
+        let src = root.join("src");
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub/f.txt"), "sent").unwrap();
+        let mut account = Account::of(&src);
+        account.record_directory(b"", &seen(&src));
+        account.record_directory(b"sub", &seen(&src.join("sub")));
+        account.record(b"sub/f.txt", &seen(&src.join("sub/f.txt")));
+        let accounts = held(account);
+        fs::remove_dir_all(&src).unwrap();
+        fs::write(&src, "another file").unwrap();
+        for typed in ["src/", "src"] {
+            assert_eq!(
+                remove(&root, typed, &accounts),
+                (0, vec![(String::new(), REPLACED_SOURCE_STAYS.to_string())]),
+                "{typed}"
+            );
+            assert_eq!(fs::read_to_string(&src).unwrap(), "another file");
+        }
+        // Gone: nothing to remove, and nothing said.
+        fs::remove_file(&src).unwrap();
+        assert_eq!(remove(&root, "src/", &accounts), (0, Vec::new()));
+
+        // The module's root, read, then another directory in its place.
+        fs::write(root.join("a.txt"), "sent").unwrap();
+        let mut account = Account::of(&root);
+        account.record_directory(b"", &seen(&root));
+        account.record(b"a.txt", &seen(&root.join("a.txt")));
+        let accounts = held(account);
+        // Unix: elsewhere a directory is told by its path alone, and
+        // another put at it is not seen (cr-r46-4, not this finding's).
+        #[cfg(unix)]
+        {
+            let aside = root.with_file_name("aside");
+            fs::rename(&root, &aside).unwrap();
+            fs::create_dir(&root).unwrap();
+            fs::write(root.join("a.txt"), "another").unwrap();
+            assert_eq!(
+                remove(&root, "", &accounts),
+                (0, vec![(String::new(), REPLACED_SOURCE_STAYS.to_string())])
+            );
+            assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "another");
+            fs::remove_dir_all(&root).unwrap();
+            fs::rename(&aside, &root).unwrap();
+        }
+        // The one read, in its place: what is in it goes, and it stays.
+        assert_eq!(remove(&root, "./", &accounts), (1, Vec::new()));
+        assert!(root.is_dir() && !root.join("a.txt").exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_moves_removal_takes_what_its_sessions_sent() {

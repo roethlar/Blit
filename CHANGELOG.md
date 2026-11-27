@@ -666,6 +666,8 @@ holding one entry.
 
 ### Fixes
 
+- A `move` whose source was replaced by something else before the removal
+  says so and exits 1; it used to report the move as done.
 - A `move` refuses, before it copies anything, a source it could never
   remove: one that is itself a symbolic link (it used to copy what the link
   pointed to and then fail), `..`, a filesystem's root. `blit move . DEST`

@@ -300,6 +300,15 @@ pub struct DirectorySighting {
     whole: u128,
 }
 
+/// What a session's walk found at the source's own path (cr-r46-7): what
+/// the removal must find there again for it to be the source that was
+/// read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RootRead {
+    Directory,
+    File,
+}
+
 /// One file as a walk saw it ([`sighting`]), for [`Sightings::publish`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sighting {
@@ -525,6 +534,9 @@ pub struct Closed {
     directories: Vec<u128>,
     /// And those it read that the destination is not known to have.
     not_carried: Vec<u128>,
+    /// cr-r46-7: what the walk found at the source's path — a directory,
+    /// a file, or (an account written by hand) nothing said.
+    root_read: Option<RootRead>,
 }
 
 impl Closed {
@@ -717,6 +729,19 @@ pub fn confirm(ticket: &[u8], not_landed: &[Vec<u8>]) {
         return;
     };
     let struck: HashSet<u128> = not_landed.iter().map(|path| path_digest(path)).collect();
+    // cr-r46-7: what stood at the source's own path, whether or not it
+    // landed: the source itself is in no directory of the account's.
+    let root_read = if account
+        .directories
+        .iter()
+        .any(|directory| directory.above.is_none())
+    {
+        Some(RootRead::Directory)
+    } else if account.sent.iter().any(|sent| sent.above.is_none()) {
+        Some(RootRead::File)
+    } else {
+        None
+    };
     let sorted = |mut kept: Vec<u128>| {
         kept.sort_unstable();
         kept.dedup();
@@ -741,6 +766,7 @@ pub fn confirm(ticket: &[u8], not_landed: &[Vec<u8>]) {
         contents,
         directories: sorted(directories),
         not_carried: sorted(not_carried),
+        root_read,
     }));
 }
 
@@ -855,6 +881,11 @@ pub const NOT_READ_DIRECTORY_STAYS: &str =
 /// the destination is not known to have: nothing in it was carried.
 pub const NOT_CARRIED_DIRECTORY_STAYS: &str =
     "it is a directory nothing was carried into, and a move carries no directory by itself";
+/// cr-r46-7: why it leaves the source itself when what stands at its path
+/// is not what the move read there: a file where a directory was read, a
+/// link, another directory.
+pub const REPLACED_SOURCE_STAYS: &str =
+    "it is not the source the move read: something else was put in its place since";
 /// A move's removal of a path no account it is given is of (cr-uv4-1).
 pub const NOT_THE_PATH_THAT_WAS_SENT: &str =
     "the account of what was sent is of another path: nothing here was sent by that transfer";
@@ -876,6 +907,9 @@ pub enum Stays {
     /// cr-r46-1: a directory the walk read whose counterpart the
     /// destination is not known to have ([`NOT_CARRIED_DIRECTORY_STAYS`]).
     NotCarried,
+    /// cr-r46-7: the source itself, when what stands at its path is not
+    /// what the walk read there ([`REPLACED_SOURCE_STAYS`]).
+    Replaced,
 }
 
 impl Stays {
@@ -887,6 +921,7 @@ impl Stays {
             Self::NotSent => NOT_SENT_STAYS,
             Self::NotRead => NOT_READ_DIRECTORY_STAYS,
             Self::NotCarried => NOT_CARRIED_DIRECTORY_STAYS,
+            Self::Replaced => REPLACED_SOURCE_STAYS,
         }
     }
 
@@ -945,6 +980,33 @@ pub fn why_it_stays(
     met: &crate::deletion::Met,
 ) -> Option<std::io::Error> {
     use crate::deletion::{Content, MetKind};
+    // cr-r46-7: the source itself is what the walk read at its path, or it
+    // was put in that one's place: a file where a directory was read, or
+    // a directory where a file was; a link, or what is no file, where
+    // either was; another directory where one was. It stays, said so.
+    if relative_path.as_os_str().is_empty() {
+        let read_as = |kind| {
+            accounts
+                .iter()
+                .any(|account| account.root_read == Some(kind))
+        };
+        let replaced = match met.kind {
+            MetKind::Directory => {
+                read_as(RootRead::File)
+                    || (read_as(RootRead::Directory)
+                        && !accounts
+                            .iter()
+                            .any(|account| account.read_directory(b"", &met.version)))
+            }
+            MetKind::File => read_as(RootRead::Directory),
+            MetKind::Link | MetKind::Other => {
+                read_as(RootRead::Directory) || read_as(RootRead::File)
+            }
+        };
+        if replaced {
+            return Some(Stays::Replaced.into());
+        }
+    }
     let why = match met.kind {
         MetKind::Directory => {
             let path = sent_path(relative_path);
@@ -1387,6 +1449,79 @@ mod tests {
         assert!(!failed.holds_directory(b"", &dir(0)));
         assert!(!failed.holds_directory(b"sub", &dir(1)));
         assert!(failed.read_directory(b"sub", &dir(1)));
+    }
+
+    /// cr-r46-7: the source itself goes only as what the walk read at its
+    /// path. A file where a directory was read, a directory where a file
+    /// was, a link or what is no file where either was, another directory
+    /// where one was: each is the source replaced, a kind of its own. What
+    /// was read there is asked about as any entry is.
+    #[test]
+    fn the_source_itself_is_what_the_walk_read_there() {
+        use crate::deletion::{Content, Met, MetKind};
+        let met = |kind, version| Met {
+            kind,
+            version,
+            links: 1,
+            content: Content::NotAsked,
+        };
+        let dir = |inode: u64| Version {
+            size: 0,
+            mtime_nanos: 0,
+            ctime_nanos: 0,
+            device: 3,
+            inode,
+        };
+        let closed = |account: Account| {
+            let ticket = keep(account);
+            confirm(&ticket, &[]);
+            held(&[ticket]).expect("kept").pop().expect("one")
+        };
+        let why = |account: &Closed, met: Met| {
+            why_it_stays(&[account], Path::new(""), &met)
+                .map(|error| Stays::of(&error).expect("a kind of its own"))
+        };
+
+        let mut tree = Account::of(Path::new("/srv/m/src"));
+        tree.record_directory(b"", &dir(1));
+        tree.record_directory(b"sub", &dir(2));
+        tree.record(b"sub/f", &version(1, 1));
+        let tree = closed(tree);
+        assert_eq!(why(&tree, met(MetKind::Directory, dir(1))), None);
+        for (kind, version) in [
+            (MetKind::Directory, dir(9)),
+            (MetKind::File, version(1, 1)),
+            (MetKind::Link, version(0, 1)),
+            (MetKind::Other, version(0, 1)),
+        ] {
+            assert_eq!(
+                why(&tree, met(kind, version)),
+                Some(Stays::Replaced),
+                "{kind:?}"
+            );
+        }
+
+        let mut one = Account::of(Path::new("/srv/m/one.txt"));
+        one.record(b"", &version(4, 4));
+        let one = closed(one);
+        assert_eq!(why(&one, met(MetKind::File, version(4, 4))), None);
+        // The file written to since: not the file that was sent.
+        assert_eq!(
+            why(&one, met(MetKind::File, version(5, 4))),
+            Some(Stays::NotSent)
+        );
+        for (kind, version) in [
+            (MetKind::Directory, dir(1)),
+            (MetKind::Link, version(0, 1)),
+            (MetKind::Other, version(0, 1)),
+        ] {
+            assert_eq!(
+                why(&one, met(kind, version)),
+                Some(Stays::Replaced),
+                "{kind:?}"
+            );
+        }
+        assert_eq!(Stays::Replaced.words(), REPLACED_SOURCE_STAYS);
     }
 
     /// cr-r46-1: a move's removal tells each reason it leaves an entry by

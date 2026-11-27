@@ -142,7 +142,8 @@ that was read, and each directory a carried file was in. A symbolic link,
 a special file, and a directory that held no carried file — an empty one
 among them — are not carried: each stays where it was, is named, and
 makes the exit status 1; so does a file or directory that changed or
-arrived after the source was read.
+arrived after the source was read, and a source that was itself replaced
+by something else.
 
 `move` refuses `--dry-run`, `--detach`, `--null`, `--ignore-existing`,
 `--force`, `--ignore-times`, `--size-only`, `--ignore-case`, `--match-case`

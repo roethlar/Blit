@@ -654,6 +654,15 @@ pub fn remove_what_may_go(
     Ok(report.removed)
 }
 
+/// cr-r46-7: why the directory an [`empty_what_may_go`] empties and
+/// leaves must not be emptied at all: `keep`'s reason for it, unless that
+/// reason is only that nothing landed in it ([`crate::moved::Stays::NotCarried`]) —
+/// it is left anyway. Told by the reason's kind, never its words.
+fn stays_other_than_left(keep: Keep<'_>, met: &Met) -> Option<std::io::Error> {
+    keep(Path::new(""), met)
+        .filter(|error| crate::moved::Stays::of(error) != Some(crate::moved::Stays::NotCarried))
+}
+
 /// cr-r46-6: [`remove_what_may_go`] of what is IN the directory `target`,
 /// the directory itself left where it is — a move's removal of a source
 /// that is no entry it can take by its own name: `.`, the current
@@ -828,15 +837,31 @@ fn remove_operand(
         };
         let opened = anchored::reach(root, below).and_then(|reached| {
             // Held as it was reached, and opened again, to be listed.
-            reached.directory.open_child(c".")
+            let version = reached.directory.version()?;
+            Ok((version, reached.directory.open_child(c".")?))
         });
         match opened {
-            Ok(dir) => frames.push(Frame {
-                relative_path: PathBuf::new(),
-                name: c".".to_owned(),
-                dir,
-                kept: false,
-            }),
+            Ok((version, dir)) => {
+                // cr-r46-7: and it is the directory the move read there.
+                // It stays whatever `keep` says of it — nothing landed in
+                // it, or something did — unless it is not that one.
+                let met = Met {
+                    kind: MetKind::Directory,
+                    version,
+                    links: 1,
+                    content: Content::NotAsked,
+                };
+                if let Some(error) = keep.and_then(|keep| stays_other_than_left(keep, &met)) {
+                    removal.fail(PathBuf::new(), error);
+                    return Ok(());
+                }
+                frames.push(Frame {
+                    relative_path: PathBuf::new(),
+                    name: c".".to_owned(),
+                    dir,
+                    kept: false,
+                });
+            }
             // Not there: nothing to remove. Anything else — no directory
             // there, one that cannot be read — is said.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -917,6 +942,22 @@ fn remove_operand(
                 Ok(()) => removal.removed += 1,
                 Err(error) => removal.fail(PathBuf::new(), error),
             }
+            return Ok(());
+        }
+        // cr-r46-7: a move's removal (`keep`) of a source typed as a
+        // directory finds no directory there: what stands there now is
+        // asked about, as it is — never passed over as not there, never
+        // gone through. It was passed over (`-f`), and a source replaced by
+        // a file since it was read was "nothing to remove": the move ended
+        // well with the source still at its place.
+        if let Some(keep) = keep {
+            let error = match above.met(&name) {
+                Ok(met) => keep(Path::new(""), &met).unwrap_or_else(not_a_directory),
+                // Gone since it was looked at: nothing to remove.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => error,
+            };
+            removal.fail(PathBuf::new(), error);
             return Ok(());
         }
         // Typed as a directory, and no directory stands there. A link is
@@ -1332,12 +1373,29 @@ fn remove_operand(
             return Ok(());
         }
     };
-    // cr-r46-6: an operand to be emptied and left must be a directory.
-    if leave && !metadata.is_dir() {
-        removal.fail(PathBuf::new(), not_a_directory());
-        return Ok(());
+    // cr-r46-6: an operand to be emptied and left must be a directory —
+    // cr-r46-7: the one the move read there.
+    if leave {
+        let met = met_by_path(&metadata);
+        if let Some(error) = keep.and_then(|keep| stays_other_than_left(keep, &met)) {
+            removal.fail(PathBuf::new(), error);
+            return Ok(());
+        }
+        if !metadata.is_dir() {
+            removal.fail(PathBuf::new(), not_a_directory());
+            return Ok(());
+        }
     }
     if !metadata.is_dir() {
+        // cr-r46-7: a move's removal of a source typed as a directory
+        // finds no directory there: what stands there is asked about, as
+        // it is, and never passed over as not there.
+        if let (true, Some(keep)) = (as_directory, keep) {
+            let error =
+                keep(Path::new(""), &met_by_path(&metadata)).unwrap_or_else(not_a_directory);
+            removal.fail(PathBuf::new(), error);
+            return Ok(());
+        }
         if as_directory {
             // Typed as a directory, and no directory stands there
             // (cr-uv1-1): nothing is removed.

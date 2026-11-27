@@ -697,6 +697,80 @@ mod tests {
         assert!(src.join("sub/empty").is_dir(), "{message}");
     }
 
+    /// cr-r46-7: a source that is no longer what the move read is a
+    /// failure of the removal — said, in a kind of its own, and the move
+    /// does not end well; only a source that is gone is nothing to remove.
+    /// The reviewer's case: a scanned `src/` replaced by an ordinary file
+    /// before the removal. The file was rightly left, and the removal
+    /// answered `Ok(0)` — which the command records as the source removed,
+    /// and the move as one that ended well. Here too without the `/`, and
+    /// (Unix) with a link put in its place to the very directory read,
+    /// moved aside: nothing is removed through it.
+    #[test]
+    fn a_source_put_in_place_of_the_one_read_is_a_failure_of_the_removal() {
+        use crate::moved::{confirm, keep, Account, Version, REPLACED_SOURCE_STAYS};
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        // As a walk records it: the source, its directory, and the file
+        // in it, which landed.
+        let read = || {
+            std::fs::create_dir_all(src.join("sub")).unwrap();
+            std::fs::write(src.join("sub/f.txt"), b"sent").unwrap();
+            let seen = |at: &Path| Version::of(&std::fs::symlink_metadata(at).unwrap());
+            let mut account = Account::of(&src);
+            account.record_directory(b"", &seen(&src));
+            account.record_directory(b"sub", &seen(&src.join("sub")));
+            account.record(b"sub/f.txt", &seen(&src.join("sub/f.txt")));
+            let ticket = keep(account);
+            confirm(&ticket, &[]);
+            ticket
+        };
+        let typed = |as_directory: bool| {
+            if as_directory {
+                PathBuf::from(format!("{}{}", src.display(), std::path::MAIN_SEPARATOR))
+            } else {
+                src.clone()
+            }
+        };
+        for as_directory in [true, false] {
+            let ticket = read();
+            std::fs::remove_dir_all(&src).unwrap();
+            std::fs::write(&src, b"another file").unwrap();
+            let error = delete_local_path(&typed(as_directory), &[ticket])
+                .expect_err("not the source that was read");
+            assert!(
+                error.to_string().contains(REPLACED_SOURCE_STAYS),
+                "typed as a directory: {as_directory}: {error:#}"
+            );
+            assert_eq!(std::fs::read(&src).unwrap(), b"another file");
+            std::fs::remove_file(&src).unwrap();
+        }
+        #[cfg(unix)]
+        for as_directory in [true, false] {
+            let ticket = read();
+            let aside = tmp.path().join("aside");
+            std::fs::rename(&src, &aside).unwrap();
+            std::os::unix::fs::symlink("aside", &src).unwrap();
+            let error = delete_local_path(&typed(as_directory), &[ticket])
+                .expect_err("not the source that was read");
+            assert!(
+                error.to_string().contains(REPLACED_SOURCE_STAYS),
+                "typed as a directory: {as_directory}: {error:#}"
+            );
+            assert!(
+                aside.join("sub/f.txt").is_file(),
+                "nothing is removed through it: {error:#}"
+            );
+            assert!(std::fs::symlink_metadata(&src).unwrap().is_symlink());
+            std::fs::remove_file(&src).unwrap();
+            std::fs::remove_dir_all(&aside).unwrap();
+        }
+        // Gone: nothing to remove.
+        let ticket = read();
+        std::fs::remove_dir_all(&src).unwrap();
+        assert_eq!(delete_local_path(&typed(true), &[ticket]).unwrap(), 0);
+    }
+
     /// A relative path written with `/`, as this system writes it.
     fn native(name: &str) -> String {
         name.split('/')
