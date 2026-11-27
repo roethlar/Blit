@@ -246,6 +246,9 @@ pub(super) struct ResponderDataPlaneRun {
     arm_tx: Option<mpsc::UnboundedSender<ResizeArm>>,
     shutdown: watch::Sender<bool>,
     task: Option<AbortOnDrop<Result<ReceiveTotals>>>,
+    /// cr-r46-3: the accept loop's totals when [`Self::failed`] saw it end
+    /// cleanly, kept for [`Self::finish`].
+    ended: Option<Box<ReceiveTotals>>,
     /// The receiver's advertised `max_streams` — the control loop refuses
     /// a resize that would grow past it (defense in depth; the source's
     /// dial already clamps to the same ceiling).
@@ -316,6 +319,7 @@ impl ResponderDataPlane {
             arm_tx: Some(arm_tx),
             shutdown,
             task: Some(task),
+            ended: None,
             ceiling,
         }
     }
@@ -532,11 +536,33 @@ impl ResponderDataPlaneRun {
             .is_some_and(|tx| tx.send(ResizeArm { epoch, sub_token }).is_ok())
     }
 
+    /// cr-r46-3: resolves with the receive plane's error once it has
+    /// failed — a receive worker's failure (a stall among them) ends the
+    /// accept loop, which aborts the other workers first — and never while
+    /// it runs, or once it has ended cleanly (those totals are kept for
+    /// [`Self::finish`]). Cancel-safe: the control loop races it against
+    /// the next control frame.
+    pub(super) async fn failed(&mut self) -> eyre::Report {
+        if let Some(task) = self.task.as_mut() {
+            let joined = task.join_mut().await;
+            self.task = None;
+            match joined {
+                Err(err) => return dp_fault(format!("data-plane receive task panicked: {err}")),
+                Ok(Err(error)) => return error,
+                Ok(Ok(totals)) => self.ended = Some(Box::new(totals)),
+            }
+        }
+        std::future::pending().await
+    }
+
     /// Signal `SourceDone` (no more resizes) and join the accept loop for
     /// the aggregated receive totals.
     pub(super) async fn finish(&mut self) -> Result<ReceiveTotals> {
         // Dropping the arm sender is the "no more resizes" signal.
         drop(self.arm_tx.take());
+        if let Some(totals) = self.ended.take() {
+            return Ok(*totals);
+        }
         let task = self
             .task
             .as_mut()
@@ -788,6 +814,10 @@ pub(super) struct InitiatorReceivePlaneRun {
     /// What each receive worker's stall guard counts against, resize-added
     /// ones included (D-2026-11-27-1).
     stall: ReceiveStall,
+    /// cr-r46-3: the outcomes of receive workers that ended cleanly before
+    /// [`Self::finish`] (a REMOVE retires a socket mid-session), collected
+    /// by [`Self::failed`] and folded into the totals.
+    ended: SinkOutcome,
 }
 
 /// Dial the granted epoch-0 socket(s) and spawn one receive worker per
@@ -875,6 +905,7 @@ pub(super) async fn dial_destination_data_plane(
         phase_trace,
         small_file_probe,
         stall,
+        ended: SinkOutcome::default(),
     })
 }
 
@@ -936,11 +967,35 @@ impl InitiatorReceivePlaneRun {
         Ok(())
     }
 
+    /// cr-r46-3: resolves with the first receive worker's error once one
+    /// has failed (a stall among them), aborting the others; never while
+    /// they run. A worker that ends cleanly does not resolve it: its
+    /// outcome is kept for [`Self::finish`]. Cancel-safe: the control loop
+    /// races it against the next control frame, and a worker a resize
+    /// adds is seen by the next call.
+    async fn failed(&mut self) -> eyre::Report {
+        while let Some(joined) = self.receives.join_next().await {
+            match joined
+                .map_err(|err| dp_fault(format!("receive task panicked: {err}")))
+                .and_then(|outcome| outcome)
+            {
+                Ok(outcome) => self.ended.merge(&outcome),
+                Err(error) => {
+                    // The session ends with this error; its epilogue
+                    // (`abort_and_join`) reaps the aborted workers.
+                    self.receives.abort_all();
+                    return error;
+                }
+            }
+        }
+        std::future::pending().await
+    }
+
     /// Join every receive worker for the aggregated write totals. A worker
     /// error (receive failure / stall) surfaces here; each drains to its
     /// socket's END record on a clean transfer.
     async fn finish(&mut self) -> Result<ReceiveTotals> {
-        let mut total = SinkOutcome::default();
+        let mut total = std::mem::take(&mut self.ended);
         while let Some(joined) = self.receives.join_next().await {
             let outcome = match joined
                 .map_err(|err| dp_fault(format!("receive task panicked: {err}")))
@@ -991,6 +1046,18 @@ impl DestRecvPlane {
         match self {
             DestRecvPlane::Responder(run) => run.abort_and_join().await,
             DestRecvPlane::Initiator(run) => run.abort_and_join().await,
+        }
+    }
+
+    /// cr-r46-3: resolves with the receive plane's error once a receive
+    /// worker has failed — in either layout — and never while the plane
+    /// runs or after a worker ends cleanly. Cancel-safe, so the control
+    /// loop races it against the next control frame: a socket given up
+    /// while the control stream stays open ends the session.
+    pub(super) async fn failed(&mut self) -> eyre::Report {
+        match self {
+            DestRecvPlane::Responder(run) => run.failed().await,
+            DestRecvPlane::Initiator(run) => run.failed().await,
         }
     }
 }
@@ -1808,6 +1875,28 @@ impl SourceDataPlane {
             probe.note_tar_queue(started.elapsed(), members);
         }
         Ok(())
+    }
+
+    /// cr-r46-3, the source's side: resolves once the send pipeline has
+    /// stopped taking payloads before this end closed its queue — a send
+    /// worker failed (its socket given up at the write-stall limit among
+    /// them), and the pipeline let its queue go — and never while it runs or
+    /// once this end has closed the queue. Cancel-safe: the send half races
+    /// it against the next control event.
+    pub(super) async fn stopped(&self) {
+        match &self.payload_tx {
+            Some(tx) => tx.closed().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// The error a [`Self::stopped`] pipeline ended with: its first
+    /// worker's, as [`Self::queue`] surfaces it.
+    pub(super) async fn stopped_error(&self) -> eyre::Report {
+        match self.pipeline.lock().await.take() {
+            Some(pipeline) => drain_send_pipeline_error(pipeline).await,
+            None => dp_fault("data-plane send pipeline handle missing after payload queue closed"),
+        }
     }
 
     /// Declare that every payload has been queued without waiting for the
@@ -2722,6 +2811,7 @@ mod tests {
                 owed: SessionOwed::new(NeedLedger::default().owed_bytes()),
                 limit: crate::remote::transfer::stall_guard::TRANSFER_STALL_TIMEOUT,
             },
+            ended: SinkOutcome::default(),
         };
         let error = match run.finish().await {
             Err(error) => error,
@@ -2833,6 +2923,144 @@ mod tests {
         assert_eq!(fault.relative_path.as_deref(), Some("big.bin"));
         assert!(fault.message.contains("injected early worker failure"));
         assert!(!fault.message.contains("before it was sealed"));
+    }
+
+    /// A SOURCE send plane over `pipeline`, fed through `payload_tx`, as
+    /// [`start_source_data_plane`] builds it once its sockets are up.
+    fn source_plane(
+        payload_tx: mpsc::Sender<TransferPayload>,
+        pipeline: AbortOnDrop<Result<ElasticPipelineOutcome>>,
+    ) -> SourceDataPlane {
+        let tmp = std::env::temp_dir();
+        let (control, _commands) = ElasticPipelineControl::channel();
+        SourceDataPlane {
+            payload_tx: Some(payload_tx),
+            control: Some(control),
+            pipeline: tokio::sync::Mutex::new(Some(pipeline)),
+            tuner: None,
+            resize_rx: None,
+            dial: TransferDial::conservative().shared(),
+            next_member_id: AtomicU32::new(1),
+            source: Arc::new(FsTransferSource::new(tmp)),
+            session_token: Vec::new(),
+            pool: Arc::new(BufferPool::for_data_plane(
+                crate::buffer::DATA_PLANE_BUFFER_FLOOR,
+                1,
+            )),
+            trace: false,
+            sockets: SourceSockets::Dial {
+                host: "127.0.0.1".into(),
+                tcp_port: 0,
+            },
+            phase_trace: None,
+            terminal_probes: None,
+            small_file_probe: None,
+            queue_trace_armed: AtomicBool::new(false),
+        }
+    }
+
+    /// cr-r46-3, the source's side: a send worker that fails — its socket
+    /// given up at the write-stall limit, say, by a destination wedged on
+    /// its disk, which reads nothing and sends nothing — stops the send
+    /// pipeline while the source waits on the control lane for its next
+    /// need. That wait ends with the worker's error, at once (the break is
+    /// the source's own), not whenever the destination next speaks; a
+    /// running pipeline does not end it.
+    #[tokio::test(start_paused = true)]
+    async fn a_send_pipeline_that_stops_ends_the_sources_wait_on_the_control_lane() {
+        use super::super::transport::FrameTx;
+        use super::super::{
+            wait_for_source_input, ResumeSendState, SourceEvent, SourceResizeState,
+        };
+        use crate::generated::TransferFrame;
+        use crate::remote::transfer::stall_guard::TRANSFER_STALL_TIMEOUT;
+
+        struct Accepting;
+        #[async_trait]
+        impl FrameTx for Accepting {
+            async fn send(&mut self, _frame: TransferFrame) -> Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_destination, mut events) = mpsc::unbounded_channel::<SourceEvent>();
+        let mut pending = Vec::new();
+        let mut resume = ResumeSendState::default();
+        let mut need_complete = false;
+        let mut tx: Box<dyn FrameTx> = Box::new(Accepting);
+        let mut resize = SourceResizeState {
+            proposals: None,
+            pending: None,
+            last_ack: None,
+            membership_test_gate: None,
+        };
+
+        let (payload_tx, _running_queue) = mpsc::channel(1);
+        let running = source_plane(
+            payload_tx,
+            AbortOnDrop::new(tokio::spawn(std::future::pending())),
+        );
+        let waited = tokio::time::timeout(
+            TRANSFER_STALL_TIMEOUT * 10,
+            wait_for_source_input(
+                &mut events,
+                &mut pending,
+                &mut resume,
+                &mut need_complete,
+                Some(&running),
+                &mut tx,
+                &mut resize,
+                None,
+            ),
+        )
+        .await;
+        assert!(waited.is_err(), "a running send pipeline is not a failure");
+
+        let (payload_tx, stopped_queue) = mpsc::channel(1);
+        drop(stopped_queue);
+        let stopped = source_plane(
+            payload_tx,
+            AbortOnDrop::new(tokio::spawn(async {
+                Err::<ElasticPipelineOutcome, _>(
+                    eyre::Report::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "transfer stalled: no write progress for 30s",
+                    ))
+                    .wrap_err("writing payload"),
+                )
+            })),
+        );
+        let started = tokio::time::Instant::now();
+        let error = tokio::time::timeout(
+            TRANSFER_STALL_TIMEOUT * 4,
+            wait_for_source_input(
+                &mut events,
+                &mut pending,
+                &mut resume,
+                &mut need_complete,
+                Some(&stopped),
+                &mut tx,
+                &mut resize,
+                None,
+            ),
+        )
+        .await
+        .expect("a stopped send pipeline ends the wait")
+        .expect_err("with its worker's error");
+        let fault = error
+            .downcast_ref::<SessionFault>()
+            .expect("a data-plane fault");
+        assert_eq!(fault.code, Code::DataPlaneFailed);
+        assert_eq!(
+            fault.io_kind,
+            Some(std::io::ErrorKind::TimedOut),
+            "{error:#}"
+        );
+        assert_eq!(
+            started.elapsed(),
+            std::time::Duration::ZERO,
+            "the source's own break is reported at once"
+        );
     }
 
     /// review otp-4b-1 F1: the data-plane receive must enforce the same
@@ -3336,6 +3564,28 @@ mod tests {
         (receives, source)
     }
 
+    /// A DESTINATION initiator's receive plane over `receives`, as
+    /// [`dial_destination_data_plane`] builds it once its sockets are up.
+    fn initiator_plane(
+        receives: JoinSet<Result<SinkOutcome>>,
+        ledger: &SharedNeedLedger,
+    ) -> InitiatorReceivePlaneRun {
+        use crate::remote::transfer::sink::NullSink;
+        InitiatorReceivePlaneRun {
+            receives,
+            host: String::new(),
+            tcp_port: 0,
+            session_token: Vec::new(),
+            sink: Arc::new(NullSink::new()),
+            progress: None,
+            trace: false,
+            phase_trace: None,
+            small_file_probe: None,
+            stall: production_stall(ledger),
+            ended: SinkOutcome::default(),
+        }
+    }
+
     fn is_stall(err: &eyre::Report) -> bool {
         err.chain().any(|cause| {
             cause
@@ -3567,32 +3817,147 @@ mod tests {
         assert_within_a_second_of(done, TRANSFER_STALL_TIMEOUT);
     }
 
+    /// cr-r46-3: a receive worker that gives its socket up wakes the
+    /// plane — what the control loop races against its next control frame
+    /// — at the stall limit, with the worker's stall; a sibling that ended
+    /// cleanly at its END long before did not wake it.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_that_gives_its_socket_up_wakes_the_plane_and_one_that_ended_does_not() {
+        let ledger: SharedNeedLedger = Arc::default();
+        ledger.lock().unwrap().grant(
+            FileHeader {
+                relative_path: "a.bin".into(),
+                size: 4,
+                ..Default::default()
+            },
+            false,
+        );
+        ledger.lock().unwrap().needs_sent(["a.bin"]);
+        ledger.lock().unwrap().manifest_complete();
+        let mut receives = JoinSet::new();
+        let mut sources = Vec::new();
+        for socket_id in 0..2 {
+            let (socket, source) = tokio::io::duplex(1024);
+            spawn_receive(
+                &mut receives,
+                socket,
+                &need_list_sink(&ledger),
+                None,
+                None,
+                None,
+                production_stall(&ledger),
+                0,
+                socket_id,
+            );
+            sources.push(source);
+        }
+        // Socket 0 ends cleanly now; socket 1 owes `a.bin`, which never
+        // comes.
+        sources[0]
+            .write_all(&[DATA_PLANE_RECORD_END])
+            .await
+            .unwrap();
+        let mut plane = DestRecvPlane::Initiator(Box::new(initiator_plane(receives, &ledger)));
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(TRANSFER_STALL_TIMEOUT * 4, plane.failed())
+            .await
+            .expect("a worker that gave its socket up wakes the plane");
+        assert!(is_stall(&err), "not the worker's stall: {err:#}");
+        assert_within_a_second_of(started, TRANSFER_STALL_TIMEOUT);
+        plane.abort_and_join().await;
+    }
+
+    /// cr-r46-3: a worker that ends cleanly before `SourceDone` (a REMOVE
+    /// retires its socket) does not wake either layout's plane, and what
+    /// it wrote is still counted when the plane finishes.
+    #[tokio::test(start_paused = true)]
+    async fn a_worker_that_ends_cleanly_does_not_wake_the_plane_and_is_counted_at_finish() {
+        fn wrote(files: usize) -> SinkOutcome {
+            let mut outcome = SinkOutcome::default();
+            outcome.files_written = files;
+            outcome.bytes_written = 4 * files as u64;
+            outcome
+        }
+
+        // Initiator: the plane holds the workers.
+        let ledger: SharedNeedLedger = Arc::default();
+        let (last_tx, last_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut receives: JoinSet<Result<SinkOutcome>> = JoinSet::new();
+        receives.spawn(async { Ok(wrote(1)) });
+        receives.spawn(async move {
+            let _ = last_rx.await;
+            Ok(wrote(2))
+        });
+        let mut plane = DestRecvPlane::Initiator(Box::new(initiator_plane(receives, &ledger)));
+        assert!(
+            tokio::time::timeout(TRANSFER_STALL_TIMEOUT * 10, plane.failed())
+                .await
+                .is_err(),
+            "a clean end is not a failure"
+        );
+        last_tx.send(()).unwrap();
+        let totals = plane.finish().await.expect("a clean receive plane");
+        assert_eq!(totals.outcome.files_written, 3, "the early end is counted");
+        assert_eq!(totals.outcome.bytes_written, 12);
+
+        // Responder: the accept loop holds them, and fails or ends whole.
+        fn responder_plane(task: tokio::task::JoinHandle<Result<ReceiveTotals>>) -> DestRecvPlane {
+            let (arm_tx, _arm_rx) = mpsc::unbounded_channel();
+            DestRecvPlane::Responder(ResponderDataPlaneRun {
+                arm_tx: Some(arm_tx),
+                shutdown: watch::channel(false).0,
+                task: Some(AbortOnDrop::new(task)),
+                ended: None,
+                ceiling: 1,
+            })
+        }
+        let (fail_tx, fail_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut plane = responder_plane(tokio::spawn(async move {
+            let _ = fail_rx.await;
+            Err(dp_fault("injected receive failure"))
+        }));
+        assert!(
+            tokio::time::timeout(TRANSFER_STALL_TIMEOUT * 10, plane.failed())
+                .await
+                .is_err(),
+            "a running accept loop is not a failure"
+        );
+        fail_tx.send(()).unwrap();
+        let err = tokio::time::timeout(TRANSFER_STALL_TIMEOUT, plane.failed())
+            .await
+            .expect("the accept loop's failure wakes the plane");
+        let fault = err
+            .downcast_ref::<SessionFault>()
+            .expect("a data-plane fault");
+        assert_eq!(fault.code, Code::DataPlaneFailed);
+        plane.abort_and_join().await;
+
+        let mut plane = responder_plane(tokio::spawn(async {
+            Ok(ReceiveTotals { outcome: wrote(1) })
+        }));
+        assert!(
+            tokio::time::timeout(TRANSFER_STALL_TIMEOUT * 10, plane.failed())
+                .await
+                .is_err(),
+            "an accept loop that ended cleanly is not a failure"
+        );
+        let totals = plane.finish().await.expect("its totals are kept");
+        assert_eq!(totals.outcome.files_written, 1);
+    }
+
     /// The session ending (any error, the control stream closing among
     /// them) aborts its receive plane: an idle worker — waiting without a
     /// limit because nothing is owed — ends with it and releases its
     /// socket, rather than outliving the session.
     #[tokio::test(start_paused = true)]
     async fn the_session_ending_ends_an_idle_receive_worker() {
-        use crate::remote::transfer::sink::NullSink;
-
         let ledger: SharedNeedLedger = Arc::default();
         ledger.lock().unwrap().manifest_complete();
         let (mut receives, mut source) = spawn_one_receive(&ledger);
         tokio::time::sleep(TRANSFER_STALL_TIMEOUT * 10).await;
         assert_still_receiving(&mut receives);
 
-        let mut run = InitiatorReceivePlaneRun {
-            receives,
-            host: String::new(),
-            tcp_port: 0,
-            session_token: Vec::new(),
-            sink: Arc::new(NullSink::new()),
-            progress: None,
-            trace: false,
-            phase_trace: None,
-            small_file_probe: None,
-            stall: production_stall(&ledger),
-        };
+        let mut run = initiator_plane(receives, &ledger);
         tokio::time::timeout(std::time::Duration::from_secs(1), run.abort_and_join())
             .await
             .expect("aborting an idle receive plane is prompt");

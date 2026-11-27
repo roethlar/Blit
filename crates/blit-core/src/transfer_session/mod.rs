@@ -2439,6 +2439,14 @@ async fn source_send_half(
                         }
                         continue;
                     }
+                    // cr-r46-3, the source's side: a send worker that
+                    // failed while the walk goes on (needs answered early,
+                    // over TCP) ends the session now, not at the next need
+                    // or after the walk.
+                    () = send_plane_stopped(data_plane.as_ref()) => {
+                        let dp = data_plane.as_ref().expect("only a TCP send pipeline stops");
+                        return Err(send_plane_stopped_error(dp, &mut events).await);
+                    }
                     header = header_rx.recv() => header,
                 };
                 let Some(header) = next_header else { break };
@@ -2983,6 +2991,42 @@ async fn drain_ready_source_events(
     Ok(())
 }
 
+/// cr-r46-3, the source's side: resolves once the TCP send pipeline has
+/// stopped taking payloads — a send worker failed — while this end waits on
+/// the control lane ([`data_plane::SourceDataPlane::stopped`]); never on the
+/// in-stream carrier. Cancel-safe.
+async fn send_plane_stopped(data_plane: Option<&data_plane::SourceDataPlane>) {
+    match data_plane {
+        Some(dp) => dp.stopped().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// The error a stopped send pipeline ended with, the destination's framed
+/// reason preferred as [`prefer_peer_fault`] prefers it. Joining the
+/// pipeline for its error is raced against a fault the destination frames,
+/// so a send worker the break left waiting cannot hold this end either.
+async fn send_plane_stopped_error(
+    dp: &data_plane::SourceDataPlane,
+    events: &mut mpsc::UnboundedReceiver<SourceEvent>,
+) -> eyre::Report {
+    let framed = async {
+        loop {
+            match events.recv().await {
+                Some(SourceEvent::Fault(fault)) => break fault,
+                Some(_) => continue,
+                None => std::future::pending::<()>().await,
+            }
+        }
+    };
+    let dp_err = tokio::select! {
+        biased;
+        fault = framed => return eyre::Report::new(fault),
+        dp_err = dp.stopped_error() => dp_err,
+    };
+    prefer_peer_fault(events, dp_err).await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn wait_for_source_input(
     events: &mut mpsc::UnboundedReceiver<SourceEvent>,
@@ -3018,6 +3062,14 @@ async fn wait_for_source_input(
                     resize,
                     small_file_probe,
                 ).await;
+            }
+            // cr-r46-3, the source's side: a send worker that failed while
+            // this end waits for the destination's next need ends the
+            // wait, rather than the destination's next word — which a
+            // destination wedged on its disk never sends.
+            () = send_plane_stopped(data_plane) => {
+                let dp = data_plane.expect("only a TCP send pipeline stops");
+                return Err(send_plane_stopped_error(dp, events).await);
             }
             proposal = proposal => {
                 match proposal {
@@ -3569,10 +3621,18 @@ async fn recv_peer_fault(events: &mut mpsc::UnboundedReceiver<SourceEvent>) -> S
 /// SKIPS non-fault events rather than treating them as violations: we are
 /// already unwinding on a data-plane error, and the framed fault (or the
 /// dp error) is the correct outcome, never a spurious protocol violation.
+///
+/// cr-r46-3: it waits only for a break that says the destination closed
+/// the connection ([`peer_reason_window`]). A break of this end's own — a
+/// payload it could not prepare, a write that stalled — takes a fault the
+/// destination has already framed and is otherwise reported at once: the
+/// destination now notices the socket this end gave up while its control
+/// stream is open, and waits for THIS end's reason.
 async fn prefer_peer_fault(
     events: &mut mpsc::UnboundedReceiver<SourceEvent>,
     dp_err: eyre::Report,
 ) -> eyre::Report {
+    let window = peer_reason_window(&dp_err, TRANSFER_STALL_TIMEOUT);
     let framed = async {
         loop {
             match events.recv().await {
@@ -3587,9 +3647,91 @@ async fn prefer_peer_fault(
             }
         }
     };
-    match tokio::time::timeout(TRANSFER_STALL_TIMEOUT, framed).await {
+    match tokio::time::timeout(window, framed).await {
         Ok(Some(fault)) => eyre::Report::new(fault),
         Ok(None) | Err(_) => dp_err,
+    }
+}
+
+/// cr-r46-3: whether a data-plane break says the PEER closed the
+/// connection under this end — the symptom of the peer's own abort, whose
+/// framed reason follows on the control lane — rather than a failure of
+/// this end's own (a stall it judged, a payload it could not prepare or
+/// write, a record it refused). Read from the structured `io::ErrorKind`
+/// alone, never from a message.
+fn peer_closed_the_connection(report: &eyre::Report) -> bool {
+    use std::io::ErrorKind;
+    let kind = report
+        .downcast_ref::<SessionFault>()
+        .and_then(|fault| fault.io_kind)
+        .or_else(|| {
+            report
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+                .map(std::io::Error::kind)
+        });
+    matches!(
+        kind,
+        Some(
+            ErrorKind::BrokenPipe
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::NotConnected
+                | ErrorKind::UnexpectedEof
+        )
+    )
+}
+
+/// cr-r46-3: how long a data-plane break waits for the peer's framed
+/// reason — `window` when the peer closed the connection, nothing when the
+/// break is this end's own (a reason the peer has already framed is still
+/// taken). Both ends now notice a data connection given up while the
+/// control stream is open; were both to wait on every break, the end that
+/// gave the connection up would wait for the other, and each would end
+/// with the other's symptom instead of the cause.
+fn peer_reason_window(report: &eyre::Report, window: std::time::Duration) -> std::time::Duration {
+    if peer_closed_the_connection(report) {
+        window
+    } else {
+        std::time::Duration::ZERO
+    }
+}
+
+/// cr-r46-3: the DESTINATION's twin of [`prefer_peer_fault`]. A receive
+/// worker failed while the control stream was open. When the break says
+/// the source closed the connection — the symptom of its own abort, which
+/// closes its sockets and then frames its reason on the control lane —
+/// prefer that framed fault when it arrives within `window` (the receive
+/// stall limit); whatever else the source sends meanwhile is passed over,
+/// as the session is already unwinding. A break of this end's own (the
+/// stall limit, a record refused) takes only a fault already framed
+/// ([`peer_reason_window`]). The worker's own error is the outcome once
+/// the source has said `SourceDone` (it did not abort), has closed the
+/// stream, or has framed nothing in time.
+async fn prefer_peer_error(
+    transport: &mut FrameTransport,
+    receive_err: eyre::Report,
+    window: std::time::Duration,
+) -> eyre::Report {
+    let window = peer_reason_window(&receive_err, window);
+    let framed = async {
+        loop {
+            match transport.recv().await {
+                Ok(Some(TransferFrame {
+                    frame: Some(Frame::Error(err)),
+                })) => break Some(err),
+                Ok(Some(TransferFrame {
+                    frame: Some(Frame::SourceDone(_)),
+                }))
+                | Ok(None)
+                | Err(_) => break None,
+                Ok(Some(_)) => continue,
+            }
+        }
+    };
+    match tokio::time::timeout(window, framed).await {
+        Ok(Some(err)) => eyre::Report::new(SessionFault::from_wire(err)),
+        Ok(None) | Err(_) => receive_err,
     }
 }
 
@@ -4856,6 +4998,9 @@ async fn destination_session_inner(
         limit: instruments.stall_limit.unwrap_or(receive_stall.limit),
         ..receive_stall
     };
+    // cr-r46-3: how long a receive worker's failure waits for the source's
+    // own framed reason (`prefer_peer_error`).
+    let receive_stall_limit = receive_stall.limit;
     let (mut data_plane_recv, resize_initial, resize_ceiling) =
         match negotiated.responder_data_plane {
             // DESTINATION responder (push, otp-4b): accept + receive.
@@ -5019,7 +5164,23 @@ async fn destination_session_inner(
 
     let result: Result<DestinationOutcome> = async {
     loop {
-        let received = match transport.recv().await? {
+        // cr-r46-3: a receive worker that fails — a socket given up at the
+        // stall limit among them — wakes the session in either layout,
+        // rather than waiting for a control frame a wedged source may
+        // never send (its result was otherwise collected only at
+        // SourceDone). Biased to the failure, so a busy control stream
+        // cannot starve it; a worker that ends cleanly does not wake it.
+        let received = match data_plane_recv.as_mut() {
+            Some(plane) => tokio::select! {
+                biased;
+                failure = plane.failed() => {
+                    return Err(prefer_peer_error(transport, failure, receive_stall_limit).await);
+                }
+                received = transport.recv() => received?,
+            },
+            None => transport.recv().await?,
+        };
+        let received = match received {
             Some(f) => f,
             None => {
                 return Err(eyre::Report::new(SessionFault::internal(
@@ -11097,6 +11258,180 @@ mod tests {
         );
     }
 
+    /// cr-r46-3: a data-plane break as each end sees it — the peer closed
+    /// the connection (the symptom of its own abort), or this end gave the
+    /// connection up itself (its stall limit) — as an io error, the
+    /// structured evidence the preference reads.
+    fn io_break(kind: std::io::ErrorKind) -> eyre::Report {
+        eyre::Report::new(std::io::Error::new(kind, "data-plane break")).wrap_err("receiving")
+    }
+
+    fn is_io_break(report: &eyre::Report, kind: std::io::ErrorKind) -> bool {
+        report
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .is_some_and(|io| io.kind() == kind)
+    }
+
+    /// cr-r46-3: a receive worker that found the source's connection closed
+    /// is seeing the symptom of the source's own abort, which frames its
+    /// reason right after closing its sockets. The destination waits for
+    /// it, passing over the frames still in flight ahead of it, and ends
+    /// with the source's fault.
+    #[tokio::test(start_paused = true)]
+    async fn prefer_peer_error_waits_for_the_sources_reason_when_it_closed_the_connection() {
+        let (mut source, mut destination) = transport::in_process_pair();
+        let aborting = tokio::spawn(async move {
+            source
+                .send(frame(Frame::ManifestEntry(FileHeader {
+                    relative_path: "still-in-flight.bin".into(),
+                    ..Default::default()
+                })))
+                .await
+                .unwrap();
+            tokio::time::sleep(TRANSFER_STALL_TIMEOUT / 2).await;
+            source
+                .send(error_frame(&SessionFault::refusal(
+                    session_error::Code::Cancelled,
+                    "transfer cancelled via CancelJob",
+                )))
+                .await
+                .unwrap();
+            source
+        });
+        let chosen = prefer_peer_error(
+            &mut destination,
+            io_break(std::io::ErrorKind::UnexpectedEof),
+            TRANSFER_STALL_TIMEOUT,
+        )
+        .await;
+        let fault = chosen
+            .downcast_ref::<SessionFault>()
+            .expect("the source's fault");
+        assert_eq!(fault.code, session_error::Code::Cancelled);
+        assert!(fault.peer_notified, "the source framed it itself");
+        drop(aborting.await.unwrap());
+    }
+
+    /// cr-r46-3: the worker's own error is the outcome when the source
+    /// frames nothing — it said `SourceDone` (it did not abort), closed
+    /// the stream, or stayed silent for the whole window (the window bounds
+    /// the wait, so the session still ends).
+    #[tokio::test(start_paused = true)]
+    async fn prefer_peer_error_keeps_the_workers_error_when_the_source_frames_none() {
+        use std::io::ErrorKind::UnexpectedEof;
+
+        let (mut source, mut destination) = transport::in_process_pair();
+        source
+            .send(frame(Frame::SourceDone(SourceDone {})))
+            .await
+            .unwrap();
+        let chosen = prefer_peer_error(
+            &mut destination,
+            io_break(UnexpectedEof),
+            TRANSFER_STALL_TIMEOUT,
+        )
+        .await;
+        assert!(
+            is_io_break(&chosen, UnexpectedEof),
+            "after SourceDone: {chosen:#}"
+        );
+
+        let (source, mut destination) = transport::in_process_pair();
+        drop(source);
+        let chosen = prefer_peer_error(
+            &mut destination,
+            io_break(UnexpectedEof),
+            TRANSFER_STALL_TIMEOUT,
+        )
+        .await;
+        assert!(
+            is_io_break(&chosen, UnexpectedEof),
+            "after the close: {chosen:#}"
+        );
+
+        let (_silent, mut destination) = transport::in_process_pair();
+        let started = tokio::time::Instant::now();
+        let chosen = tokio::time::timeout(
+            TRANSFER_STALL_TIMEOUT * 4,
+            prefer_peer_error(
+                &mut destination,
+                io_break(UnexpectedEof),
+                TRANSFER_STALL_TIMEOUT,
+            ),
+        )
+        .await
+        .expect("the window bounds the wait for a silent source");
+        assert!(
+            is_io_break(&chosen, UnexpectedEof),
+            "after the window: {chosen:#}"
+        );
+        assert_eq!(started.elapsed(), TRANSFER_STALL_TIMEOUT);
+    }
+
+    /// cr-r46-3: a break of the destination's own — its stall limit, given
+    /// a wedged source — waits for nothing: the session ends at the limit,
+    /// not a window later. A reason the source has already framed is still
+    /// preferred.
+    #[tokio::test(start_paused = true)]
+    async fn prefer_peer_error_reports_its_own_break_at_once() {
+        use std::io::ErrorKind::TimedOut;
+
+        let (_silent, mut destination) = transport::in_process_pair();
+        let started = tokio::time::Instant::now();
+        let chosen =
+            prefer_peer_error(&mut destination, io_break(TimedOut), TRANSFER_STALL_TIMEOUT).await;
+        assert!(is_io_break(&chosen, TimedOut), "{chosen:#}");
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO, "no window");
+
+        let (mut source, mut destination) = transport::in_process_pair();
+        source
+            .send(error_frame(&SessionFault::refusal(
+                session_error::Code::Cancelled,
+                "transfer cancelled via CancelJob",
+            )))
+            .await
+            .unwrap();
+        let chosen =
+            prefer_peer_error(&mut destination, io_break(TimedOut), TRANSFER_STALL_TIMEOUT).await;
+        let fault = chosen
+            .downcast_ref::<SessionFault>()
+            .expect("the reason already framed");
+        assert_eq!(fault.code, session_error::Code::Cancelled);
+    }
+
+    /// cr-r46-3: the source's side of the same rule. A break that says the
+    /// destination closed the connection still waits for its reason; a
+    /// break of the source's own (a payload it could not prepare, a write
+    /// that stalled) is reported at once — the destination, which now
+    /// notices the socket the source gave up, is waiting for THAT reason.
+    #[tokio::test(start_paused = true)]
+    async fn prefer_peer_fault_waits_only_when_the_destination_closed_the_connection() {
+        use std::io::ErrorKind::{BrokenPipe, TimedOut};
+
+        let (_events_tx, mut events) = mpsc::unbounded_channel::<SourceEvent>();
+        let started = tokio::time::Instant::now();
+        let chosen = prefer_peer_fault(&mut events, io_break(TimedOut)).await;
+        assert!(is_io_break(&chosen, TimedOut), "{chosen:#}");
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO, "no window");
+
+        let own = eyre::Report::new(SessionFault::refusal(
+            session_error::Code::DataPlaneFailed,
+            "data-plane send pipeline failed: preparing payload: unreadable",
+        ));
+        let chosen = prefer_peer_fault(&mut events, own).await;
+        assert_eq!(started.elapsed(), std::time::Duration::ZERO, "no window");
+        assert!(
+            chosen.downcast_ref::<SessionFault>().is_some(),
+            "{chosen:#}"
+        );
+
+        let started = tokio::time::Instant::now();
+        let chosen = prefer_peer_fault(&mut events, io_break(BrokenPipe)).await;
+        assert!(is_io_break(&chosen, BrokenPipe), "{chosen:#}");
+        assert_eq!(started.elapsed(), TRANSFER_STALL_TIMEOUT, "the window");
+    }
+
     /// otp-7b-2 (D-2026-07-09-1 Q2 rider): the end-of-operation summary
     /// names the affected file and suggests a re-run; a fault with no
     /// file identity yields no summary block (nothing to converge on).
@@ -11864,6 +12199,276 @@ mod tests {
                     "{label}, {initiator_role:?}"
                 );
             }
+        }
+    }
+
+    /// A source that wedges once it is asked for bytes: every payload's
+    /// preparation waits forever — as a read from a hung disk would —
+    /// while its scan, its manifest and its control stream are healthy.
+    struct WedgedPayloadSource {
+        inner: FsTransferSource,
+    }
+
+    #[async_trait::async_trait]
+    impl TransferSource for WedgedPayloadSource {
+        fn scan(
+            &self,
+            filter: Option<crate::fs_enum::FileFilter>,
+            unreadable_paths: Arc<StdMutex<Vec<crate::remote::transfer::source::Unreadable>>>,
+        ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
+            self.inner.scan(filter, unreadable_paths)
+        }
+
+        async fn prepare_payload(&self, _payload: TransferPayload) -> Result<PreparedPayload> {
+            std::future::pending().await
+        }
+
+        async fn open_file(&self, _header: &FileHeader) -> Result<OpenedSourceFile> {
+            std::future::pending().await
+        }
+
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+    }
+
+    /// cr-r46-3: a source that wedges owing bytes — asked for its files,
+    /// it never begins a record — while its control stream stays open.
+    /// The destination's receive workers give their sockets up at the
+    /// stall limit, and the session ends with that failure (structured:
+    /// the stall's `TimedOut`) instead of waiting on the control stream
+    /// for a frame that never comes — under either initiator; the source
+    /// is told, and every receive task has stopped. Without the fix the
+    /// session hung (bounded here by `run_short_stall_session`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_source_that_wedges_owing_bytes_fails_the_session_in_both_layouts() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let src_root = tmp.path().join("src");
+            let dst_root = tmp.path().join("dst");
+            std::fs::create_dir_all(&src_root).unwrap();
+            std::fs::create_dir_all(&dst_root).unwrap();
+            for index in 0..3 {
+                std::fs::write(src_root.join(format!("w{index}.txt")), format!("{index}")).unwrap();
+            }
+            let open = SessionOpen {
+                initiator_role: initiator_role as i32,
+                compare_mode: ComparisonMode::SizeMtime as i32,
+                in_stream_bytes: false,
+                ..Default::default()
+            };
+            let source = Arc::new(WedgedPayloadSource {
+                inner: FsTransferSource::new(src_root),
+            });
+            let (source_result, destination_result, events) =
+                run_short_stall_session(open, source, dst_root, None, None).await;
+            let destination = destination_result.expect_err(&format!(
+                "a wedged source cannot complete the session under {initiator_role:?}"
+            ));
+            let fault = destination
+                .downcast_ref::<SessionFault>()
+                .unwrap_or_else(|| panic!("an unstructured failure: {destination:#}"));
+            assert_eq!(
+                fault.io_kind,
+                Some(std::io::ErrorKind::TimedOut),
+                "the destination ends with its receive worker's stall under \
+                 {initiator_role:?}: {destination:#}"
+            );
+            let source = source_result.expect_err("the wedged source does not succeed");
+            let told = source
+                .downcast_ref::<SessionFault>()
+                .unwrap_or_else(|| panic!("an unstructured failure: {source:#}"));
+            assert!(
+                told.peer_notified && told.code == fault.code,
+                "the source ends with the destination's fault under {initiator_role:?}: \
+                 {source:#}"
+            );
+            assert_destination_receive_tasks_stopped(&events);
+        }
+    }
+
+    /// A source whose own send worker fails: every payload's preparation
+    /// is refused, as a source that cannot read what it was asked for.
+    struct PipelineFaultSource {
+        inner: FsTransferSource,
+    }
+
+    #[async_trait::async_trait]
+    impl TransferSource for PipelineFaultSource {
+        fn scan(
+            &self,
+            filter: Option<crate::fs_enum::FileFilter>,
+            unreadable_paths: Arc<StdMutex<Vec<crate::remote::transfer::source::Unreadable>>>,
+        ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
+            self.inner.scan(filter, unreadable_paths)
+        }
+
+        async fn prepare_payload(&self, _payload: TransferPayload) -> Result<PreparedPayload> {
+            Err(eyre::eyre!("injected send worker fault"))
+        }
+
+        async fn open_file(&self, header: &FileHeader) -> Result<OpenedSourceFile> {
+            self.inner.open_file(header).await
+        }
+
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+    }
+
+    /// cr-r46-3: the destination now notices the socket a failing source
+    /// worker gave up while the control stream is open, and waits for the
+    /// source's reason; the source, whose break is its own, must not wait
+    /// for the destination in turn. Both ends end with the source's cause,
+    /// promptly — under either initiator. With the destination's wake and
+    /// the source waiting on every break, both ended with the destination's
+    /// symptom (`early eof`); before the wake, with the cause, a stall
+    /// limit later.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_source_whose_own_send_worker_fails_is_named_at_both_ends_in_both_layouts() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let src_root = tmp.path().join("src");
+            let dst_root = tmp.path().join("dst");
+            std::fs::create_dir_all(&src_root).unwrap();
+            std::fs::create_dir_all(&dst_root).unwrap();
+            for index in 0..3 {
+                std::fs::write(src_root.join(format!("p{index}.txt")), format!("{index}")).unwrap();
+            }
+            let open = SessionOpen {
+                initiator_role: initiator_role as i32,
+                compare_mode: ComparisonMode::SizeMtime as i32,
+                in_stream_bytes: false,
+                ..Default::default()
+            };
+            let started = std::time::Instant::now();
+            let (source_result, destination_result, events) = run_short_stall_session(
+                open,
+                Arc::new(PipelineFaultSource {
+                    inner: FsTransferSource::new(src_root),
+                }),
+                dst_root,
+                None,
+                None,
+            )
+            .await;
+            for (end, result) in [
+                ("source", source_result.err()),
+                ("destination", destination_result.err()),
+            ] {
+                let error = result
+                    .unwrap_or_else(|| panic!("the {end} cannot succeed under {initiator_role:?}"));
+                let fault = error
+                    .downcast_ref::<SessionFault>()
+                    .unwrap_or_else(|| panic!("an unstructured failure: {error:#}"));
+                assert_eq!(
+                    fault.code,
+                    session_error::Code::DataPlaneFailed,
+                    "the {end} ends with the source's cause under {initiator_role:?}: {error:#}"
+                );
+                assert!(
+                    format!("{error:#}").contains("injected send worker fault"),
+                    "the {end} names the source's cause under {initiator_role:?}: {error:#}"
+                );
+            }
+            assert!(
+                started.elapsed() < SHORT_STALL_LIMIT * 10,
+                "no end waited out a window: {:?}",
+                started.elapsed()
+            );
+            assert_destination_receive_tasks_stopped(&events);
+        }
+    }
+
+    /// A source whose walk pauses (as [`PausingScanSource`]) and whose
+    /// own send worker fails on the first payload it is asked for.
+    struct PausingFaultSource {
+        walk: PausingScanSource,
+    }
+
+    #[async_trait::async_trait]
+    impl TransferSource for PausingFaultSource {
+        fn scan(
+            &self,
+            filter: Option<crate::fs_enum::FileFilter>,
+            unreadable_paths: Arc<StdMutex<Vec<crate::remote::transfer::source::Unreadable>>>,
+        ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
+            self.walk.scan(filter, unreadable_paths)
+        }
+
+        async fn prepare_payload(&self, _payload: TransferPayload) -> Result<PreparedPayload> {
+            Err(eyre::eyre!("injected send worker fault"))
+        }
+
+        async fn open_file(&self, header: &FileHeader) -> Result<OpenedSourceFile> {
+            self.walk.open_file(header).await
+        }
+
+        fn root(&self) -> &Path {
+            self.walk.root()
+        }
+    }
+
+    /// cr-r46-3, the source's side: needs answered while the walk goes on
+    /// (an ordinary copy over TCP), the source's send worker fails, and the
+    /// walk then pauses for three stall limits. The source ends the session
+    /// with its own cause at once instead of walking on until the next need
+    /// or the walk's end; the destination, which noticed the socket given up
+    /// and waits for the source's reason, ends with it too — under either
+    /// initiator. Without the source's wake its walk went on, the
+    /// destination's wait ran out, and both ended with the destination's
+    /// symptom (`early eof`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_worker_that_fails_during_the_walk_is_named_at_both_ends_in_both_layouts() {
+        const FILES: u64 = DEST_DIFF_CHUNK as u64 + 2;
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let src_root = tmp.path().join("src");
+            let dst_root = tmp.path().join("dst");
+            std::fs::create_dir_all(&src_root).unwrap();
+            std::fs::create_dir_all(&dst_root).unwrap();
+            for index in 0..FILES {
+                std::fs::write(
+                    src_root.join(format!("f{index:03}.txt")),
+                    format!("{index}"),
+                )
+                .unwrap();
+            }
+            let open = SessionOpen {
+                initiator_role: initiator_role as i32,
+                compare_mode: ComparisonMode::SizeMtime as i32,
+                in_stream_bytes: false,
+                ..Default::default()
+            };
+            let source = Arc::new(PausingFaultSource {
+                walk: PausingScanSource {
+                    inner: FsTransferSource::new(src_root),
+                    // The destination grants a chunk of this many entries
+                    // while the walk is paused after it.
+                    after: DEST_DIFF_CHUNK as u64,
+                    pause: SHORT_STALL_LIMIT * 3,
+                },
+            });
+            let started = std::time::Instant::now();
+            let (source_result, destination_result, events) =
+                run_short_stall_session(open, source, dst_root, None, None).await;
+            for (end, result) in [
+                ("source", source_result.err()),
+                ("destination", destination_result.err()),
+            ] {
+                let error = result
+                    .unwrap_or_else(|| panic!("the {end} cannot succeed under {initiator_role:?}"));
+                assert!(
+                    format!("{error:#}").contains("injected send worker fault"),
+                    "the {end} names the source's cause under {initiator_role:?}: {error:#}"
+                );
+            }
+            assert!(
+                started.elapsed() < SHORT_STALL_LIMIT * 3,
+                "the source did not walk on: {:?}",
+                started.elapsed()
+            );
+            assert_destination_receive_tasks_stopped(&events);
         }
     }
 

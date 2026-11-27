@@ -666,6 +666,13 @@ holding one entry.
 
 ### Fixes
 
+- **A transfer whose other end has wedged fails instead of hanging.** When a
+  data connection was given up at the stall limit, the run went on waiting
+  on its control stream — for ever, if the other end was stuck. A failed
+  data connection now ends the run at either end. And each end reports its
+  own failure at once; it waits for the other end's reason only when the
+  failure says the other end closed the connection. (The stall limit also
+  no longer counts a file before its request has been sent.)
 - **`mirror` no longer takes `--files-from`.** Read through a list, `mirror
   -y --delete-scope all --files-from LIST` deleted every destination file
   the list did not name — the whole destination when no line matched — and
