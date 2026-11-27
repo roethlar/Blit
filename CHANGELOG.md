@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- **One symbolic link at the destination that pointed outside it ended the
+  whole run** (`PROTOCOL_VIOLATION: … escapes the destination root`), and
+  nothing else was copied. The link is still never written through; the
+  file it stands in the way of now fails by its name, everything else is
+  copied, and the exit status is 2.
 - A transfer's data connections are made to the address the command is
   already connected to, not to the host's name looked up again — a name
   with several addresses could lead them to one the daemon was not

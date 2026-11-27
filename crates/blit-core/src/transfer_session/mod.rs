@@ -5507,7 +5507,7 @@ async fn destination_session_inner(
                 if pending.len() >= DEST_DIFF_CHUNK {
                     let chunk = std::mem::take(&mut pending);
                     if let Some(la) = &local_apply {
-                        diff_chunk_and_apply_local(
+                        let refused = diff_chunk_and_apply_local(
                             la,
                             &mut local_run,
                             chunk,
@@ -5521,8 +5521,9 @@ async fn destination_session_inner(
                             &dir_stats,
                         )
                         .await?;
+                        record_refused_entries(&mut contained_failures, refused);
                     } else {
-                        diff_chunk_and_send_needs(
+                        let refused = diff_chunk_and_send_needs(
                             transport,
                             sink.as_ref(),
                             chunk,
@@ -5540,6 +5541,7 @@ async fn destination_session_inner(
                             &dir_stats,
                         )
                         .await?;
+                        record_refused_entries(&mut contained_failures, refused);
                     }
                 }
             }
@@ -5629,7 +5631,7 @@ async fn destination_session_inner(
                     .manifest_complete();
                 let chunk = std::mem::take(&mut pending);
                 if let Some(la) = &local_apply {
-                    diff_chunk_and_apply_local(
+                    let refused = diff_chunk_and_apply_local(
                         la,
                         &mut local_run,
                         chunk,
@@ -5643,8 +5645,9 @@ async fn destination_session_inner(
                         &dir_stats,
                     )
                     .await?;
+                    record_refused_entries(&mut contained_failures, refused);
                 } else {
-                    diff_chunk_and_send_needs(
+                    let refused = diff_chunk_and_send_needs(
                         transport,
                         sink.as_ref(),
                         chunk,
@@ -5662,6 +5665,7 @@ async fn destination_session_inner(
                         &dir_stats,
                     )
                     .await?;
+                    record_refused_entries(&mut contained_failures, refused);
                 }
                 // clp-2: every manifest entry has now been diffed, so the
                 // `ManifestBatch` denominator this end reported is final.
@@ -6525,9 +6529,9 @@ async fn diff_chunk_and_apply_local(
     progress: Option<&RemoteTransferProgress>,
     repair: &Arc<AttributeRepair>,
     dir_stats: &Arc<dir_stat::DirStatCache>,
-) -> Result<()> {
+) -> Result<Vec<(FileHeader, EntryRefused)>> {
     if chunk.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // Scanned workload (post-filter, pre-diff) — the summary's
     // scanned_files/scanned_bytes, folded where every manifest entry
@@ -6578,7 +6582,9 @@ async fn diff_chunk_and_apply_local(
             .phase_probe
             .record(LocalPhase::Compare, started.elapsed());
     }
-    let needed = verdicts?;
+    // dest-link-out-ends-run: the refused go back to the caller, which
+    // fails each as itself.
+    let DiffedChunk { needed, refused } = verdicts?;
 
     let fresh: Vec<FileHeader> = needed
         .into_iter()
@@ -6586,7 +6592,7 @@ async fn diff_chunk_and_apply_local(
         .filter(|header| granted.insert(header.relative_path.clone()))
         .collect();
     if fresh.is_empty() {
-        return Ok(());
+        return Ok(refused);
     }
     for header in &fresh {
         needed_paths.push(header.relative_path.clone());
@@ -6643,7 +6649,7 @@ async fn diff_chunk_and_apply_local(
             return Err(eyre::eyre!("local apply pipeline stopped early"));
         }
     }
-    Ok(())
+    Ok(refused)
 }
 
 /// Stat-and-compare one chunk of manifest entries on the blocking
@@ -6675,33 +6681,35 @@ async fn diff_chunk_and_send_needs(
     need_batch_seq: &mut u64,
     repair: &Arc<AttributeRepair>,
     dir_stats: &Arc<dir_stat::DirStatCache>,
-) -> Result<()> {
+) -> Result<Vec<(FileHeader, EntryRefused)>> {
     if chunk.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     // ONE diff core, both carriers (review otp-11a F1); plan D2: a need
     // is resume-flagged only when the session negotiated resume AND a
     // non-empty dest partial exists to diff against.
-    let needed: Vec<(FileHeader, bool)> =
-        // Sequential on the wire carrier, deliberately and for now only.
-        // The same latency argument applies to a remote destination, but a
-        // daemon serves many sessions at once, which is precisely the
-        // resource-sharing hazard cr-ls1-6 raised — so remote checkers need
-        // their own measurement (concurrent sessions, not one) before they
-        // get a pool. Recorded in the plan rather than silently defaulted.
-        diff_chunk_verdicts(
-            chunk,
-            dst_root,
-            canonical_dst_root,
-            compare_opts,
-            repair,
-            dir_stats,
-            None,
-        )
-        .await?
-            .into_iter()
-            .map(|(header, resume_eligible)| (header, resume_enabled && resume_eligible))
-            .collect();
+    // Sequential on the wire carrier, deliberately and for now only.
+    // The same latency argument applies to a remote destination, but a
+    // daemon serves many sessions at once, which is precisely the
+    // resource-sharing hazard cr-ls1-6 raised — so remote checkers need
+    // their own measurement (concurrent sessions, not one) before they
+    // get a pool. Recorded in the plan rather than silently defaulted.
+    // dest-link-out-ends-run: the refused go back to the caller, which
+    // fails each as itself.
+    let DiffedChunk { needed, refused } = diff_chunk_verdicts(
+        chunk,
+        dst_root,
+        canonical_dst_root,
+        compare_opts,
+        repair,
+        dir_stats,
+        None,
+    )
+    .await?;
+    let needed: Vec<(FileHeader, bool)> = needed
+        .into_iter()
+        .map(|(header, resume_eligible)| (header, resume_enabled && resume_eligible))
+        .collect();
 
     // Grant into the shared ledger BEFORE the NeedBatch goes out (dedup
     // is the ledger's). The source can only send a payload after
@@ -6727,7 +6735,7 @@ async fn diff_chunk_and_send_needs(
         })
         .collect();
     if entries.is_empty() {
-        return Ok(());
+        return Ok(refused);
     }
     if let Some(p) = progress {
         p.report_manifest_batch(
@@ -6817,7 +6825,7 @@ async fn diff_chunk_and_send_needs(
             .expect("need ledger lock poisoned")
             .hashes_sent(&header.relative_path);
     }
-    Ok(())
+    Ok(refused)
 }
 
 /// Stat-and-compare one manifest chunk on the blocking pool (2+
@@ -6844,7 +6852,7 @@ async fn diff_chunk_verdicts(
     // defaulted so a caller cannot acquire or lose concurrency by accident —
     // the defect this slice exists to fix was a silently single-threaded diff.
     checker_pool: Option<&CheckerPool>,
-) -> Result<Vec<(FileHeader, bool)>> {
+) -> Result<DiffedChunk> {
     let dst_root_owned = dst_root.to_path_buf();
     let canonical = canonical_dst_root.map(Path::to_path_buf);
     let opts = compare_opts.clone();
@@ -6876,10 +6884,18 @@ async fn diff_chunk_verdicts(
     //   write race. Duplicates are deduplicated downstream, not here, so this
     //   function cannot assume they are absent.
     let pool = checker_pool.cloned();
-    tokio::task::spawn_blocking(move || -> Result<Vec<(FileHeader, bool)>> {
+    tokio::task::spawn_blocking(move || -> Result<DiffedChunk> {
         use rayon::prelude::*;
 
-        let check = |header: &FileHeader| -> Result<Option<(FileHeader, bool)>> {
+        /// One entry's diff.
+        enum Checked {
+            Skip,
+            Need(FileHeader, bool),
+            /// dest-link-out-ends-run: refused as itself.
+            Refused(Box<(FileHeader, EntryRefused)>),
+        }
+
+        let check = |header: &FileHeader| -> Result<Checked> {
             if abort.load(Ordering::Acquire) {
                 eyre::bail!("destination diff aborted: session ended");
             }
@@ -6891,13 +6907,13 @@ async fn diff_chunk_verdicts(
                 &abort,
                 &repair,
                 &dir_stats,
-            )? {
-                NeedVerdict::Skip => Ok(None),
-                NeedVerdict::Transfer { resume_eligible } => {
-                    Ok(Some((header.clone(), resume_eligible)))
+            ) {
+                Ok(NeedVerdict::Skip) => Ok(Checked::Skip),
+                Ok(NeedVerdict::Transfer { resume_eligible }) => {
+                    Ok(Checked::Need(header.clone(), resume_eligible))
                 }
                 // cr-r50-4: not asked for; the session records it a failure.
-                NeedVerdict::Uncomparable(kind) => {
+                Ok(NeedVerdict::Uncomparable(kind)) => {
                     repair
                         .uncompared
                         .lock()
@@ -6907,8 +6923,14 @@ async fn diff_chunk_verdicts(
                             header.raw_relative_path.clone(),
                             kind,
                         ));
-                    Ok(None)
+                    Ok(Checked::Skip)
                 }
+                // The entry's own refusal, told by its type: it fails, the
+                // chunk goes on. Every other error is the session's.
+                Err(error) => match error.downcast::<EntryRefused>() {
+                    Ok(refused) => Ok(Checked::Refused(Box::new((header.clone(), refused)))),
+                    Err(error) => Err(error),
+                },
             }
         };
 
@@ -6919,7 +6941,7 @@ async fn diff_chunk_verdicts(
             .any(|header| !seen.insert(header.relative_path.as_str()));
 
         let started = std::time::Instant::now();
-        let results: Vec<Result<Option<(FileHeader, bool)>>> = match &pool {
+        let results: Vec<Result<Checked>> = match &pool {
             Some(pool) if !has_duplicate_paths => {
                 // Live concurrency comes from the controller, which learns it
                 // from the destination's own measured throughput. Bounded by
@@ -6933,7 +6955,7 @@ async fn diff_chunk_verdicts(
                         slice
                             .par_iter()
                             .map(&check)
-                            .collect::<Vec<Result<Option<(FileHeader, bool)>>>>()
+                            .collect::<Vec<Result<Checked>>>()
                     }));
                 }
                 out
@@ -6945,15 +6967,16 @@ async fn diff_chunk_verdicts(
         }
 
         // cr-ls1-7a: positional collection, earliest failure wins.
-        let mut needed = Vec::new();
+        let mut diffed = DiffedChunk::default();
         for result in results {
             match result {
-                Ok(Some(entry)) => needed.push(entry),
-                Ok(None) => {}
+                Ok(Checked::Need(header, resume)) => diffed.needed.push((header, resume)),
+                Ok(Checked::Skip) => {}
+                Ok(Checked::Refused(refused)) => diffed.refused.push(*refused),
                 Err(error) => return Err(error),
             }
         }
-        Ok(needed)
+        Ok(diffed)
     })
     .await
     .map_err(|err| eyre::eyre!("destination diff task panicked: {err}"))?
@@ -6976,6 +6999,61 @@ enum NeedVerdict {
     /// stands at its destination — neither needed nor skipped as up to
     /// date, but failed as itself.
     Uncomparable(crate::manifest::Uncomparable),
+}
+
+/// dest-link-out-ends-run: a manifest entry the destination refuses at its
+/// diff for what it holds at the entry's place — a link there, or above,
+/// that leads out of the destination, or a part of the path that cannot be
+/// looked up. Carried as this type from [`destination_needs`] to the diff's
+/// collection, which fails the entry as itself (one more contained
+/// failure) and goes on; it used to end the whole session as a
+/// `PROTOCOL_VIOLATION`, and the files after it were never copied.
+#[derive(Debug)]
+struct EntryRefused {
+    /// The check's refusal, with its kind.
+    uncontained: crate::path_safety::Uncontained,
+    /// What the operator is told.
+    reason: String,
+}
+
+impl std::fmt::Display for EntryRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.reason)
+    }
+}
+
+impl std::error::Error for EntryRefused {}
+
+/// One chunk's diff: the entries that must transfer (with their resume
+/// eligibility), and the entries refused as themselves ([`EntryRefused`]),
+/// each with its header, in the order of the chunk.
+#[derive(Debug, Default)]
+struct DiffedChunk {
+    needed: Vec<(FileHeader, bool)>,
+    refused: Vec<(FileHeader, EntryRefused)>,
+}
+
+/// dest-link-out-ends-run: each entry the diff refused, failed as itself —
+/// by its exact name, its bytes where it has them — with what stands in
+/// its way. Nothing was granted for it, so nothing is written there or
+/// through it; a mirror keeps what stands at its place (the entry is in
+/// the source's set, and its failure shields it).
+fn record_refused_entries(
+    failures: &mut crate::remote::transfer::SinkOutcome,
+    refused: Vec<(FileHeader, EntryRefused)>,
+) {
+    for (header, refusal) in refused {
+        log::debug!(
+            "entry refused at the diff ({:?}): {}",
+            refusal.uncontained.kind,
+            refusal.uncontained
+        );
+        failures.record_known_failure(
+            header.relative_path,
+            header.raw_relative_path,
+            refusal.reason,
+        );
+    }
 }
 
 /// The compare's verdict BEFORE the destination's in-place attribute
@@ -7116,12 +7194,26 @@ fn destination_needs(
         ),
         None => crate::path_safety::safe_join_named(dst_root, &header.relative_path, raw),
     }
-    .map_err(|err| {
-        SessionFault::protocol_violation(format!(
-            "manifest path '{}' escapes the destination root: {err:#}",
-            header.relative_path
-        ))
-    })?;
+    .map_err(
+        |err| match err.downcast::<crate::path_safety::Uncontained>() {
+            // dest-link-out-ends-run: what the destination holds at this
+            // entry's place — a link there that leads out, a part that cannot
+            // be looked up — refuses this entry and no other. Its caller fails
+            // it as itself (`EntryRefused`, by this type): nothing is written
+            // there, or through it, and the run goes on.
+            Ok(uncontained) => eyre::Report::new(EntryRefused {
+                reason: uncontained.for_the_operator(dst_root, &header.relative_path),
+                uncontained,
+            }),
+            // The path the peer sent is itself malformed or hostile (`..`, an
+            // absolute path): the peer's doing, a protocol violation.
+            Err(err) => SessionFault::protocol_violation(format!(
+                "manifest path '{}' escapes the destination root: {err:#}",
+                header.relative_path
+            ))
+            .into(),
+        },
+    )?;
 
     // Strict cross-platform preservation is decided before any NeedBatch or
     // BlockHashList can be emitted. A resume-capable partial must never be
@@ -9285,6 +9377,117 @@ mod tests {
             repaired.load(Ordering::Relaxed),
             1,
             "a failed repair is not a repaired file"
+        );
+    }
+
+    /// dest-link-out-ends-run, at the diff: a manifest entry whose place at
+    /// the destination is a link out of it is refused AS THAT ENTRY — an
+    /// `EntryRefused`, told by its type, with its kind — and a diffed chunk
+    /// holding it grants its siblings and refuses it alone; a path the peer
+    /// sent that is itself hostile stays a protocol violation that ends the
+    /// session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_diff_refuses_an_entry_behind_a_link_out_and_no_other() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dst = tmp.path().join("dst");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("target.txt"), b"outside").unwrap();
+        std::os::unix::fs::symlink(outside.join("target.txt"), dst.join("f.txt")).unwrap();
+        let canonical = crate::path_safety::canonical_dest_root(&dst).unwrap();
+        let header = |name: &str| FileHeader {
+            relative_path: name.into(),
+            size: 3,
+            mtime_seconds: 0,
+            permissions: 0,
+            checksum: Vec::new(),
+            windows_metadata: None,
+            raw_relative_path: None,
+        };
+        let repair = || AttributeRepair {
+            enabled: true,
+            repaired: AtomicU64::new(0),
+            left_listed: false,
+            kept: std::sync::Mutex::new(Vec::new()),
+            uncompared: std::sync::Mutex::new(Vec::new()),
+            phase_probe: LocalPhaseProbe::disabled(),
+        };
+        let needs = |name: &str| {
+            destination_needs(
+                &header(name),
+                &dst,
+                Some(&canonical),
+                &CompareOptions::default(),
+                &AtomicBool::new(false),
+                &repair(),
+                &dir_stat::DirStatCache::default(),
+            )
+        };
+
+        let refused = needs("f.txt")
+            .expect_err("the link stands in the way")
+            .downcast::<EntryRefused>()
+            .unwrap_or_else(|other| panic!("not the entry's refusal: {other:#}"));
+        assert_eq!(
+            refused.uncontained.kind,
+            crate::path_safety::UncontainedKind::LeadsOutside
+        );
+        assert!(
+            refused
+                .reason
+                .starts_with("`f.txt` at the destination is a link that leads outside"),
+            "{}",
+            refused.reason
+        );
+
+        // The peer's own hostile path: the session's protocol violation.
+        let hostile = needs("../evil.txt").expect_err("a hostile path");
+        assert!(
+            hostile.downcast_ref::<EntryRefused>().is_none(),
+            "{hostile:#}"
+        );
+        assert_eq!(
+            hostile
+                .downcast_ref::<SessionFault>()
+                .map(|fault| fault.code),
+            Some(session_error::Code::ProtocolViolation),
+            "{hostile:#}"
+        );
+
+        // One chunk: the sibling is needed, the entry behind the link is
+        // refused alone, and the chunk does not fail.
+        let diffed = diff_chunk_verdicts(
+            vec![header("f.txt"), header("g.txt")],
+            &dst,
+            Some(&canonical),
+            &CompareOptions::default(),
+            &Arc::new(repair()),
+            &Arc::new(dir_stat::DirStatCache::default()),
+            None,
+        )
+        .await
+        .expect("one entry's refusal is not the chunk's");
+        assert_eq!(
+            diffed
+                .needed
+                .iter()
+                .map(|(header, _)| header.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            ["g.txt"]
+        );
+        assert_eq!(
+            diffed
+                .refused
+                .iter()
+                .map(|(header, _)| header.relative_path.as_str())
+                .collect::<Vec<_>>(),
+            ["f.txt"]
+        );
+        assert_eq!(
+            std::fs::read(outside.join("target.txt")).unwrap(),
+            b"outside"
         );
     }
 

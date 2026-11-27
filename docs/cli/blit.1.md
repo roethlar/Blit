@@ -681,10 +681,14 @@ At the destination:
 - A symbolic link at the destination that points to a place inside the
   destination is written through: the place it points to gets the file,
   and the link stays.
-- A symbolic link at the destination that points outside the destination
-  stops the transfer with an error before anything is written; nothing
-  else is copied either. The DESTINATION argument itself may be a link to
-  a directory.
+- A symbolic link at the destination that points outside the destination —
+  at a file's name, or at a directory on the way to it — is not written
+  through: that file fails, by its name, with words that name the link;
+  every other file is copied, and the exit status is 2. The link and what
+  it points to are left as they are, by `mirror` too. A name at the
+  destination that cannot be looked up (a chain of links longer than the
+  system follows, a directory that may not be searched) fails its file the
+  same way. The DESTINATION argument itself may be a link to a directory.
 - A write that fails removes the file it was writing; no half-written file
   is left (except under `--resume`, above). Under `--ignore-existing` a
   write that fails removes the partial file it made. Without

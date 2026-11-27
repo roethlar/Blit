@@ -347,6 +347,15 @@ pub fn contained_join(canonical_module_root: &Path, wire_path: &str) -> Result<P
 /// this check at all: `canonical_dest_root` failed on it, the sink kept
 /// no canonical root, and containment was silently skipped; now that the
 /// root is captured, the target has to resolve the same way.
+///
+/// dest-link-out-ends-run: a refusal for what the destination HOLDS — the
+/// target, or a part of it, resolves outside the root (a link there that
+/// leads out), or a part of it cannot be looked up (a chain of links too
+/// long, a directory that may not be searched) — is an [`Uncontained`],
+/// carried as that type with its [`UncontainedKind`], so a caller tells it
+/// from every other refusal by the type and never by the words. Every
+/// other refusal (a `..` beyond the existing prefix, a root that is not
+/// there) stays a plain error.
 pub fn verify_contained(canonical_module_root: &Path, target: &Path) -> Result<()> {
     /// What the deepest part of the target there is was found to be.
     enum Judged {
@@ -417,36 +426,186 @@ pub fn verify_contained(canonical_module_root: &Path, target: &Path) -> Result<(
                     );
                 }
             }
-            Err(e) => {
-                bail!(
-                    "canonicalize '{}' for containment check: {}",
-                    probe.display(),
-                    e
-                );
+            // dest-link-out-ends-run: a part of the target that cannot be
+            // looked up — a chain of links too long, a directory that may
+            // not be searched — cannot be shown to stay inside. It is
+            // refused, as before; it is the destination's state, not the
+            // path asked for.
+            Err(error) => {
+                return Err(Uncontained {
+                    target: target.to_path_buf(),
+                    root: canonical_module_root.to_path_buf(),
+                    at: probe,
+                    kind: UncontainedKind::CannotBeLookedUp,
+                    resolved: None,
+                    error: Some(error),
+                }
+                .into());
             }
         }
     };
     match judged {
         Judged::Canonical(canonical_ancestor) => {
             if !canonical_ancestor.starts_with(canonical_module_root) {
-                bail!(
-                    "path '{}' resolves to '{}' which escapes module root '{}'",
-                    target.display(),
-                    canonical_ancestor.display(),
-                    canonical_module_root.display()
-                );
+                return Err(Uncontained {
+                    target: target.to_path_buf(),
+                    root: canonical_module_root.to_path_buf(),
+                    at: where_it_leads_out(canonical_module_root, &probe),
+                    kind: UncontainedKind::LeadsOutside,
+                    resolved: Some(canonical_ancestor),
+                    error: None,
+                }
+                .into());
             }
         }
         #[cfg(target_os = "linux")]
         Judged::Within(true) => {}
         #[cfg(target_os = "linux")]
-        Judged::Within(false) => bail!(
-            "path '{}' resolves to a place which escapes module root '{}'",
-            target.display(),
-            canonical_module_root.display()
-        ),
+        Judged::Within(false) => {
+            return Err(Uncontained {
+                target: target.to_path_buf(),
+                root: canonical_module_root.to_path_buf(),
+                at: probe,
+                kind: UncontainedKind::LeadsOutside,
+                resolved: None,
+                error: None,
+            }
+            .into())
+        }
     }
     Ok(())
+}
+
+/// What a destination path was found to be when it could not be shown to
+/// stay inside its root (dest-link-out-ends-run).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UncontainedKind {
+    /// The path, or a part of it, resolves outside the root: a link there
+    /// leads out of it.
+    LeadsOutside,
+    /// A part of the path could not be looked up — a chain of links too
+    /// long, a directory that may not be searched — so whether it stays
+    /// inside cannot be told.
+    CannotBeLookedUp,
+}
+
+/// [`verify_contained`]'s refusal of a path for what the destination holds
+/// there (dest-link-out-ends-run) — never for the path asked for, which the
+/// wire validators refuse before anything is looked up. A fact about one
+/// entry's place: a caller that writes many entries fails that one and
+/// goes on. Its words are the check's, as they were; what an operator is
+/// told is [`Uncontained::for_the_operator`].
+#[derive(Debug)]
+pub struct Uncontained {
+    /// The path that was checked.
+    pub target: PathBuf,
+    root: PathBuf,
+    /// The part of `target` found to stand in the way: the link that leads
+    /// out (the first part of the path that resolves outside, where it can
+    /// be told), or what could not be looked up.
+    pub at: PathBuf,
+    pub kind: UncontainedKind,
+    /// Where `at` resolves to, when that is known.
+    resolved: Option<PathBuf>,
+    /// The system's answer to the lookup that failed.
+    error: Option<std::io::Error>,
+}
+
+impl Uncontained {
+    /// The system's error for the lookup that could not be made, if that is
+    /// the refusal.
+    pub fn io_error(&self) -> Option<&std::io::Error> {
+        self.error.as_ref()
+    }
+
+    /// What an operator is told of this refusal of `entry`, the name of the
+    /// entry it refuses below `dest_root` (the destination as the run names
+    /// it): what at the destination stands in the way, by its name below
+    /// the destination, and what to do — never a path outside it.
+    pub fn for_the_operator(&self, dest_root: &Path, entry: &str) -> String {
+        let below = |path: &Path| -> Option<String> {
+            path.strip_prefix(dest_root)
+                .ok()
+                .filter(|rel| !rel.as_os_str().is_empty())
+                .map(|rel| rel.display().to_string())
+        };
+        let culprit = below(&self.at).unwrap_or_else(|| entry.to_string());
+        let entry_too = if culprit != entry && !entry.is_empty() {
+            format!(" `{entry}` is not written there.")
+        } else {
+            String::new()
+        };
+        match self.kind {
+            UncontainedKind::LeadsOutside => format!(
+                "`{culprit}` at the destination is a link that leads outside the destination; \
+                 nothing is written through it.{entry_too} Remove the link, or copy to the \
+                 place it leads to, and copy again"
+            ),
+            UncontainedKind::CannotBeLookedUp => {
+                let error = self
+                    .error
+                    .as_ref()
+                    .map(|error| format!(" ({error})"))
+                    .unwrap_or_default();
+                format!(
+                    "`{culprit}` at the destination cannot be looked up{error}, so it cannot be \
+                     told whether it stays inside the destination; nothing is written there.\
+                     {entry_too} Remove or repair `{culprit}`, and copy again"
+                )
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Uncontained {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.kind, &self.resolved, &self.error) {
+            (UncontainedKind::CannotBeLookedUp, _, Some(error)) => write!(
+                f,
+                "canonicalize '{}' for containment check: {error}",
+                self.at.display()
+            ),
+            (UncontainedKind::CannotBeLookedUp, _, None) => write!(
+                f,
+                "canonicalize '{}' for containment check failed",
+                self.at.display()
+            ),
+            (UncontainedKind::LeadsOutside, Some(resolved), _) => write!(
+                f,
+                "path '{}' resolves to '{}' which escapes module root '{}'",
+                self.target.display(),
+                resolved.display(),
+                self.root.display()
+            ),
+            (UncontainedKind::LeadsOutside, None, _) => write!(
+                f,
+                "path '{}' resolves to a place which escapes module root '{}'",
+                self.target.display(),
+                self.root.display()
+            ),
+        }
+    }
+}
+
+// The system's error is in the words above and kept in the value; it is
+// deliberately no `source`: the refusal is the destination's state, never
+// an I/O condition a retry of the connection could read in the chain.
+impl std::error::Error for Uncontained {}
+
+/// The first part of `deepest` — the deepest part of a target there is,
+/// which resolves outside `root` — that resolves outside it: the link that
+/// leads out, for the operator's words. `deepest` itself where that cannot
+/// be told.
+fn where_it_leads_out(root: &Path, deepest: &Path) -> PathBuf {
+    let mut leads_out = deepest.to_path_buf();
+    for ancestor in deepest.ancestors().skip(1) {
+        match std::fs::canonicalize(ancestor) {
+            Ok(resolved) if resolved.starts_with(root) => return leads_out,
+            Ok(_) => leads_out = ancestor.to_path_buf(),
+            Err(_) => break,
+        }
+    }
+    deepest.to_path_buf()
 }
 
 /// Compute the canonical form of `dest_root` for use in
@@ -1923,5 +2082,129 @@ mod containment_tests {
             msg.contains("traversal") || msg.contains("..") || msg.contains("escape"),
             "expected traversal rejection, got: {msg}"
         );
+    }
+}
+
+#[cfg(unix)]
+#[cfg(test)]
+mod uncontained_tests {
+    //! dest-link-out-ends-run: a refusal for what the destination holds is
+    //! an [`Uncontained`] with its kind — told by its type, never by its
+    //! words — and a refusal of the path asked for is not.
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn refusal(root: &Path, target: &Path) -> Uncontained {
+        verify_contained(root, target)
+            .expect_err("refused")
+            .downcast::<Uncontained>()
+            .unwrap_or_else(|other| panic!("not an Uncontained: {other:#}"))
+    }
+
+    #[test]
+    fn a_link_out_is_refused_as_leading_outside_naming_the_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dst");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(outside.join("dir")).unwrap();
+        std::fs::write(outside.join("target.txt"), b"outside").unwrap();
+        symlink(outside.join("target.txt"), root.join("f.txt")).unwrap();
+        symlink(outside.join("dir"), root.join("linked")).unwrap();
+        let canonical = std::fs::canonicalize(&root).unwrap();
+
+        // The link itself, a file below a link to a directory, a file not
+        // there yet below it: each refused as leading outside, at the link.
+        for (target, entry, at) in [
+            (root.join("f.txt"), "f.txt", root.join("f.txt")),
+            (
+                root.join("linked/i.txt"),
+                "linked/i.txt",
+                root.join("linked"),
+            ),
+            (
+                root.join("linked/new/deeper.txt"),
+                "linked/new/deeper.txt",
+                root.join("linked"),
+            ),
+        ] {
+            let refused = refusal(&canonical, &target);
+            assert_eq!(refused.kind, UncontainedKind::LeadsOutside, "{target:?}");
+            assert_eq!(refused.at, at, "{target:?}");
+            assert!(refused.io_error().is_none());
+            // The check's own words, as they were.
+            assert!(
+                refused.to_string().contains("escapes module root"),
+                "{refused}"
+            );
+            let words = refused.for_the_operator(&root, entry);
+            let link = at.file_name().unwrap().to_str().unwrap();
+            assert!(
+                words.starts_with(&format!(
+                    "`{link}` at the destination is a link that leads outside the destination"
+                )),
+                "{words}"
+            );
+            assert!(!words.contains("outside/"), "never a path outside: {words}");
+            assert_eq!(
+                words.contains(&format!("`{entry}` is not written there")),
+                link != entry,
+                "{words}"
+            );
+        }
+
+        // A link that leads inside is no refusal.
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        symlink(root.join("real"), root.join("inside")).unwrap();
+        verify_contained(&canonical, &root.join("inside/x.txt")).expect("contained");
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_looked_up_is_refused_as_such() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dst");
+        let chain = tmp.path().join("chain");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&chain).unwrap();
+        std::fs::write(chain.join("end"), b"end").unwrap();
+        symlink(chain.join("end"), chain.join("l43")).unwrap();
+        for link in (1..43).rev() {
+            symlink(
+                chain.join(format!("l{}", link + 1)),
+                chain.join(format!("l{link}")),
+            )
+            .unwrap();
+        }
+        symlink(chain.join("l1"), root.join("entry")).unwrap();
+        let canonical = std::fs::canonicalize(&root).unwrap();
+
+        let refused = refusal(&canonical, &root.join("entry"));
+        assert_eq!(refused.kind, UncontainedKind::CannotBeLookedUp);
+        assert_eq!(refused.at, root.join("entry"));
+        assert_eq!(
+            refused.io_error().and_then(std::io::Error::raw_os_error),
+            Some(libc::ELOOP)
+        );
+        let words = refused.for_the_operator(&root, "entry");
+        assert!(
+            words.starts_with("`entry` at the destination cannot be looked up ("),
+            "{words}"
+        );
+    }
+
+    #[test]
+    fn a_path_asked_for_that_escapes_is_no_uncontained() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        for wire in ["../outside", "/etc/passwd", "a/../../b"] {
+            let error = safe_join_contained(&root, &root, wire).expect_err(wire);
+            assert!(
+                error.downcast_ref::<Uncontained>().is_none(),
+                "{wire}: the peer's path, not the destination's state: {error:#}"
+            );
+        }
+        // A `..` past the existing prefix stays a plain refusal too.
+        let error = verify_contained(&root, &root.join("nonexistent/../../outside")).unwrap_err();
+        assert!(error.downcast_ref::<Uncontained>().is_none(), "{error:#}");
     }
 }
