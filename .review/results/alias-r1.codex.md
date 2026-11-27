@@ -1,0 +1,21 @@
+I would keep `openat2` as the fast path and use one descriptor-relative resolver for Linux destination aliases throughout copy and resume. The goal is to reach the file the kernel would open beneath the held destination root, even when its expanded path exceeds `PATH_MAX`, while preserving directory-only syntax, lookup errors and the 40-link limit.
+
+**Verdict `acceptable_with_changes`.** The change gets the link count and deep traversal right in the file opener. Two end-to-end checks show why the fix is incomplete.
+
+- **High — a valid deep alias still aborts the transfer.** I ran `blit copy` and `blit copy --resume` against an existing file more than 4,400 pathname bytes below the root, reachable through a short alias. Both exited 1 with `PROTOCOL_VIOLATION` and left the file unchanged. Manifest validation calls `canonicalize` first and treats `ENAMETOOLONG` as an escape. Use descriptor-relative containment there too, and run this guard through both CLI modes. [Current guard](/home/michael/dev/gitea_repos/blit_v2/target/plan-review/alias-r1/crates/blit-core/src/copy/file_copy/mod.rs:1781) · [Containment check](/home/michael/dev/gitea_repos/blit_v2/target/plan-review/alias-r1/crates/blit-core/src/path_safety.rs:359)
+- **Medium — recursive parent creation regressed.** When an alias led into an existing destination directory followed by two missing directories, both CLI modes copied the file with the base resolver. Both exited 2 with `ENOENT` at head. Carry the directory-creation intent into the walk so it can create the missing suffix under a verified parent. [resume.rs:1117](/home/michael/dev/gitea_repos/blit_v2/target/plan-review/alias-r1/crates/blit-core/src/copy/file_copy/resume.rs:1117)
+- **Low — the reported error depends on which link contains `/.`.** For an absent leaf, Linux returned `ENOENT` in both spellings. With `/.` on the outer link, Blit returned `ENOTDIR`. With it on the inner link, the write opener returned `ENOENT`, but the creation retry converted it to `ErrorKind::Other`. Resolve the directory requirement at lookup and preserve the underlying I/O error through the retry. [Outer-link check](/home/michael/dev/gitea_repos/blit_v2/target/plan-review/alias-r1/crates/blit-core/src/copy/file_copy/resume.rs:741) · [Creation retry](/home/michael/dev/gitea_repos/blit_v2/target/plan-review/alias-r1/crates/blit-core/src/copy/file_copy/mod.rs:466)
+
+Two further changes follow from code inspection.
+
+- **High — preserve the verified parent through the open.** `real_place` records directory identities, then returns only names for a second walk. If a directory is renamed and its name reused between walks, a copy can truncate a file in the replacement directory. Revalidate the parent reached from the held root before writing. [resume.rs:1170](/home/michael/dev/gitea_repos/blit_v2/target/plan-review/alias-r1/crates/blit-core/src/copy/file_copy/resume.rs:1170)
+- **High — preserve the kernel’s permission to follow a link.** Linux can allow reading a symlink’s text while denying traversal under `fs.protected_symlinks`. The fallback reads an inner link and opens its expanded target, so the public opener can accept a path the kernel would refuse with `EACCES`. Require the kernel’s traversal decision in the fallback. [resume.rs:1137](/home/michael/dev/gitea_repos/blit_v2/target/plan-review/alias-r1/crates/blit-core/src/copy/file_copy/resume.rs:1137)
+
+The independent deep-path guard failed with the base resolver and passed after I restored the exact head blob. Linux formatting and Clippy passed. The workspace suite had **2,166 passed, 0 failed, 2 ignored**. Windows and macOS cross-Clippy passed, as did the alias tests on a case-folding Linux filesystem. I discarded an initial build that picked up the enclosing repository’s Git identity and repeated verification with Git discovery confined to the export. The disposable copy was removed.
+
+```text
+base_sha: 34c77a48c7762864f1bb97104b7427040e04ff1a
+head_sha: 6fa23874138843286d1d908ae7eb054643d669e5
+capability_ok: true
+guard_confirmed: true
+```
