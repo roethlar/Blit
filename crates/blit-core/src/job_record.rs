@@ -2736,7 +2736,11 @@ mod tests {
     /// empty note written by hand is none.
     #[test]
     fn a_job_without_a_note_is_written_and_read_as_before_notes() {
-        let file = JobFile::new(Some("nightly".into()), spec(), None);
+        // One job, made once: a second `spec()` is stamped with its own
+        // millisecond, and the two were compared (notes-guard-two-clocks).
+        let job = spec();
+        let job_as_written = serde_json::to_value(&job).unwrap();
+        let file = JobFile::new(Some("nightly".into()), job, None);
         let written = serde_json::to_value(&file).unwrap();
         let mut keys: Vec<&str> = written
             .as_object()
@@ -2752,7 +2756,7 @@ mod tests {
             "format": FILE_FORMAT,
             "version": 1,
             "name": "nightly",
-            "spec": serde_json::to_value(spec()).unwrap(),
+            "spec": job_as_written,
         });
         let read = read_job_file(&serde_json::to_vec(&before_notes).unwrap()).unwrap();
         assert_eq!(read, file);
