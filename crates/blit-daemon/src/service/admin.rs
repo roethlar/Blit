@@ -894,7 +894,8 @@ pub(crate) fn stream_find(
         Some(asked) => match Deleting::at(&module_root, &named, start_as_directory, asked) {
             Ok(deleting) => Some(deleting),
             // D-2026-11-27-5: where the start leads, followed as the
-            // removal follows it, is out of the module: refused, and
+            // removal follows it, is out of the module — or the module's
+            // root has a link at it or above it (cr-r47-1): refused, and
             // nothing walked.
             Err(error) => {
                 return found
@@ -1087,7 +1088,8 @@ impl Deleting {
 /// followed beneath the root as `find` follows it
 /// (`blit_core::deletion::directory_beneath`), with its last name after
 /// it; and, typed with a separator after it, the directory it leads to.
-/// A way out of the module is the error. What cannot be followed for
+/// A way out of the module is the error, and so is a module's root that a
+/// link now stands at, or above (cr-r47-1). What cannot be followed for
 /// another reason is the walk's to tell, in `find`'s words: the remover is
 /// then given the names as typed, which it never goes through a link by.
 #[cfg(unix)]
@@ -1096,19 +1098,21 @@ fn places_of_the_start(
     named: &Path,
     as_directory: bool,
 ) -> std::io::Result<(PathBuf, PathBuf)> {
-    use blit_core::deletion::{directory_beneath, leads_out_of_the_root};
+    use blit_core::deletion::{directory_beneath, is_the_root_replaced, leads_out_of_the_root};
+    let refused =
+        |error: &std::io::Error| leads_out_of_the_root(error) || is_the_root_replaced(error);
     let (Ok(below), Some(name)) = (named.strip_prefix(root), named.file_name()) else {
         return Ok((named.to_path_buf(), named.to_path_buf()));
     };
     let start_at = match directory_beneath(root, below.parent().unwrap_or(Path::new(""))) {
         Ok(directory) => directory.join(name),
-        Err(error) if leads_out_of_the_root(&error) => return Err(error),
+        Err(error) if refused(&error) => return Err(error),
         Err(_) => named.to_path_buf(),
     };
     let contents_at = if as_directory {
         match directory_beneath(root, below) {
             Ok(directory) => directory,
-            Err(error) if leads_out_of_the_root(&error) => return Err(error),
+            Err(error) if refused(&error) => return Err(error),
             Err(_) => start_at.clone(),
         }
     } else {
@@ -2586,5 +2590,54 @@ mod status_mapping_tests {
         link.remove(Path::new(""), false, None).expect("the link");
         assert!(!root.join("t/start").is_symlink() && root.join("t/real").is_dir());
         assert_eq!(std::fs::read(outside.join("f")).unwrap(), b"not yours");
+    }
+
+    /// cr-r47-1: `find -delete`'s start, and each entry it removes, are
+    /// reached from the module's root opened a name at a time and never
+    /// through a link. The root made a link to another directory with the
+    /// same names, since the daemon resolved it: the start is refused in
+    /// words of its own, typed as a directory or not, and nothing in the
+    /// other directory goes — the start fell back to its names as typed,
+    /// to be told by the walk.
+    #[cfg(unix)]
+    #[test]
+    fn find_delete_is_refused_where_a_link_now_stands_at_the_module_root() {
+        let temp = tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(temp.path()).expect("canonical tempdir");
+        let root = base.join("m");
+        let other = base.join("other");
+        for at in [&root, &other] {
+            std::fs::create_dir_all(at.join("t/d")).unwrap();
+            std::fs::write(at.join("t/d/f"), b"x").unwrap();
+        }
+        std::fs::rename(&root, base.join("m-was")).unwrap();
+        std::os::unix::fs::symlink(&other, &root).unwrap();
+        let asked = |start_is_module: bool| DeleteFound {
+            start_is_module,
+            start_ends_in_dot: false,
+        };
+        for (start, as_directory) in [("t/d", false), ("t/d", true), ("t/d/f", false)] {
+            let refused = Deleting::at(&root, &root.join(start), as_directory, asked(false))
+                .err()
+                .unwrap_or_else(|| panic!("{start}: refused"));
+            assert!(
+                blit_core::deletion::is_the_root_replaced(&refused),
+                "{start}: {refused}"
+            );
+            assert_eq!(
+                os_reason(&refused),
+                blit_core::deletion::THE_ROOT_REPLACED,
+                "{start}"
+            );
+        }
+        let mut module = Deleting::at(&root, &root, true, asked(true)).expect("the module");
+        let refused = module
+            .remove(Path::new("t/d/f"), false, None)
+            .expect_err("nothing through the link");
+        assert!(
+            blit_core::deletion::is_the_root_replaced(&refused),
+            "{refused}"
+        );
+        assert!(other.join("t/d/f").is_file() && base.join("m-was/t/d/f").is_file());
     }
 }

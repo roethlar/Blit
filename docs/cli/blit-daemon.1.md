@@ -105,7 +105,10 @@ empty. A module's path must exist when the daemon starts, or the daemon
 does not start. `read_only = true` refuses every write, `rm` and
 `find -delete` in the module. A client can never remove a module itself,
 and nothing it writes can reach outside the module's directory: a
-symbolic link that points out of it is refused.
+symbolic link that points out of it is refused. A module's directory is
+resolved when the daemon starts; if it, or a directory above it, is later
+replaced by a symbolic link, `rm` and `find -delete` refuse and remove
+nothing until the daemon is started again.
 
 `blit list-modules HOST` shows each module's name, whether it is
 read-only, and its path on this machine.

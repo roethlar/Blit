@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- `blit rm` and `blit find -delete` could be led out of a module whose own
+  directory, or one above it, was exchanged for a symbolic link after the
+  daemon started. The module's directory is now opened one name at a time,
+  never through a link, and held; in that state every path is refused and
+  nothing is removed.
 - **Behaviour change from 0.1.x: a destination file of the source's size
   and another time is copied — newer as well as older.** The default used
   to send a same-size file only when the source was the newer, so a

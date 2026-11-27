@@ -1462,6 +1462,87 @@ fn rm_never_leaves_the_module_through_a_link() {
     assert_eq!(snapshot(&outside), whole, "outside, byte for byte");
 }
 
+/// cr-r47-1, against a real daemon: the module's root — or a directory
+/// above it — exchanged for a link to another directory holding the same
+/// names, after the daemon resolved the root when it started. `rm` refuses
+/// every operand in words of its own (`THE_ROOT_REPLACED`), `-f` or not,
+/// and `find -delete` is refused; NOTHING in the other directory goes.
+/// `rm` removed the other directory's entries: the root was opened by its
+/// path, through the link. Put back, the module's own entries go.
+#[cfg(unix)]
+#[test]
+fn nothing_is_removed_where_a_link_put_at_the_module_root_leads() {
+    use std::os::unix::fs::symlink;
+    let ctx = TestContext::new();
+    let root = ctx.workspace.join("above/m");
+    let other = ctx.workspace.join("other");
+    tree(&root);
+    tree(&other.join("m"));
+    let daemon = common::spawn_daemon(
+        &ctx.workspace,
+        "swapped",
+        &root,
+        &common::DaemonOptions::default(),
+    );
+    let at = |below: &str| format!("127.0.0.1:{}:/test/{below}", daemon.port);
+    let whole = snapshot(&other);
+    let refusal = blit_core::deletion::THE_ROOT_REPLACED;
+    for (link, aside, to) in [
+        (
+            root.clone(),
+            ctx.workspace.join("above/m-was"),
+            other.join("m"),
+        ),
+        (
+            ctx.workspace.join("above"),
+            ctx.workspace.join("above-was"),
+            other.clone(),
+        ),
+    ] {
+        fs::rename(&link, &aside).unwrap();
+        symlink(&to, &link).unwrap();
+        for options in [&["-r"][..], &["-r", "-f"]] {
+            let operands = [at("t/file.txt"), at("t/dir"), at("t/empty/")];
+            let mut args = vec!["rm", "-y"];
+            args.extend(options);
+            args.extend(operands.iter().map(String::as_str));
+            let ran = blit(&ctx, &args, None);
+            let what = format!("{} a link: rm {options:?}\n{}", link.display(), ran.all());
+            let refused: String = operands
+                .iter()
+                .map(|operand| format!("blit rm: cannot remove '{operand}': {refusal}\n"))
+                .collect();
+            assert_eq!(
+                (ran.code, ran.stdout.as_str(), ran.stderr.as_str()),
+                (Some(1), "", refused.as_str()),
+                "{what}"
+            );
+            assert_eq!(snapshot(&other), whole, "{what}: the other directory");
+        }
+        for start in ["t", "t/dir", "t/empty/", ""] {
+            let ran = blit(&ctx, &["find", &at(start), "-delete", "-y"], None);
+            let what = format!(
+                "{} a link: find {start} -delete\n{}",
+                link.display(),
+                ran.all()
+            );
+            assert_ne!(ran.code, Some(0), "{what}");
+            assert_eq!(snapshot(&other), whole, "{what}: the other directory");
+        }
+        fs::remove_file(&link).unwrap();
+        fs::rename(&aside, &link).unwrap();
+    }
+    let ran = blit(&ctx, &["rm", "-y", "-r", &at("t")], None);
+    assert_eq!(
+        (ran.code, ran.stdout.as_str(), ran.stderr.as_str()),
+        (Some(0), "", ""),
+        "{}",
+        ran.all()
+    );
+    assert!(!root.join("t").exists() && root.is_dir());
+    assert_eq!(snapshot(&other), whole, "the other directory");
+}
+
 /// cr-uv1-1, the reviewer's three commands, on every OS (the system's
 /// own `rm` is the reference on Linux, above). `rm -rf work/.` deleted
 /// `work`; `rm doc/` unlinked a file; of two names differing by a space at

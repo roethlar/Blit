@@ -349,6 +349,11 @@ pub struct RmOptions {
 /// must lie in the root.
 pub struct Remover {
     canonical_root: PathBuf,
+    /// cr-r47-1: the root itself, opened from `/` one name at a time and
+    /// never through a link the first time it is needed, and held: every
+    /// directory an entry is removed from is reached from it.
+    #[cfg(unix)]
+    root: Option<anchored::Passage>,
     #[cfg(unix)]
     held: Option<(PathBuf, anchored::Passage, Option<(u64, u64)>)>,
 }
@@ -359,6 +364,8 @@ impl Remover {
     pub fn below(canonical_root: &Path) -> Self {
         Self {
             canonical_root: canonical_root.to_path_buf(),
+            #[cfg(unix)]
+            root: None,
             #[cfg(unix)]
             held: None,
         }
@@ -397,8 +404,15 @@ impl Remover {
             let name = std::ffi::CString::new(name.as_bytes())?;
             if self.held.as_ref().is_none_or(|(held, _, _)| held != parent) {
                 self.held = None;
-                let passage =
-                    anchored::Passage::open_canonical(parent, Some(&self.canonical_root))?;
+                let root = match &mut self.root {
+                    Some(root) => root,
+                    root => root.insert(anchored::Passage::open_root(&self.canonical_root)?),
+                };
+                let below = parent
+                    .strip_prefix(&self.canonical_root)
+                    .map_err(|_| leaves_the_root())?;
+                between("opening the operand's directory", parent);
+                let passage = root.below(below)?;
                 // Which directory it is, once for all its entries.
                 let identity = passage.version().ok().map(|held| (held.device, held.inode));
                 self.held = Some((parent.to_path_buf(), passage, identity));
@@ -778,6 +792,47 @@ pub fn is_the_root_itself(error: &std::io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.is::<TheRootItself>())
+}
+
+/// cr-r47-1: the words for a removal refused because a symbolic link now
+/// stands at the root's own path, or at a directory above it — the root
+/// the removal stays in, resolved to a path with no link in it when the
+/// daemon read its module. Nothing is removed: the directory the link
+/// points to is no part of the module.
+pub const THE_ROOT_REPLACED: &str =
+    "the module's root is not the directory the daemon resolved: a symbolic link now stands at \
+     its path or on the way to it";
+
+/// The refusal of a removal whose root is no longer the directory it was
+/// resolved to (cr-r47-1, [`THE_ROOT_REPLACED`]) — a type of its own, as
+/// [`LeavesTheRoot`] is, so that it is told by what it is.
+#[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct TheRootReplaced;
+
+impl fmt::Display for TheRootReplaced {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(THE_ROOT_REPLACED)
+    }
+}
+
+impl std::error::Error for TheRootReplaced {}
+
+/// Why a removal is refused when a link stands at its root or above it.
+/// Not `NotFound` or `NotADirectory`, which `-f` passes over: the refusal
+/// is said whatever the options.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn the_root_replaced() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, TheRootReplaced)
+}
+
+/// Whether `error` is the refusal of a removal whose root has been
+/// replaced by a link ([`THE_ROOT_REPLACED`]). Unix makes it; elsewhere it
+/// is never made.
+pub fn is_the_root_replaced(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<TheRootReplaced>())
 }
 
 /// `rm`'s words for a directory without `-r`, on every platform.
@@ -1856,22 +1911,53 @@ mod anchored {
     }
 
     impl Passage {
-        /// The directory a canonical path names, reached without trusting
-        /// what a path names twice. `canonical` — a path resolved to its
-        /// canonical form, no link in it — must lie in `root`; it is
-        /// opened from `root` down, one name at a time, each IN the
-        /// directory before it and never through a link. A directory
-        /// replaced by a link after the resolution is therefore an error
-        /// here, not a way out of `root`. With no root, the path is opened.
-        pub(super) fn open_canonical(canonical: &Path, root: Option<&Path>) -> io::Result<Self> {
-            super::between("opening the operand's directory", canonical);
-            let Some(root) = root else {
-                return Self::open_path(canonical);
-            };
-            let below = canonical
-                .strip_prefix(root)
-                .map_err(|_| super::leaves_the_root())?;
-            let mut dir = Self::open_path(root)?;
+        /// cr-r47-1: the root a removal stays in — an absolute path with
+        /// no link in it, resolved when the module was read — opened from
+        /// `/` one name at a time, each IN the one before it and never
+        /// through a link, as `crate::held::directory_unlinked` opens a
+        /// directory; held to be searched. It was opened by its path, which
+        /// the system resolves through any link: the root, or a directory
+        /// above it, made a link since it was resolved led every removal
+        /// into the directory the link points to. A link met on the way is
+        /// that refusal ([`super::THE_ROOT_REPLACED`]) — told apart from
+        /// anything else that is no directory by a look at the name in the
+        /// directory held above it — and anything else the system's error
+        /// for the name that met it. A relative root is opened by its path.
+        pub(super) fn open_root(root: &Path) -> io::Result<Self> {
+            if !root.is_absolute() {
+                return Self::open_path(root);
+            }
+            let mut held = Self::open_path(Path::new("/"))?;
+            for component in root.components() {
+                let name = match component {
+                    Component::RootDir => continue,
+                    Component::Normal(name) => CString::new(name.as_bytes())?,
+                    _ => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
+                };
+                held = match held.through(&name) {
+                    Ok(next) => next,
+                    Err(error) if is_no_directory(&error) => {
+                        return Err(match held.met(&name) {
+                            Ok(met) if met.kind == super::MetKind::Link => {
+                                super::the_root_replaced()
+                            }
+                            _ => error,
+                        });
+                    }
+                    Err(error) => return Err(error),
+                };
+            }
+            Ok(held)
+        }
+
+        /// The directory `below` names in this one — a path with no link
+        /// in it, reached without trusting what a path names twice — each
+        /// name opened IN the one before it and never through a link; this
+        /// directory itself, held once more, when `below` is empty. A
+        /// directory replaced by a link after the path was resolved is
+        /// therefore an error here, not a way out.
+        pub(super) fn below(&self, below: &Path) -> io::Result<Self> {
+            let mut dir = self.try_clone()?;
             for component in below.components() {
                 let Component::Normal(name) = component else {
                     return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -1879,6 +1965,14 @@ mod anchored {
                 dir = dir.through(&CString::new(name.as_bytes())?)?;
             }
             Ok(dir)
+        }
+
+        /// The same directory, held once more: a descriptor of its own
+        /// for the same open directory, whatever has become of its path.
+        pub(super) fn try_clone(&self) -> io::Result<Self> {
+            Ok(Self {
+                fd: self.fd.try_clone()?,
+            })
         }
 
         /// The directory at `path`.
@@ -1955,7 +2049,7 @@ mod anchored {
     /// through a link. A link is read where it stands, and its text walked
     /// in its place: a relative one from the directory that holds it, an
     /// absolute one from `/`. `..` is walked back by the names the walk
-    /// came down — found again from `root`, and only while each is still
+    /// came down — found again from the root held, and only while each is still
     /// the directory it came through — and never asked of the system, so
     /// a directory moved meanwhile leads nowhere new.
     ///
@@ -1974,6 +2068,13 @@ mod anchored {
     /// that is not there, `No such file or directory`; more links than the
     /// system follows, `Too many levels of symbolic links` — each the
     /// error of the call that met it.
+    ///
+    /// cr-r47-1: `root` itself is opened from `/` one name at a time and
+    /// never through a link ([`Passage::open_root`]) — a link standing at
+    /// it, or above it, is that refusal — and THAT descriptor is the root
+    /// for the whole walk: every step back up and every return to it at an
+    /// absolute link begins from it, never from its path again. The root's
+    /// path made a link while the walk runs leads nowhere new.
     pub(super) fn reach(root: &Path, below: &Path) -> io::Result<Reached> {
         use std::collections::VecDeque;
         use std::ffi::OsString;
@@ -1986,11 +2087,12 @@ mod anchored {
                 _ => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
             }
         }
-        let here = Passage::open_path(root)?;
-        let root_identity = here.identity()?;
+        let root_held = Passage::open_root(root)?;
+        let root_identity = root_held.identity()?;
         let mut walk = Reach {
             root,
-            here,
+            here: root_held.try_clone()?,
+            root_held,
             names: Vec::new(),
             ids: Vec::new(),
             outside: None,
@@ -2028,6 +2130,10 @@ mod anchored {
     /// A walk [`reach`] makes.
     struct Reach<'a> {
         root: &'a Path,
+        /// The root, held as it was opened when the walk began (cr-r47-1):
+        /// where every step back up, and every return at an absolute link,
+        /// begins.
+        root_held: Passage,
         /// The directory it stands in, held; `root` while it is outside.
         here: Passage,
         /// The names of the directories it came down below `root`.
@@ -2115,8 +2221,8 @@ mod anchored {
             }
         }
 
-        /// `..`: the directory above, found again from `root` by the
-        /// names that came down to it — the one it came through, or an
+        /// `..`: the directory above, found again from the root held by
+        /// the names that came down to it — the one it came through, or an
         /// error. Above `root`, its parent, by name.
         fn up(&mut self) -> io::Result<()> {
             if self.names.pop().is_none() {
@@ -2126,7 +2232,7 @@ mod anchored {
                 return Ok(());
             }
             self.ids.pop();
-            let mut here = Passage::open_path(self.root)?;
+            let mut here = self.root_held.try_clone()?;
             for name in &self.names {
                 here = here.through(&CString::new(name.as_bytes())?)?;
             }
@@ -2141,9 +2247,9 @@ mod anchored {
             Ok(())
         }
 
-        /// Back in `root` itself.
+        /// Back in `root` itself: the root held.
         fn back_to_root(&mut self) -> io::Result<()> {
-            self.here = Passage::open_path(self.root)?;
+            self.here = self.root_held.try_clone()?;
             self.names.clear();
             self.ids.clear();
             Ok(())
@@ -3553,6 +3659,128 @@ mod rm_tests {
         }
     }
 
+    /// cr-r47-1: the root a removal stays in is opened from `/` one name
+    /// at a time and never through a link, and that one descriptor is the
+    /// root for the whole walk. The root — or a directory above it —
+    /// exchanged for a link to another directory with the same names in
+    /// it, after the root was resolved: every removal is refused in words
+    /// of its own ([`THE_ROOT_REPLACED`]), `-f` or not, by `rm`
+    /// (`remove_as_rm`), by `find -delete`'s remover ([`Remover`]) and by
+    /// its start ([`directory_beneath`]), and NOTHING in the other directory
+    /// goes. It was opened by its path, through the link, and the other
+    /// directory's entry removed. Exchanged while the walk to an operand
+    /// runs — just before the walk meets a link with `..` in it, or an
+    /// absolute one — the walk goes back up, or back to the root, from the
+    /// root it holds: the entry that goes is the module's own, and the
+    /// other directory is whole.
+    #[cfg(unix)]
+    #[test]
+    fn the_root_is_held_as_it_was_found_and_never_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let root = base.join("above/m");
+        let other = base.join("other/m");
+        let fill = |at: &Path| {
+            fs::create_dir_all(at.join("dir/sub")).unwrap();
+            fs::write(at.join("dir/x.txt"), b"x").unwrap();
+            fs::write(at.join("dir/sub/y.txt"), b"y").unwrap();
+        };
+        fill(&root);
+        fill(&other);
+        let other_whole = || {
+            other.join("dir/x.txt").is_file()
+                && other.join("dir/sub/y.txt").is_file()
+                && other.join("dir/sub").is_dir()
+        };
+        let refused = |error: &std::io::Error, what: &str| {
+            assert!(is_the_root_replaced(error), "{what}: {error:?}");
+            assert_eq!(
+                crate::disk_usage::os_reason(error),
+                THE_ROOT_REPLACED,
+                "{what}"
+            );
+        };
+        // The root itself, and a directory above it, made a link.
+        let swaps: [(PathBuf, PathBuf, PathBuf); 2] = [
+            (root.clone(), base.join("above/m-was"), other.clone()),
+            (
+                base.join("above"),
+                base.join("above-was"),
+                base.join("other"),
+            ),
+        ];
+        for (at, aside, to) in &swaps {
+            fs::rename(at, aside).unwrap();
+            std::os::unix::fs::symlink(to, at).unwrap();
+            let what = format!("{} made a link", at.display());
+            for (operand, as_directory, recursive, force) in [
+                ("dir", false, true, false),
+                ("dir", true, true, true),
+                ("dir/x.txt", false, false, false),
+                ("dir/sub", true, true, false),
+                ("missing", false, false, true),
+            ] {
+                let what = format!("{what}: rm {operand} -r {recursive} -f {force}");
+                let removal = typed(&root, operand, as_directory, recursive, force);
+                assert_eq!(removal.removed, 0, "{what}");
+                assert_eq!(removal.failures.len(), 1, "{what}: {:?}", removal.failures);
+                refused(&removal.failures[0].error, &what);
+                assert!(other_whole(), "{what}: the other directory");
+            }
+            let mut remover = Remover::below(&root);
+            for (entry, directory) in [("dir/x.txt", false), ("dir/sub/y.txt", false)] {
+                let error = remover
+                    .remove(&root.join(entry), directory)
+                    .expect_err("nothing through the link");
+                refused(&error, &format!("{what}: find -delete of {entry}"));
+            }
+            refused(
+                &directory_beneath(&root, Path::new("dir")).expect_err("its start"),
+                &format!("{what}: find -delete's start"),
+            );
+            assert!(other_whole(), "{what}: the other directory");
+            fs::remove_file(at).unwrap();
+            fs::rename(aside, at).unwrap();
+        }
+
+        // Made a link while the walk to an operand runs, just before the
+        // walk meets a link that leads back up, or one that names the root
+        // by its absolute path.
+        std::os::unix::fs::symlink("../dir", root.join("dir/hop")).unwrap();
+        std::os::unix::fs::symlink(root.join("dir"), root.join("dir/abs")).unwrap();
+        for (at, aside, to) in &swaps {
+            for operand in ["dir/hop/x.txt", "dir/abs/x.txt"] {
+                fs::write(root.join("dir/x.txt"), b"x").unwrap();
+                let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+                let _hook = {
+                    let (at, aside, to, swapped) =
+                        (at.clone(), aside.clone(), to.clone(), swapped.clone());
+                    let link = Path::new(operand).parent().unwrap().to_path_buf();
+                    between_each(move |stage, path| {
+                        if stage == "reaching" && path == link && !swapped.get() {
+                            fs::rename(&at, &aside).unwrap();
+                            std::os::unix::fs::symlink(&to, &at).unwrap();
+                            swapped.set(true);
+                        }
+                    })
+                };
+                let removal = rm(&root, operand, false, false);
+                let what = format!("{} made a link before {operand}", at.display());
+                assert!(swapped.get(), "{what}: the swap happened as the walk ran");
+                fs::remove_file(at).unwrap();
+                fs::rename(aside, at).unwrap();
+                assert!(
+                    removal.failures.is_empty(),
+                    "{what}: {:?}",
+                    removal.failures
+                );
+                assert_eq!(removal.removed, 1, "{what}");
+                assert!(!root.join("dir/x.txt").exists(), "{what}: the module's own");
+                assert!(other_whole(), "{what}: the other directory");
+            }
+        }
+    }
+
     /// cr-uv1-2: a directory that cannot be opened is one reported
     /// failure, and nothing in it is removed some other way — there is no
     /// removal by path to fall back on. Everything else goes.
@@ -3591,7 +3819,7 @@ mod rm_tests {
         std::os::unix::fs::symlink(root.join("dir"), root.join("to-dir")).unwrap();
         use anchored::ByName as _;
         let here = std::ffi::CString::new(".").unwrap();
-        let mut held = anchored::Passage::open_canonical(&root, Some(&root))
+        let mut held = anchored::Passage::open_root(&root)
             .unwrap()
             .open_child(&here)
             .unwrap();
@@ -3627,10 +3855,12 @@ mod rm_tests {
         // Outside the root is not reachable from it.
         let elsewhere = tempfile::tempdir().unwrap();
         let outside = fs::canonicalize(elsewhere.path()).unwrap();
-        let refused = anchored::Passage::open_canonical(&outside, Some(&root))
-            .err()
-            .expect("outside the root");
+        fs::write(outside.join("x"), b"x").unwrap();
+        let refused = Remover::below(&root)
+            .remove(&outside.join("x"), false)
+            .expect_err("outside the root");
         assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(leads_out_of_the_root(&refused) && outside.join("x").exists());
     }
 
     /// cr-uv2-4: `rm` asks of a directory only what it needs of it. On the

@@ -295,7 +295,9 @@ Unlike `rm`: **it asks once, before anything is removed**, as `mirror` and
 `move` do, naming the paths; `-y` or `-f` skips the question. A module
 itself — also when a link leads to it — and anything in a read-only
 module, is refused. And no link is followed out of its module: such a path
-is refused. On a Windows daemon a link typed with a `/` after it is not
+is refused. If the module's directory, or one above it, has been replaced
+by a symbolic link since the daemon started, every path is refused and
+nothing is removed. On a Windows daemon a link typed with a `/` after it is not
 removed through.
 
 #### find
