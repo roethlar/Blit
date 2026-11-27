@@ -81,6 +81,32 @@ The agent that rewrote `docs/cli/blit.1.md` ran the built program (`35e19ea4`, L
 | C10 | a destination that is a hard link | written through by a plain copy; under `--resume` replaced on Linux and macOS and written through on Windows (`TRANSFER_RULINGS.md`, Open questions) |
 | C11 | what carries its time and permissions | a file does; a directory does not (`TREE_FIDELITY.md`, Open questions) |
 
+## Intake 2 — met by the agents that fixed the first faults (2026-11-27)
+
+Each line is an agent's report of something it met and did not fix, as received; "read" means read in the code, not run. None is ruled; none is built from here.
+
+| # | What | Evidence | Becomes |
+|---|---|---|---|
+| F15 | A pull whose one file cannot be written ends the whole run, exit 1; a local copy fails that file, exit 2 | measured by the job-log fix's agent and by the working agent (`ulimit -f 128`: `session INTERNAL: receiving big.bin: … File too large`, both carriers) | `write-failure-ends-pull`, HIGH, admitted 2026-11-27; a full disk is F5, the owner's |
+| F16 | Two ways a run can still hang after cr-r46-3: a destination wedged while a resize's acknowledgement is pending; and a failed data connection is looked for only between control frames, so a long step (hashing under `--checksum`, a mirror's delete pass, a send blocked on a source that stopped reading) puts it off | read by the stall fix's agent | `stall-wake-gaps`, MEDIUM, admitted 2026-11-27 |
+| F17 | A file whose `lstat` fails during the walk ends the scan, and the run | read by the sweep fix's agent | to be measured; a fault if so (one entry ends a run) |
+| F18 | `--retry` does not try again where the failure crosses as words: a daemon-to-daemon run whose destination cannot reach its source; a name that does not resolve; a send that finds the peer gone | measured (0 retries → 0) and read | a wire field for the first; a finding each once measured |
+| F19 | A link-local IPv6 source with a named zone loses the zone in the daemon-to-daemon gate | read | to be measured |
+| F20 | `blit jobs watch` lists failed files from every daemon log, with no check that the log is the job's | read by the job-log fix's agent | to be measured |
+| F21 | A local `move`'s refusal of a source it cannot remove comes after the "Continue?" question, and is not made when the job is only saved (`--save`): the job is saved, then refused when run | measured by the move fix's agent | a finding, LOW |
+| F22 | A `move` can leave a kept link dangling: what it points to was carried and removed | read | `TREE_FIDELITY.md` (links carried) ends it |
+| F23 | A `move` whose source is named by its full path, or through `..`, removes it even when it is the directory the command was run in; only a bare `.` is kept | measured by the move fix's agent | as `rm -r` does; said in the manual, or a choice |
+| F24 | Why an entry stays after a `move` is a kind in the process and words on the wire (`RmFailure`); `--json` has no field for it | read | a wire field, with the next contract raise that touches a move |
+
+### One thing, several ways (added)
+
+| # | What | The ways |
+|---|---|---|
+| C12 | "file(s)" | said of a directory that could not be read (`1 file(s) did not land …: locked: source: cannot read this directory`) |
+| C13 | a time that could not be read | `ls -l` shows time 0; a transfer fails the entry (`tr-t1`); a local `move` refused over it says "scan was incomplete" |
+| C14 | bytes sent | a local `--resume` reports a resumed file's whole size (`TRANSFER_RULINGS.md` T3's) |
+| C15 | a link whose text ends in `/` or `..` at the destination | the kernel says "is a directory"; blit refuses in other words (refused either way) |
+
 ## Still to sweep
 
 The intake above came from one reading of the help and one of the manual's facts. Owed before the sweep is called made: the same side-by-side reading of every verb's refusals and their wording; of every summary and every `--json` output against each other; of the three routes (local, through a daemon, daemon to daemon) for the same command; and of Windows and macOS where a host answers.
