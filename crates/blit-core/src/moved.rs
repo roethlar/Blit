@@ -48,8 +48,19 @@
 //! the words, a daemon's removal uses. It was a recursive removal of the
 //! whole source: every link, special file and empty directory in it went
 //! with the files that were copied, and the move ended well.
+//!
+//! cr-r46-1: and a DIRECTORY goes only where the destination is known to
+//! have its counterpart. No transfer carries a directory by itself yet; a
+//! destination has one where it made it as the parent of a file that
+//! landed. So an account holds, of the directories its walk read, those
+//! on the way to a file that landed ([`confirm`]); one that was empty, or
+//! held only what was not carried, stays and is said ([`Stays::NotCarried`]).
+//! Every directory the walk read was held, and a move left an empty one at
+//! neither end, exit 0. (When directories are carried, a carried one is
+//! confirmed as a file is: it is on the account's list, and struck when it
+//! did not land.)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -249,20 +260,69 @@ fn place(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
+/// cr-r46-1: the directory a path below the source is in — its digest, as
+/// [`path_digest`] makes one of the path up to its last `/`, the source's
+/// own (the empty path) for a name at the top — or `None` for the source
+/// itself, which is in nothing the account holds.
+fn above(path: &[u8]) -> Option<u128> {
+    if path.is_empty() {
+        return None;
+    }
+    Some(path_digest(
+        match path.iter().rposition(|&byte| byte == b'/') {
+            Some(separator) => &path[..separator],
+            None => b"",
+        },
+    ))
+}
+
+/// One file a session put on its manifest, as an account holds it until
+/// its session ends.
+#[derive(Debug, Clone, Copy)]
+struct Sent {
+    /// Its path's digest, to strike it by.
+    name: u128,
+    /// The digest of the path with its version: what the account holds.
+    whole: u128,
+    /// cr-r46-1: the directory it is in ([`above`]), which its landing
+    /// shows the destination to have.
+    above: Option<u128>,
+}
+
+/// One directory as a walk read it ([`directory_sighting`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectorySighting {
+    /// Its path's digest.
+    place: u128,
+    /// The directory it is in ([`above`]); `None` for the source itself.
+    above: Option<u128>,
+    /// Its path and which directory it is ([`directory_digest`]).
+    whole: u128,
+}
+
+/// One file as a walk saw it ([`sighting`]), for [`Sightings::publish`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sighting {
+    name: u128,
+    whole: u128,
+    above: Option<u128>,
+}
+
 /// One session's account, as it is written.
 #[derive(Debug)]
 pub struct Account {
     root: PathBuf,
-    /// Each file: its path's digest, to strike it by, and the digest of
-    /// the path with its version, which is what the account holds.
-    sent: Vec<(u128, u128)>,
+    /// Each file, as the walk saw it.
+    sent: Vec<Sent>,
     /// cr-uv7-1: and for a file with several names, its path's digest and
     /// the digest of the path with the file's CONTENT, as the walk read it.
     contents: Vec<(u128, u128)>,
     /// local-move-loses-uncarried: each directory the walk read, by its
     /// path and which directory it is ([`directory_sighting`]). The
     /// removal empties no other: one put at the source since stays.
-    directories: Vec<u128>,
+    /// cr-r46-1: and of these it takes only those the destination is known
+    /// to have — on the way to a file that landed ([`confirm`]).
+    directories: Vec<DirectorySighting>,
 }
 
 impl Account {
@@ -281,7 +341,7 @@ impl Account {
     /// its path below the source, as [`Account::record`] takes one (empty
     /// for the source itself), as it stood.
     pub fn record_directory(&mut self, path: &[u8], version: &Version) {
-        self.directories.push(directory_digest(path, version));
+        self.directories.push(directory_sighting(path, version));
     }
 
     /// What is held, files and directories: what the bounds count.
@@ -301,7 +361,12 @@ impl Account {
     /// (`/` between names, the exact bytes of a name that is not text;
     /// empty for a source that is itself the file), as it stood.
     pub fn record(&mut self, path: &[u8], version: &Version) {
-        self.sent.push((path_digest(path), digest(path, version)));
+        let seen = sighting(path, version);
+        self.sent.push(Sent {
+            name: seen.name,
+            whole: seen.whole,
+            above: seen.above,
+        });
     }
 
     pub fn len(&self) -> usize {
@@ -333,20 +398,22 @@ impl Account {
 /// account could then hold a file as ANOTHER walk had seen it.
 #[derive(Debug, Default)]
 pub struct Sightings {
-    /// By a name's digest: the digest of the name with the file as seen.
-    seen: Mutex<HashMap<u128, u128>>,
+    /// By a name's digest: the digest of the name with the file as seen,
+    /// and the directory it is in.
+    seen: Mutex<HashMap<u128, (u128, Option<u128>)>>,
     /// cr-uv7-1: by a name's digest, the digest of the name with what the
     /// file held — for a file with several names.
     contents: Mutex<HashMap<u128, u128>>,
     /// local-move-loses-uncarried: every directory the walk read, each as
-    /// [`directory_sighting`] makes one. No manifest lists a directory,
-    /// so an account holds every one of them.
-    directories: Mutex<Vec<u128>>,
+    /// [`directory_sighting`] makes one. No manifest lists a directory;
+    /// cr-r46-1: an account takes of them those its landed files show the
+    /// destination to have ([`confirm`]).
+    directories: Mutex<Vec<DirectorySighting>>,
 }
 
 impl Sightings {
     /// local-move-loses-uncarried: the directories a walk read.
-    pub fn publish_directories(&self, directories: Vec<u128>) {
+    pub fn publish_directories(&self, directories: Vec<DirectorySighting>) {
         self.directories
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -354,11 +421,14 @@ impl Sightings {
     }
 
     /// What a walk saw, each as [`sighting`] makes one.
-    pub fn publish(&self, seen: Vec<(u128, u128)>) {
+    pub fn publish(&self, seen: Vec<Sighting>) {
         self.seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .extend(seen);
+            .extend(
+                seen.into_iter()
+                    .map(|seen| (seen.name, (seen.whole, seen.above))),
+            );
     }
 
     /// The account of the files a session put on its manifest from `root`
@@ -375,16 +445,22 @@ impl Sightings {
             .contents
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let held = |map: &HashMap<u128, u128>| {
-            listed
-                .iter()
-                .filter_map(|name| map.get(name).map(|whole| (*name, *whole)))
-                .collect()
-        };
         Account {
             root: place(root),
-            sent: held(&seen),
-            contents: held(&contents),
+            sent: listed
+                .iter()
+                .filter_map(|name| {
+                    seen.get(name).map(|&(whole, above)| Sent {
+                        name: *name,
+                        whole,
+                        above,
+                    })
+                })
+                .collect(),
+            contents: listed
+                .iter()
+                .filter_map(|name| contents.get(name).map(|whole| (*name, *whole)))
+                .collect(),
             directories: self
                 .directories
                 .lock()
@@ -407,8 +483,12 @@ impl Sightings {
 /// [`Sightings::publish_directories`]: its path below the source, as
 /// [`Account::record`] takes one (empty for the source itself), and the
 /// directory — which one it is, not its size or its times.
-pub fn directory_sighting(path: &[u8], version: &Version) -> u128 {
-    directory_digest(path, version)
+pub fn directory_sighting(path: &[u8], version: &Version) -> DirectorySighting {
+    DirectorySighting {
+        place: path_digest(path),
+        above: above(path),
+        whole: directory_digest(path, version),
+    }
 }
 
 /// cr-uv7-1: what a walk read of one file with several names, for
@@ -419,8 +499,12 @@ pub fn content_sighting(path: &[u8], content: &[u8; 32]) -> (u128, u128) {
 
 /// One file as a walk saw it, for [`Sightings::publish`]: its path below
 /// the source, as [`Account::record`] takes one, and the file.
-pub fn sighting(path: &[u8], version: &Version) -> (u128, u128) {
-    (path_digest(path), digest(path, version))
+pub fn sighting(path: &[u8], version: &Version) -> Sighting {
+    Sighting {
+        name: path_digest(path),
+        whole: digest(path, version),
+        above: above(path),
+    }
 }
 
 /// What a file on a manifest is listed by, for [`Sightings::account`]:
@@ -436,17 +520,33 @@ pub struct Closed {
     root: PathBuf,
     sent: Vec<u128>,
     contents: Vec<u128>,
+    /// cr-r46-1: the directories the walk read that the destination is
+    /// known to have — on the way to a file that landed.
     directories: Vec<u128>,
+    /// And those it read that the destination is not known to have.
+    not_carried: Vec<u128>,
 }
 
 impl Closed {
     /// local-move-loses-uncarried: whether the session's walk read this
     /// directory: this path, as this directory. One put there since — new,
-    /// or in place of the one that was read — is another.
+    /// or in place of the one that was read — is another. cr-r46-1: and
+    /// whether the destination is known to have its counterpart: one on
+    /// the way to a file that landed. One the walk read that is not is
+    /// [`Closed::read_directory`] alone.
     pub fn holds_directory(&self, path: &[u8], version: &Version) -> bool {
         self.directories
             .binary_search(&directory_digest(path, version))
             .is_ok()
+    }
+
+    /// cr-r46-1: whether the session's walk read this directory — this
+    /// path, as this directory — whether or not the destination is known
+    /// to have it.
+    pub fn read_directory(&self, path: &[u8], version: &Version) -> bool {
+        let read = directory_digest(path, version);
+        self.directories.binary_search(&read).is_ok()
+            || self.not_carried.binary_search(&read).is_ok()
     }
 
     /// The place this account is of: the path its session read.
@@ -488,7 +588,9 @@ impl State {
     fn len(&self) -> usize {
         match self {
             Self::Open(account) => account.weight(),
-            Self::Confirmed(account) => account.len() + account.directories.len(),
+            Self::Confirmed(account) => {
+                account.len() + account.directories.len() + account.not_carried.len()
+            }
         }
     }
 }
@@ -614,30 +716,72 @@ pub fn confirm(ticket: &[u8], not_landed: &[Vec<u8>]) {
     let State::Open(account) = &mut held.state else {
         return;
     };
-    let struck: std::collections::HashSet<u128> =
-        not_landed.iter().map(|path| path_digest(path)).collect();
-    let landed = |pairs: Vec<(u128, u128)>| {
-        let mut kept: Vec<u128> = pairs
-            .into_iter()
-            .filter(|(path, _)| !struck.contains(path))
-            .map(|(_, whole)| whole)
-            .collect();
+    let struck: HashSet<u128> = not_landed.iter().map(|path| path_digest(path)).collect();
+    let sorted = |mut kept: Vec<u128>| {
         kept.sort_unstable();
         kept.dedup();
         kept
     };
-    let sent = landed(std::mem::take(&mut account.sent));
-    let contents = landed(std::mem::take(&mut account.contents));
-    // No directory is sent, and none lands: each the walk read is held.
-    let mut directories = std::mem::take(&mut account.directories);
-    directories.sort_unstable();
-    directories.dedup();
+    let landed: Vec<Sent> = std::mem::take(&mut account.sent)
+        .into_iter()
+        .filter(|sent| !struck.contains(&sent.name))
+        .collect();
+    let contents = sorted(
+        std::mem::take(&mut account.contents)
+            .into_iter()
+            .filter(|(path, _)| !struck.contains(path))
+            .map(|(_, whole)| whole)
+            .collect(),
+    );
+    let (directories, not_carried) =
+        carried_directories(&landed, std::mem::take(&mut account.directories));
     held.state = State::Confirmed(Arc::new(Closed {
         root: std::mem::take(&mut account.root),
-        sent,
+        sent: sorted(landed.iter().map(|sent| sent.whole).collect()),
         contents,
-        directories,
+        directories: sorted(directories),
+        not_carried: sorted(not_carried),
     }));
+}
+
+/// cr-r46-1: of the directories a walk `read`, those the destination is
+/// known to have, and the rest — each by its path and which directory it
+/// is. No transfer carries a directory by itself: the destination has one
+/// where it made it as the parent of a file that LANDED, and so has every
+/// directory on the way down to it. Those go once the removal has emptied
+/// them; one that was empty at the source, or held only what is not
+/// carried, or whose every file failed, is known to the destination by
+/// nothing, and stays.
+///
+/// Every directory the walk read was held, and the removal took an empty
+/// one when nothing at the destination answered for it: it was at neither
+/// end, and the move ended well.
+fn carried_directories(landed: &[Sent], read: Vec<DirectorySighting>) -> (Vec<u128>, Vec<u128>) {
+    let mut reached: HashSet<u128> = landed.iter().filter_map(|sent| sent.above).collect();
+    // Up from each, by the directories the walk read: each knows the one
+    // it is in.
+    let way_up: HashMap<u128, u128> = read
+        .iter()
+        .filter_map(|directory| Some((directory.place, directory.above?)))
+        .collect();
+    let mut climbing: Vec<u128> = reached.iter().copied().collect();
+    while let Some(place) = climbing.pop() {
+        if let Some(&above) = way_up.get(&place) {
+            if reached.insert(above) {
+                climbing.push(above);
+            }
+        }
+    }
+    let (carried, not_carried): (Vec<DirectorySighting>, Vec<DirectorySighting>) = read
+        .into_iter()
+        .partition(|directory| reached.contains(&directory.place));
+    (
+        carried.iter().map(|directory| directory.whole).collect(),
+        not_carried
+            .iter()
+            .map(|directory| directory.whole)
+            .collect(),
+    )
 }
 
 /// The account under `ticket` is to answer nothing, ever: its session
@@ -707,16 +851,72 @@ pub const NOT_SENT_STAYS: &str =
 pub const NOT_READ_DIRECTORY_STAYS: &str =
     "it is not a directory the move read: it is new, or was put in place of one, since the \
      source was read";
+/// cr-r46-1: why it leaves a directory the move read whose counterpart
+/// the destination is not known to have: nothing in it was carried.
+pub const NOT_CARRIED_DIRECTORY_STAYS: &str =
+    "it is a directory nothing was carried into, and a move carries no directory by itself";
 /// A move's removal of a path no account it is given is of (cr-uv4-1).
 pub const NOT_THE_PATH_THAT_WAS_SENT: &str =
     "the account of what was sent is of another path: nothing here was sent by that transfer";
+
+/// Why a move's removal leaves an entry where it is — a kind of its own
+/// for each reason, carried as the error itself, so that what it is is
+/// told by its kind and never by its words (D-2026-11-24-1); the words
+/// are for people ([`Stays::words`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stays {
+    /// A symbolic link: no transfer carries one ([`A_LINK_STAYS`]).
+    Link,
+    /// Neither a file, a directory nor a link ([`NOT_A_FILE_STAYS`]).
+    NotAFile,
+    /// A file no account holds as it now stands ([`NOT_SENT_STAYS`]).
+    NotSent,
+    /// A directory the walk did not read ([`NOT_READ_DIRECTORY_STAYS`]).
+    NotRead,
+    /// cr-r46-1: a directory the walk read whose counterpart the
+    /// destination is not known to have ([`NOT_CARRIED_DIRECTORY_STAYS`]).
+    NotCarried,
+}
+
+impl Stays {
+    /// What is said of an entry that stays for this reason.
+    pub fn words(self) -> &'static str {
+        match self {
+            Self::Link => A_LINK_STAYS,
+            Self::NotAFile => NOT_A_FILE_STAYS,
+            Self::NotSent => NOT_SENT_STAYS,
+            Self::NotRead => NOT_READ_DIRECTORY_STAYS,
+            Self::NotCarried => NOT_CARRIED_DIRECTORY_STAYS,
+        }
+    }
+
+    /// The reason `error` gives, when it is a move's removal's reason for
+    /// leaving an entry.
+    pub fn of(error: &std::io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+}
+
+impl std::fmt::Display for Stays {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.words())
+    }
+}
+
+impl std::error::Error for Stays {}
+
+impl From<Stays> for std::io::Error {
+    fn from(stays: Stays) -> Self {
+        std::io::Error::other(stays)
+    }
+}
 
 /// Why an entry a move's removal meets STAYS — `None` lets it go
 /// (cr-uv3-1). `accounts` are the confirmed accounts of the move's
 /// sessions, each of the path being removed; `relative_path` is the entry
 /// below that path (empty for the path itself), and `met` the entry as
 /// the removal found it, the entry itself and never what a link points
-/// to.
+/// to. What stays is told by its kind ([`Stays`]).
 ///
 /// An entry goes only if it is a regular file one of the accounts holds:
 /// this path, as the file it was when the walk saw it (cr-uv4-1, cr-uv5-2)
@@ -729,9 +929,11 @@ pub const NOT_THE_PATH_THAT_WAS_SENT: &str =
 /// A directory is asked about once what was removed below it has left it
 /// empty, and goes only if the walk read it: this path, as this directory
 /// (local-move-loses-uncarried). One put at the source since — empty or
-/// not — stays, and so does everything above it. A directory the walk
-/// read goes when it is empty, whether or not anything was in it: no
-/// transfer carries a directory, empty or not.
+/// not — stays, and so does everything above it. And it goes only where
+/// the destination is known to have its counterpart (cr-r46-1): it is on
+/// the way to a file one of the sessions landed. One that was empty, or
+/// held only what is not carried, stays and is told so: no transfer
+/// carries a directory by itself, and it went — at neither end, exit 0.
 ///
 /// One rule for a daemon's removal (`rm` with tickets) and for this
 /// machine's (`admin::rm::delete_local_path`), so that a move removes
@@ -744,16 +946,25 @@ pub fn why_it_stays(
 ) -> Option<std::io::Error> {
     use crate::deletion::{Content, MetKind};
     let why = match met.kind {
-        MetKind::Directory
-            if accounts.iter().any(|account| {
-                account.holds_directory(&sent_path(relative_path), &met.version)
-            }) =>
-        {
-            return None;
+        MetKind::Directory => {
+            let path = sent_path(relative_path);
+            if accounts
+                .iter()
+                .any(|account| account.holds_directory(&path, &met.version))
+            {
+                return None;
+            }
+            if accounts
+                .iter()
+                .any(|account| account.read_directory(&path, &met.version))
+            {
+                Stays::NotCarried
+            } else {
+                Stays::NotRead
+            }
         }
-        MetKind::Directory => NOT_READ_DIRECTORY_STAYS,
-        MetKind::Link => A_LINK_STAYS,
-        MetKind::Other => NOT_A_FILE_STAYS,
+        MetKind::Link => Stays::Link,
+        MetKind::Other => Stays::NotAFile,
         MetKind::File
             if accounts.iter().any(|account| {
                 let path = sent_path(relative_path);
@@ -767,9 +978,9 @@ pub fn why_it_stays(
         {
             return None;
         }
-        MetKind::File => NOT_SENT_STAYS,
+        MetKind::File => Stays::NotSent,
     };
-    Some(std::io::Error::other(why))
+    Some(why.into())
 }
 
 /// cr-uv2-1: why a move refuses its source, before anything is copied,
@@ -1062,6 +1273,131 @@ mod tests {
         forget(&lost);
         confirm(&lost, &[]);
         assert!(held(&[lost]).is_none());
+    }
+
+    /// cr-r46-1: of the directories a walk read, an account holds those on
+    /// the way to a file that landed — every one, up to the source — and
+    /// knows the rest as read and not carried: one that was empty, one
+    /// beside the way, one whose only file did not land. A source that is
+    /// one file reads no directory; one whose every file failed holds none.
+    #[test]
+    fn an_account_holds_a_directory_on_the_way_to_a_file_that_landed() {
+        let dir = |inode: u64| Version {
+            size: 0,
+            mtime_nanos: 0,
+            ctime_nanos: 0,
+            device: 3,
+            inode,
+        };
+        // The last a name that is not text, by its bytes.
+        let names: [&[u8]; 8] = [
+            b"",
+            b"empty",
+            b"deep",
+            b"deep/a",
+            b"deep/a/b",
+            b"deep/a/side",
+            b"failed",
+            b"raw\xff",
+        ];
+        let mut account = Account::of(Path::new("/srv/m/old"));
+        for (inode, name) in names.iter().enumerate() {
+            account.record_directory(name, &dir(inode as u64));
+        }
+        for name in [
+            &b"f.txt"[..],
+            b"deep/a/b/c.txt",
+            b"failed/only.txt",
+            b"raw\xff/x",
+        ] {
+            account.record(name, &version(1, 1));
+        }
+        let ticket = keep(account);
+        confirm(&ticket, &[b"failed/only.txt".to_vec()]);
+        let account = &held(&[ticket]).expect("kept")[0];
+        for (inode, name) in names.iter().enumerate() {
+            let carried = matches!(*name, b"" | b"deep" | b"deep/a" | b"deep/a/b" | b"raw\xff");
+            assert_eq!(
+                account.holds_directory(name, &dir(inode as u64)),
+                carried,
+                "{:?}",
+                String::from_utf8_lossy(name)
+            );
+            assert!(account.read_directory(name, &dir(inode as u64)));
+            // Another directory at the name is neither.
+            assert!(!account.read_directory(name, &dir(100 + inode as u64)));
+        }
+
+        // Every file failed: nothing is known of any directory.
+        let mut failed = Account::of(Path::new("/srv/m/old"));
+        failed.record_directory(b"", &dir(0));
+        failed.record_directory(b"sub", &dir(1));
+        failed.record(b"sub/f", &version(1, 1));
+        let ticket = keep(failed);
+        confirm(&ticket, &[b"sub/f".to_vec()]);
+        let failed = &held(&[ticket]).expect("kept")[0];
+        assert!(!failed.holds_directory(b"", &dir(0)));
+        assert!(!failed.holds_directory(b"sub", &dir(1)));
+        assert!(failed.read_directory(b"sub", &dir(1)));
+    }
+
+    /// cr-r46-1: a move's removal tells each reason it leaves an entry by
+    /// a kind of its own, the words beside it: a directory the walk read
+    /// that nothing landed in is not one it did not read.
+    #[test]
+    fn a_directory_left_is_told_by_why() {
+        use crate::deletion::{Content, Met, MetKind};
+        let dir = |inode: u64| Version {
+            size: 0,
+            mtime_nanos: 0,
+            ctime_nanos: 0,
+            device: 3,
+            inode,
+        };
+        let mut account = Account::of(Path::new("/srv/m/old"));
+        account.record_directory(b"", &dir(1));
+        account.record_directory(b"full", &dir(2));
+        account.record_directory(b"empty", &dir(3));
+        account.record(b"full/f", &version(1, 1));
+        let ticket = keep(account);
+        confirm(&ticket, &[]);
+        let accounts = held(&[ticket]).expect("kept");
+        let accounts: Vec<&Closed> = accounts.iter().map(Arc::as_ref).collect();
+        let met = |kind, version| Met {
+            kind,
+            version,
+            links: 1,
+            content: Content::NotAsked,
+        };
+        let why = |name: &str, met: Met| {
+            why_it_stays(&accounts, Path::new(name), &met).map(|error| {
+                assert_eq!(error.to_string(), Stays::of(&error).unwrap().words());
+                Stays::of(&error).expect("a kind of its own")
+            })
+        };
+        assert_eq!(why("full", met(MetKind::Directory, dir(2))), None);
+        assert_eq!(why("", met(MetKind::Directory, dir(1))), None);
+        assert_eq!(
+            why("empty", met(MetKind::Directory, dir(3))),
+            Some(Stays::NotCarried)
+        );
+        assert_eq!(
+            why("empty", met(MetKind::Directory, dir(9))),
+            Some(Stays::NotRead)
+        );
+        assert_eq!(why("full/f", met(MetKind::File, version(1, 1))), None);
+        assert_eq!(
+            why("full/f", met(MetKind::File, version(2, 1))),
+            Some(Stays::NotSent)
+        );
+        assert_eq!(
+            why("full/l", met(MetKind::Link, version(0, 1))),
+            Some(Stays::Link)
+        );
+        assert_eq!(
+            why("full/p", met(MetKind::Other, version(0, 1))),
+            Some(Stays::NotAFile)
+        );
     }
 
     /// cr-uv4-1: an account is of one place — the path its session read —

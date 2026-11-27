@@ -1320,6 +1320,13 @@ mod rm_tests {
         );
         let mut second = Account::of(&src);
         second.record(b"sub/deep/d.txt", &as_it_is("sub/deep/d.txt"));
+        // Its walk read the directories too, as every walk does: the way
+        // down to its one file, which shows the destination has them
+        // (cr-r46-1) — the first session landed nothing in `sub/deep`.
+        second.record_directory(b"", &as_it_is("."));
+        for name in ["sub", "sub/deep"] {
+            second.record_directory(name.as_bytes(), &as_it_is(name));
+        }
         let accounts = blit_core::moved::held(&[kept(first), kept(second)]).expect("both kept");
         // The reviewer's case: other bytes, as many, 800 ms later in the
         // same second.
@@ -1362,8 +1369,9 @@ mod rm_tests {
             (removed, failures)
         };
         let (removed, failures) = remove(Some(&accounts));
-        // a.txt, sub/c.txt, sub/deep/d.txt; then deep and sub. (`empty`
-        // stays with the directory put in place of `empty/nested`.)
+        // a.txt, sub/c.txt, sub/deep/d.txt; then deep and sub, on the way
+        // to what landed. (`empty` stays with the directory put in place
+        // of `empty/nested`.)
         assert_eq!(removed, 5, "{failures:?}");
         let unsent = "it is not a file the move sent: it is new, or has changed since it was read";
         let unread = blit_core::moved::NOT_READ_DIRECTORY_STAYS;

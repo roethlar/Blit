@@ -666,6 +666,12 @@ holding one entry.
 
 ### Fixes
 
+- **A `move` no longer removes an empty directory it did not carry.** No
+  transfer carries a directory by itself, and a move used to remove one
+  that was empty at its source: it was at neither end afterwards, exit 0.
+  A source directory now goes only when a file the move carried was in
+  it; any other stays, is named, and the move exits 1. A move of an empty
+  directory therefore fails and keeps it.
 - A daemon-to-daemon transfer whose source is on an IPv6 address works (it
   failed with `invalid endpoint uri http://[[::1]]:…`), and a daemon can be
   bound to an IPv6 address written without brackets (`--bind ::1`).

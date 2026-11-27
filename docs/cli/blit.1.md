@@ -137,10 +137,11 @@ whatever the destination holds; with `--checksum` it leaves out the files
 whose contents are already there. It removes anything from the source only when every
 file landed; otherwise it keeps the whole source and fails. It then removes
 what it carried and nothing else: each file while it is still the file
-that was read, and each directory once it is empty. A symbolic link or a
-special file, which a transfer does not carry, stays where it was, is
-named, and makes the exit status 1; so does a file or directory that
-changed or arrived after the source was read.
+that was read, and each directory a carried file was in. A symbolic link,
+a special file, and a directory that held no carried file — an empty one
+among them — are not carried: each stays where it was, is named, and
+makes the exit status 1; so does a file or directory that changed or
+arrived after the source was read.
 
 `move` refuses `--dry-run`, `--detach`, `--null`, `--ignore-existing`,
 `--force`, `--ignore-times`, `--size-only`, `--ignore-case`, `--match-case`
@@ -648,9 +649,9 @@ Between two local paths, to a daemon and from one:
 - An empty directory is not carried.
 - A symbolic link is not carried: neither the link nor what it points to,
   for a link to a file or to a directory. Nothing is said about it.
-- `move` leaves at its source the symbolic links and special files it did
-  not carry, names them, and exits 1. An empty directory is removed though
-  it was not carried: after a move it is at neither end.
+- `move` leaves at its source what it did not carry — symbolic links,
+  special files, and directories that held no file it carried, an empty
+  directory among them — names each, and exits 1.
 
 At the destination:
 

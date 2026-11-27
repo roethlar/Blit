@@ -806,14 +806,14 @@ fn spawn_manifest_task_with(
         let mut enumerated: u64 = 0;
         // cr-uv5-2: each file as this walk's own look finds it, for a
         // move's account.
-        let mut seen: Vec<(u128, u128)> = Vec::new();
+        let mut seen: Vec<crate::moved::Sighting> = Vec::new();
         // cr-uv7-1: and what a file with several names holds.
         let mut seen_contents: Vec<(u128, u128)> = Vec::new();
         // local-move-loses-uncarried: and each directory this walk read,
         // the source itself among them, as the directory it is — so that
         // the removal empties no directory but one the walk read, and one
         // put at the source since stays.
-        let mut seen_directories: Vec<u128> = Vec::new();
+        let mut seen_directories: Vec<crate::moved::DirectorySighting> = Vec::new();
         if sightings.is_some() {
             if let Ok(found) = std::fs::symlink_metadata(&root) {
                 if found.is_dir() {

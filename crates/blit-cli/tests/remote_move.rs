@@ -502,6 +502,10 @@ fn a_move_through_a_link_typed_as_a_directory_is_refused_before_copying() {
 /// and removes that: the files, and the directories they leave empty. The
 /// link stays where it was, the command says so, and it does not end
 /// well. To this machine and between two daemons.
+///
+/// cr-r46-1: and an empty directory, `sub/empty`, which nothing was
+/// carried into, stays with `sub` above it and is named: it went once
+/// nothing was in it, at neither end. A source of files alone goes whole.
 #[cfg(unix)]
 #[test]
 fn a_move_removes_what_it_sent_and_leaves_what_it_did_not() {
@@ -539,7 +543,7 @@ fn a_move_removes_what_it_sent_and_leaves_what_it_did_not() {
             "{what}"
         );
         assert!(
-            !incoming.join("file.txt").exists() && !incoming.join("sub").exists(),
+            !incoming.join("file.txt").exists() && !incoming.join("sub/inner.txt").exists(),
             "what was sent is gone\n{what}"
         );
         // What was not is where it was — and nowhere else.
@@ -548,13 +552,22 @@ fn a_move_removes_what_it_sent_and_leaves_what_it_did_not() {
             fs::symlink_metadata(lands.join("link")).is_err(),
             "no transfer carried it\n{what}"
         );
+        assert!(
+            incoming.join("sub/empty").is_dir() && !lands.join("sub/empty").exists(),
+            "a directory nothing was carried into stays\n{what}"
+        );
+        assert!(
+            said.contains(&format!("empty': {NOT_CARRIED}")),
+            "and is named\n{what}"
+        );
         fs::remove_dir_all(&incoming).expect("for the next");
     }
 
     // With nothing in it that a move does not carry, the source goes whole.
     let incoming = ctx.module_dir.join("incoming");
-    fs::create_dir_all(incoming.join("sub/empty")).expect("tree");
+    fs::create_dir_all(incoming.join("sub/deeper")).expect("tree");
     fs::write(incoming.join("sub/inner.txt"), "carried").expect("file");
+    fs::write(incoming.join("sub/deeper/last.txt"), "carried").expect("file");
     let whole = ctx.workspace.join("whole");
     let (code, said) = blit(
         &ctx,
@@ -567,9 +580,89 @@ fn a_move_removes_what_it_sent_and_leaves_what_it_did_not() {
     );
     assert_eq!(code, Some(0), "{said}");
     assert!(
-        whole.join("sub/inner.txt").exists() && !incoming.exists(),
+        whole.join("sub/inner.txt").exists()
+            && whole.join("sub/deeper/last.txt").exists()
+            && !incoming.exists(),
         "{said}"
     );
+}
+
+/// cr-r46-1: what a move says of a directory it leaves because nothing
+/// was carried into it (`blit_core::moved::NOT_CARRIED_DIRECTORY_STAYS`).
+const NOT_CARRIED: &str =
+    "it is a directory nothing was carried into, and a move carries no directory by itself";
+
+/// cr-r46-1, on every route with a daemon in it: from a daemon to this
+/// machine, between two daemons, and from this machine to a daemon. The
+/// reviewer's tree — a file and an empty directory, `old/empty/` — with a
+/// file three directories down and an empty sibling beside it: what was
+/// carried, and every directory on the way down to it, goes; each empty
+/// directory stays where it was, is named, and the move does not end well.
+/// It went: the file landed, `old/empty/` was at neither end, exit 0.
+#[test]
+fn a_move_leaves_a_directory_nothing_was_carried_into_on_every_route() {
+    let ctx = TestContext::builder().delegation(true).build();
+    let host = format!("127.0.0.1:{}:/test", ctx.daemon_port);
+    let tree = |at: &std::path::Path| {
+        for dir in ["empty", "deep/a/b", "deep/a/side"] {
+            fs::create_dir_all(at.join(dir)).expect("tree");
+        }
+        fs::write(at.join("f.txt"), "landed").expect("file");
+        fs::write(at.join("deep/a/b/c.txt"), "deep").expect("file");
+    };
+    let pulled = ctx.workspace.join("pulled");
+    let on_this_machine = ctx.workspace.join("old");
+    for (route, source, from, to, lands) in [
+        (
+            "pull",
+            ctx.module_dir.join("old"),
+            format!("{host}/old"),
+            format!("{}/", pulled.display()),
+            pulled.join("old"),
+        ),
+        (
+            "daemon to daemon",
+            ctx.module_dir.join("old"),
+            format!("{host}/old"),
+            format!("{host}/between/"),
+            ctx.module_dir.join("between/old"),
+        ),
+        (
+            "push",
+            on_this_machine.clone(),
+            on_this_machine.display().to_string(),
+            format!("{host}/pushed/"),
+            ctx.module_dir.join("pushed/old"),
+        ),
+    ] {
+        tree(&source);
+        let (code, said) = blit(&ctx, &["move", "-y", &from, &to]);
+        let what = format!("{route}: move {from} -> {to}\nexit {code:?}\n{said}");
+        assert_eq!(
+            fs::read_to_string(lands.join("f.txt")).unwrap(),
+            "landed",
+            "{what}"
+        );
+        assert_eq!(
+            fs::read_to_string(lands.join("deep/a/b/c.txt")).unwrap(),
+            "deep",
+            "{what}"
+        );
+        assert_eq!(code, Some(1), "the move is not complete\n{what}");
+        assert!(
+            !source.join("f.txt").exists() && !source.join("deep/a/b").exists(),
+            "what was carried went, and the directories on the way to it\n{what}"
+        );
+        for stays in ["empty", "deep/a/side"] {
+            assert!(source.join(stays).is_dir(), "{stays} stays\n{what}");
+            let name = stays.rsplit('/').next().unwrap();
+            assert!(
+                said.contains(&format!("{name}': {NOT_CARRIED}")),
+                "{stays} is named\n{what}"
+            );
+        }
+        fs::remove_dir_all(&source).expect("for the next");
+    }
 }
 
 /// local-move-loses-uncarried: a move FROM this machine to a daemon is
@@ -578,13 +671,13 @@ fn a_move_removes_what_it_sent_and_leaves_what_it_did_not() {
 /// copy ended well: the finding's tree — one file; links to it, to a
 /// directory, out of the tree and to nothing; an empty directory; a
 /// directory holding only a link — went whole, every link with it, and
-/// the move exited 0. It now removes what its sessions sent and the
-/// directories their walk read that are left empty; every link stays
-/// where it was, holding what it held, the command names each in the
-/// same words, and it does not end well.
+/// the move exited 0. It now removes what its sessions sent; every link
+/// stays where it was, holding what it held, the command names each in
+/// the same words, and it does not end well. cr-r46-1: and the empty
+/// directory, which nothing was carried into, stays and is named.
 ///
 /// Ungated: where no link can be made (Windows without the privilege)
-/// the tree is a file and directories alone, and goes whole.
+/// the tree is a file and directories alone.
 #[test]
 fn a_move_to_a_daemon_removes_what_it_sent_and_leaves_what_it_did_not() {
     let ctx = TestContext::new();
@@ -601,16 +694,18 @@ fn a_move_to_a_daemon_removes_what_it_sent_and_leaves_what_it_did_not() {
         "{what}"
     );
     assert!(!src.join("a.txt").exists(), "what was sent is gone\n{what}");
-    assert!(
-        !src.join("sub").exists(),
-        "and the directories its walk read, left empty\n{what}"
-    );
-    if links.is_empty() {
-        assert_eq!(code, Some(0), "{what}");
-        assert!(!src.exists(), "nothing was left\n{what}");
-        return;
-    }
     assert_eq!(code, Some(1), "the move is not complete\n{what}");
+    assert!(
+        src.join("sub/empty").is_dir() && !lands.join("sub/empty").exists(),
+        "a directory nothing was carried into stays\n{what}"
+    );
+    assert!(
+        said.contains(&format!(
+            "cannot remove '{}': {NOT_CARRIED}",
+            entry_below(&typed, "sub/empty").display()
+        )),
+        "and is named\n{what}"
+    );
     for (name, target) in &links {
         assert!(
             said.contains(&format!(

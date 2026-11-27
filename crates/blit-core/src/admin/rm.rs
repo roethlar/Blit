@@ -414,7 +414,11 @@ mod tests {
     ///   holding what it holds now;
     /// - (c) an empty directory put at the source after the walk stays, and
     ///   so does one put in place of a directory the walk read;
-    /// - a file that came after the walk, or was written to since, stays.
+    /// - a file that came after the walk, or was written to since, stays;
+    /// - (e, cr-r46-1) a directory the walk read that nothing landed in —
+    ///   empty, beside a deep file that landed — stays, told as one nothing
+    ///   was carried into; every directory on the way down to that file
+    ///   goes.
     ///
     /// Each is named in a daemon's words, and the removal does not end
     /// well. Without an account, or with one of another path, nothing at
@@ -527,9 +531,26 @@ mod tests {
                 "it holds what it holds now"
             );
         }
-        // sent.txt, sub/inner.txt and deep/er/sent.txt; sub/empty, then sub.
+        // (e) Nothing landed in these: each stays, and says so; above them,
+        // what holds one stays untold.
+        for name in ["sub/empty", "far/down/side"] {
+            let name = &native(name);
+            assert!(
+                message.contains(&named(name, crate::moved::NOT_CARRIED_DIRECTORY_STAYS)),
+                "{name}: {message}"
+            );
+            assert!(src.join(name).is_dir(), "{name} stays");
+        }
+        assert!(src.join("sub").is_dir() && src.join("far/down").is_dir());
+        // sent.txt, sub/inner.txt, deep/er/sent.txt and far/down/to/it.txt;
+        // far/down/to.
         assert!(message.ends_with("; 5 entries were removed"), "{message}");
-        for gone in ["sent.txt", "sub", "deep/er/sent.txt"] {
+        for gone in [
+            "sent.txt",
+            "sub/inner.txt",
+            "deep/er/sent.txt",
+            "far/down/to",
+        ] {
             assert!(!src.join(gone).exists(), "{gone}");
         }
     }
@@ -539,10 +560,12 @@ mod tests {
     /// retry that lands it, each opened as a move's — with the source
     /// changed only once both have ended: after every walk. The removal
     /// presents both tickets, as a move does, and takes what the two of
-    /// them sent and the directories their walks read, emptied; a link
-    /// retargeted, an empty directory and a file put there since, all
-    /// stay. Between the two, presenting only the first ticket, the file
-    /// that did not land stays with every directory above it.
+    /// them sent and the directories their walks read, emptied, on the way
+    /// to what landed — `deep/er` by the retry's file alone (cr-r46-1); a
+    /// link retargeted, an empty directory and a file put there since,
+    /// and the empty directory nothing was carried into, all stay. Between
+    /// the two, presenting only the first ticket, the file that did not
+    /// land stays with every directory above it.
     #[tokio::test]
     async fn a_local_moves_removal_after_a_retry_takes_only_what_its_sessions_sent() {
         use crate::transfer_session::local::run_local_session;
@@ -650,7 +673,17 @@ mod tests {
                 "{message}"
             );
         }
-        assert!(!src.join("sub/b.txt").exists() && !src.join("sub/empty").exists());
+        assert!(!src.join("sub/b.txt").exists());
+        // cr-r46-1: nothing landed in `sub/empty`, by either session: it
+        // stays, said — and `sub` with it.
+        assert!(
+            message.contains(&named(
+                &native("sub/empty"),
+                crate::moved::NOT_CARRIED_DIRECTORY_STAYS
+            )),
+            "{message}"
+        );
+        assert!(src.join("sub/empty").is_dir(), "{message}");
     }
 
     /// A relative path written with `/`, as this system writes it.
@@ -661,21 +694,26 @@ mod tests {
             .into_owned()
     }
 
-    const FILES: [&str; 6] = [
+    const FILES: [&str; 7] = [
         "sent.txt",
         "failed.txt",
         "grown.txt",
         "sub/inner.txt",
         "deep/er/failed.txt",
         "deep/er/sent.txt",
+        "far/down/to/it.txt",
     ];
-    const DIRECTORIES: [&str; 6] = [
+    const DIRECTORIES: [&str; 10] = [
         "sub",
         "sub/empty",
         "deep",
         "deep/er",
         "other",
         "other/empty",
+        "far",
+        "far/down",
+        "far/down/to",
+        "far/down/side",
     ];
 
     /// [`FILES`] and [`DIRECTORIES`] below `src`.
