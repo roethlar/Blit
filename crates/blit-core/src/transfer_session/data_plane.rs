@@ -841,7 +841,7 @@ pub(super) async fn dial_destination_data_plane(
     // Epoch-0 handshake: session_token ‖ epoch0_sub_token.
     let mut handshake = grant.session_token.clone();
     handshake.extend_from_slice(&grant.epoch0_sub_token);
-    let addr = format!("{host}:{}", grant.tcp_port);
+    let addr = crate::remote::endpoint::dial_target(host, grant.tcp_port);
 
     let mut receives: JoinSet<Result<SinkOutcome>> = JoinSet::new();
     for socket_id in 0..initial {
@@ -921,7 +921,7 @@ impl InitiatorReceivePlaneRun {
     pub(super) async fn add_dialed_stream(&mut self, epoch: u32, sub_token: &[u8]) -> Result<()> {
         let mut handshake = self.session_token.clone();
         handshake.extend_from_slice(sub_token);
-        let addr = format!("{}:{}", self.host, self.tcp_port);
+        let addr = crate::remote::endpoint::dial_target(&self.host, self.tcp_port);
         if self.trace {
             eprintln!("[data-plane-client] connecting to {addr} (receive resize)");
         }

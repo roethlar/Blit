@@ -666,6 +666,9 @@ holding one entry.
 
 ### Fixes
 
+- A daemon-to-daemon transfer whose source is on an IPv6 address works (it
+  failed with `invalid endpoint uri http://[[::1]]:…`), and a daemon can be
+  bound to an IPv6 address written without brackets (`--bind ::1`).
 - `--retry` tries again after a refused or reset connection, an unreachable
   host, and a daemon lost in mid-transfer. It used to fail at once on a
   daemon that was not listening yet — the case it is for.

@@ -45,7 +45,8 @@ An option given on the command line overrides the configuration file.
   not know, stops the daemon — the file named here and the default one
   alike.
 - `--bind ADDR` — the address to listen on for clients (default
-  `0.0.0.0`).
+  `0.0.0.0`): an IPv4 or IPv6 address, the latter with or without
+  brackets (`::1`, `[::1]`). A host name is refused.
 - `--port PORT` — the port to listen on for clients (default 9031).
 - `--root PATH` — serve PATH as the default root, read-write. It is served
   whether modules are defined or not.

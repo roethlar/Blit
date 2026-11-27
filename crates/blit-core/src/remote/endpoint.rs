@@ -141,17 +141,9 @@ impl RemoteEndpoint {
 
     pub fn control_plane_uri(&self) -> String {
         // R58-F10: IPv6 literals must be bracketed in the URI's
-        // authority component. The host field is stored bracket-
-        // less (the parser strips them), so we re-bracket here.
-        // A colon-containing host can only be IPv6 in our schema —
-        // hostnames and IPv4 addresses never contain colons. Bare
-        // `2001:db8::1:9031` is parsed by HTTP libraries as host
-        // `2001` with garbage trailing, which is the bug.
-        if self.host.contains(':') {
-            format!("http://[{}]:{}", self.host, self.port)
-        } else {
-            format!("http://{}:{}", self.host, self.port)
-        }
+        // authority component — by the one builder, which brackets once
+        // whether the host came bracketed or not (delegated-ipv6-source-uri).
+        control_plane_uri(&self.host, self.port)
     }
 
     /// Render just the `host[:port]` portion of this endpoint
@@ -199,6 +191,55 @@ impl RemoteEndpoint {
             }
             RemotePath::Discovery => host_port,
         }
+    }
+}
+
+/// delegated-ipv6-source-uri: the ONE place a host and a port become what
+/// a transport reads — a control-plane URI ([`control_plane_uri`]) or a
+/// socket's dial target ([`dial_target`]). A host is taken as anyone writes
+/// it: a name, an IPv4 address, an IPv6 address bare or in brackets, with a
+/// zone (`fe80::1%eth0`) or not. A name and an IPv4 address never hold a
+/// `:`, so a host that does is an IPv6 address.
+///
+/// The host without its brackets, as the parser stores it.
+pub fn bare_host(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
+/// `host:port` as a URI's authority: an IPv6 address in brackets, once.
+pub fn authority(host: &str, port: impl std::fmt::Display) -> String {
+    let bare = bare_host(host);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
+/// The control plane's URI for `host` and `port`. The validated IPv6
+/// literal a delegation dials came in brackets and was bracketed again
+/// (`http://[[::1]]:…`), and no daemon-to-daemon transfer from an IPv6
+/// source could start.
+pub fn control_plane_uri(host: &str, port: u16) -> String {
+    format!("http://{}", authority(host, port))
+}
+
+/// What a socket dials for `host` and `port` (`TcpStream::connect` takes
+/// the text): an address the text names exactly where it can — an IPv6
+/// address in brackets — and a name the system resolves otherwise. An
+/// IPv6 address with a zone stays bare: no address text holds a zone's
+/// name, and the system's resolver reads it. Data-plane dials wrote
+/// `{host}:{port}` — a bare IPv6 address reached its socket only through
+/// the resolver's reading of the whole text as a name, and a bracketed
+/// one as an address; this is one rule for both.
+pub fn dial_target(host: &str, port: impl std::fmt::Display) -> String {
+    let bare = bare_host(host);
+    if bare.contains(':') && !bare.contains('%') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
     }
 }
 
@@ -504,6 +545,98 @@ mod tests {
     fn host_port_display_preserves_non_default_port() {
         let ep = RemoteEndpoint::parse("server:9444:/m/path").expect("parse");
         assert_eq!(ep.host_port_display(), "server:9444");
+    }
+
+    #[test]
+    fn one_builder_turns_every_form_of_a_host_into_a_uri_and_a_dial_target() {
+        // (the host as given, its URI, its dial target)
+        let cases = [
+            ("server", "http://server:9031", "server:9031"),
+            ("10.0.0.1", "http://10.0.0.1:9031", "10.0.0.1:9031"),
+            ("::1", "http://[::1]:9031", "[::1]:9031"),
+            ("[::1]", "http://[::1]:9031", "[::1]:9031"),
+            (
+                "2001:db8::1",
+                "http://[2001:db8::1]:9031",
+                "[2001:db8::1]:9031",
+            ),
+            (
+                "[2001:db8::1]",
+                "http://[2001:db8::1]:9031",
+                "[2001:db8::1]:9031",
+            ),
+            (
+                "fe80::1%eth0",
+                "http://[fe80::1%eth0]:9031",
+                "fe80::1%eth0:9031",
+            ),
+            (
+                "[fe80::1%eth0]",
+                "http://[fe80::1%eth0]:9031",
+                "fe80::1%eth0:9031",
+            ),
+        ];
+        for (host, uri, dial) in cases {
+            assert_eq!(control_plane_uri(host, 9031), uri, "{host}");
+            assert_eq!(dial_target(host, 9031u32), dial, "{host}");
+            // Every URI is one the client takes, with the address as its
+            // host — once bracketed.
+            let parsed: tonic::transport::Uri =
+                uri.parse().unwrap_or_else(|e| panic!("{uri}: {e}"));
+            assert_eq!(parsed.port_u16(), Some(9031), "{uri}");
+            assert!(!parsed.host().unwrap().starts_with("[["), "{uri}");
+            crate::client::endpoint(uri.to_string()).unwrap_or_else(|e| panic!("{uri}: {e}"));
+        }
+        // The endpoint's own URI goes through the builder, from the form
+        // the command line writes.
+        let ep = RemoteEndpoint::parse("[::1]:4567:/module/path").unwrap();
+        assert_eq!(ep.host, "::1");
+        assert_eq!(ep.control_plane_uri(), "http://[::1]:4567");
+        let bracketed = RemoteEndpoint {
+            host: "[::1]".into(),
+            port: 4567,
+            path: RemotePath::Discovery,
+        };
+        assert_eq!(bracketed.control_plane_uri(), "http://[::1]:4567");
+    }
+
+    /// The dial target reaches an IPv6 socket, bare or bracketed — and,
+    /// on Linux, with a zone: the loopback's, by its number (the system's
+    /// resolver takes a zone's name for a link-local address only).
+    #[tokio::test]
+    async fn a_dial_target_reaches_an_ipv6_socket() {
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            eprintln!("SKIPPED: no IPv6 loopback here");
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let hosts: Vec<String> = ["::1".to_string(), "[::1]".to_string()]
+            .into_iter()
+            .chain(loopback_with_its_zone())
+            .collect();
+        for host in &hosts {
+            let target = dial_target(host, port);
+            // The kernel completes the handshake into the backlog: dial,
+            // then take the connection.
+            tokio::net::TcpStream::connect(&target)
+                .await
+                .unwrap_or_else(|e| panic!("{host} as {target}: {e}"));
+            listener.accept().await.unwrap();
+        }
+    }
+
+    /// `::1` with the loopback's zone, bare and bracketed — on Linux, where
+    /// the loopback has one.
+    fn loopback_with_its_zone() -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: a NUL-terminated name.
+            let lo = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+            if lo != 0 {
+                return vec![format!("::1%{lo}"), format!("[::1%{lo}]")];
+            }
+        }
+        Vec::new()
     }
 
     #[test]

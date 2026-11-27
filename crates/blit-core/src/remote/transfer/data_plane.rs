@@ -305,7 +305,7 @@ impl<P: Probe> DataPlaneSession<P> {
         pool: Arc<BufferPool>,
         probe: P,
     ) -> Result<Self> {
-        let addr = format!("{}:{}", host, port);
+        let addr = crate::remote::endpoint::dial_target(host, port);
         if trace {
             eprintln!("[data-plane-client] connecting to {}", addr);
         }

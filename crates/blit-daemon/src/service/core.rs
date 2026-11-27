@@ -1359,10 +1359,12 @@ impl Blit for BlitService {
 fn delegated_run_info(req: &DelegatedPullRequest) -> blit_core::job_log::RunInfo {
     let source = match (&req.src, &req.spec) {
         (Some(src), Some(spec)) => format!(
-            "{}:{}/{}/{}",
-            src.host, src.port, spec.module, spec.source_path
+            "{}/{}/{}",
+            blit_core::remote::endpoint::authority(&src.host, src.port),
+            spec.module,
+            spec.source_path
         ),
-        (Some(src), None) => format!("{}:{}", src.host, src.port),
+        (Some(src), None) => blit_core::remote::endpoint::authority(&src.host, src.port),
         _ => String::new(),
     };
     let options = req.spec.as_ref().map_or_else(Vec::new, |spec| {

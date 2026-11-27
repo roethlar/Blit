@@ -382,12 +382,11 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
     // connect. The session client's connect policy bounds it (30s,
     // the audit-1 posture — a black-holed source cannot pin this
     // handler for the OS SYN timeout).
-    let endpoint_host = match resolved.ip() {
-        std::net::IpAddr::V4(v4) => v4.to_string(),
-        std::net::IpAddr::V6(v6) => format!("[{}]", v6),
-    };
+    // delegated-ipv6-source-uri: the host as every endpoint stores it,
+    // bare; the one builder brackets it where a URI or a dial needs that.
+    // It was bracketed here and again in the URI.
     let endpoint = RemoteEndpoint {
-        host: endpoint_host,
+        host: resolved.ip().to_string(),
         port: resolved.port(),
         // The spec is authoritative for module + source path (R25-F1);
         // the session client derives `SessionOpen.module/path` from
@@ -568,7 +567,7 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
         .send(Ok(DelegatedPullProgress {
             payload: Some(ProgressPayload::Summary(delegated_summary_from_session(
                 &outcome.summary,
-                format!("{}:{}", resolved.ip(), resolved.port()),
+                resolved.to_string(),
             ))),
         }))
         .await;

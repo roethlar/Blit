@@ -39,7 +39,7 @@ async fn main() -> Result<()> {
         log::warn!("{warning}");
     }
 
-    let addr: SocketAddr = format!("{}:{}", bind_host, port).parse()?;
+    let addr = listen_address(&bind_host, port)?;
     if let Some(motd) = motd {
         println!("motd: {motd}");
     }
@@ -175,4 +175,38 @@ async fn main() -> Result<()> {
     drop(mdns_guard);
 
     Ok(())
+}
+
+/// Where the daemon listens: `bind_host` (an IPv4 or IPv6 address, the
+/// latter bare or in brackets) at `port`. delegated-ipv6-source-uri: by
+/// the one builder — `--bind ::1` was written `::1:9031`, which is no
+/// socket address, and the daemon did not start.
+fn listen_address(bind_host: &str, port: u16) -> Result<SocketAddr> {
+    blit_core::remote::endpoint::authority(bind_host, port)
+        .parse()
+        .map_err(|err| eyre::eyre!("--bind {bind_host}: not an address to listen on ({err})"))
+}
+
+#[cfg(test)]
+mod listen_address_tests {
+    use super::listen_address;
+
+    #[test]
+    fn a_daemon_listens_on_any_form_of_an_address() {
+        for (bind, at) in [
+            ("127.0.0.1", "127.0.0.1:9031"),
+            ("0.0.0.0", "0.0.0.0:9031"),
+            ("::1", "[::1]:9031"),
+            ("[::1]", "[::1]:9031"),
+            ("::", "[::]:9031"),
+            ("2001:db8::1", "[2001:db8::1]:9031"),
+        ] {
+            assert_eq!(
+                listen_address(bind, 9031).unwrap().to_string(),
+                at,
+                "{bind}"
+            );
+        }
+        assert!(listen_address("not an address", 9031).is_err());
+    }
 }

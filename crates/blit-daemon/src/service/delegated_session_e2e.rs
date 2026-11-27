@@ -14,7 +14,7 @@
 //! guarding the outer contract.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 use blit_core::generated::blit_client::BlitClient;
@@ -946,10 +946,17 @@ async fn a_delegated_transfer_rides_the_data_plane_whatever_the_source_is_bound_
         }
         None => eprintln!("SKIPPED (non-loopback cases): no non-loopback IPv4 address here"),
     }
-    // No IPv6 source here: the destination daemon cannot reach one at all
-    // today — it brackets the validated IPv6 literal into the endpoint's
-    // host, and the control URI brackets it again (`http://[[::1]]:…`), so
-    // the delegation fails at ConnectSource before any data plane exists.
+    // delegated-ipv6-source-uri: and an IPv6 source, where this machine
+    // has IPv6 — the destination daemon bracketed the validated literal
+    // into the endpoint's host and the control URI bracketed it again
+    // (`http://[[::1]]:…`), so the delegation failed at ConnectSource.
+    let v6_loopback = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    if std::net::TcpListener::bind((v6_loopback, 0)).is_ok() {
+        cases.push((v6_loopback, v6_loopback));
+        cases.push((IpAddr::V6(Ipv6Addr::UNSPECIFIED), v6_loopback));
+    } else {
+        eprintln!("SKIPPED (IPv6 cases): no IPv6 loopback here");
+    }
     for (bind, reach) in cases {
         let case = format!("source daemon bound to {bind}, reached on {reach}");
         let src = Daemon::start_bound("srcmod", false, bind).await;
