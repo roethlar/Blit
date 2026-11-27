@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- **`blit check` reported "no differences found", exit 0, for a directory
+  it could not read on either side**, and listed the files under one it
+  could not read on one side as missing there. What it cannot read is now
+  an error of that entry (exit 2): nothing under it is called missing, the
+  rest is compared, and the summary says the check is incomplete.
 - **A transfer through a daemon ended, exit 1, when one file could not be
   written** (a limit on a file's size, for one), where the same copy
   between two local folders failed that file alone. It now fails that

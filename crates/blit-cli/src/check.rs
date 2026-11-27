@@ -7,7 +7,8 @@
 //! exit-code policy:
 //!   - 0 = identical
 //!   - 1 = differences found
-//!   - 2 = errors
+//!   - 2 = errors: something could not be compared — a file, or an entry
+//!     either walk could not read (check-unread-dir-silent)
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -116,10 +117,21 @@ fn print_result(result: &CheckResult, one_way: bool) {
         return;
     }
 
-    println!(
-        "Check complete: {} matching, {} difference(s) found.",
-        result.matching, total_diffs
-    );
+    // check-unread-dir-silent: a check that could not compare something
+    // says so first — never that it found no differences.
+    if result.errors.is_empty() {
+        println!(
+            "Check complete: {} matching, {} difference(s) found.",
+            result.matching, total_diffs
+        );
+    } else {
+        println!(
+            "Check incomplete: {} matching, {} difference(s) found, {} could not be compared.",
+            result.matching,
+            total_diffs,
+            result.errors.len()
+        );
+    }
 
     if !result.differing.is_empty() {
         println!("\nDiffering ({}):", result.differing.len());

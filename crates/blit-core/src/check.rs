@@ -7,7 +7,10 @@
 //!   - differing       : same relative path, content differs
 //!   - missing-on-dest : source has it, destination doesn't
 //!   - missing-on-src  : destination has it, source doesn't (skipped with `one_way`)
-//!   - errors          : I/O failure during comparison
+//!   - errors          : I/O failure during comparison, and each entry
+//!     either walk could not read (a directory it could not list, an entry
+//!     it could not look at); what lies under one is neither compared nor
+//!     missing
 //!
 //! Moved from `crates/blit-cli/src/check.rs` in A.0. Filter
 //! construction (`build_filter_from_inputs` etc.) still lives in
@@ -23,9 +26,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::checksum::{hash_file, ChecksumType};
-use crate::enumeration::{EntryKind, EnumeratedEntry, FileEnumerator};
+use crate::enumeration::{EntryKind, EnumeratedEntry, FileEnumerator, SuppressedScanError};
 use crate::fs_enum::FileFilter;
 use crate::manifest::{compare_file, needs_checksums, CompareMode, FileFacts, FileStatus};
+use crate::remote::transfer::source::Unreadable;
 use eyre::{Context, Result};
 use serde::Serialize;
 
@@ -50,7 +54,62 @@ pub struct CheckResult {
     pub differing: Vec<DiffEntry>,
     pub missing_on_src: Vec<String>,
     pub missing_on_dest: Vec<String>,
+    /// Each entry that could not be compared, by its path, with why — for
+    /// people. check-unread-dir-silent: an entry a walk could not read is
+    /// one, its reason naming the side (`locked`, `source: cannot read this
+    /// directory: …`); nothing under it is in any other list.
     pub errors: Vec<(String, String)>,
+}
+
+/// The side of the comparison a walk read.
+#[derive(Clone, Copy)]
+enum Side {
+    Source,
+    Destination,
+}
+
+impl Side {
+    fn noun(self) -> &'static str {
+        match self {
+            Side::Source => "source",
+            Side::Destination => "destination",
+        }
+    }
+}
+
+/// check-unread-dir-silent: one thing a side's walk could not read — a
+/// directory it could not list, an entry it could not look at — taken from
+/// the walk's own record ([`SuppressedScanError`]), read as a transfer's scan
+/// reads it ([`Unreadable::of_walk_error`]).
+struct Unread {
+    /// The entry, below the side's root: on that side it and everything
+    /// under it were not seen. `None` when the walk could not say where
+    /// (`UnreadableKind::Unplaced`): nothing on that side was seen whole.
+    below: Option<PathBuf>,
+    /// The error as reported: its path, and why, the side named.
+    reported: (String, String),
+}
+
+impl Unread {
+    fn of(error: &SuppressedScanError, side: Side) -> Self {
+        let unreadable = Unreadable::of_walk_error(error, "tree");
+        let shown = match &error.relative_path {
+            Some(below) => below.to_string_lossy().into_owned(),
+            None => unreadable.path,
+        };
+        Self {
+            below: error.relative_path.clone(),
+            reported: (shown, format!("{}: {}", side.noun(), unreadable.reason)),
+        }
+    }
+
+    /// Whether a file at `rel` would have been seen on this side: not when
+    /// it is this entry or below it — by its path's components, exactly.
+    fn hides(&self, rel: &Path) -> bool {
+        self.below
+            .as_deref()
+            .is_none_or(|below| rel.starts_with(below))
+    }
 }
 
 /// Compare two local trees with the supplied filter. Synchronous;
@@ -65,8 +124,11 @@ pub fn compare_trees(
 ) -> Result<CheckResult> {
     let enumerator = FileEnumerator::new(filter);
 
-    let src_entries = enumerator
-        .enumerate_local(src_root)
+    // check-unread-dir-silent: each walk as a transfer's scan walks, and
+    // what it could not read kept — it was dropped, and `check` vouched for
+    // a directory it had never read.
+    let (src_entries, src_outcome) = enumerator
+        .enumerate_local_capturing(src_root)
         .with_context(|| format!("enumerate source {}", src_root.display()))?;
     // cr-ecm10-4: a source that is ONE FILE is one entry, named by the
     // source's name whatever the destination file is called — as the
@@ -79,10 +141,24 @@ pub fn compare_trees(
         .is_file()
         .then(|| src_root.file_name().map(std::ffi::OsString::from))
         .flatten();
-    let dst_entries = enumerator
+    let (dst_entries, dst_outcome) = enumerator
         .answering_to(source_name)
-        .enumerate_local(dst_root)
+        .enumerate_local_capturing(dst_root)
         .with_context(|| format!("enumerate destination {}", dst_root.display()))?;
+    let unread_on = |outcome: &crate::enumeration::EnumerationOutcome, side| -> Vec<Unread> {
+        outcome
+            .suppressed_errors
+            .iter()
+            .map(|error| Unread::of(error, side))
+            .collect()
+    };
+    let src_unread = unread_on(&src_outcome, Side::Source);
+    let dst_unread = unread_on(&dst_outcome, Side::Destination);
+    // Which destination errors hide a source file: under `one_way` only
+    // those are reported — the rest hide only what the destination holds
+    // and the source does not, which `one_way` does not ask about.
+    let mut dst_unread_hides_source = vec![false; dst_unread.len()];
+    let mut compare_errors = Vec::new();
 
     let src_map: HashMap<PathBuf, &EnumeratedEntry> = src_entries
         .iter()
@@ -107,9 +183,23 @@ pub fn compare_trees(
 
         match dst_map.get(rel) {
             None => {
-                result
-                    .missing_on_dest
-                    .push(rel.to_string_lossy().into_owned());
+                // check-unread-dir-silent: not seen on the destination
+                // because the destination could not be read there — not
+                // compared, and not missing. The error says it.
+                let mut hidden = false;
+                for (unread, hides_source) in
+                    dst_unread.iter().zip(dst_unread_hides_source.iter_mut())
+                {
+                    if unread.hides(rel) {
+                        *hides_source = true;
+                        hidden = true;
+                    }
+                }
+                if !hidden {
+                    result
+                        .missing_on_dest
+                        .push(rel.to_string_lossy().into_owned());
+                }
             }
             Some(dst_entry) => {
                 let dst_size = match dst_entry.kind {
@@ -157,9 +247,7 @@ pub fn compare_trees(
                 let (src_hash, dst_hash) = match hashes {
                     Ok(hashes) => hashes,
                     Err(e) => {
-                        result
-                            .errors
-                            .push((rel.to_string_lossy().into_owned(), format!("{e:#}")));
+                        compare_errors.push((rel.to_string_lossy().into_owned(), format!("{e:#}")));
                         continue;
                     }
                 };
@@ -179,7 +267,7 @@ pub fn compare_trees(
                         src_size,
                         dst_size,
                     }),
-                    Err(uncomparable) => result.errors.push((
+                    Err(uncomparable) => compare_errors.push((
                         rel.to_string_lossy().into_owned(),
                         uncomparable.reason().to_string(),
                     )),
@@ -193,13 +281,33 @@ pub fn compare_trees(
             if !matches!(dst_entry.kind, EntryKind::File { .. }) {
                 continue;
             }
-            if !src_map.contains_key(&dst_entry.relative_path) {
+            let rel = &dst_entry.relative_path;
+            // check-unread-dir-silent: nor is a file missing on a source
+            // that could not be read where it would be.
+            if !src_map.contains_key(rel) && !src_unread.iter().any(|unread| unread.hides(rel)) {
                 result
                     .missing_on_src
-                    .push(dst_entry.relative_path.to_string_lossy().into_owned());
+                    .push(rel.to_string_lossy().into_owned());
             }
         }
     }
+
+    // check-unread-dir-silent: what either walk could not read is an error
+    // of that entry, on either side — the source's always, as what it holds
+    // there is not known; the destination's unless `one_way` and it hides
+    // no source file.
+    result.errors = src_unread
+        .into_iter()
+        .chain(
+            dst_unread
+                .into_iter()
+                .zip(dst_unread_hides_source)
+                .filter(|(_, hides_source)| !one_way || *hides_source)
+                .map(|(unread, _)| unread),
+        )
+        .map(|unread| unread.reported)
+        .chain(compare_errors)
+        .collect();
 
     Ok(result)
 }

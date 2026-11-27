@@ -1062,35 +1062,10 @@ fn spawn_manifest_task_with(
         // its path below the source and, where that is not text, its exact
         // bytes. It was recorded by the path as the walk was given it
         // (`src/locked`), which names nothing below the source, and so
-        // could be no failure of the run.
+        // could be no failure of the run. scan-entry-look-ends-run: an
+        // entry's own look is its own kind.
         for suppressed in &scan_outcome.suppressed_errors {
-            match &suppressed.relative_path {
-                // scan-entry-look-ends-run: an entry's own look.
-                Some(below) if suppressed.of_entry => record_unreadable_entry(
-                    &unreadable,
-                    &crate::path_posix::relative_path_to_posix(below),
-                    crate::raw_name::raw_relative_bytes(below),
-                    UnreadableKind::Unlooked,
-                    &format!("cannot look at this entry: {}", suppressed.cause),
-                ),
-                Some(below) => record_unreadable_entry(
-                    &unreadable,
-                    &crate::path_posix::relative_path_to_posix(below),
-                    crate::raw_name::raw_relative_bytes(below),
-                    UnreadableKind::Subtree,
-                    &format!("cannot read this directory: {}", suppressed.cause),
-                ),
-                None => record_unreadable_entry(
-                    &unreadable,
-                    &suppressed.path,
-                    None,
-                    UnreadableKind::Unplaced,
-                    &format!(
-                        "the scan could not read part of the source: {}",
-                        suppressed.cause
-                    ),
-                ),
-            }
+            record_unreadable(&unreadable, Unreadable::of_walk_error(suppressed, "source"));
         }
         heartbeat.finish(enumerated);
         Ok(enumerated)
@@ -1172,14 +1147,21 @@ fn record_unreadable_entry(
     kind: UnreadableKind,
     reason: &str,
 ) {
-    log::warn!("scan skipping '{}' ({})", rel, reason);
-    if let Ok(mut guard) = list.lock() {
-        guard.push(Unreadable {
+    record_unreadable(
+        list,
+        Unreadable {
             path: rel.to_string(),
             raw,
             reason: reason.to_string(),
             kind,
-        });
+        },
+    );
+}
+
+fn record_unreadable(list: &Arc<Mutex<Vec<Unreadable>>>, entry: Unreadable) {
+    log::warn!("scan skipping '{}' ({})", entry.path, entry.reason);
+    if let Ok(mut guard) = list.lock() {
+        guard.push(entry);
     }
 }
 
@@ -1282,6 +1264,44 @@ impl UnreadableKind {
 }
 
 impl Unreadable {
+    /// What a walk could not read, by the walk's own facts — the entry the
+    /// error is about, and whether it was a directory's listing or an
+    /// entry's own look — never by its words (unreadable-dir-exit-0,
+    /// scan-entry-look-ends-run). `tree` names the walk's root for people
+    /// where the error names no entry below it. A transfer's scan and
+    /// `check` record their walks' errors by this one reading
+    /// (check-unread-dir-silent).
+    pub fn of_walk_error(error: &crate::enumeration::SuppressedScanError, tree: &str) -> Self {
+        let Some(below) = &error.relative_path else {
+            return Self {
+                path: error.path.clone(),
+                raw: None,
+                reason: format!(
+                    "the scan could not read part of the {tree}: {}",
+                    error.cause
+                ),
+                kind: UnreadableKind::Unplaced,
+            };
+        };
+        let (kind, reason) = if error.of_entry {
+            (
+                UnreadableKind::Unlooked,
+                format!("cannot look at this entry: {}", error.cause),
+            )
+        } else {
+            (
+                UnreadableKind::Subtree,
+                format!("cannot read this directory: {}", error.cause),
+            )
+        };
+        Self {
+            path: crate::path_posix::relative_path_to_posix(below),
+            raw: crate::raw_name::raw_relative_bytes(below),
+            reason,
+            kind,
+        }
+    }
+
     /// The entry's name below the source: its exact bytes where it is not
     /// text, its text's otherwise; `None` when it names no entry
     /// ([`UnreadableKind::Unplaced`]).

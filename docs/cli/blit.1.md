@@ -165,6 +165,13 @@ same, counted in whole seconds — the rule `copy` uses (HOW A FILE IS JUDGED
 UP TO DATE). Another time, earlier or later, is reported as `mtime
 differs`; a file whose time cannot be read is reported as an error.
 
+A directory `check` cannot list, or an entry it cannot look at, on either
+side, is reported as an error of that entry with the system's reason. What
+lies under it is neither compared nor reported missing, and the rest is
+compared; the summary then says the check is incomplete. With `--one-way`,
+such a directory of the destination's is reported only when the source has
+a file there.
+
 - `-c`, `--checksum` — compare the contents of same-size files by BLAKE3
   hash instead of their times.
 - `--one-way` — report only what the destination lacks or holds
@@ -867,7 +874,8 @@ source; or something the move does not carry, or that changed after it was
 read, was left there and is named; `130` as above.
 
 `check`: `0` the trees match; `1` differences were found, or a path does
-not exist; `2` a file could not be compared.
+not exist; `2` something could not be compared — a file, or a directory or
+an entry that could not be read on either side.
 
 `ls`: `0`; `1` an entry could not be read; `2` the path itself could not be
 listed. `du`, `df`, `rm`: `0`; `1` something could not be read, or a path

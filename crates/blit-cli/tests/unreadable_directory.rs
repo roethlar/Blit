@@ -738,3 +738,323 @@ fn entries_that_could_not_be_looked_at_land_on_the_retry() {
         assert_eq!(fs::read(dst.join("half/sub/g")).unwrap(), b"g", "{route}");
     }
 }
+
+/// check-unread-dir-silent: two trees for `check` under `root` — `s` and
+/// `d`, every file at one time: `ok/a` the same on both sides, `ok/changed`
+/// of another size, `locked/b` of another size (with `locked/deeper/d` the
+/// same), `half/f` and `half/sub/g` the same.
+fn two_trees_to_check(root: &Path) -> (PathBuf, PathBuf) {
+    let (src, dst) = (root.join("s"), root.join("d"));
+    for (tree, b, changed) in [(&src, "one", "short"), (&dst, "DIFFERENT", "much longer")] {
+        for (rel, body) in [
+            ("ok/a", "a"),
+            ("ok/changed", changed),
+            ("locked/b", b),
+            ("locked/deeper/d", "d"),
+            ("half/f", "f"),
+            ("half/sub/g", "g"),
+        ] {
+            let path = tree.join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, body).unwrap();
+            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_700_000_000, 0))
+                .unwrap();
+        }
+    }
+    (src, dst)
+}
+
+/// `dir` made readable and not searchable: it lists, and every look at
+/// what it holds is refused. `None` when the run is privileged.
+fn unsearchable(dir: &Path) -> Option<Unlock> {
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o644)).unwrap();
+    let unlock = Unlock(vec![dir.to_path_buf()]);
+    if fs::read_dir(dir)
+        .unwrap()
+        .any(|entry| fs::symlink_metadata(entry.unwrap().path()).is_ok())
+    {
+        eprintln!("skipping: running privileged, a look below mode 644 is not refused");
+        return None;
+    }
+    Some(unlock)
+}
+
+/// `blit check ARGS SRC/ DST/`.
+fn check(args: &[&str], src: &Path, dst: &Path) -> Output {
+    let (src, dst) = (format!("{}/", src.display()), format!("{}/", dst.display()));
+    let mut all = vec!["check"];
+    all.extend(args);
+    all.extend([src.as_str(), dst.as_str()]);
+    blit(&all)
+}
+
+/// The system's words for the refusal mode 000 and 644 meet.
+fn denied() -> String {
+    std::io::Error::from_raw_os_error(libc::EACCES).to_string()
+}
+
+/// What a `check --json` document says, each list sorted:
+/// (matching, differing paths, missing on source, missing on destination,
+/// errors as path and reason).
+type Checked = (
+    u64,
+    Vec<String>,
+    Vec<String>,
+    Vec<String>,
+    Vec<(String, String)>,
+);
+
+fn checked(output: &Output) -> Checked {
+    let summary = json_of(output);
+    let texts = |key: &str| -> Vec<String> {
+        let mut texts: Vec<String> = summary[key]
+            .as_array()
+            .unwrap_or_else(|| panic!("a {key} list: {summary}"))
+            .iter()
+            .map(|text| text.as_str().unwrap().to_string())
+            .collect();
+        texts.sort();
+        texts
+    };
+    let mut differing: Vec<String> = summary["differing"]
+        .as_array()
+        .expect("a differing list")
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap().to_string())
+        .collect();
+    differing.sort();
+    let mut errors: Vec<(String, String)> = summary["errors"]
+        .as_array()
+        .expect("an errors list")
+        .iter()
+        .map(|pair| {
+            (
+                pair[0].as_str().unwrap().to_string(),
+                pair[1].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    errors.sort();
+    (
+        summary["matching"].as_u64().unwrap(),
+        differing,
+        texts("missing_on_src"),
+        texts("missing_on_dest"),
+        errors,
+    )
+}
+
+/// `check --json`, with and without `-c`: exit 2 ("a file could not be
+/// compared") and the document `expected`.
+fn check_says(case: &str, extra: &[&str], src: &Path, dst: &Path, expected: &Checked) {
+    for hashing in [false, true] {
+        let mut args = vec!["--json"];
+        if hashing {
+            args.push("-c");
+        }
+        args.extend(extra);
+        let output = check(&args, src, dst);
+        let at = format!("{case}, {args:?}");
+        assert_eq!(output.status.code(), Some(2), "{at}: {}", said(&output));
+        assert_eq!(&checked(&output), expected, "{at}: {}", said(&output));
+    }
+}
+
+fn strings(texts: &[&str]) -> Vec<String> {
+    texts.iter().map(ToString::to_string).collect()
+}
+
+/// check-unread-dir-silent: a directory `check` cannot read on BOTH sides
+/// is an error of that directory on each — named by its path, with the
+/// system's reason — the rest is compared (a difference elsewhere is still
+/// found), the exit status is 2, and the summary never says "no
+/// differences found". It said exactly that, exit 0, though what the two
+/// directories held differed.
+#[test]
+fn check_names_a_directory_unreadable_on_both_sides_and_compares_the_rest() {
+    let work = tempfile::tempdir().unwrap();
+    let (src, dst) = two_trees_to_check(work.path());
+    let Some(_unlock) = lock(&[src.join("locked"), dst.join("locked")]) else {
+        return;
+    };
+    let errors = vec![
+        (
+            "locked".to_string(),
+            format!("destination: cannot read this directory: {}", denied()),
+        ),
+        (
+            "locked".to_string(),
+            format!("source: cannot read this directory: {}", denied()),
+        ),
+    ];
+    check_says(
+        "both sides",
+        &[],
+        &src,
+        &dst,
+        &(3, strings(&["ok/changed"]), vec![], vec![], errors),
+    );
+    for hashing in [&[][..], &["-c"][..]] {
+        let output = check(hashing, &src, &dst);
+        let text = String::from_utf8_lossy(&output.stdout);
+        let at = format!("text {hashing:?}");
+        assert_eq!(output.status.code(), Some(2), "{at}: {}", said(&output));
+        assert!(
+            !text.contains("no differences found") && text.contains("could not be compared"),
+            "{at}: {}",
+            said(&output)
+        );
+        for side in ["source", "destination"] {
+            let line = format!(
+                "  ! locked: {side}: cannot read this directory: {}",
+                denied()
+            );
+            assert!(text.contains(&line), "{at}: {line}\n{}", said(&output));
+        }
+        assert!(
+            text.contains("  * ok/changed") && !text.contains("Missing on"),
+            "{at}: {}",
+            said(&output)
+        );
+    }
+}
+
+/// check-unread-dir-silent: a directory unreadable on the SOURCE only is
+/// the source's error, and the files the destination holds in it are not
+/// called missing on the source: they could not be compared. They were
+/// listed as missing, exit 1, and `--json` had no error.
+#[test]
+fn check_names_a_directory_unreadable_on_the_source_only() {
+    let work = tempfile::tempdir().unwrap();
+    let (src, dst) = two_trees_to_check(work.path());
+    let Some(_unlock) = lock(&[src.join("locked")]) else {
+        return;
+    };
+    let errors = vec![(
+        "locked".to_string(),
+        format!("source: cannot read this directory: {}", denied()),
+    )];
+    check_says(
+        "source only",
+        &[],
+        &src,
+        &dst,
+        &(3, strings(&["ok/changed"]), vec![], vec![], errors.clone()),
+    );
+    // `--one-way` asks what the destination lacks: what the source holds
+    // there is not known, so the error stands.
+    check_says(
+        "source only, one way",
+        &["--one-way"],
+        &src,
+        &dst,
+        &(3, strings(&["ok/changed"]), vec![], vec![], errors),
+    );
+}
+
+/// check-unread-dir-silent: a directory unreadable on the DESTINATION only
+/// is the destination's error, and the source's files in it are not called
+/// missing on the destination — with `--one-way` too, which asks about
+/// them.
+#[test]
+fn check_names_a_directory_unreadable_on_the_destination_only() {
+    let work = tempfile::tempdir().unwrap();
+    let (src, dst) = two_trees_to_check(work.path());
+    let Some(_unlock) = lock(&[dst.join("locked")]) else {
+        return;
+    };
+    for one_way in [&[][..], &["--one-way"][..]] {
+        let errors = vec![(
+            "locked".to_string(),
+            format!("destination: cannot read this directory: {}", denied()),
+        )];
+        check_says(
+            "destination only",
+            one_way,
+            &src,
+            &dst,
+            &(3, strings(&["ok/changed"]), vec![], vec![], errors),
+        );
+    }
+}
+
+/// check-unread-dir-silent: with `--one-way`, which asks only what the
+/// destination lacks or holds differently, a destination directory that
+/// cannot be read and holds nothing of the source's is not asked about:
+/// the trees match. Without `--one-way` it is the destination's error.
+#[test]
+fn check_one_way_asks_nothing_of_an_unreadable_directory_only_the_destination_has() {
+    let work = tempfile::tempdir().unwrap();
+    let (src, dst) = (work.path().join("s"), work.path().join("d"));
+    for (path, body) in [
+        (src.join("ok/a"), "a"),
+        (dst.join("ok/a"), "a"),
+        (dst.join("extra/e"), "e"),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, body).unwrap();
+        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_700_000_000, 0))
+            .unwrap();
+    }
+    let Some(_unlock) = lock(&[dst.join("extra")]) else {
+        return;
+    };
+    let output = check(&["--one-way", "--json"], &src, &dst);
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert_eq!(checked(&output), (1, vec![], vec![], vec![], vec![]));
+    check_says(
+        "both ways",
+        &[],
+        &src,
+        &dst,
+        &(
+            1,
+            vec![],
+            vec![],
+            vec![],
+            vec![(
+                "extra".to_string(),
+                format!("destination: cannot read this directory: {}", denied()),
+            )],
+        ),
+    );
+}
+
+/// check-unread-dir-silent (the sweep's F17): a directory whose names can
+/// be listed and whose entries cannot be looked at (mode 644) — each entry
+/// is an error of its own on the side it is on, the rest is compared, and
+/// nothing is called missing on the other. `check` stopped at the first
+/// such entry (exit 1, `stat file …`), and then passed over them, calling
+/// them missing.
+#[test]
+fn check_names_each_entry_it_cannot_look_at_on_either_side() {
+    for side in ["source", "destination"] {
+        let work = tempfile::tempdir().unwrap();
+        let (src, dst) = two_trees_to_check(work.path());
+        let half = if side == "source" { &src } else { &dst }.join("half");
+        let Some(_unlock) = unsearchable(&half) else {
+            return;
+        };
+        let errors = ["half/f", "half/sub"]
+            .map(|path| {
+                (
+                    path.to_string(),
+                    format!("{side}: cannot look at this entry: {}", denied()),
+                )
+            })
+            .to_vec();
+        check_says(
+            side,
+            &[],
+            &src,
+            &dst,
+            &(
+                2,
+                strings(&["locked/b", "ok/changed"]),
+                vec![],
+                vec![],
+                errors,
+            ),
+        );
+    }
+}

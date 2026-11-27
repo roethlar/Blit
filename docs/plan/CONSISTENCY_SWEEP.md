@@ -116,7 +116,7 @@ A measuring agent ran the built program (the tree of `47a0ba0f`, Linux, Btrfs; d
 | # | Becomes |
 |---|---|
 | F17 | `scan-entry-look-ends-run`, HIGH, admitted 2026-11-27 (measured again by the working agent) — in hand |
-| F25 | `check-unread-dir-silent`, HIGH, admitted 2026-11-27 (measured again by the working agent) |
+| F25 | `check-unread-dir-silent`, HIGH, fixed 2026-11-27 (measured again by the working agent) |
 | F12 | `retry-pull-lands-deeper`, HIGH, admitted 2026-11-27 |
 | F26 | `move-leftover-no-report`, MEDIUM, admitted 2026-11-27 (its exit status is the owner's, with the batch) |
 | F27 | `question-on-stdout`, MEDIUM, admitted 2026-11-27 |
