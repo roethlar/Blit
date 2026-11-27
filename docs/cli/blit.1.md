@@ -705,6 +705,10 @@ At the source:
   its whole source while any of it is still unread when the retries are
   done. A `move` from a daemon copies
   nothing over such a scan: it is refused, and keeps its source.
+- An entry that is listed and cannot be looked at — in a directory that can
+  be listed and not entered — is a failure of the run in the same way: it
+  is named, everything else is copied, the exit status is 2, and a retry
+  pass tries it again.
 
 ## JOBS
 Every `copy`, `mirror` and `move` is a run, and every run is a job of this

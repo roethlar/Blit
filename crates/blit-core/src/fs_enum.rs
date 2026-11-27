@@ -1182,6 +1182,24 @@ impl FileFilter {
         size: u64,
         mtime: Option<SystemTime>,
     ) -> bool {
+        self.allows(rel_path, abs_path, Some(size), mtime)
+    }
+
+    /// scan-entry-look-ends-run: whether the rules that read an entry's
+    /// name — a list, the includes, the excludes — take `rel_path`, for an
+    /// entry whose size and time could not be looked at.
+    pub(crate) fn allows_name(&self, rel_path: &Path, abs_path: &Path) -> bool {
+        self.allows(Some(rel_path), abs_path, None, None)
+    }
+
+    /// [`Self::allows_entry`], with no size test when `size` is `None`.
+    fn allows(
+        &self,
+        rel_path: Option<&Path>,
+        abs_path: &Path,
+        size: Option<u64>,
+        mtime: Option<SystemTime>,
+    ) -> bool {
         // files_from is exclusive: only listed paths pass. Other rules
         // are bypassed because the user explicitly enumerated targets.
         if let Some(ref allowed) = self.files_from {
@@ -1223,12 +1241,12 @@ impl FileFilter {
         }
 
         // Size
-        if let Some(min) = self.min_size {
+        if let (Some(min), Some(size)) = (self.min_size, size) {
             if size < min {
                 return false;
             }
         }
-        if let Some(max) = self.max_size {
+        if let (Some(max), Some(size)) = (self.max_size, size) {
             if size > max {
                 return false;
             }

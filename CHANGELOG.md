@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- **One entry that could not be looked at ended the whole run.** A source
+  directory whose names can be listed and whose entries cannot be opened
+  (mode 644 on a directory) stopped `copy`, `mirror` and `move` with exit
+  1 and nothing copied. Such an entry is now a failure of its own: it is
+  named, the rest is copied, and the exit status is 2.
 - A retry pass that could now read a directory it had been refused copied
   everything in it — files the run's `--exclude`, size or age limits leave
   out too. It reads the directory by the run's own rules. (A build before

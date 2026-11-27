@@ -626,3 +626,115 @@ fn a_freed_directory_with_a_child_still_locked_fails_the_child_alone() {
         );
     }
 }
+
+/// scan-entry-look-ends-run: `half/f` (and `half/sub/g`) under `root`, with
+/// `ok/a` and `top`, `half` made readable and not searchable — it lists,
+/// and every look at what it holds is refused. `None` when the run is
+/// privileged and looks through anyway.
+fn tree_with_entries_that_cannot_be_looked_at(root: &Path) -> Option<Unlock> {
+    fs::create_dir_all(root.join("ok")).unwrap();
+    fs::create_dir_all(root.join("half/sub")).unwrap();
+    fs::write(root.join("ok/a"), b"a").unwrap();
+    fs::write(root.join("top"), b"top").unwrap();
+    fs::write(root.join("half/f"), b"f").unwrap();
+    fs::write(root.join("half/sub/g"), b"g").unwrap();
+    let half = root.join("half");
+    fs::set_permissions(&half, fs::Permissions::from_mode(0o644)).unwrap();
+    let unlock = Unlock(vec![half.clone()]);
+    if fs::symlink_metadata(half.join("f")).is_ok() {
+        eprintln!("skipping: running privileged, a look below mode 644 is not refused");
+        return None;
+    }
+    Some(unlock)
+}
+
+/// scan-entry-look-ends-run: an entry the walk lists and cannot look at is
+/// that entry's own failure, named, on every route — `copy` lands the
+/// rest, exit 2; `mirror` lands the rest and deletes nothing; `move` keeps
+/// its source. One such look ended the whole scan, and the run: exit 1,
+/// nothing copied.
+#[test]
+fn an_entry_that_cannot_be_looked_at_fails_alone_on_every_route() {
+    let routes = Routes::new();
+    for route in ROUTES {
+        for verb in ["copy", "mirror", "move"] {
+            let case = format!("look-{verb}");
+            let (src, src_named, dst, dst_named) = routes.ends(route, &case);
+            fs::create_dir_all(&dst).unwrap();
+            fs::write(dst.join("extraneous"), b"kept").unwrap();
+            let Some(unlock) = tree_with_entries_that_cannot_be_looked_at(&src) else {
+                return;
+            };
+            let mut args = vec![verb, "--json", "--retries", "0"];
+            if verb != "copy" {
+                args.push("--yes");
+            }
+            args.extend([src_named.as_str(), dst_named.as_str()]);
+            let output = blit(&args);
+            let at = format!("{route}, {verb}");
+            if verb == "move" {
+                assert!(!output.status.success(), "{at}: {}", said(&output));
+                drop(unlock);
+                for kept in ["ok/a", "top", "half/f", "half/sub/g"] {
+                    assert!(
+                        src.join(kept).exists(),
+                        "{at}: {kept} kept\n{}",
+                        said(&output)
+                    );
+                }
+                continue;
+            }
+            assert_eq!(
+                output.status.code(),
+                Some(EXIT_PARTIAL_FAILURE),
+                "{at}: {}",
+                said(&output)
+            );
+            let summary = json_of(&output);
+            assert_eq!(
+                failed_paths(&summary),
+                ["half/f", "half/sub"],
+                "{at}: {summary}"
+            );
+            assert_eq!(summary["files_failed"], 2, "{at}: {summary}");
+            assert_eq!(
+                fs::read(dst.join("ok/a")).unwrap(),
+                b"a",
+                "{at}: the rest landed"
+            );
+            assert_eq!(fs::read(dst.join("top")).unwrap(), b"top", "{at}");
+            assert_eq!(
+                fs::read(dst.join("extraneous")).unwrap(),
+                b"kept",
+                "{at}: nothing deleted"
+            );
+        }
+    }
+}
+
+/// scan-entry-look-ends-run: entries that could not be looked at are read
+/// again on the retry, by the run's own rules, once they can be: freed
+/// during the wait, what they hold lands and the run ends well.
+#[test]
+fn entries_that_could_not_be_looked_at_land_on_the_retry() {
+    let routes = Routes::new();
+    for route in ["local", "pull"] {
+        let (src, src_named, dst, dst_named) = routes.ends(route, "look-retry");
+        let Some(_unlock) = tree_with_entries_that_cannot_be_looked_at(&src) else {
+            return;
+        };
+        let counters = routes.ctx.workspace.join(format!("{route}-look-counters"));
+        let output = freed_during_the_wait_with(
+            &["copy", "--json"],
+            &[&src.join("half")],
+            &[],
+            &src_named,
+            &dst_named,
+            &counters,
+        );
+        assert_eq!(output.status.code(), Some(0), "{route}: {}", said(&output));
+        assert_eq!(json_of(&output)["files_failed"], 0, "{route}");
+        assert_eq!(fs::read(dst.join("half/f")).unwrap(), b"f", "{route}");
+        assert_eq!(fs::read(dst.join("half/sub/g")).unwrap(), b"g", "{route}");
+    }
+}

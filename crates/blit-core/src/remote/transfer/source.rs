@@ -1065,6 +1065,14 @@ fn spawn_manifest_task_with(
         // could be no failure of the run.
         for suppressed in &scan_outcome.suppressed_errors {
             match &suppressed.relative_path {
+                // scan-entry-look-ends-run: an entry's own look.
+                Some(below) if suppressed.of_entry => record_unreadable_entry(
+                    &unreadable,
+                    &crate::path_posix::relative_path_to_posix(below),
+                    crate::raw_name::raw_relative_bytes(below),
+                    UnreadableKind::Unlooked,
+                    &format!("cannot look at this entry: {}", suppressed.cause),
+                ),
                 Some(below) => record_unreadable_entry(
                     &unreadable,
                     &crate::path_posix::relative_path_to_posix(below),
@@ -1224,6 +1232,12 @@ pub enum UnreadableKind {
     /// A directory the walk could not read, or not read whole: nothing
     /// below it was seen. `path` is the directory's.
     Subtree,
+    /// scan-entry-look-ends-run: an entry the walk listed and could not
+    /// look at — its own `lstat` failed (a directory that can be listed and
+    /// not entered refuses every look below it). What it is is not known:
+    /// it is on no manifest and, were it a directory, nothing below it was
+    /// seen. `path` is the entry's. It ended the whole scan.
+    Unlooked,
     /// A walk error that names no entry below the source — walkdir does not
     /// say which directory a listing that failed partway was of. Somewhere
     /// in the source something was not seen; `path` is only for people and
@@ -1255,6 +1269,16 @@ pub struct Unreadable {
     pub reason: String,
     /// unreadable-dir-exit-0: what it is.
     pub kind: UnreadableKind,
+}
+
+impl UnreadableKind {
+    /// cr-r49-1: an entry the scan could not read — a directory it could
+    /// not list, an entry it could not look at — which a retry reads again
+    /// by the run's own rules, and which hides what lies below it. Every
+    /// other kind is a file the scan selected.
+    pub fn reads_again(self) -> bool {
+        matches!(self, Self::Subtree | Self::Unlooked)
+    }
 }
 
 impl Unreadable {

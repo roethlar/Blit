@@ -37,6 +37,31 @@ pub struct SuppressedScanError {
     /// What went wrong, for people: the I/O error alone when there is one
     /// (`message` repeats the path, spelled as the walk was given it).
     pub cause: String,
+    /// scan-entry-look-ends-run: the error is an entry's own look — its
+    /// `lstat`, after a listing that named it — and not a directory's
+    /// listing: what the entry is is not known, it is on no manifest, and,
+    /// were it a directory, nothing below it was seen. A fact of where the
+    /// error arose, never read from `message`.
+    pub of_entry: bool,
+}
+
+impl SuppressedScanError {
+    /// scan-entry-look-ends-run: `rel`'s own look (at `path`) failed.
+    fn look_failed(
+        rel: &Path,
+        path: &Path,
+        kind: Option<std::io::ErrorKind>,
+        error: String,
+    ) -> Self {
+        Self {
+            path: path.display().to_string(),
+            kind,
+            message: format!("{}: {error}", path.display()),
+            relative_path: Some(rel.to_path_buf()),
+            cause: error,
+            of_entry: true,
+        }
+    }
 }
 
 /// Outcome of a [`FileEnumerator::enumerate_local_streaming_capturing`]
@@ -280,6 +305,7 @@ impl FileEnumerator {
                         message: err.to_string(),
                         relative_path,
                         cause,
+                        of_entry: false,
                     });
                     continue;
                 }
@@ -360,9 +386,26 @@ impl FileEnumerator {
                     continue;
                 }
 
-                let metadata = entry
-                    .metadata()
-                    .with_context(|| format!("stat directory {}", path.display()))?;
+                // scan-entry-look-ends-run: a directory the walk listed and
+                // could not look at is that directory's failure — nothing
+                // below it is read — and the walk goes on. It ended the
+                // whole scan, and the run with it.
+                let metadata = match entry.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(err) => {
+                        outcome
+                            .suppressed_errors
+                            .push(SuppressedScanError::look_failed(
+                                &rel,
+                                path,
+                                err.io_error().map(std::io::Error::kind),
+                                err.io_error()
+                                    .map_or_else(|| err.to_string(), ToString::to_string),
+                            ));
+                        walker.skip_current_dir();
+                        continue;
+                    }
+                };
 
                 visit(EnumeratedEntry {
                     absolute_path: path.to_path_buf(),
@@ -371,9 +414,29 @@ impl FileEnumerator {
                     kind: EntryKind::Directory,
                 })?;
             } else if entry.file_type().is_file() {
-                let metadata = entry
-                    .metadata()
-                    .with_context(|| format!("stat file {}", path.display()))?;
+                // scan-entry-look-ends-run: a file the walk listed and could
+                // not look at is that file's failure, when the rules that
+                // read a name take it (its size and time are not known); the
+                // walk goes on. It ended the whole scan.
+                let metadata = match entry.metadata() {
+                    Ok(metadata) => metadata,
+                    Err(err) => {
+                        if filter.allows_name(&rel, path) {
+                            outcome
+                                .suppressed_errors
+                                .push(SuppressedScanError::look_failed(
+                                    &rel,
+                                    path,
+                                    err.io_error().map(std::io::Error::kind),
+                                    err.io_error()
+                                        .map_or_else(|| err.to_string(), ToString::to_string),
+                                ));
+                        } else {
+                            filter.note_pruned(&rel);
+                        }
+                        continue;
+                    }
+                };
                 if reread {
                     outcome.reread_seen.push(rel.clone());
                 }
@@ -396,8 +459,25 @@ impl FileEnumerator {
                     continue;
                 }
 
-                let metadata = fs::symlink_metadata(path)
-                    .with_context(|| format!("symlink metadata {}", path.display()))?;
+                // scan-entry-look-ends-run: as a file's.
+                let metadata = match fs::symlink_metadata(path) {
+                    Ok(metadata) => metadata,
+                    Err(err) => {
+                        if filter.allows_name(&rel, path) {
+                            outcome
+                                .suppressed_errors
+                                .push(SuppressedScanError::look_failed(
+                                    &rel,
+                                    path,
+                                    Some(err.kind()),
+                                    err.to_string(),
+                                ));
+                        } else {
+                            filter.note_pruned(&rel);
+                        }
+                        continue;
+                    }
+                };
                 let mtime = metadata.modified().ok();
 
                 if !filter.allows_entry(Some(&rel), path, 0, mtime) {
@@ -479,6 +559,57 @@ impl FileEnumerator {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// scan-entry-look-ends-run: an entry the walk lists and cannot look at
+    /// — every one in a directory that can be read and not entered — is a
+    /// suppressed error of that entry's own, said to be so, and the walk
+    /// goes on; one whose name the rules leave out is no error. One such
+    /// look ended the whole walk with an error.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_cannot_be_looked_at_is_its_own_error_and_the_walk_goes_on() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("half/sub")).unwrap();
+        std::fs::write(root.join("half/f"), b"f").unwrap();
+        std::fs::write(root.join("half/x.log"), b"x").unwrap();
+        std::fs::write(root.join("top"), b"t").unwrap();
+        let half = root.join("half");
+        std::fs::set_permissions(&half, std::fs::Permissions::from_mode(0o644)).unwrap();
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(half.clone());
+        if std::fs::symlink_metadata(half.join("f")).is_ok() {
+            eprintln!("skipping: running privileged, a look below mode 644 is not refused");
+            return;
+        }
+        let mut filter = FileFilter::default();
+        filter.exclude_files = vec!["*.log".into()];
+        let (entries, outcome) = FileEnumerator::new(filter)
+            .enumerate_local_capturing(root)
+            .expect("the walk goes on");
+        let seen: Vec<PathBuf> = entries.into_iter().map(|e| e.relative_path).collect();
+        assert!(seen.contains(&PathBuf::from("top")), "{seen:?}");
+        let mut failed: Vec<(PathBuf, bool)> = outcome
+            .suppressed_errors
+            .iter()
+            .map(|error| (error.relative_path.clone().expect("named"), error.of_entry))
+            .collect();
+        failed.sort();
+        assert_eq!(
+            failed,
+            [
+                (PathBuf::from("half/f"), true),
+                (PathBuf::from("half/sub"), true)
+            ]
+        );
+    }
 
     #[test]
     fn enumerate_file_root_emits_file() {

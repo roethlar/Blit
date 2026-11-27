@@ -1791,7 +1791,6 @@ fn requested_but_unscanned(
     unreadable: &[crate::remote::transfer::source::Unreadable],
     read: Option<&HashSet<Vec<u8>>>,
 ) -> (Vec<crate::generated::FileFailure>, u64) {
-    use crate::remote::transfer::source::UnreadableKind;
     let mut report = ScanFailureReport::default();
     let Some(scope) = scope else {
         // Every entry the walk could not read, in a deterministic order.
@@ -1807,7 +1806,7 @@ fn requested_but_unscanned(
                 entry.path.clone(),
                 entry.raw.clone().unwrap_or_default(),
                 format!("source: {}", entry.reason),
-                entry.kind == UnreadableKind::Subtree,
+                entry.kind.reads_again(),
             );
         }
         return (report.out, report.dropped);
@@ -1869,8 +1868,7 @@ fn requested_but_unscanned(
         });
         let above = || {
             unreadable.iter().find(|entry| {
-                entry.kind == crate::remote::transfer::source::UnreadableKind::Subtree
-                    && entry.name().is_some_and(|dir| lies_below(&own, dir))
+                entry.kind.reads_again() && entry.name().is_some_and(|dir| lies_below(&own, dir))
             })
         };
         let reason = match at {
@@ -1912,7 +1910,7 @@ fn requested_but_unscanned(
             entry.path.clone(),
             entry.raw.clone().unwrap_or_default(),
             format!("source: unreadable at retry: {}", entry.reason),
-            entry.kind == UnreadableKind::Subtree,
+            entry.kind.reads_again(),
         );
     }
     // cr-r49-4: and what the walk could place nowhere, counted.
