@@ -39,10 +39,10 @@ const RELAY_DRAIN_LIMIT: Duration = Duration::from_secs(30);
 const RELAY_CUT: &str = "the transfer still held its log lane open when the run ended; events it \
                          had not handed over are missing";
 
-/// Why a log is incomplete when the transfer handed it events before it was
-/// started (log-events-before-start).
-const EVENTS_BEFORE_START: &str = "the transfer reported events before the log was started; they \
-                                   are missing";
+/// Why a log is incomplete when it was handed events before it was started
+/// (log-events-before-start; cr-jlr1-4: by a lane or recorded directly).
+const EVENTS_BEFORE_START: &str = "the run reported events before its log was started; they are \
+                                   missing";
 
 /// Where a machine keeps its logs, and whose they are.
 #[derive(Clone, Debug)]
@@ -717,10 +717,16 @@ impl RunLog {
 
     /// Record `body` now, in order with what the transfer reports (the
     /// CLI's own notes: a retry pass starting, a move's source removal).
+    ///
+    /// cr-jlr1-4: as a lane's event is — recorded before the log starts, it
+    /// is lost to the log, and the log's close says so (log-events-before-
+    /// start); after a close, it is the closed log's. Dropped in silence, a
+    /// failure recorded before the start was missing from a log whose close
+    /// and summary both said every event had reached it.
     pub async fn record(&self, body: EventBody) {
         let sender = {
-            let state = self.state();
-            let Some(active) = state.run.active.as_ref() else {
+            let mut state = self.state();
+            let Some(active) = state.open_log(None) else {
                 return;
             };
             active.sender.clone()
@@ -2314,6 +2320,66 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    /// cr-jlr1-4: an event recorded directly before the log starts is lost
+    /// to it, as a lane's is, and the log says so — incomplete, its summary
+    /// holding no evidence, the loss marked. The reviewer's: a failure
+    /// recorded before the start was dropped, and both the close's report
+    /// and the summary on disk said every event had reached the log. One
+    /// recorded after the start is in the log, which is whole; one recorded
+    /// after the close is the closed log's, and a log started again after it
+    /// is whole.
+    #[tokio::test]
+    async fn a_direct_record_before_the_start_leaves_the_log_incomplete() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed = |path: &str| EventBody::FileFailed {
+            path: path.into(),
+            reason: "denied".into(),
+            raw: None,
+            left_in_place: Some(false),
+        };
+        let log = RunLog::new(here(dir.path()), "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4");
+        log.record(failed("early.txt")).await;
+        log.start(Role::Initiator, RunInfo::default(), None);
+        let report = log
+            .close(Outcome::Failed, None, Some(RunTotals::default()))
+            .await
+            .expect("a report");
+        assert!(!report.complete, "{report:?}");
+        let path = report.path.expect("a log");
+        assert!(!summary_in(&path).all_events_logged);
+        assert!(
+            bodies_in(&path)
+                .iter()
+                .any(|body| matches!(body, EventBody::LogIncomplete { .. })),
+            "the loss marked"
+        );
+
+        let whole = RunLog::new(here(dir.path()), "b1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4");
+        whole.start(Role::Initiator, RunInfo::default(), None);
+        whole.record(failed("in.txt")).await;
+        let report = whole
+            .close(Outcome::Failed, None, Some(RunTotals::default()))
+            .await
+            .expect("a report");
+        assert!(report.complete, "{report:?}");
+        let path = report.path.expect("a log");
+        assert_eq!(failures_in(&path), ["in.txt"]);
+        assert!(summary_in(&path).all_events_logged);
+
+        whole.record(failed("late.txt")).await;
+        whole.start(
+            Role::Initiator,
+            RunInfo::default(),
+            next_run("c1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4"),
+        );
+        let again = whole
+            .close(Outcome::Ok, None, Some(RunTotals::default()))
+            .await
+            .expect("a report");
+        assert!(again.complete, "{again:?}");
+        assert!(failures_in(&again.path.expect("a log")).is_empty());
     }
 
     /// log-named-text: a failure the account names by its text alone is a
