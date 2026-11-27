@@ -1932,6 +1932,159 @@ mod mode_tests {
         }
     }
 
+    /// cr-alr1-5 (Linux): a link at `at` to `target` owned by another user —
+    /// one of this user's subordinate ids, in a user namespace of its own
+    /// (`unshare -r --map-auto`, then `chown -h`) — or `false` where none
+    /// can be made here (no `unshare`, no subordinate ids, no user
+    /// namespaces, or a namespace already, as `fold-run.sh` is).
+    #[cfg(target_os = "linux")]
+    fn a_link_of_another_user(target: &Path, at: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let made = std::process::Command::new("unshare")
+            .args(["-r", "--map-auto", "sh", "-c"])
+            .arg(r#"ln -s "$1" "$2" && chown -h 1:1 "$2""#)
+            .arg("sh")
+            .arg(target)
+            .arg(at)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        // SAFETY: `geteuid` takes nothing and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        made && std::fs::symlink_metadata(at).is_ok_and(|link| link.uid() != me)
+    }
+
+    /// cr-alr1-5 (Linux): a link the kernel will not follow — another user's,
+    /// in a directory any may write that keeps what each owns (sticky):
+    /// `fs.protected_symlinks` — is not followed; the kernel is asked the
+    /// same path for the answer. Where it refuses (`EACCES`) — the link the
+    /// last of a path, or the last of such a link's text: an alias's link
+    /// outside the root, a dangling one, a link at the name within it — to
+    /// write, to make and to resume are refused in its word, the file left
+    /// as it was and nothing made; where it follows — such a link on the way,
+    /// which it does not judge — they are not refused, and write where it
+    /// does. With `openat2` and without, and with no root held. Its text read
+    /// and followed by the walk alone, the copy wrote through a link the
+    /// kernel refused to follow.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_the_kernel_will_not_follow_is_not_followed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let top = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(top.join("dst").join("sub")).unwrap();
+        let root = top.join("dst");
+        let leaf = root.join("sub").join("leaf");
+        std::fs::write(&leaf, b"kept").unwrap();
+        let (outside, inside) = (top.join("sticky"), root.join("sticky"));
+        for sticky in [&outside, &inside] {
+            std::fs::create_dir(sticky).unwrap();
+            std::fs::set_permissions(sticky, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        }
+        let made = [
+            (leaf.clone(), outside.join("alias")),
+            (root.join("sub").join("new"), outside.join("absent")),
+            (root.join("sub"), outside.join("dalias")),
+            (Path::new("../sub/leaf").to_path_buf(), inside.join("link")),
+            (Path::new("../sub").to_path_buf(), inside.join("dlink")),
+        ]
+        .iter()
+        .all(|(target, at)| a_link_of_another_user(target, at));
+        if !made {
+            eprintln!("no link of another user can be made here: the guard stands down");
+            return;
+        }
+        std::os::unix::fs::symlink(outside.join("alias"), root.join("entry")).unwrap();
+        std::os::unix::fs::symlink(outside.join("absent"), root.join("made")).unwrap();
+        std::os::unix::fs::symlink(outside.join("dalias").join("leaf"), root.join("through"))
+            .unwrap();
+        // Each path, and whether the kernel refuses it.
+        let cases = [
+            (root.join("entry"), true),
+            (root.join("made"), true),
+            (inside.join("link"), true),
+            (inside.join("dlink").join("leaf"), false),
+            (root.join("through"), false),
+        ];
+        let kernel = |at: &Path| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(at)
+                .err()
+                .and_then(|error| error.raw_os_error())
+        };
+        let refusing: Vec<bool> = cases
+            .iter()
+            .map(|(at, _)| kernel(at) == Some(libc::EACCES))
+            .collect();
+        if refusing.iter().all(|refuses| !refuses) {
+            eprintln!(
+                "the kernel follows every link here (fs.protected_symlinks off): the guard stands down"
+            );
+            return;
+        }
+        for ((at, refuses), kernel_refuses) in cases.iter().zip(&refusing) {
+            assert_eq!(kernel_refuses, refuses, "the kernel: {}", at.display());
+        }
+        let within = Within::hold(&root);
+        let resumed = |at: &Path, within: Option<&Within>| {
+            super::resume::resolve_destination(at, within)
+                .map(|_| ())
+                .map_err(|error| {
+                    error
+                        .downcast_ref::<std::io::Error>()
+                        .and_then(std::io::Error::raw_os_error)
+                })
+        };
+        for refused in [false, true] {
+            for (at, refuses) in &cases {
+                let what = format!("no openat2: {refused}: {}", at.display());
+                super::NO_OPENAT2.with(|seam| seam.set(refused));
+                let opened = open_to_write(at, Some(&within), false).map(|mut file| {
+                    file.set_len(0).unwrap();
+                    std::io::Write::write_all(&mut file, b"new").unwrap();
+                });
+                let written = std::fs::read(&leaf).unwrap();
+                std::fs::write(&leaf, b"kept").unwrap();
+                let created = create_regular_within(at, Some(&within)).map(|_| ());
+                let resume = resumed(at, Some(&within));
+                super::NO_OPENAT2.with(|seam| seam.set(false));
+                if *refuses {
+                    let word =
+                        |result: std::io::Result<()>| result.err().and_then(|e| e.raw_os_error());
+                    assert_eq!(word(opened), Some(libc::EACCES), "{what}: to write");
+                    assert_eq!(word(created), Some(libc::EACCES), "{what}: to make");
+                    assert_eq!(resume, Err(Some(libc::EACCES)), "{what}: to resume");
+                    assert_eq!(written, b"kept", "{what}: left as it was");
+                    assert_eq!(std::fs::read(&leaf).unwrap(), b"kept", "{what}: not cut");
+                    assert!(
+                        !root.join("sub").join("new").exists(),
+                        "{what}: nothing made"
+                    );
+                } else {
+                    opened.unwrap_or_else(|e| panic!("{what}: to write: {e}"));
+                    assert_eq!(written, b"new", "{what}: written where the kernel writes");
+                    created.unwrap_or_else(|e| panic!("{what}: to make: {e}"));
+                    assert_eq!(resume, Ok(()), "{what}: to resume");
+                    std::fs::write(&leaf, b"kept").unwrap();
+                }
+            }
+        }
+        // No root held: the destination's resolution by its path.
+        for (at, refuses) in &cases[..2] {
+            assert!(*refuses);
+            assert_eq!(
+                resumed(at, None),
+                Err(Some(libc::EACCES)),
+                "{}",
+                at.display()
+            );
+        }
+    }
+
     /// cr-alr1-4 (Linux): an alias's resolution goes back up (`..`) only into
     /// the directory it came down through: one moved out of the destination
     /// after it was entered has its `..` outside, and the alias is refused —

@@ -629,6 +629,16 @@ pub(crate) fn resolve_by_path(dst: &Path, within: Option<&Path>, follow: bool) -
         if links > MAX_FOLLOWED_LINKS {
             eyre::bail!("{} is a chain of too many links", dst.display());
         }
+        // cr-alr1-5: followed only where the kernel would follow it
+        // ([`may_follow`]): asked to follow it, its refusal of permission is
+        // this resolution's.
+        #[cfg(target_os = "linux")]
+        if let Err(refused) = std::fs::metadata(&target) {
+            if refused.kind() == std::io::ErrorKind::PermissionDenied {
+                return Err(refused)
+                    .with_context(|| format!("following the link {}", target.display()));
+            }
+        }
         let named = std::fs::read_link(&target)
             .with_context(|| format!("reading the link {}", target.display()))?;
         if typed_as_directory(&named) {
@@ -737,6 +747,7 @@ pub(crate) fn resolve_beneath(
                 break;
             }
             walk.count_link()?;
+            may_follow(walk.here(), &name)?;
             let target = read_link_at(walk.here(), &name)?;
             if typed_as_directory(&target) {
                 return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
@@ -1308,6 +1319,33 @@ fn stat_at(
         return Err(std::io::Error::last_os_error());
     }
     Ok(found)
+}
+
+/// cr-alr1-5: whether the kernel lets the link `name` in `directory` be
+/// followed as the last name of a path — asked to follow it itself
+/// (`fstatat`, the link followed). Its refusal of permission is the walk's:
+/// `fs.protected_symlinks` keeps a link in a sticky directory any may write,
+/// owned by another than this user and the directory's owner, from being
+/// followed so, though its text may be read. The kernel judges the last name
+/// of each link's text in the chain the same way, so one asking decides the
+/// chain, an alias's links outside the root among them; a link on the way it
+/// does not judge, nor does the walk. What else it finds — a name not there,
+/// which may be one to make — is the walk's own to find, in its own words.
+/// Read and followed by the walk alone, a link the kernel refused to follow
+/// was followed, and the file it named written.
+#[cfg(target_os = "linux")]
+fn may_follow(directory: std::os::unix::io::RawFd, name: &std::ffi::CStr) -> std::io::Result<()> {
+    // SAFETY: `stat` is plain integers, filled by the call.
+    let mut found: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `directory` is open for the call; `name` is NUL-terminated
+    // and `found` a properly sized `stat`, both outliving it.
+    if unsafe { libc::fstatat(directory, name.as_ptr(), &mut found, 0) } < 0 {
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
