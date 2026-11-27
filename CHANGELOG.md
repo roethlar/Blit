@@ -666,6 +666,9 @@ holding one entry.
 
 ### Fixes
 
+- `--retry` tries again after a refused or reset connection, an unreachable
+  host, and a daemon lost in mid-transfer. It used to fail at once on a
+  daemon that was not listening yet — the case it is for.
 - **A source directory that cannot be read is no longer skipped in silence.**
   `copy` used to warn, copy the rest and exit 0. The directory is now a
   failure of the run, named with the files that did not land, exit 2, on

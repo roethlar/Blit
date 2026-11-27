@@ -47,6 +47,7 @@ where
                     return Err(err);
                 }
                 attempt_no += 1;
+                crate::remote::instrumentation::record_transfer_retry(u64::from(attempt_no));
                 eprintln!(
                     "blit: transfer failed, retrying ({attempt_no}/{retries}) in {}s: {err:#}",
                     wait.as_secs()

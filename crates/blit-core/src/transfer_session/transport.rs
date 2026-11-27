@@ -140,14 +140,21 @@ impl FrameRx for GrpcFrameRx {
             // carries only eyre, and the session's own SessionError
             // frames are the semantic error channel; this Err is a raw
             // transport failure the drivers surface as INTERNAL.
-            .map_err(|status| {
-                eyre!(
-                    "gRPC transport error ({:?}): {}",
-                    status.code(),
-                    status.message()
-                )
-            })
+            .map_err(transport_error)
     }
+}
+
+/// A raw transport failure of the inbound stream. retry-not-on-refused:
+/// the status stays in the chain, so the I/O beneath it — a connection
+/// reset or closed mid-transfer — reaches the fault's `io_kind` and
+/// `--retry`. Only its words were kept.
+fn transport_error(status: Status) -> eyre::Report {
+    let said = format!(
+        "gRPC transport error ({:?}): {}",
+        status.code(),
+        status.message()
+    );
+    eyre::Report::new(status).wrap_err(said)
 }
 
 /// Client outbound half: frames go into the mpsc whose `ReceiverStream`
@@ -224,6 +231,21 @@ mod tests {
         TransferFrame {
             frame: Some(transfer_frame::Frame::SourceDone(SourceDone {})),
         }
+    }
+
+    /// retry-not-on-refused: a stream reset beneath the status is a
+    /// retryable fault; a status the peer answered is not.
+    #[test]
+    fn a_transport_error_keeps_the_io_beneath_it() {
+        let reset = Status::from_error(Box::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset by peer",
+        )));
+        assert!(crate::remote::retry::is_retryable(&transport_error(reset)));
+        let answered = Status::unavailable("the daemon is going down");
+        assert!(!crate::remote::retry::is_retryable(&transport_error(
+            answered
+        )));
     }
 
     #[tokio::test]

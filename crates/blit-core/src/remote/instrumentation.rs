@@ -71,6 +71,13 @@ pub fn record_retry_wait_seconds(seconds: u64) {
     record("retry_wait_seconds", seconds);
 }
 
+/// retry-not-on-refused: one line per rerun of the whole transfer under
+/// `--retry` (`transfer_retry <n>`), so a test counts attempts without
+/// timing the run or reading its messages.
+pub fn record_transfer_retry(attempt: u64) {
+    record("transfer_retry", attempt);
+}
+
 pub(crate) fn record_cli_data_plane_outbound_bytes(bytes: u64) {
     if bytes > 0 {
         record("cli_data_plane_outbound_bytes", bytes);

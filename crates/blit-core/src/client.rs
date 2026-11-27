@@ -175,7 +175,16 @@ pub async fn connect_with_timeout(uri: String) -> Result<BlitClient<BlitChannel>
         .connect_timeout(CONNECT_TIMEOUT);
     let channel = tokio::time::timeout(CONNECT_TIMEOUT, endpoint.connect())
         .await
-        .map_err(|_| eyre::eyre!("connecting to {uri} timed out after {CONNECT_TIMEOUT:?}"))?
+        .map_err(|_| {
+            // retry-not-on-refused: the deadline is a timeout, as a fact.
+            eyre::Report::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("no connection within {CONNECT_TIMEOUT:?}"),
+            ))
+            .wrap_err(format!(
+                "connecting to {uri} timed out after {CONNECT_TIMEOUT:?}"
+            ))
+        })?
         .with_context(|| format!("connecting to {uri}"))?;
     Ok(BlitClient::new(bounded(channel)))
 }

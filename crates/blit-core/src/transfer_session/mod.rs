@@ -672,10 +672,11 @@ impl SessionFault {
     /// fault is about to replace (review otp-10a F5). Call at every
     /// site that stringifies an eyre chain into a fault.
     fn with_io_kind_from(mut self, report: &eyre::Report) -> Self {
-        self.io_kind = report
-            .chain()
-            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
-            .map(|io_err| io_err.kind());
+        // retry-not-on-refused: by the one reading of a chain's I/O kind,
+        // which also reads the HTTP/2 client's own errors — a stream over
+        // a broken connection hid its I/O error from a search for
+        // `io::Error` alone.
+        self.io_kind = report.chain().find_map(crate::remote::retry::io_kind_in);
         self
     }
 
@@ -716,6 +717,16 @@ impl SessionFault {
 
     fn internal(message: impl Into<String>) -> Self {
         Self::new(session_error::Code::Internal, message)
+    }
+
+    /// retry-not-on-refused: the peer's stream ended with no word from it —
+    /// no `SessionError`, no summary. A daemon that means to refuse says
+    /// so in a frame; one that went away mid-session is an early end of
+    /// the connection, as a fact `--retry` reads.
+    fn closed(message: impl Into<String>) -> Self {
+        let mut fault = Self::internal(message);
+        fault.io_kind = Some(std::io::ErrorKind::UnexpectedEof);
+        fault
     }
 
     fn read_only(message: impl Into<String>) -> Self {
@@ -1465,7 +1476,7 @@ async fn expect_frame(transport: &mut FrameTransport) -> Result<Frame> {
         Some(TransferFrame { frame: None }) => Err(eyre::Report::new(
             SessionFault::protocol_violation("frame with empty oneof"),
         )),
-        None => Err(eyre::Report::new(SessionFault::internal(
+        None => Err(eyre::Report::new(SessionFault::closed(
             "peer closed during session establish",
         ))),
     }
@@ -2035,15 +2046,16 @@ async fn source_recv_half(
         let received = match rx.recv().await {
             Ok(Some(f)) => f,
             Ok(None) => {
-                let _ = events.send(SourceEvent::Fault(SessionFault::internal(
+                let _ = events.send(SourceEvent::Fault(SessionFault::closed(
                     "peer closed before TransferSummary",
                 )));
                 return;
             }
             Err(err) => {
-                let _ = events.send(SourceEvent::Fault(SessionFault::internal(format!(
-                    "transport receive failed: {err:#}"
-                ))));
+                let _ = events.send(SourceEvent::Fault(
+                    SessionFault::internal(format!("transport receive failed: {err:#}"))
+                        .with_io_kind_from(&err),
+                ));
                 return;
             }
         };
@@ -5324,11 +5336,7 @@ async fn destination_session_inner(
         };
         let received = match received {
             Some(f) => f,
-            None => {
-                return Err(eyre::Report::new(SessionFault::internal(
-                    "peer closed mid-session",
-                )))
-            }
+            None => return Err(eyre::Report::new(SessionFault::closed("peer closed mid-session"))),
         };
         match received.frame {
             Some(Frame::ManifestEntry(header)) => {
@@ -6222,7 +6230,7 @@ async fn destination_session_inner(
                                     "unexpected {} during the mirror delete pass",
                                     frame_name(&other.frame)
                                 )),
-                                Ok(None) => eyre::Report::new(SessionFault::internal(
+                                Ok(None) => eyre::Report::new(SessionFault::closed(
                                     "peer closed mid-session",
                                 )),
                                 Err(err) => err,
@@ -11414,6 +11422,16 @@ mod tests {
         let (version, git) = id.split_once('+').expect("build id must be version+git");
         assert_eq!(version, env!("CARGO_PKG_VERSION"));
         assert!(!git.is_empty(), "git component must be non-empty");
+    }
+
+    /// retry-not-on-refused: a peer whose stream ended with no word from
+    /// it is retried; a refusal it said is not.
+    #[test]
+    fn a_peer_gone_without_a_word_is_an_early_end() {
+        let gone = eyre::Report::new(SessionFault::closed("peer closed mid-session"));
+        assert!(crate::remote::retry::is_retryable(&gone));
+        let said = eyre::Report::new(SessionFault::read_only("module is read-only"));
+        assert!(!crate::remote::retry::is_retryable(&said));
     }
 
     /// review otp-10a F5: converting a driver error into a

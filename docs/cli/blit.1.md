@@ -630,8 +630,11 @@ contents match.
 - `--retry N` — run the whole transfer again, up to N times, after a
   network failure such as a dropped connection or a stall (default 0).
   Each run compares again, so files already complete are not sent again;
-  with `--resume`, partial files continue. A daemon that cannot be reached
-  when the command starts is not retried: the command fails at once.
+  with `--resume`, partial files continue. A daemon that refuses the
+  connection, resets it or cannot be reached is tried again like any
+  other network failure; a name that does not resolve is not, and neither
+  is a refusal the daemon meant (an unknown or read-only module, another
+  version).
 - `--wait SECS` — wait between those runs (default 5).
 
 ## WHAT A TRANSFER CARRIES

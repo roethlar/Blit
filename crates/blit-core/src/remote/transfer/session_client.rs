@@ -1078,10 +1078,15 @@ fn transfer_open_refusal(status: tonic::Status) -> TransferOpenRefusal {
         tonic::Code::PermissionDenied => Code::DelegationRefused,
         _ => Code::Internal,
     };
-    TransferOpenRefusal(crate::transfer_session::SessionFault::refusal(
+    let mut fault = crate::transfer_session::SessionFault::refusal(
         code,
         format!("opening Transfer RPC: {}", status.message()),
-    ))
+    );
+    // retry-not-on-refused: a connection reset or closed as the RPC
+    // opened says so beneath the status; the fault keeps the kind, so
+    // `--retry` sees it. A status the daemon answered carries none.
+    fault.io_kind = crate::remote::retry::io_kind_in(&status);
+    TransferOpenRefusal(fault)
 }
 
 fn rpc_status_outcome(status: &tonic::Status) -> TransferLifecycleOutcome {
@@ -1121,15 +1126,23 @@ pub async fn connect_transfer_client_with_trace(
             return Err(eyre!("invalid endpoint uri {uri}: {err}"));
         }
     };
+    // retry-not-on-refused: the transport's error stays in the chain — the
+    // I/O kind beneath it (refused, reset, unreachable) is what `--retry`
+    // decides by. It was written into this message and dropped, and a
+    // refused connection was never tried again.
     let channel = match tokio::time::timeout(Duration::from_secs(30), conn.connect()).await {
         Ok(Ok(channel)) => channel,
         Ok(Err(err)) => {
             lifecycle_trace.record("control_connect_end", Some(TransferLifecycleOutcome::Error));
-            return Err(eyre!("connecting to {uri}: {err}"));
+            return Err(eyre::Report::new(err).wrap_err(format!("connecting to {uri}")));
         }
         Err(_) => {
             lifecycle_trace.record("control_connect_end", Some(TransferLifecycleOutcome::Error));
-            return Err(eyre!("timed out connecting to {uri}"));
+            return Err(eyre::Report::new(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "no connection within 30s",
+            ))
+            .wrap_err(format!("timed out connecting to {uri}")));
         }
     };
     lifecycle_trace.record(

@@ -28,19 +28,82 @@ use std::io;
 /// the same kind set (review otp-10a F5) — a mid-transfer socket reset
 /// stays retryable under `--retry` on the session paths.
 pub fn is_retryable(err: &eyre::Report) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<io::Error>()
-            .is_some_and(|io_err| is_retryable_io_kind(io_err.kind()))
-            || cause
-                .downcast_ref::<crate::transfer_session::SessionFault>()
-                .is_some_and(|fault| fault.io_kind.is_some_and(is_retryable_io_kind))
-    })
+    err.chain()
+        .any(|cause| kind_of(cause).is_some_and(is_retryable_io_kind))
+}
+
+/// The I/O kind one link of an error chain carries as a fact, read from
+/// its type and never from its words:
+///
+/// - an `io::Error`'s own kind;
+/// - the kind a [`SessionFault`] captured — directly, or inside the
+///   refusal of a session's opening (retry-not-on-refused: that refusal
+///   held the fault out of the chain, and a reset at the opening was never
+///   retried);
+/// - what the HTTP/2 client says in its own types: a request cancelled
+///   because its connection closed, or the connection closed, is an
+///   aborted connection; a message the connection ended before it was
+///   whole is an early end; a stream over a broken connection carries the
+///   connection's I/O error; a connection the peer sent away is aborted;
+///   a stream the peer refused before it began is a refused connection.
+///
+/// [`SessionFault`]: crate::transfer_session::SessionFault
+fn kind_of(cause: &(dyn std::error::Error + 'static)) -> Option<io::ErrorKind> {
+    if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+        return Some(io_err.kind());
+    }
+    if let Some(fault) = cause.downcast_ref::<crate::transfer_session::SessionFault>() {
+        return fault.io_kind;
+    }
+    if let Some(refusal) =
+        cause.downcast_ref::<crate::remote::transfer::session_client::TransferOpenRefusal>()
+    {
+        return refusal.0.io_kind;
+    }
+    if let Some(http) = cause.downcast_ref::<hyper::Error>() {
+        if http.is_canceled() || http.is_closed() {
+            return Some(io::ErrorKind::ConnectionAborted);
+        }
+        if http.is_incomplete_message() {
+            return Some(io::ErrorKind::UnexpectedEof);
+        }
+    }
+    if let Some(stream) = cause.downcast_ref::<h2::Error>() {
+        if let Some(io_err) = stream.get_io() {
+            return Some(io_err.kind());
+        }
+        if stream.is_go_away() {
+            return Some(io::ErrorKind::ConnectionAborted);
+        }
+        if stream.reason() == Some(h2::Reason::REFUSED_STREAM) {
+            return Some(io::ErrorKind::ConnectionRefused);
+        }
+    }
+    None
+}
+
+/// retry-not-on-refused: the first I/O kind in `error`'s chain of sources
+/// ([`kind_of`] for each link) — what a transport's error (a gRPC status,
+/// a connection's) says of the I/O beneath it, as a fact. A caller that
+/// must replace the error with its own keeps this, never its words.
+pub fn io_kind_in(error: &(dyn std::error::Error + 'static)) -> Option<io::ErrorKind> {
+    let mut next = Some(error);
+    while let Some(cause) = next {
+        if let Some(kind) = kind_of(cause) {
+            return Some(kind);
+        }
+        next = cause.source();
+    }
+    None
 }
 
 /// The transient-transport kind set. Public so callers (and the W1.1
 /// chain-preservation tests) can classify a bare kind without
 /// constructing a Report.
+///
+/// retry-not-on-refused: a host or network that cannot be reached is a
+/// network failure as a dropped connection is — a route that comes back,
+/// a link that is up again.
 pub fn is_retryable_io_kind(kind: io::ErrorKind) -> bool {
     matches!(
         kind,
@@ -51,6 +114,9 @@ pub fn is_retryable_io_kind(kind: io::ErrorKind) -> bool {
             | io::ErrorKind::BrokenPipe
             | io::ErrorKind::UnexpectedEof
             | io::ErrorKind::NotConnected
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::NetworkDown
     )
 }
 
@@ -77,6 +143,9 @@ mod tests {
             io::ErrorKind::BrokenPipe,
             io::ErrorKind::UnexpectedEof,
             io::ErrorKind::NotConnected,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::NetworkDown,
         ];
         for kind in retryable {
             assert!(is_retryable_io_kind(kind), "{kind:?} must be retryable");
@@ -97,6 +166,40 @@ mod tests {
             assert!(!is_retryable_io_kind(kind), "{kind:?} must be fatal");
             assert!(!is_retryable(&io_err(kind)), "{kind:?} via chain");
         }
+    }
+
+    /// retry-not-on-refused: what a transport says of the I/O beneath it
+    /// is read through its chain of sources — a gRPC status over a reset,
+    /// the refusal of a session's opening — and never from its words.
+    #[test]
+    fn the_kind_beneath_a_transport_error_classifies() {
+        let reset = || io::Error::new(io::ErrorKind::ConnectionReset, "reset");
+        let status = tonic::Status::from_error(Box::new(reset()));
+        assert_eq!(io_kind_in(&status), Some(io::ErrorKind::ConnectionReset));
+        assert!(is_retryable(
+            &eyre::Report::new(status).wrap_err("gRPC transport error")
+        ));
+        // A stream the peer refused before it began is retried; one it
+        // cancelled is not read as anything.
+        let refused = h2::Error::from(h2::Reason::REFUSED_STREAM);
+        let status = tonic::Status::from_error(Box::new(refused));
+        assert_eq!(io_kind_in(&status), Some(io::ErrorKind::ConnectionRefused));
+        let cancelled = h2::Error::from(h2::Reason::CANCEL);
+        assert_eq!(io_kind_in(&cancelled), None);
+        // A status with no I/O beneath it — the daemon's own answer.
+        let meant = tonic::Status::not_found("no such module: connection reset");
+        assert_eq!(io_kind_in(&meant), None);
+        assert!(!is_retryable(&eyre::Report::new(meant)));
+        // The refusal of an opening carries its fault's kind.
+        let mut fault = crate::transfer_session::SessionFault::refusal(
+            crate::generated::session_error::Code::Internal,
+            "opening Transfer RPC: operation was canceled",
+        );
+        fault.io_kind = Some(io::ErrorKind::ConnectionReset);
+        let refusal = crate::remote::transfer::session_client::TransferOpenRefusal(fault);
+        assert!(is_retryable(
+            &eyre::Report::new(refusal).wrap_err("pushing")
+        ));
     }
 
     #[test]
