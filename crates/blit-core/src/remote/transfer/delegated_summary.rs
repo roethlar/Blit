@@ -69,6 +69,8 @@ pub fn delegated_summary_from_session(
         source_ticket: summary.source_ticket.clone(),
         // cr-ecm13-3: the bytes of the failed names that are not text.
         failed_paths_raw: summary.failed_paths_raw.clone(),
+        // cr-r49-1: and which of them the source's scan could not read.
+        failed_paths_unread: summary.failed_paths_unread.clone(),
     }
 }
 
@@ -117,6 +119,7 @@ mod tests {
             left_in_place_raw: Vec::new(),
             removed_incomplete: Vec::new(),
             removed_incomplete_truncated: false,
+            failed_paths_unread: Vec::new(),
         }
     }
 

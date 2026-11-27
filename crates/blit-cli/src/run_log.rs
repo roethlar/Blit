@@ -1017,6 +1017,7 @@ mod tests {
                 path_shortened: false,
                 left_unknown: false,
                 identity_known: false,
+                unread: false,
             }],
             ..RunTotals::default()
         };
@@ -1078,6 +1079,7 @@ mod tests {
                     path_shortened: false,
                     left_unknown: false,
                     identity_known: false,
+                    unread: false,
                 },
                 blit_core::remote::transfer::sink::FileFailure {
                     relative_path: shown.clone(),
@@ -1087,6 +1089,7 @@ mod tests {
                     path_shortened: false,
                     left_unknown: false,
                     identity_known: false,
+                    unread: false,
                 },
             ],
             // Review cr-jl4-1: which failures left their own copy is kept.

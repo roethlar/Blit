@@ -308,9 +308,22 @@ fn freed_during_the_wait(
     dst_named: &str,
     counters: &Path,
 ) -> Output {
+    freed_during_the_wait_with(verb, dir, &[], src_named, dst_named, counters)
+}
+
+/// [`freed_during_the_wait`], the run given `rules` besides.
+fn freed_during_the_wait_with(
+    verb: &[&str],
+    dir: &Path,
+    rules: &[&str],
+    src_named: &str,
+    dst_named: &str,
+    counters: &Path,
+) -> Output {
     let mut cmd: Command = cli_command();
     cmd.arg("--diagnostics-counter-file").arg(counters);
     cmd.args(verb).args(["--retries", "1", "--retry-wait", "4"]);
+    cmd.args(rules);
     cmd.arg(src_named).arg(dst_named);
     let child = cmd
         .stdout(Stdio::piped())
@@ -441,4 +454,95 @@ fn a_directory_named_by_bytes_is_retried_by_its_bytes() {
         fs::read(dst.join(OsStr::from_bytes(b"dup\xfe/inside"))).unwrap(),
         b"the sibling's"
     );
+}
+
+/// cr-r49-1: a retry reads a directory freed during the wait by the run's
+/// own rules — what the run's exclude and size rule leave out stays out —
+/// on every route. The retry's list took the directory whole, the rules
+/// bypassed: `locked/skip.secret` landed, and the run exited 0.
+#[test]
+fn a_directory_freed_during_the_wait_is_read_by_the_runs_own_rules() {
+    let routes = Routes::new();
+    for route in ROUTES {
+        let (src, src_named, dst, dst_named) = routes.ends(route, "rules");
+        fs::create_dir_all(src.join("locked/deeper")).unwrap();
+        fs::write(src.join("kept.secret"), b"out").unwrap();
+        fs::write(src.join("locked/b"), b"b").unwrap();
+        fs::write(src.join("locked/skip.secret"), b"out").unwrap();
+        fs::write(src.join("locked/big"), vec![b'x'; 100]).unwrap();
+        fs::write(src.join("locked/deeper/d"), b"d").unwrap();
+        let Some(_unlock) = lock(&[src.join("locked")]) else {
+            return;
+        };
+        let counters = routes.ctx.workspace.join(format!("{route}-rules-counters"));
+        let output = freed_during_the_wait_with(
+            &["copy", "--json"],
+            &src.join("locked"),
+            &["--exclude", "*.secret", "--max-size", "10"],
+            &src_named,
+            &dst_named,
+            &counters,
+        );
+        assert_eq!(output.status.code(), Some(0), "{route}: {}", said(&output));
+        assert_eq!(json_of(&output)["files_failed"], 0, "{route}");
+        assert_eq!(fs::read(dst.join("locked/b")).unwrap(), b"b", "{route}");
+        assert_eq!(
+            fs::read(dst.join("locked/deeper/d")).unwrap(),
+            b"d",
+            "{route}"
+        );
+        for out in ["kept.secret", "locked/skip.secret", "locked/big"] {
+            assert!(
+                !dst.join(out).exists(),
+                "{route}: {out} is left out, as the run's rules say\n{}",
+                said(&output)
+            );
+        }
+    }
+}
+
+/// cr-r49-1: a `--files-from` line that names a directory selects what the
+/// run's first pass selects for it — nothing below it: the directory is
+/// reported not found, exit 2 — and its retry does exactly the same, on
+/// every route. The retry's list took the directory whole: what it held
+/// landed, listed or not, and the run exited 0.
+#[test]
+fn a_listed_directory_is_retried_as_the_first_pass_read_it() {
+    let routes = Routes::new();
+    for route in ROUTES {
+        let (src, src_named, dst, dst_named) = routes.ends(route, "listed");
+        fs::create_dir_all(src.join("dir")).unwrap();
+        fs::write(src.join("dir/unlisted"), b"u").unwrap();
+        fs::write(src.join("other"), b"o").unwrap();
+        let list = routes.ctx.workspace.join(format!("{route}-list"));
+        fs::write(&list, b"dir\n").unwrap();
+        let list = list.display().to_string();
+        let output = blit(&[
+            "copy",
+            "--json",
+            "--retries",
+            "1",
+            "--retry-wait",
+            "0",
+            "--files-from",
+            &list,
+            &src_named,
+            &dst_named,
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(EXIT_PARTIAL_FAILURE),
+            "{route}: {}",
+            said(&output)
+        );
+        let summary = json_of(&output);
+        assert_eq!(summary["files_failed"], 1, "{route}: {summary}");
+        assert_eq!(failed_paths(&summary), ["dir"], "{route}: {summary}");
+        assert!(
+            !dst.join("dir/unlisted").exists(),
+            "{route}: nothing the list does not name lands\n{}",
+            said(&output)
+        );
+        assert!(!dst.join("other").exists(), "{route}");
+    }
 }

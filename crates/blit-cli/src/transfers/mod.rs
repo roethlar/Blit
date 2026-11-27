@@ -71,6 +71,8 @@ fn filter_inputs<'a>(args: &'a TransferArgs, source_root: Option<&'a Path>) -> F
         retry_only: args.retry_only.as_ref(),
         retry_left: args.retry_left,
         retry_only_raw: args.retry_only_raw.as_ref(),
+        retry_unread: args.retry_unread.as_ref(),
+        retry_unread_raw: args.retry_unread_raw.as_ref(),
         source_root,
         ignore_case: args.ignore_case,
         min_size: args.min_size.as_deref(),
@@ -1764,6 +1766,8 @@ mod tests {
             retry_left: false,
             retry_only_raw: None,
             retry_left_in_place_raw: None,
+            retry_unread: None,
+            retry_unread_raw: None,
         };
 
         runtime().block_on(local::run_local_transfer_quiet(
@@ -1841,6 +1845,8 @@ mod tests {
             retry_left: false,
             retry_only_raw: None,
             retry_left_in_place_raw: None,
+            retry_unread: None,
+            retry_unread_raw: None,
         };
 
         runtime().block_on(local::run_local_transfer_quiet(
@@ -1924,6 +1930,8 @@ mod tests {
             retry_left: false,
             retry_only_raw: None,
             retry_left_in_place_raw: None,
+            retry_unread: None,
+            retry_unread_raw: None,
         }
     }
 

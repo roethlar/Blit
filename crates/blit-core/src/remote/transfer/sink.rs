@@ -205,6 +205,11 @@ pub struct FileFailure {
     /// again from the manifest. In memory only: the wire carries the
     /// identity itself.
     pub identity_known: bool,
+    /// cr-r49-1: the entry is one the source's scan could not read — a
+    /// directory it could not list — and its retry reads what stands there
+    /// again by the run's own rules. Set where the scan knows it, never read
+    /// from `reason`.
+    pub unread: bool,
 }
 
 impl FileFailure {
@@ -237,6 +242,7 @@ impl FileFailure {
             left_in_place: self.left_in_place,
             left_unknown: self.left_unknown,
             failed_path_at: 0,
+            unread: self.unread,
         }
     }
 
@@ -254,6 +260,8 @@ impl FileFailure {
             // cr-ecm37-3: as the wire carries it (contract 32).
             left_unknown: wire.left_unknown,
             identity_known: false,
+            // cr-r49-1: as the wire carries it.
+            unread: wire.unread,
         }
     }
 }
@@ -405,6 +413,10 @@ pub struct SinkOutcome {
     /// known by the text instead, a known failure and a write site's of a
     /// sibling of its spelling were one identity for two failures.
     unnamed_texts: std::collections::HashSet<String>,
+    /// cr-r49-1: the failed identities that are an entry the source's scan
+    /// could not read ([`FileFailure::unread`]) — exact, uncapped, merged
+    /// like `failed_identities`, so the retry set says it of each.
+    unread: std::collections::HashSet<(String, Option<Vec<u8>>)>,
 }
 
 impl SinkOutcome {
@@ -425,6 +437,7 @@ impl SinkOutcome {
             left_unknown: std::collections::HashSet::new(),
             left_unknown_total: 0,
             unnamed_texts: std::collections::HashSet::new(),
+            unread: std::collections::HashSet::new(),
         }
     }
 
@@ -475,7 +488,14 @@ impl SinkOutcome {
     /// looked at.
     pub fn failed_unknown(relative_path: impl Into<String>, reason: impl Into<String>) -> Self {
         let mut outcome = Self::default();
-        outcome.record_failure_as(relative_path.into(), None, reason.into(), None, false);
+        outcome.record_failure_as(
+            relative_path.into(),
+            None,
+            reason.into(),
+            None,
+            false,
+            false,
+        );
         outcome
     }
 
@@ -495,12 +515,27 @@ impl SinkOutcome {
         raw_relative_path: Option<Vec<u8>>,
         reason: impl Into<String>,
     ) {
+        self.record_scan_failure(relative_path, raw_relative_path, reason, false);
+    }
+
+    /// cr-r49-1: [`record_known_failure`](Self::record_known_failure) for a
+    /// failure a source's scan reported, saying whether the entry is one
+    /// the scan could not read (`unread`) — the retry set says it of the
+    /// entry, exactly.
+    pub fn record_scan_failure(
+        &mut self,
+        relative_path: impl Into<String>,
+        raw_relative_path: Option<Vec<u8>>,
+        reason: impl Into<String>,
+        unread: bool,
+    ) {
         self.record_failure_as(
             relative_path.into(),
             raw_relative_path,
             reason.into(),
             Some(false),
             true,
+            unread,
         );
     }
 
@@ -531,12 +566,14 @@ impl SinkOutcome {
             reason.into(),
             Some(left_in_place),
             false,
+            false,
         );
     }
 
     /// Record one per-file failure with its disposition: `Some(true)` it left
     /// this run's copy, `Some(false)` it left nothing, `None` (cr-ecm37-3)
-    /// that is not known.
+    /// that is not known — and (cr-r49-1) whether it is an entry the
+    /// source's scan could not read.
     fn record_failure_as(
         &mut self,
         relative_path: String,
@@ -544,7 +581,12 @@ impl SinkOutcome {
         reason: String,
         left: Option<bool>,
         known: bool,
+        unread: bool,
     ) {
+        if unread {
+            self.unread
+                .insert((relative_path.clone(), raw_relative_path.clone()));
+        }
         let left_in_place = left == Some(true);
         if left.is_none() {
             self.left_unknown.insert(relative_path.clone());
@@ -592,6 +634,7 @@ impl SinkOutcome {
                 left_unknown: left.is_none(),
                 identity_known: known,
                 path_shortened: false,
+                unread,
             });
         }
     }
@@ -671,6 +714,7 @@ impl SinkOutcome {
             .saturating_add(other.left_unknown_total);
         self.unnamed_texts
             .extend(other.unnamed_texts.iter().cloned());
+        self.unread.extend(other.unread.iter().cloned());
     }
 
     /// cr-rework-1: the failed paths whose failure left this run's own
@@ -898,6 +942,29 @@ impl SinkOutcome {
             raw.clear();
         }
         (paths, raw, truncated)
+    }
+
+    /// cr-r49-1: whether each of `paths` (with `raw` at their places, or
+    /// none) — the list [`wire_failed_identities`](Self::wire_failed_identities)
+    /// gave — is an entry the source's scan could not read, at its place;
+    /// no list at all when none is.
+    pub fn wire_failed_unread(&self, paths: &[String], raw: &[Vec<u8>]) -> Vec<bool> {
+        if self.unread.is_empty() {
+            return Vec::new();
+        }
+        let marks: Vec<bool> = paths
+            .iter()
+            .enumerate()
+            .map(|(at, path)| {
+                let bytes = raw.get(at).filter(|bytes| !bytes.is_empty()).cloned();
+                self.unread.contains(&(path.clone(), bytes))
+            })
+            .collect();
+        if marks.iter().any(|unread| *unread) {
+            marks
+        } else {
+            Vec::new()
+        }
     }
 
     /// cr-ecm13-3: the exact bytes of each of `paths` — what
@@ -7587,6 +7654,7 @@ mod tests {
                 path_shortened: false,
                 left_unknown: false,
                 identity_known: false,
+                unread: false,
             })
             .collect();
         unbounded.files_failed_total = unbounded.failures.len() as u64;
@@ -7634,6 +7702,7 @@ mod tests {
             removed_incomplete: Vec::new(),
             removed_incomplete_truncated: false,
             left_in_place_raw: Vec::new(),
+            failed_paths_unread: Vec::new(),
         }
     }
 
@@ -7842,6 +7911,7 @@ mod tests {
             path_shortened: false,
             left_unknown: false,
             identity_known: false,
+            unread: false,
         };
         assert_eq!(FileFailure::from_wire(&failure.to_wire()), failure);
     }

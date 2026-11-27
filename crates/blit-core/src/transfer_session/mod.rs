@@ -1705,10 +1705,13 @@ fn record_scan_failures(
 ) {
     for failure in failures {
         let failure = crate::remote::transfer::sink::FileFailure::from_wire(failure);
-        contained.record_known_failure(
+        // cr-r49-1: and whether it is an entry the scan could not read, as
+        // the scan said it.
+        contained.record_scan_failure(
             failure.relative_path,
             failure.raw_relative_path,
             failure.reason,
+            failure.unread,
         );
     }
 }
@@ -1725,15 +1728,26 @@ fn record_scan_failures(
 /// a failure no name is given for — the count stays exact.
 ///
 /// Scoped (a retry, cr-ssc6-1), each requested path the walk did not put
-/// on the manifest, as before — save one now a directory read whole: a
-/// listed path admits what lies below it (`FileFilter::allows_entry`), so
-/// a directory that failed is tried again whole, and is accounted for by
-/// what of it the manifest holds. And each entry the walk could not read
-/// below a requested path is a failure of its own.
+/// on the manifest, as before — save an entry the retry reads again
+/// (cr-r49-1: one the run's scan could not read, which the list's filter
+/// reads by the run's own rules, `FileFilter::allows_entry`), accounted
+/// for by what of it the manifest holds. And each entry the walk could not
+/// read below such an entry is a failure of its own.
 ///
 /// `root` is the source the scan walked, where a requested path that is a
 /// directory with nothing on the manifest is looked at (it may hold
 /// nothing); `None` takes every such path for missing.
+///
+/// cr-r49-1: each failure says whether it is an entry the scan could not
+/// read (`FileFailure.unread`) — a directory it could not list — so that
+/// the retry reads it again by the run's own rules and asks for every
+/// other as the exact path it is. Of a retry's list, only the entries it
+/// reads again (`unread_targets`) are accounted for by what lies below
+/// them, and only below them is what could not be read a failure: an
+/// exact path admits nothing below it, and neither does a list of names
+/// (`--files-from`), so what could not be read below one of its lines
+/// hides nothing it selected, save a listed path, which is reported
+/// itself.
 /// unreadable-dir-exit-0: for people, how much of the source a scan could
 /// not read, with the first entry named: `1 entry could not be read:
 /// locked (source: cannot read this directory: …)`.
@@ -1752,14 +1766,17 @@ fn unread_entries(complete: &ManifestComplete) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn requested_but_unscanned(
     scope: Option<&HashSet<PathBuf>>,
+    unread_targets: &HashSet<PathBuf>,
     unnamed: &[String],
     scanned: &HashSet<Vec<u8>>,
     sole_name: Option<&str>,
     unreadable: &[crate::remote::transfer::source::Unreadable],
     root: Option<&Path>,
 ) -> (Vec<crate::generated::FileFailure>, u64) {
+    use crate::remote::transfer::source::UnreadableKind;
     let mut report = ScanFailureReport::default();
     let Some(scope) = scope else {
         // Every entry the walk could not read, in a deterministic order.
@@ -1775,6 +1792,7 @@ fn requested_but_unscanned(
                 entry.path.clone(),
                 entry.raw.clone().unwrap_or_default(),
                 format!("source: {}", entry.reason),
+                entry.kind == UnreadableKind::Subtree,
             );
         }
         return (report.out, report.dropped);
@@ -1785,34 +1803,41 @@ fn requested_but_unscanned(
     // cr-ecm13-3: each with the exact bytes of its name where that is not
     // text. A requested name that was not found was reported by its text
     // alone; the retry after that asked for the text — another name.
-    let mut requested: Vec<(String, Vec<u8>, Option<&PathBuf>)> = scope
+    let mut requested: Vec<(String, Vec<u8>, Option<&PathBuf>, bool)> = scope
         .iter()
         .map(|requested| {
             (
                 crate::path_posix::relative_path_to_posix(requested),
                 crate::raw_name::raw_relative_bytes(requested).unwrap_or_default(),
                 Some(requested),
+                unread_targets.contains(requested),
             )
         })
-        .filter(|(rel, raw, _)| {
+        .filter(|(rel, raw, _, _)| {
             let own: &[u8] = if raw.is_empty() { rel.as_bytes() } else { raw };
             !scanned.contains(own) && Some(rel.as_str()) != sole_sent
         })
-        .chain(unnamed.iter().map(|text| (text.clone(), Vec::new(), None)))
+        .chain(
+            unnamed
+                .iter()
+                .map(|text| (text.clone(), Vec::new(), None, false)),
+        )
         .collect();
     requested.sort();
     requested.dedup();
-    // The names the scope asks for, each by its own bytes; the empty path
-    // is the mark for the source itself and holds nothing below it here.
-    let asked: Vec<Vec<u8>> = scope
+    // cr-r49-1: the entries the list reads again, each by its own bytes;
+    // the empty path is the mark for the source itself and holds nothing
+    // below it here.
+    let reread: Vec<Vec<u8>> = scope
         .iter()
+        .filter(|requested| unread_targets.contains(*requested))
         .map(|requested| {
             let rel = crate::path_posix::relative_path_to_posix(requested);
             crate::raw_name::raw_relative_bytes(requested).unwrap_or_else(|| rel.into_bytes())
         })
         .filter(|own| !own.is_empty())
         .collect();
-    for (rel, raw_relative_path, native) in requested {
+    for (rel, raw_relative_path, native, unread) in requested {
         let own: Vec<u8> = if raw_relative_path.is_empty() {
             rel.as_bytes().to_vec()
         } else {
@@ -1835,16 +1860,21 @@ fn requested_but_unscanned(
         };
         let reason = match (at, native) {
             (Some(entry), _) => format!("source: unreadable at retry: {}", entry.reason),
-            (None, _) if !own.is_empty() && scanned.iter().any(|name| lies_below(name, &own)) => {
-                // A directory, tried again whole: what it holds is on the
-                // manifest.
+            (None, _)
+                if unread
+                    && !own.is_empty()
+                    && scanned.iter().any(|name| lies_below(name, &own)) =>
+            {
+                // A directory read again: what of it the run's rules take
+                // is on the manifest.
                 continue;
             }
             (None, Some(native))
-                if !own.is_empty()
+                if unread
+                    && !own.is_empty()
                     && root.is_some_and(|root| holds_nothing(&root.join(native))) =>
             {
-                // A directory read whole that holds nothing.
+                // A directory read again that holds nothing.
                 continue;
             }
             (None, _) => match above() {
@@ -1852,16 +1882,17 @@ fn requested_but_unscanned(
                 None => "source: missing at retry (not found by the retry scan)".to_string(),
             },
         };
-        report.push(rel, raw_relative_path, reason);
+        report.push(rel, raw_relative_path, reason, unread);
     }
-    // What the walk could not read below a requested directory: each a
-    // failure of its own, which the next pass asks for by its name.
+    // What the walk could not read below an entry read again: each a
+    // failure of its own, which the next pass asks for by its name — and
+    // reads again, when it is a directory.
     let mut below: Vec<&crate::remote::transfer::source::Unreadable> = unreadable
         .iter()
         .filter(|entry| {
             entry
                 .name()
-                .is_some_and(|name| asked.iter().any(|dir| lies_below(name, dir)))
+                .is_some_and(|name| reread.iter().any(|dir| lies_below(name, dir)))
         })
         .collect();
     below.sort_by(|a, b| (a.name(), &a.path).cmp(&(b.name(), &b.path)));
@@ -1870,6 +1901,7 @@ fn requested_but_unscanned(
             entry.path.clone(),
             entry.raw.clone().unwrap_or_default(),
             format!("source: unreadable at retry: {}", entry.reason),
+            entry.kind == UnreadableKind::Subtree,
         );
     }
     (report.out, report.dropped)
@@ -1897,7 +1929,13 @@ struct ScanFailureReport {
 }
 
 impl ScanFailureReport {
-    fn push(&mut self, relative_path: String, raw_relative_path: Vec<u8>, reason: String) {
+    fn push(
+        &mut self,
+        relative_path: String,
+        raw_relative_path: Vec<u8>,
+        reason: String,
+        unread: bool,
+    ) {
         let cost = relative_path.len() + raw_relative_path.len() + reason.len() + 8;
         // cr-fix2-2: the diagnostics name cap forces the dropped-count
         // path in tests; production is bounded by the byte budget alone.
@@ -1917,6 +1955,7 @@ impl ScanFailureReport {
             path_shortened: false,
             left_unknown: false,
             failed_path_at: 0,
+            unread,
         });
     }
 }
@@ -2696,6 +2735,7 @@ async fn source_send_half(
         let sole_name = sole_name_of(scan_source.root(), scan_source.files_from_exact());
         let (scan_failures, scan_failures_dropped) = requested_but_unscanned(
             scan_source.files_from_scope().as_ref(),
+            &scan_source.files_from_unread(),
             &scan_source.files_from_unnamed(),
             &names_found,
             sole_name.as_deref(),
@@ -2905,6 +2945,7 @@ async fn source_send_half(
                                             path_shortened: false,
                                             left_unknown: false,
                                             failed_path_at: 0,
+                                            unread: false,
                                         },
                                     )))
                                     .await?;
@@ -4039,6 +4080,7 @@ async fn send_payload_records(
                     path_shortened: false,
                     left_unknown: false,
                     failed_path_at: 0,
+                    unread: false,
                 })))
                 .await?;
             }
@@ -4061,6 +4103,7 @@ async fn send_payload_records(
                             path_shortened: false,
                             left_unknown: false,
                             failed_path_at: 0,
+                            unread: false,
                         })))
                         .await?;
                         continue;
@@ -4079,6 +4122,7 @@ async fn send_payload_records(
                             path_shortened: false,
                             left_unknown: false,
                             failed_path_at: 0,
+                            unread: false,
                         })))
                         .await?;
                         continue;
@@ -4096,6 +4140,7 @@ async fn send_payload_records(
                         path_shortened: false,
                         left_unknown: false,
                         failed_path_at: 0,
+                        unread: false,
                     })))
                     .await?;
                     continue;
@@ -4187,6 +4232,7 @@ async fn send_payload_records(
                         path_shortened: false,
                         left_unknown: false,
                         failed_path_at: 0,
+                        unread: false,
                     })))
                     .await?;
                 }
@@ -4331,6 +4377,7 @@ async fn send_resume_block_records(
                     path_shortened: false,
                     left_unknown: false,
                     failed_path_at: 0,
+                    unread: false,
                 })))
                 .await?;
                 return Ok(());
@@ -6344,6 +6391,10 @@ async fn destination_session_inner(
                     contained_failures.named_raw(|text| granted_raw_names.get(text).cloned());
                 let (retry_paths, failed_paths_raw, retry_paths_truncated) =
                     contained_failures.wire_failed_identities();
+                // cr-r49-1: and which of them the source's scan could not
+                // read.
+                let failed_paths_unread =
+                    contained_failures.wire_failed_unread(&retry_paths, &failed_paths_raw);
                 // cr-ecm13-3: and the bytes of those that are not text.
                 // cr-ecm37-3: and an account inexact where the report cannot
                 // carry every failure whose disposition is not known.
@@ -6377,6 +6428,7 @@ async fn destination_session_inner(
                     failed_paths: retry_paths,
                     failed_paths_truncated: retry_paths_truncated,
                     failed_paths_raw,
+                    failed_paths_unread,
                     left_in_place,
                     left_in_place_truncated,
                     left_in_place_raw,
@@ -8421,8 +8473,15 @@ mod tests {
             [("sent.txt".to_string(), FileHeader::default())].into();
         let unnamed = vec!["./dot.txt".to_string(), "/abs.txt".to_string()];
         let sent = names_of(&sent);
-        let (failures, dropped) =
-            requested_but_unscanned(Some(&scope), &unnamed, &sent, None, &[], None);
+        let (failures, dropped) = requested_but_unscanned(
+            Some(&scope),
+            &none_reread(),
+            &unnamed,
+            &sent,
+            None,
+            &[],
+            None,
+        );
         assert_eq!(dropped, 0);
         let reported: Vec<(&str, &str)> = failures
             .iter()
@@ -8439,10 +8498,15 @@ mod tests {
         );
         // No list in force: nothing was requested.
         assert!(
-            requested_but_unscanned(None, &unnamed, &sent, None, &[], None)
+            requested_but_unscanned(None, &none_reread(), &unnamed, &sent, None, &[], None)
                 .0
                 .is_empty()
         );
+    }
+
+    /// cr-r49-1: a list that reads no entry again.
+    fn none_reread() -> HashSet<PathBuf> {
+        HashSet::new()
     }
 
     /// The names a manifest of texts holds, for the guards that write
@@ -8470,7 +8534,7 @@ mod tests {
         .into();
         let missing = |found: &[&[u8]]| -> Vec<(String, Vec<u8>)> {
             let scanned: HashSet<Vec<u8>> = found.iter().map(|name| name.to_vec()).collect();
-            requested_but_unscanned(Some(&scope), &[], &scanned, None, &[], None)
+            requested_but_unscanned(Some(&scope), &none_reread(), &[], &scanned, None, &[], None)
                 .0
                 .into_iter()
                 .map(|failure| (failure.relative_path, failure.raw_relative_path))
@@ -8543,8 +8607,15 @@ mod tests {
             reason: "Permission denied".into(),
             kind: crate::remote::transfer::source::UnreadableKind::Subtree,
         }];
-        let (missing, _) =
-            requested_but_unscanned(Some(&scope), &[], &HashSet::new(), None, &unreadable, None);
+        let (missing, _) = requested_but_unscanned(
+            Some(&scope),
+            &none_reread(),
+            &[],
+            &HashSet::new(),
+            None,
+            &unreadable,
+            None,
+        );
         let reasons: HashMap<Vec<u8>, &str> = missing
             .iter()
             .map(|failure| (failure.raw_relative_path.clone(), failure.reason.as_str()))
@@ -8586,69 +8657,122 @@ mod tests {
             unread("gone.txt", None, Vanished),
             unread("dup\u{FFFD}", Some(b"dup\xff"), Subtree),
         ];
-        let (failures, dropped) =
-            requested_but_unscanned(None, &[], &HashSet::new(), None, &unreadable, None);
-        let named: Vec<(&str, &[u8], &str)> = failures
+        let (failures, dropped) = requested_but_unscanned(
+            None,
+            &none_reread(),
+            &[],
+            &HashSet::new(),
+            None,
+            &unreadable,
+            None,
+        );
+        let named: Vec<(&str, &[u8], &str, bool)> = failures
             .iter()
             .map(|failure| {
                 (
                     failure.relative_path.as_str(),
                     failure.raw_relative_path.as_slice(),
                     failure.reason.as_str(),
+                    failure.unread,
+                )
+            })
+            .collect();
+        // cr-r49-1: and each says whether it is an entry the scan could not
+        // read — a directory — or a file it selected.
+        assert_eq!(
+            named,
+            [
+                ("dup\u{FFFD}", &b"dup\xff"[..], "source: Subtree", true),
+                ("gone.txt", &b""[..], "source: Vanished", false),
+                ("locked", &b""[..], "source: Subtree", true),
+            ]
+        );
+        assert_eq!(dropped, 1, "the entry with no name is counted");
+        // And nothing for a scan that read everything.
+        assert_eq!(
+            requested_but_unscanned(None, &none_reread(), &[], &HashSet::new(), None, &[], None),
+            (Vec::new(), 0)
+        );
+    }
+
+    /// unreadable-dir-exit-0, cr-r49-1: a retry reads a directory that could
+    /// not be read again. What of it is on the manifest accounts for it;
+    /// what below it still cannot be read is a failure of its own, and is
+    /// read again on the next pass if it is a directory; a path a directory
+    /// above it hid is said to be so, and is the exact path it is.
+    #[test]
+    fn a_retry_accounts_for_a_directory_by_what_it_holds() {
+        use crate::remote::transfer::source::UnreadableKind::*;
+        let scope: HashSet<PathBuf> = [PathBuf::from("locked"), PathBuf::from("x/y")].into();
+        let reread: HashSet<PathBuf> = [PathBuf::from("locked")].into();
+        let scanned: HashSet<Vec<u8>> = [b"locked/b".to_vec()].into();
+        let unreadable = [
+            unread("locked/deeper", None, Subtree),
+            unread("locked/gone", None, Vanished),
+            unread("x", None, Subtree),
+            unread("elsewhere", None, Subtree),
+        ];
+        let (failures, dropped) = requested_but_unscanned(
+            Some(&scope),
+            &reread,
+            &[],
+            &scanned,
+            None,
+            &unreadable,
+            None,
+        );
+        let named: Vec<(&str, &str, bool)> = failures
+            .iter()
+            .map(|failure| {
+                (
+                    failure.relative_path.as_str(),
+                    failure.reason.as_str(),
+                    failure.unread,
                 )
             })
             .collect();
         assert_eq!(
             named,
             [
-                ("dup\u{FFFD}", &b"dup\xff"[..], "source: Subtree"),
-                ("gone.txt", &b""[..], "source: Vanished"),
-                ("locked", &b""[..], "source: Subtree"),
-            ]
-        );
-        assert_eq!(dropped, 1, "the entry with no name is counted");
-        // And nothing for a scan that read everything.
-        assert_eq!(
-            requested_but_unscanned(None, &[], &HashSet::new(), None, &[], None),
-            (Vec::new(), 0)
-        );
-    }
-
-    /// unreadable-dir-exit-0: a retry of a directory that failed takes it
-    /// whole. What of it is on the manifest accounts for it; what below it
-    /// still cannot be read is a failure of its own; a path a directory
-    /// above it hid is said to be so.
-    #[test]
-    fn a_retry_accounts_for_a_directory_by_what_it_holds() {
-        use crate::remote::transfer::source::UnreadableKind::*;
-        let scope: HashSet<PathBuf> = [PathBuf::from("locked"), PathBuf::from("x/y")].into();
-        let scanned: HashSet<Vec<u8>> = [b"locked/b".to_vec()].into();
-        let unreadable = [
-            unread("locked/deeper", None, Subtree),
-            unread("x", None, Subtree),
-            unread("elsewhere", None, Subtree),
-        ];
-        let (failures, dropped) =
-            requested_but_unscanned(Some(&scope), &[], &scanned, None, &unreadable, None);
-        let named: Vec<(&str, &str)> = failures
-            .iter()
-            .map(|failure| (failure.relative_path.as_str(), failure.reason.as_str()))
-            .collect();
-        assert_eq!(
-            named,
-            [
-                ("x/y", "source: unreadable at retry: x: Subtree"),
-                ("locked/deeper", "source: unreadable at retry: Subtree"),
+                ("x/y", "source: unreadable at retry: x: Subtree", false),
+                (
+                    "locked/deeper",
+                    "source: unreadable at retry: Subtree",
+                    true
+                ),
+                (
+                    "locked/gone",
+                    "source: unreadable at retry: Vanished",
+                    false
+                ),
             ]
         );
         assert_eq!(dropped, 0);
+        // cr-r49-1: the same names in a list of names, or as exact paths:
+        // nothing below one is taken, so nothing below it is accounted, and
+        // what could not be read there hides nothing the list selected.
+        let (failures, _) = requested_but_unscanned(
+            Some(&scope),
+            &none_reread(),
+            &[],
+            &scanned,
+            None,
+            &unreadable,
+            None,
+        );
+        let named: Vec<(&str, bool)> = failures
+            .iter()
+            .map(|failure| (failure.relative_path.as_str(), failure.unread))
+            .collect();
+        assert_eq!(named, [("locked", false), ("x/y", false)]);
         // Nothing of it on the manifest: missing — unless it is there, read
         // whole, and holds nothing.
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir(dir.path().join("locked")).unwrap();
         let scope: HashSet<PathBuf> = [PathBuf::from("locked")].into();
         let empty = HashSet::new();
-        let missing = |root| requested_but_unscanned(Some(&scope), &[], &empty, None, &[], root).0;
+        let missing =
+            |root| requested_but_unscanned(Some(&scope), &reread, &[], &empty, None, &[], root).0;
         assert_eq!(missing(None).len(), 1);
         assert!(missing(Some(dir.path())).is_empty());
         std::fs::write(dir.path().join("locked/arrived"), b"").unwrap();
@@ -8681,8 +8805,15 @@ mod tests {
                 kind: crate::remote::transfer::source::UnreadableKind::Subtree,
             },
         ];
-        let (missing, _) =
-            requested_but_unscanned(Some(&scope), &[], &HashSet::new(), None, &unreadable, None);
+        let (missing, _) = requested_but_unscanned(
+            Some(&scope),
+            &none_reread(),
+            &[],
+            &HashSet::new(),
+            None,
+            &unreadable,
+            None,
+        );
         let reasons: HashMap<&str, &str> = missing
             .iter()
             .map(|failure| (failure.relative_path.as_str(), failure.reason.as_str()))
@@ -8708,8 +8839,15 @@ mod tests {
             PathBuf::from("plain.txt"),
         ]
         .into();
-        let (missing, dropped) =
-            requested_but_unscanned(Some(&scope), &[], &HashSet::new(), None, &[], None);
+        let (missing, dropped) = requested_but_unscanned(
+            Some(&scope),
+            &none_reread(),
+            &[],
+            &HashSet::new(),
+            None,
+            &[],
+            None,
+        );
         assert_eq!(dropped, 0);
         let by_text: HashMap<&str, &[u8]> = missing
             .iter()
@@ -8740,6 +8878,7 @@ mod tests {
         let missing = |exact: bool| {
             requested_but_unscanned(
                 Some(&scope),
+                &none_reread(),
                 &[],
                 &sent,
                 sole_name_of(root, exact).as_deref(),
@@ -8764,11 +8903,19 @@ mod tests {
                 .iter()
                 .map(|path| (path.to_string(), FileHeader::default()))
                 .collect();
-            requested_but_unscanned(Some(&scope), &[], &names_of(&sent), sole, &[], None)
-                .0
-                .into_iter()
-                .map(|failure| (failure.relative_path, failure.reason))
-                .collect()
+            requested_but_unscanned(
+                Some(&scope),
+                &none_reread(),
+                &[],
+                &names_of(&sent),
+                sole,
+                &[],
+                None,
+            )
+            .0
+            .into_iter()
+            .map(|failure| (failure.relative_path, failure.reason))
+            .collect()
         };
         assert!(missing(&[""], Some("Report.txt")).is_empty());
         let not_found = "source: missing at retry (not found by the retry scan)".to_string();
@@ -8790,11 +8937,19 @@ mod tests {
             [PathBuf::from("Report.txt"), PathBuf::from("other.txt")].into();
         let sent: HashMap<String, FileHeader> = [(String::new(), FileHeader::default())].into();
         let missing = |sole: Option<&str>, sent: &HashMap<String, FileHeader>| -> Vec<String> {
-            requested_but_unscanned(Some(&scope), &[], &names_of(sent), sole, &[], None)
-                .0
-                .into_iter()
-                .map(|failure| failure.relative_path)
-                .collect()
+            requested_but_unscanned(
+                Some(&scope),
+                &none_reread(),
+                &[],
+                &names_of(sent),
+                sole,
+                &[],
+                None,
+            )
+            .0
+            .into_iter()
+            .map(|failure| failure.relative_path)
+            .collect()
         };
         assert_eq!(missing(Some("Report.txt"), &sent), ["other.txt"]);
         // Another name is another file; and a source that sent nothing

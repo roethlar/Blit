@@ -699,9 +699,11 @@ At the source:
 - A directory that cannot be read is a failure of the run: it is named
   with the files that did not land, what is in it is not sent, and the
   exit status is 2. Everything else is copied. `mirror` deletes nothing
-  after such a scan. A retry pass tries the directory again, and takes all
-  of it once it can be read; `move` keeps its whole source while any of it
-  is still unread when the retries are done. A `move` from a daemon copies
+  after such a scan. A retry pass reads the directory again once it can be,
+  by the run's own patterns, sizes and ages: what they leave out stays out,
+  and what in it still cannot be read is a failure of its own. `move` keeps
+  its whole source while any of it is still unread when the retries are
+  done. A `move` from a daemon copies
   nothing over such a scan: it is refused, and keeps its source.
 
 ## JOBS
@@ -812,7 +814,9 @@ Sends again only the files a run made here failed to send, as a new run
 with that run's options. It writes where the run wrote. The retry of a
 `mirror` sends those files and deletes nothing. The retry of a `move` is
 the move again: it sends what has not landed and removes the source only
-once everything has. A run that failed no files is said so, and nothing is
+once everything has. A directory the run could not read is asked for as
+itself: nothing in it is sent, and it fails again — run the transfer again
+to read it. A run that failed no files is said so, and nothing is
 done. A job file must hold a run (one written by `--export` or by `blit
 jobs export JOB_ID`).
 

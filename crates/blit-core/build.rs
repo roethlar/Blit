@@ -19,6 +19,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     tonic_prost_build::configure()
         .build_server(true)
         .build_client(true)
+        // cr-r49-1: the closing summary of a delegated run is the largest
+        // frame of its progress stream by far, and comes once — it rides
+        // boxed, so every other frame does not carry its size.
+        .boxed(".blit.v2.DelegatedPullProgress.payload.summary")
         .compile_protos(&[proto_file.as_path()], &[proto_dir.as_path()])?;
     Ok(())
 }

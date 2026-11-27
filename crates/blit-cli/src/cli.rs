@@ -546,6 +546,14 @@ pub struct TransferArgs {
     /// text names. Never a flag.
     #[arg(skip)]
     pub retry_only_raw: Option<std::collections::HashSet<Vec<u8>>>,
+    /// cr-r49-1 internal: the entries of `retry_only` (by text) and
+    /// `retry_only_raw` (by bytes) that are an entry the run's scan could
+    /// not read — read again by the run's own rules, every other the exact
+    /// path it is. Never a flag.
+    #[arg(skip)]
+    pub retry_unread: Option<std::collections::HashSet<PathBuf>>,
+    #[arg(skip)]
+    pub retry_unread_raw: Option<std::collections::HashSet<Vec<u8>>>,
     /// The same for `retry_left_in_place`. Never a flag.
     #[arg(skip)]
     pub retry_left_in_place_raw: Option<std::collections::HashSet<Vec<u8>>>,

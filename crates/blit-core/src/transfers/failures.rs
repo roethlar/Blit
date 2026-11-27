@@ -103,6 +103,7 @@ mod tests {
             path_shortened: false,
             left_unknown: false,
             identity_known: false,
+            unread: false,
         }
     }
 
@@ -170,6 +171,7 @@ mod tests {
             path_shortened: false,
             left_unknown: false,
             failed_path_at: 0,
+            unread: false,
         }];
         let read_back = failures_from_wire(&wire);
         assert_eq!(read_back.len(), 1);

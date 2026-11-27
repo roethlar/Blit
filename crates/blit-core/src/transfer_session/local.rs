@@ -402,6 +402,10 @@ pub struct LocalMirrorSummary {
     /// cr-ecm13-3: the exact bytes of each of `failed_paths` whose name is
     /// not text, at its place (`TransferSummary.failed_paths_raw`).
     pub failed_paths_raw: Vec<Vec<u8>>,
+    /// cr-r49-1: whether each of `failed_paths` is an entry the source's
+    /// scan could not read, at its place, or none when none is
+    /// (`TransferSummary.failed_paths_unread`).
+    pub failed_paths_unread: Vec<bool>,
     /// cr-rework-1: the subset of `failed_paths` whose failure left this
     /// run's own incomplete copy at the destination (see
     /// `TransferSummary.left_in_place`).
@@ -690,6 +694,10 @@ impl TransferSource for DestSubtreeExcludedSource {
 
     fn files_from_exact(&self) -> bool {
         self.inner.files_from_exact()
+    }
+
+    fn files_from_unread(&self) -> std::collections::HashSet<PathBuf> {
+        self.inner.files_from_unread()
     }
 
     fn root(&self) -> &Path {
@@ -1090,6 +1098,7 @@ pub async fn run_local_session(
         failed_paths: outcome.summary.failed_paths.clone(),
         failed_paths_truncated: outcome.summary.failed_paths_truncated,
         failed_paths_raw: outcome.summary.failed_paths_raw.clone(),
+        failed_paths_unread: outcome.summary.failed_paths_unread.clone(),
         left_in_place: outcome.summary.left_in_place.clone(),
         left_in_place_truncated: outcome.summary.left_in_place_truncated,
         left_in_place_raw: outcome.summary.left_in_place_raw.clone(),

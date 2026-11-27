@@ -3744,6 +3744,8 @@ mod retry_name_tests {
                 max_age: None,
                 resolved: None,
                 files_from_read: None,
+                retry_unread: None,
+                retry_unread_raw: None,
             })
             .unwrap();
         assert_eq!(spec.files_from, ["plain.txt"]);

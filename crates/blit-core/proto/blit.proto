@@ -932,6 +932,17 @@ message FilterSpec {
   // retry ran with `ignore_existing` off and replaced whatever stood
   // there.)
   bool files_from_left = 14;
+  // cr-r49-1: the entries of a retry's exact list (`files_from_exact`)
+  // that are an entry the run's scan could not read — a directory it could
+  // not list — each also in `files_from` (text) or `files_from_raw`
+  // (bytes), named here the same way. What stands at such a path and below
+  // it is read again under THIS spec's own rules — its include, exclude,
+  // size and age rules, which a list otherwise bypasses — as the run's
+  // first pass read the rest; every other entry of the list passes as the
+  // exact path it is, and nothing below it does. Ignored on a list that is
+  // not exact.
+  repeated string files_from_unread = 15;
+  repeated bytes files_from_unread_raw = 16;
 }
 
 // How the origin decides which files need transfer when both sides
@@ -1146,6 +1157,8 @@ message DelegatedPullSummary {
   // Contract 26 (cr-ecm13-3): see TransferSummary.failed_paths_raw,
   // re-encoded verbatim.
   repeated bytes failed_paths_raw = 17;
+  // cr-r49-1: see TransferSummary.failed_paths_unread, re-encoded verbatim.
+  repeated bool failed_paths_unread = 18;
 }
 
 message DelegatedPullError {
@@ -1604,6 +1617,12 @@ message FileFailure {
   // carry it. A reader takes the name from there: `relative_path` may be
   // shortened for the wire.
   uint32 failed_path_at = 7;
+  // cr-r49-1: the failed entry is one the source's scan could not read —
+  // a directory it could not list — and not a file it selected: a retry
+  // reads what stands there again under the run's own rules
+  // (`FilterSpec.files_from_unread`). Set where the scan knows it, never
+  // read from `reason`.
+  bool unread = 8;
 }
 
 // DESTINATION → SOURCE at close: the end that wrote bytes and
@@ -1667,6 +1686,12 @@ message TransferSummary {
   // nearest it, which is another name: a retry that asked for it sent the
   // file that really bears that name, and never the one that failed.
   repeated bytes failed_paths_raw = 16;
+  // cr-r49-1: whether each path of `failed_paths` is an entry the source's
+  // scan could not read (`FileFailure.unread`), at its place in that list.
+  // Either no entry at all (none is), or one for every path. The retry asks
+  // for such a path as one to read again under the run's own rules
+  // (`FilterSpec.files_from_unread`), and for every other as itself.
+  repeated bool failed_paths_unread = 17;
 }
 
 // Structured refusal/abort — an end says why before closing.

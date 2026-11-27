@@ -177,6 +177,7 @@ mod tests {
             path_shortened: false,
             left_unknown: false,
             identity_known: false,
+            unread: false,
         }
     }
 

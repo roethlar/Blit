@@ -521,6 +521,12 @@ impl DelegatedPullOutcome {
         &self.summary.failed_paths_raw
     }
 
+    /// cr-r49-1: whether each failed path is an entry the source's scan
+    /// could not read, at its place (see `TransferSummary.failed_paths_unread`).
+    pub fn failed_paths_unread(&self) -> &[bool] {
+        &self.summary.failed_paths_unread
+    }
+
     pub fn left_in_place_raw(&self) -> &[Vec<u8>] {
         &self.summary.left_in_place_raw
     }
@@ -834,7 +840,7 @@ where
                 report_bytes_progress(progress, &mut bytes_progress_state, &bytes);
             }
             Some(DelegatedPayload::Summary(done)) => {
-                summary = Some(done);
+                summary = Some(*done);
                 break;
             }
             Some(DelegatedPayload::Error(error)) => {
@@ -1165,6 +1171,7 @@ mod tests {
             removed_incomplete: Vec::new(),
             removed_incomplete_truncated: false,
             left_in_place_raw: Vec::new(),
+            failed_paths_unread: Vec::new(),
         };
         let endpoint = delegated_endpoint(RemotePath::Module {
             module: "mod".to_string(),

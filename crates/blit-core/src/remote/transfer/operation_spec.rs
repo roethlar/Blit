@@ -326,6 +326,23 @@ pub(crate) fn filter_from_spec(spec: ProtoFilterSpec) -> Result<FileFilter> {
             &spec.files_from_raw,
             crate::raw_name::destination_can_store_raw_names(),
         ));
+        // cr-r49-1: the entries a retry's list reads again, by the same
+        // reading as its other names — each in the list too.
+        if spec.files_from_exact {
+            let mut unread = std::collections::HashSet::new();
+            for name in &spec.files_from_unread {
+                if let Some(path) = listed_name(name, cfg!(windows))? {
+                    unread.insert(path);
+                }
+            }
+            unread.extend(raw_listed(
+                &spec.files_from_unread_raw,
+                crate::raw_name::destination_can_store_raw_names(),
+            ));
+            unread.retain(|path| !path.as_os_str().is_empty());
+            listed.extend(unread.iter().cloned());
+            filter.files_from_unread = unread;
+        }
         filter.files_from = Some(listed);
         // cr-ecm12-1: what kind of list it is travels with it.
         filter.files_from_exact = spec.files_from_exact;
@@ -350,6 +367,8 @@ pub fn spec_holds_a_list(spec: &ProtoFilterSpec) -> bool {
         || !spec.files_from.is_empty()
         || !spec.files_from_raw.is_empty()
         || !spec.files_from_unnamed.is_empty()
+        || !spec.files_from_unread.is_empty()
+        || !spec.files_from_unread_raw.is_empty()
 }
 
 /// mirror-list-deletes-unlisted: a mirror (`mirror`) asked for with a list
@@ -979,6 +998,8 @@ mod tests {
             files_from_left: false,
             ignore_case: false,
             files_from_set: false,
+            files_from_unread: Vec::new(),
+            files_from_unread_raw: Vec::new(),
         });
         let err = NormalizedTransferOperation::from_spec(spec).unwrap_err();
         let msg = format!("{err:#}");
@@ -1006,6 +1027,8 @@ mod tests {
             files_from_left: false,
             ignore_case: false,
             files_from_set: false,
+            files_from_unread: Vec::new(),
+            files_from_unread_raw: Vec::new(),
         });
         let err = NormalizedTransferOperation::from_spec(spec).unwrap_err();
         let msg = format!("{err:#}");
@@ -1423,6 +1446,8 @@ mod tests {
             files_from_left: false,
             ignore_case: false,
             files_from_set: false,
+            files_from_unread: Vec::new(),
+            files_from_unread_raw: Vec::new(),
         });
         let normalized = NormalizedTransferOperation::from_spec(spec).unwrap();
         let filter = normalized.filter.expect("filter should pass through");

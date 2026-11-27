@@ -67,6 +67,8 @@ pub async fn run_check(args: &CheckArgs) -> Result<ExitCode> {
         max_age: args.max_age.as_deref(),
         // cr-ecm5-3: the resolution just reported on, not another one.
         resolved: Some(&resolved),
+        retry_unread: None,
+        retry_unread_raw: None,
     })?;
 
     let use_checksum = args.checksum;

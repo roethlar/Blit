@@ -67,6 +67,15 @@ pub struct FileFilter {
     /// for the source itself is the empty path, and any other entry of it
     /// is a CHILD, which a source that has since become one file is not.
     pub files_from_exact: bool,
+    /// cr-r49-1: the entries of a list of exact paths (`files_from_exact`,
+    /// a retry's) that are an entry the run's scan could not read — a
+    /// directory it could not list — each also in `files_from`. What stands
+    /// at one and below it passes only by this filter's own rules (include,
+    /// exclude, size, age), as the run's first pass would have taken it,
+    /// and an exclude prunes there as it did then. Every other entry of the
+    /// list is the exact path it is, and admits nothing below it. Ignored
+    /// on a list of names.
+    pub files_from_unread: HashSet<PathBuf>,
     /// cr-ecm12-2, cr-ecm13-1: the list's paths are those at which a
     /// failed write of this run left its own incomplete copy — a retry's,
     /// of an `--ignore-existing` run. The end that writes copies to such a
@@ -774,6 +783,7 @@ impl FileFilter {
             files_from: self.files_from.clone(),
             files_from_unnamed: self.files_from_unnamed.clone(),
             files_from_exact: self.files_from_exact,
+            files_from_unread: self.files_from_unread.clone(),
             files_from_left: self.files_from_left,
             ignore_case: self.ignore_case,
             destination: self.destination.clone(),
@@ -813,7 +823,15 @@ impl FileFilter {
     /// or when `files_from` is set (a listed path passes whatever the
     /// excludes say, so the walk must not drop it). Every other rule still
     /// applies wherever the full filter runs.
+    ///
+    /// cr-r49-1: save a retry's list that reads entries again
+    /// (`files_from_unread`): the walk then takes the whole filter, which
+    /// prunes below those entries alone, as the run's first pass pruned
+    /// there, and nowhere else.
     pub fn pruning_rules(&self) -> Option<FileFilter> {
+        if self.rereads() {
+            return Some(self.clone_without_cache());
+        }
         if self.files_from.is_some()
             || (self.exclude_files.is_empty() && self.exclude_dirs.is_empty())
         {
@@ -1167,9 +1185,16 @@ impl FileFilter {
         // files_from is exclusive: only listed paths pass. Other rules
         // are bypassed because the user explicitly enumerated targets.
         if let Some(ref allowed) = self.files_from {
-            return rel_path.is_some_and(|p| {
-                allowed.contains(p) || (self.files_from_exact && listed_above(allowed, p))
-            });
+            let Some(p) = rel_path else {
+                return false;
+            };
+            if allowed.contains(p) && !self.files_from_unread.contains(p) {
+                return true;
+            } // cr-r49-1: an entry the run's scan could not read is read again
+              // as the run read the rest — by the rules below, never whole.
+            if !self.reread_at(p) {
+                return false;
+            }
         }
 
         // cr-ecm2-2: the name's own bytes, never a lossy copy of them.
@@ -1231,8 +1256,9 @@ impl FileFilter {
     /// Check if a directory should be included (walked).
     fn should_include_dir(&self, rel_path: &Path, abs_path: &Path) -> bool {
         // files_from doesn't restrict dir traversal — we still need to
-        // descend into directories to find listed files.
-        if self.files_from.is_some() {
+        // descend into directories to find listed files. cr-r49-1: below an
+        // entry read again, the run's excludes prune as on its first pass.
+        if self.files_from.is_some() && !self.reread_at(rel_path) {
             return true;
         }
 
@@ -1263,15 +1289,22 @@ impl FileFilter {
     }
 }
 
-/// unreadable-dir-exit-0: a list of exact paths — a retry's — names a
-/// directory that failed (one the scan could not read), and the directory
-/// is tried again whole: whatever lies below a listed path passes. The
-/// empty path is the list's mark for the source itself (cr-ecm7-1) and
-/// lists nothing below it.
-fn listed_above(allowed: &HashSet<PathBuf>, rel: &Path) -> bool {
-    rel.ancestors()
-        .skip(1)
-        .any(|above| !above.as_os_str().is_empty() && allowed.contains(above))
+impl FileFilter {
+    /// cr-r49-1: a retry's list reads entries again (`files_from_unread`).
+    pub fn rereads(&self) -> bool {
+        self.files_from.is_some() && self.files_from_exact && !self.files_from_unread.is_empty()
+    }
+
+    /// cr-r49-1: `rel` is an entry a retry's list reads again, or lies
+    /// below one — by its components, so `lockedx` is not below `locked`.
+    /// The empty path, the list's mark for the source itself (cr-ecm7-1),
+    /// is never one.
+    fn reread_at(&self, rel: &Path) -> bool {
+        self.rereads()
+            && rel
+                .ancestors()
+                .any(|at| !at.as_os_str().is_empty() && self.files_from_unread.contains(at))
+    }
 }
 
 impl Default for FileFilter {
@@ -1288,6 +1321,7 @@ impl Default for FileFilter {
             files_from: None,
             files_from_unnamed: Vec::new(),
             files_from_exact: false,
+            files_from_unread: HashSet::new(),
             files_from_left: false,
             ignore_case: false,
             destination: None,
@@ -1455,28 +1489,52 @@ mod tests {
         filter.allows_entry(Some(Path::new(rel)), Path::new(rel), 1, None)
     }
 
-    /// unreadable-dir-exit-0: a retry's list of exact paths takes a listed
-    /// directory whole — what lies below a listed path passes. A list of
-    /// names typed by a person does not, and the empty path, the mark for
-    /// the source itself, lists nothing below it.
+    /// cr-r49-1 (rewritten from unreadable-dir-exit-0's
+    /// `an_exact_list_takes_what_lies_below_a_listed_path`): a retry's list
+    /// reads an entry the scan could not read again by the run's own rules
+    /// — what lies below it passes only as the run's first pass would have
+    /// taken it, and an exclude prunes there. An exact path that failed
+    /// admits nothing below it, and neither does a list of names, nor the
+    /// empty path, the mark for the source itself. It took whatever lay
+    /// below any listed path, the run's rules bypassed.
     #[test]
-    fn an_exact_list_takes_what_lies_below_a_listed_path() {
-        let listed = |exact: bool, paths: &[&str]| FileFilter {
-            files_from: Some(paths.iter().map(PathBuf::from).collect()),
+    fn a_retry_reads_an_unread_entry_again_by_the_runs_own_rules() {
+        let listed = |exact: bool, paths: &[&str], unread: &[&str]| FileFilter {
+            files_from: Some(paths.iter().chain(unread).map(PathBuf::from).collect()),
             files_from_exact: exact,
+            files_from_unread: unread.iter().map(PathBuf::from).collect(),
+            exclude_files: vec!["*.secret".into(), "cache".into()],
+            max_size: Some(10),
             ..FileFilter::default()
         };
-        let retry = listed(true, &["locked", "a/file"]);
+        let retry = listed(true, &["a/file"], &["locked"]);
         assert!(allows(&retry, "locked/b"));
         assert!(allows(&retry, "locked/deeper/d"));
+        assert!(!allows(&retry, "locked/skip.secret"), "the run's exclude");
+        assert!(
+            !retry.allows_entry(Some(Path::new("locked/big")), Path::new("big"), 11, None),
+            "the run's size rule"
+        );
+        assert!(!retry.allows_dir(Path::new("locked/cache"), Path::new("locked/cache")));
+        assert!(
+            retry.allows_dir(Path::new("other/cache"), Path::new("other/cache")),
+            "an exclude prunes below an entry read again, and nowhere else"
+        );
         assert!(allows(&retry, "a/file"));
+        assert!(!allows(&retry, "a/file/below"), "an exact path is itself");
         assert!(!allows(&retry, "a/other"));
         assert!(
             !allows(&retry, "lockedx/b"),
             "a name that begins as one listed"
         );
-        assert!(!allows(&listed(false, &["locked"]), "locked/b"));
-        assert!(!allows(&listed(true, &[""]), "anything"));
+        assert!(
+            allows(&listed(true, &["x.secret"], &[]), "x.secret"),
+            "an exact path passes whatever the rules say, as it did"
+        );
+        assert!(!allows(&listed(false, &["locked"], &[]), "locked/b"));
+        assert!(!allows(&listed(false, &[], &["locked"]), "locked/b"));
+        assert!(!allows(&listed(true, &["", "locked"], &[]), "locked/b"));
+        assert!(!allows(&listed(true, &[], &[""]), "anything"));
     }
 
     /// `.java/fonts/x`, `a/.java/y`, `a/b/.java/deep/z`, plus files that

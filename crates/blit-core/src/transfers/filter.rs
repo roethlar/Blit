@@ -45,6 +45,12 @@ pub struct FilterInputs<'a> {
     /// any host can send them; only a host that holds such names turns them
     /// into its own paths.
     pub retry_only_raw: Option<&'a std::collections::HashSet<Vec<u8>>>,
+    /// cr-r49-1: the entries of `retry_only` (by text) and `retry_only_raw`
+    /// (by bytes) that are an entry the run's scan could not read — read
+    /// again by the run's own rules (`FileFilter.files_from_unread`), every
+    /// other the exact path it is. Never set by a CLI flag.
+    pub retry_unread: Option<&'a std::collections::HashSet<PathBuf>>,
+    pub retry_unread_raw: Option<&'a std::collections::HashSet<Vec<u8>>>,
     /// cr-ecm12-2: the retry's paths are those at which this run left its
     /// own incomplete copy (`FileFilter.files_from_left`).
     pub retry_left: bool,
@@ -219,6 +225,36 @@ pub fn build(inputs: &FilterInputs<'_>) -> Result<FileFilter> {
             )
         }));
     }
+    // cr-r49-1: and which of them the run's scan could not read — each
+    // listed too, whatever list held it.
+    if filter.files_from_exact {
+        let unread: std::collections::HashSet<PathBuf> = inputs
+            .retry_unread
+            .into_iter()
+            .flatten()
+            .cloned()
+            .chain(
+                inputs
+                    .retry_unread_raw
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|raw| {
+                        crate::raw_name::path_from_received_raw(
+                            raw,
+                            crate::raw_name::destination_can_store_raw_names(),
+                        )
+                    }),
+            )
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        if !unread.is_empty() {
+            filter
+                .files_from
+                .get_or_insert_with(Default::default)
+                .extend(unread.iter().cloned());
+        }
+        filter.files_from_unread = unread;
+    }
     // R58-F12: validate glob patterns at filter-construction
     // time. The runtime build_globset silently drops invalid
     // patterns (which is OK as a defense-in-depth fallback for
@@ -338,7 +374,35 @@ pub fn build_spec(inputs: &FilterInputs<'_>) -> Result<crate::generated::FilterS
             || inputs.files_from_read.is_some()
             || inputs.retry_only.is_some()
             || inputs.retry_only_raw.is_some(),
+        files_from_unread: Vec::new(),
+        files_from_unread_raw: Vec::new(),
     };
+    // cr-r49-1: which of a retry's entries its run's scan could not read,
+    // named as the list names them (each is in the list too).
+    if spec.files_from_exact {
+        let mut unread: Vec<String> = inputs
+            .retry_unread
+            .into_iter()
+            .flatten()
+            .filter(|path| {
+                !path.as_os_str().is_empty() && crate::raw_name::raw_relative_bytes(path).is_none()
+            })
+            .map(|path| crate::path_posix::relative_path_to_posix(path))
+            .collect();
+        unread.sort();
+        unread.dedup();
+        spec.files_from_unread = unread;
+        let mut unread_raw: Vec<Vec<u8>> = inputs
+            .retry_unread
+            .into_iter()
+            .flatten()
+            .filter_map(|path| crate::raw_name::raw_relative_bytes(path))
+            .chain(inputs.retry_unread_raw.into_iter().flatten().cloned())
+            .collect();
+        unread_raw.sort();
+        unread_raw.dedup();
+        spec.files_from_unread_raw = unread_raw;
+    }
     if let Some(s) = inputs.min_size {
         spec.min_size = Some(parse_size(s).with_context(|| format!("--min-size {s}"))?);
     }
@@ -1999,6 +2063,8 @@ mod tests {
             min_age: None,
             max_age: None,
             resolved: None,
+            retry_unread: None,
+            retry_unread_raw: None,
         })
         .unwrap();
         let listed = filter.files_from.expect("a list");
@@ -2118,6 +2184,8 @@ mod tests {
             min_age: None,
             max_age: None,
             resolved: None,
+            retry_unread: None,
+            retry_unread_raw: None,
         }
     }
 

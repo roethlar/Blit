@@ -215,6 +215,7 @@ async fn run_remote_to_remote_direct_inner(
             removed_incomplete: Vec::new(),
             removed_incomplete_truncated: false,
             left_in_place_raw: Vec::new(),
+            failed_paths_unread: Vec::new(),
         };
         let state = DeferredDelegatedState {
             summary,
@@ -398,6 +399,8 @@ mod delegated_options_tests {
             retry_left: false,
             retry_only_raw: None,
             retry_left_in_place_raw: None,
+            retry_unread: None,
+            retry_unread_raw: None,
         }
     }
 

@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- A retry pass that could now read a directory it had been refused copied
+  everything in it — files the run's `--exclude`, size or age limits leave
+  out too. It reads the directory by the run's own rules. (A build before
+  this one, as the other end of a remote transfer, still does the former.)
 - On Linux a file could fail with "Resource temporarily unavailable" when
   another program renamed a file at the moment blit opened its destination
   through a symbolic link: the kernel reports that its check was

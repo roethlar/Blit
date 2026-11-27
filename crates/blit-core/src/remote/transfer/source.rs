@@ -244,6 +244,13 @@ pub trait TransferSource: Send + Sync {
         false
     }
 
+    /// cr-r49-1: the entries of that list the run's scan could not read
+    /// (`FileFilter.files_from_unread`) — read again by the run's own rules,
+    /// and accounted for by what the walk finds there. Wrappers delegate.
+    fn files_from_unread(&self) -> std::collections::HashSet<PathBuf> {
+        std::collections::HashSet::new()
+    }
+
     /// cr-uv5-2, cr-uv6-4: a scan whose walk RECORDS each file as it saw
     /// it — the look a manifest entry's size and time come from — for a
     /// move's account (`moved::Sightings`). The record is this scan's,
@@ -1281,6 +1288,10 @@ impl TransferSource for WindowsMetadataDroppingSource {
         self.inner.files_from_exact()
     }
 
+    fn files_from_unread(&self) -> std::collections::HashSet<PathBuf> {
+        self.inner.files_from_unread()
+    }
+
     fn root(&self) -> &Path {
         self.inner.root()
     }
@@ -1364,6 +1375,14 @@ impl TransferSource for FilteredSource {
             self.filter.files_from_exact
         } else {
             self.inner.files_from_exact()
+        }
+    }
+
+    fn files_from_unread(&self) -> std::collections::HashSet<PathBuf> {
+        if self.filter.files_from.is_some() {
+            self.filter.files_from_unread.clone()
+        } else {
+            self.inner.files_from_unread()
         }
     }
 
@@ -1506,6 +1525,10 @@ impl TransferSource for ChecksummingSource {
 
     fn files_from_exact(&self) -> bool {
         self.inner.files_from_exact()
+    }
+
+    fn files_from_unread(&self) -> std::collections::HashSet<PathBuf> {
+        self.inner.files_from_unread()
     }
 
     fn root(&self) -> &Path {

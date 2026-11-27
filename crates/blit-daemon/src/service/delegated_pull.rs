@@ -565,9 +565,8 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
     // isolation.
     let _ = tx
         .send(Ok(DelegatedPullProgress {
-            payload: Some(ProgressPayload::Summary(delegated_summary_from_session(
-                &outcome.summary,
-                resolved.to_string(),
+            payload: Some(ProgressPayload::Summary(Box::new(
+                delegated_summary_from_session(&outcome.summary, resolved.to_string()),
             ))),
         }))
         .await;
@@ -859,6 +858,8 @@ mod tests {
             files_from_left: false,
             ignore_case: false,
             files_from_set: false,
+            files_from_unread: Vec::new(),
+            files_from_unread_raw: Vec::new(),
         });
         // We deliberately do not depend on a specific message here —
         // the contract is "from_spec rejects malformed globs", and
