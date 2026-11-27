@@ -248,7 +248,16 @@ use transport::{FrameRx, FrameTransport, FrameTx};
 /// cannot carry every such flag marks its leftover account inexact.
 /// v33: `FileFailure.failed_path_at` (cr-ecm37-5) — each report entry linked
 /// to its exact name in the summary's failed-path list, and read back as it.
-pub const CONTRACT_VERSION: u32 = 33;
+/// v34: `Rm` and `FindPaths` follow links within the module as the local
+/// `rm` and `find` do (rm-find-links-local, D-2026-11-27-5) — a link on the
+/// way to a path, and a path that is a link typed with a separator after
+/// it, are followed, never out of the module; a link to the module's root
+/// is the root, refused — and a move's removal takes a directory only if
+/// the move read it (local-move-loses-uncarried). No message changed. A
+/// daemon of contract 33 would remove nothing through `link/`, refuse
+/// `find alias/entry -delete`, and let a move remove every empty directory
+/// of its source.
+pub const CONTRACT_VERSION: u32 = 34;
 
 /// cr-g3fix6-2: ceiling on one `ManifestPruned` frame's encoded paths. The
 /// pruned set scales with the excluded entries, so it rides as many frames

@@ -1065,47 +1065,401 @@ fn mirror_and_move_fail_when_nobody_can_answer() {
     }
 }
 
-/// cr-uv1-1, the one place `blit rm` is deliberately NOT `rm`: a link
-/// typed as a directory, with `-r`. `rm -r link/` empties the directory
-/// the link points to and then says `Not a directory`; `rm -rf link/` does
-/// the same and says nothing. `blit rm` says the same words and exits with
-/// the same status, and removes NOTHING — it never removes through a link.
+/// Every directory below `dir`, never through a link, made writable again,
+/// so a tree a case locked can be listed and removed.
+#[cfg(target_os = "linux")]
+fn unlock_all(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if dir.is_symlink() || !dir.is_dir() {
+        return;
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        unlock_all(&entry.path());
+    }
+}
+
+/// Every entry below `root`'s `t`, sorted, never through a link.
+#[cfg(target_os = "linux")]
+fn left_in_t(root: &Path) -> Vec<String> {
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            out.push(path.strip_prefix(base).unwrap().display().to_string());
+            if path.is_dir() && !path.is_symlink() {
+                walk(&path, base, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&root.join("t"), root, &mut out);
+    out.sort();
+    out
+}
+
+/// D-2026-11-27-5, where the system command IS the reference ("Exactly as
+/// local rm"; it was cr-uv1-1's and cr-uv4-3's deliberate difference): a
+/// link is treated as GNU `rm` treats it, on the same tree, for the same
+/// operands — the lines it prints, its exit status, and what is left on
+/// disk (GNU coreutils 9.12, measured 2026-11-27).
+///
+/// 1. A link IN THE MIDDLE of an operand's path is followed: `t/alias/entry`
+///    removes `t/real/entry` — relative, absolute, in a chain; a ring there
+///    is `Too many levels of symbolic links`.
+/// 2. A link named WITH a separator after it is followed: to a directory,
+///    `rm -r link/` empties it and then says `Not a directory` of the
+///    link, exit 1, and `rm -rf link/` does the same and exits 0; without
+///    `-r` it is `Is a directory`; to a file, to nothing or round in a
+///    ring, `Not a directory`, nothing touched; one that leads back to the
+///    directory holding it empties that, and the link is then not there.
+///    What cannot be removed in there is told, and the link is not.
+/// 3. A link named WITHOUT one is removed itself, never followed.
+/// 4. A link met inside a tree being removed goes as the link, and what it
+///    points to stays.
+#[cfg(target_os = "linux")]
+#[test]
+fn rm_follows_links_as_the_system_rm_does() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::os::unix::process::CommandExt as _;
+
+    let Some(gnu_rm) = common::gnu_coreutils("rm") else {
+        eprintln!("no GNU rm here, the reference: nothing is compared with it");
+        return;
+    };
+    let ctx = TestContext::new();
+    let system_root = ctx.workspace.join("system");
+    let is_root = Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| o.stdout == b"0\n")
+        .unwrap_or(false);
+    let build = |root: &Path| {
+        if root.join("t").exists() {
+            unlock_all(&root.join("t"));
+            fs::remove_dir_all(root.join("t")).unwrap();
+        }
+        for file in [
+            "t/real/entry/f.tmp",
+            "t/real/entry/inner/g.tmp",
+            "t/real/keep",
+            "t/target/kept.txt",
+            "t/target/sub/deep.txt",
+            "t/file.txt",
+            "t/locked-target/open.txt",
+            "t/locked-target/held/x",
+        ] {
+            write(root, file);
+        }
+        let t = root.join("t");
+        symlink("real", t.join("alias")).unwrap();
+        symlink("target", t.join("link")).unwrap();
+        symlink("link", t.join("chain")).unwrap();
+        symlink(
+            fs::canonicalize(root).unwrap().join("t/target"),
+            t.join("abs-in"),
+        )
+        .unwrap();
+        symlink("file.txt", t.join("to-file")).unwrap();
+        symlink("nowhere", t.join("to-nothing")).unwrap();
+        symlink("loop2", t.join("loop1")).unwrap();
+        symlink("loop1", t.join("loop2")).unwrap();
+        symlink(".", t.join("real/self")).unwrap();
+        symlink("../file.txt", t.join("target/inner-link")).unwrap();
+        symlink("locked-target", t.join("to-locked")).unwrap();
+        fs::set_permissions(
+            t.join("locked-target/held"),
+            fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        // Directories that can be written and searched, not read — one
+        // empty — and a link to each.
+        write(root, "t/blind-full/f");
+        fs::create_dir_all(t.join("blind-empty")).unwrap();
+        for dir in ["blind-full", "blind-empty"] {
+            fs::set_permissions(t.join(dir), fs::Permissions::from_mode(0o300)).unwrap();
+        }
+        symlink("blind-full", t.join("to-blind-full")).unwrap();
+        symlink("blind-empty", t.join("to-blind-empty")).unwrap();
+    };
+    let mut cases: Vec<(&[&str], &[&str])> = vec![
+        // 1. A link in the middle of the path.
+        (&[], &["t/alias/keep"]),
+        (&["-r"], &["t/alias/entry"]),
+        (&["-r"], &["t/alias/entry/"]),
+        (&["-r"], &["t/chain/sub", "t/abs-in/kept.txt"]),
+        (&[], &["t/link/kept.txt", "t/alias/missing"]),
+        (&["-f"], &["t/alias/missing", "t/link/kept.txt"]),
+        (&["-r"], &["t/loop1/x"]),
+        (&["-r", "-f"], &["t/loop1/x", "t/to-nothing/x"]),
+        // 2. A link named with a separator after it.
+        (&["-r"], &["t/link/"]),
+        (&["-r", "-f"], &["t/link/"]),
+        (&[], &["t/link/"]),
+        (&["-f"], &["t/link/", "t/to-file/"]),
+        (&["-r"], &["t/chain/"]),
+        (&["-r"], &["t/abs-in/", "t/alias/entry/inner/"]),
+        (&["-r"], &["t/to-file/", "t/to-nothing/", "t/loop1/"]),
+        (&["-r", "-f"], &["t/to-file/", "t/to-nothing/", "t/loop1/"]),
+        (&[], &["t/to-file/", "t/to-nothing/", "t/loop1/"]),
+        (&["-r"], &["t/real/self/"]),
+        (&["-r", "-f"], &["t/real/self/"]),
+        // 3. A link named without one.
+        (&[], &["t/link", "t/alias", "t/loop1"]),
+        (&["-r"], &["t/chain", "t/abs-in", "t/to-nothing"]),
+        // 4. A link met inside a tree being removed.
+        (&["-r"], &["t/target"]),
+        (&["-r"], &["t/real"]),
+    ];
+    if is_root {
+        eprintln!("running as root: a directory that cannot be written stops nothing; that case is skipped");
+    } else {
+        cases.push((&["-r"], &["t/to-locked/"]));
+        cases.push((&["-r", "-f"], &["t/to-locked/"]));
+        cases.push((&["-r"], &["t/to-blind-full/", "t/to-blind-empty/"]));
+        cases.push((&["-r", "-f"], &["t/to-blind-empty/"]));
+    }
+
+    for (options, operands) in cases {
+        let what = format!("rm {options:?} {operands:?}");
+        build(&system_root);
+        build(&ctx.module_dir);
+        let system = Command::new(&gnu_rm)
+            .arg0("rm")
+            .args(options)
+            .args(operands)
+            .current_dir(&system_root)
+            .env("LC_ALL", "C.UTF-8")
+            .stdin(Stdio::null())
+            .output()
+            .expect("the system rm");
+        let typed: Vec<String> = operands
+            .iter()
+            .map(|operand| remote(&ctx, operand))
+            .collect();
+        let mut args = vec!["rm", "-y"];
+        args.extend(options);
+        args.extend(typed.iter().map(String::as_str));
+        let ours = blit(&ctx, &args, None);
+        unlock_all(&system_root.join("t"));
+        unlock_all(&ctx.module_dir.join("t"));
+
+        let mut theirs: Vec<String> = String::from_utf8_lossy(&system.stderr)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let mut said: Vec<String> = ours
+            .stderr
+            .lines()
+            .map(|line| {
+                line.replacen("blit rm: ", "rm: ", 1)
+                    .replace(&remote(&ctx, ""), "")
+            })
+            .collect();
+        theirs.sort();
+        said.sort();
+        assert_eq!(said, theirs, "{what}\n{}", ours.all());
+        assert_eq!(ours.code, system.status.code(), "{what}\n{}", ours.all());
+        assert_eq!(ours.stdout, "", "{what}");
+        assert_eq!(
+            left_in_t(&ctx.module_dir),
+            left_in_t(&system_root),
+            "{what}: what is left on disk\n{}",
+            ours.all()
+        );
+    }
+}
+
+/// AC-3 through a link (D-2026-11-27-5): a link typed as a directory that
+/// leads to the module's ROOT — `up -> .`, `t/top -> ..`, the module's
+/// absolute path — is the module, and is refused as the module is: the
+/// daemon's one refusal for its root, the same failure of that operand in
+/// the same words as a request naming the root itself, exit 1, `-r`, `-f`,
+/// both or neither — and NOTHING in the module is removed. Where `rm`
+/// would empty the module, `blit rm` does not. The other operands go.
 #[cfg(unix)]
 #[test]
-fn rm_never_removes_through_a_link_typed_as_a_directory() {
+fn rm_refuses_the_module_root_reached_through_a_link() {
+    use std::os::unix::fs::symlink;
     let ctx = TestContext::new();
     tree(&ctx.module_dir);
-    write(&ctx.module_dir, "t/target/kept.txt");
-    write(&ctx.module_dir, "t/target/inner/deep.txt");
-    std::os::unix::fs::symlink("target", ctx.module_dir.join("t/link")).unwrap();
-    let link = remote(&ctx, "t/link/");
-    let whole = || {
-        ctx.module_dir.join("t/target/kept.txt").exists()
-            && ctx.module_dir.join("t/target/inner/deep.txt").exists()
-            && ctx.module_dir.join("t/link").symlink_metadata().is_ok()
-    };
+    symlink(".", ctx.module_dir.join("up")).unwrap();
+    symlink("..", ctx.module_dir.join("t/top")).unwrap();
+    symlink(
+        fs::canonicalize(&ctx.module_dir).unwrap(),
+        ctx.module_dir.join("abs"),
+    )
+    .unwrap();
+    symlink("t/top", ctx.module_dir.join("chain")).unwrap();
+    let whole = snapshot(&ctx.module_dir);
+    let refusal = blit_core::deletion::THE_ROOT_ITSELF;
 
-    let ran = blit(&ctx, &["rm", "-y", "-r", &link], None);
+    for operand in ["up/", "t/top/", "abs/", "chain/"] {
+        for options in [&["-r"][..], &["-r", "-f"], &["-f"], &[]] {
+            let typed = remote(&ctx, operand);
+            let mut args = vec!["rm", "-y"];
+            args.extend(options);
+            args.push(&typed);
+            let ran = blit(&ctx, &args, None);
+            let what = format!("rm {options:?} {operand}\n{}", ran.all());
+            assert_eq!(
+                (ran.code, ran.stdout.as_str(), ran.stderr.as_str()),
+                (
+                    Some(1),
+                    "",
+                    format!("blit rm: cannot remove '{typed}': {refusal}\n").as_str()
+                ),
+                "{what}"
+            );
+            assert_eq!(snapshot(&ctx.module_dir), whole, "{what}: nothing removed");
+        }
+    }
+    // The other operands are removed all the same.
+    let (up, file) = (remote(&ctx, "up/"), remote(&ctx, "t/file.txt"));
+    let ran = blit(&ctx, &["rm", "-rf", &up, &file], None);
+    assert_eq!(ran.code, Some(1), "{}", ran.all());
     assert_eq!(
-        (ran.code, ran.stdout.as_str(), ran.stderr.as_str()),
-        (
-            Some(1),
-            "",
-            format!("blit rm: cannot remove '{link}': Not a directory\n").as_str()
-        ),
-        "{}",
-        ran.all()
+        ran.stderr,
+        format!("blit rm: cannot remove '{up}': {refusal}\n")
     );
-    assert!(whole(), "nothing was removed through the link");
+    assert!(!ctx.module_dir.join("t/file.txt").exists());
+    assert!(ctx.module_dir.join("t/dir/deep/er.txt").exists());
 
-    let ran = blit(&ctx, &["rm", "-rf", &link], None);
+    // As the daemon answers any asker: the failure for `up/` is the one a
+    // request naming the root itself gets.
+    use blit_core::generated::blit_client::BlitClient;
+    use blit_core::generated::RmRequest;
+    let request = |path: &str| RmRequest {
+        sent_tickets: Vec::new(),
+        contract_version: blit_core::transfer_session::CONTRACT_VERSION,
+        module: "test".into(),
+        paths: vec![path.to_string()],
+        raw_paths: Vec::new(),
+        recursive: true,
+        force: true,
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(async {
+        let mut client = BlitClient::connect(format!("http://127.0.0.1:{}", ctx.daemon_port))
+            .await
+            .expect("connect");
+        let (root_failures, root_removed) = answered(&mut client, request("")).await;
+        for operand in ["up/", "t/top/", "abs/", "chain/"] {
+            let (failures, removed) = answered(&mut client, request(operand)).await;
+            assert_eq!(removed, root_removed, "{operand}");
+            assert_eq!(failures, root_failures, "{operand}: the root's own refusal");
+        }
+        assert_eq!(root_failures.len(), 1);
+        assert_eq!(root_failures[0].reason, refusal);
+    });
+    assert!(ctx.module_dir.join("t/dir/deep/er.txt").exists());
+    assert!(ctx.module_dir.join("up").is_symlink());
+}
+
+/// A tree, whole: every entry below `root` with what it holds — a file's
+/// bytes, a link's text, `/` for a directory — never through a link.
+#[cfg(unix)]
+fn snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let name = path.strip_prefix(base).unwrap().display().to_string();
+            let kind = entry.file_type().unwrap();
+            if kind.is_symlink() {
+                use std::os::unix::ffi::OsStrExt;
+                let text = fs::read_link(&path).unwrap();
+                out.push((name, text.as_os_str().as_bytes().to_vec()));
+            } else if kind.is_dir() {
+                out.push((name, b"/".to_vec()));
+                walk(&path, base, out);
+            } else {
+                out.push((name, fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out.sort();
+    out
+}
+
+/// D-2026-11-27-5's boundary, which "as local" does not lift: the module
+/// is the whole of what a client may reach. A link whose target lies
+/// outside the module — by its own text, relative or absolute, by a link
+/// it leads to, or to a place that is not there at all — is refused in the
+/// words the removal has for leaving the module, `-r`, `-f` or neither,
+/// in the middle of the path and named with a separator after it; and
+/// NOTHING outside is touched, byte for byte. Named plainly, such a link
+/// is an entry of the module, and goes as the link.
+#[cfg(unix)]
+#[test]
+fn rm_never_leaves_the_module_through_a_link() {
+    use std::os::unix::fs::symlink;
+    let ctx = TestContext::new();
+    let outside = ctx.workspace.join("outside");
+    write(&outside, "victim/v.txt");
+    write(&outside, "victim/sub/w.txt");
+    write(&outside, "victim/sub/deeper/x.txt");
+    let t = ctx.module_dir.join("t");
+    fs::create_dir_all(&t).unwrap();
+    write(&ctx.module_dir, "t/inside.txt");
+    let canonical_outside = fs::canonicalize(&outside).unwrap();
+    symlink(canonical_outside.join("victim"), t.join("out-abs")).unwrap();
+    symlink("../../outside/victim", t.join("out-rel")).unwrap();
+    symlink("out-abs", t.join("chain-out")).unwrap();
+    symlink("/no/such/place/at/all", t.join("ghost")).unwrap();
+    let whole = snapshot(&outside);
+    let links = ["out-abs", "out-rel", "chain-out", "ghost"];
+
+    for options in [&["-r"][..], &["-r", "-f"], &["-f"], &[]] {
+        for operand in [
+            "t/out-abs/",
+            "t/out-rel/",
+            "t/chain-out/",
+            "t/ghost/",
+            "t/out-abs/v.txt",
+            "t/out-rel/sub",
+            "t/chain-out/sub/w.txt",
+            "t/out-abs/sub/",
+            "t/ghost/x",
+        ] {
+            let typed = remote(&ctx, operand);
+            let mut args = vec!["rm", "-y"];
+            args.extend(options);
+            args.push(&typed);
+            let ran = blit(&ctx, &args, None);
+            let what = format!("rm {options:?} {operand}\n{}", ran.all());
+            assert_eq!(ran.code, Some(1), "{what}");
+            assert_eq!(ran.stdout, "", "{what}");
+            assert_eq!(
+                ran.stderr,
+                format!("blit rm: cannot remove '{typed}': the path leaves the module\n"),
+                "{what}"
+            );
+            assert_eq!(snapshot(&outside), whole, "{what}: outside, byte for byte");
+            for link in links {
+                assert!(t.join(link).is_symlink(), "{what}: {link} stands");
+            }
+        }
+    }
+    // Named plainly, each is an entry of the module, removed as the link.
+    let typed: Vec<String> = links
+        .iter()
+        .map(|link| remote(&ctx, &format!("t/{link}")))
+        .collect();
+    let mut args = vec!["rm", "-y", "-r"];
+    args.extend(typed.iter().map(String::as_str));
+    let ran = blit(&ctx, &args, None);
     assert_eq!(
         (ran.code, ran.stdout.as_str(), ran.stderr.as_str()),
         (Some(0), "", ""),
         "{}",
         ran.all()
     );
-    assert!(whole(), "nor with -f");
+    for link in links {
+        assert!(!t.join(link).is_symlink(), "{link} went");
+    }
+    assert!(t.join("inside.txt").exists());
+    assert_eq!(snapshot(&outside), whole, "outside, byte for byte");
 }
 
 /// cr-uv1-1, the reviewer's three commands, on every OS (the system's

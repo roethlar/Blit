@@ -1326,15 +1326,13 @@ fn find_delete_changes_no_read_only_module_and_removes_no_module() {
 /// directory typed plainly go as what they are; one that is not there is
 /// reported, and nothing is removed.
 ///
-/// ONE difference, and it is deliberate (AC-12, and the rule `rm` has):
-/// nothing is removed THROUGH a link. `find link/ -delete` empties the
-/// directory the link points to and then says `Not a directory`; `blit
-/// find` says the same words with the same exit status, and removes
-/// nothing.
+/// A link typed with a separator after it is gone through, as `find` goes
+/// through it (D-2026-11-27-5; it was a deliberate difference): what is in
+/// the directory it leads to goes, and then `find` says `Not a directory`
+/// of the link — or `Invalid argument`, typed `link/.`.
 #[cfg(target_os = "linux")]
 #[test]
 fn find_delete_starts_where_the_system_find_starts() {
-    let through_a_link = ["t/link.tmp/", "t/link.tmp/.", "t/link.tmp//"];
     for (start, expression) in [
         ("t/", &[][..]),
         ("t/.", &[]),
@@ -1344,6 +1342,8 @@ fn find_delete_starts_where_the_system_find_starts() {
         ("t/link.tmp/", &[]),
         ("t/link.tmp/.", &[]),
         ("t/link.tmp//", &["-name", "h*"]),
+        ("t/link.tmp/", &["-maxdepth", "0"]),
+        ("t/link.tmp/", &["-type", "d"]),
         ("t/broken", &[]),
         ("t/broken/", &[]),
         ("t/a.tmp", &[]),
@@ -1360,13 +1360,8 @@ fn find_delete_starts_where_the_system_find_starts() {
             sized_and_aged(root);
             std::os::unix::fs::symlink("nowhere", root.join("t/broken")).unwrap();
         }
-        let before = listed(&ctx.module_dir);
         let mut theirs_args = vec![start];
-        // Through a link, what `find` says is what it says of the start
-        // itself, whatever the tests: asked of every entry there.
-        if !through_a_link.contains(&start) {
-            theirs_args.extend(expression);
-        }
+        theirs_args.extend(expression);
         theirs_args.push("-delete");
         let theirs = system_find(&system_root, &theirs_args);
         let target = remote(&ctx, start);
@@ -1375,16 +1370,7 @@ fn find_delete_starts_where_the_system_find_starts() {
         ours_args.extend(["-delete", "-y"]);
         let ours = blit(&ctx, &ours_args);
         let what = format!("find {start} {expression:?} -delete\n{}", ours.all());
-        if through_a_link.contains(&start) {
-            assert_ne!(listed(&system_root), before, "find removes through it");
-            assert_eq!(
-                listed(&ctx.module_dir),
-                before,
-                "and here nothing goes: {what}"
-            );
-        } else {
-            assert_eq!(listed(&ctx.module_dir), listed(&system_root), "{what}");
-        }
+        assert_eq!(listed(&ctx.module_dir), listed(&system_root), "{what}");
         assert_eq!(ours.code, theirs.status.code(), "{what}");
         assert!(ours.stdout.is_empty(), "{what}");
         let mut said: Vec<String> = ours
@@ -1405,63 +1391,324 @@ fn find_delete_starts_where_the_system_find_starts() {
     }
 }
 
-/// cr-uv4-3: `-delete` removes nothing by a path that goes through a
-/// link, wherever in the path the link stands. `find alias/entry -delete`
-/// (and `rm -r alias/entry`) remove through `alias`; `blit find` says
-/// that it will not, once, walks nothing and removes nothing — with or
-/// without tests, with or without a separator after the path. The same
-/// path is still LISTED through the link, as `find` lists it, and the
-/// directory named by itself is emptied.
-#[cfg(unix)]
+/// Every directory below `dir`, never through a link, made writable again.
+#[cfg(target_os = "linux")]
+fn unlock_all(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if dir.is_symlink() || !dir.is_dir() {
+        return;
+    }
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        unlock_all(&entry.path());
+    }
+}
+
+/// D-2026-11-27-5, where the system command IS the reference ("Exactly as
+/// local … find"; it was cr-uv4-3's and slice 4's deliberate difference):
+/// `-delete` treats a link as GNU `find` 4.11.0 treats it, on the same
+/// tree, for the same start and tests — what is left on disk, the lines
+/// it prints and its exit status (measured 2026-11-27).
+///
+/// 1. A link IN THE MIDDLE of the start's path is followed —
+///    `t/alias/entry` removes `t/real/entry` — relative, absolute, in a
+///    chain, with or without tests or a separator after it.
+/// 2. A start that is a link typed WITH a separator after it is gone
+///    through: what is in the directory it leads to is removed, and then
+///    the link is tried as a directory — `Not a directory`, exit 1 (or
+///    `Invalid argument`, typed `link/.`; nothing at all said when the
+///    start is not among what the tests find). To a file, to nothing, or
+///    round in a ring, the start is reported and nothing goes. One that
+///    leads back to the directory holding it empties that.
+/// 3. Typed WITHOUT one, the link is removed itself.
+/// 4. A link met below the start goes as the link and is never entered.
+#[cfg(target_os = "linux")]
 #[test]
-fn find_delete_removes_nothing_through_a_link_in_its_path() {
-    let ctx = TestContext::new();
-    let t = ctx.module_dir.join("t");
-    fs::create_dir_all(t.join("real/entry/inner")).unwrap();
-    fs::write(t.join("real/entry/f.tmp"), b"x").unwrap();
-    fs::write(t.join("real/entry/inner/g.tmp"), b"x").unwrap();
-    fs::write(t.join("real/keep"), b"x").unwrap();
-    std::os::unix::fs::symlink("real", t.join("alias")).unwrap();
-    let whole = listed(&ctx.module_dir);
-    for (start, expression) in [
-        ("t/alias/entry", &[][..]),
+fn find_delete_follows_links_as_the_system_find_does() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let is_root = Command::new("id")
+        .arg("-u")
+        .output()
+        .map(|o| o.stdout == b"0\n")
+        .unwrap_or(false);
+    let build = |root: &Path| {
+        let t = root.join("t");
+        fs::create_dir_all(t.join("real/entry/inner")).unwrap();
+        fs::create_dir_all(t.join("target/sub")).unwrap();
+        fs::create_dir_all(t.join("locked-target/held")).unwrap();
+        for file in [
+            "real/entry/f.tmp",
+            "real/entry/inner/g.tmp",
+            "real/keep",
+            "target/kept.txt",
+            "target/sub/deep.txt",
+            "file.txt",
+            "locked-target/open.txt",
+            "locked-target/held/x",
+        ] {
+            fs::write(t.join(file), b"x").unwrap();
+        }
+        symlink("real", t.join("alias")).unwrap();
+        symlink("target", t.join("link")).unwrap();
+        symlink("link", t.join("chain")).unwrap();
+        symlink(
+            fs::canonicalize(root).unwrap().join("t/target"),
+            t.join("abs-in"),
+        )
+        .unwrap();
+        symlink("file.txt", t.join("to-file")).unwrap();
+        symlink("nowhere", t.join("to-nothing")).unwrap();
+        symlink("loop2", t.join("loop1")).unwrap();
+        symlink("loop1", t.join("loop2")).unwrap();
+        symlink(".", t.join("real/self")).unwrap();
+        symlink("../file.txt", t.join("target/inner-link")).unwrap();
+        symlink("locked-target", t.join("to-locked")).unwrap();
+        fs::set_permissions(
+            t.join("locked-target/held"),
+            fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        // A directory that can be written and searched, not read, and a
+        // link to it.
+        fs::create_dir_all(t.join("blind")).unwrap();
+        fs::write(t.join("blind/f"), b"x").unwrap();
+        fs::set_permissions(t.join("blind"), fs::Permissions::from_mode(0o300)).unwrap();
+        symlink("blind", t.join("to-blind")).unwrap();
+    };
+    let mut cases: Vec<(&str, &[&str])> = vec![
+        // 1. A link in the middle of the start's path.
+        ("t/alias/entry", &[]),
         ("t/alias/entry/", &[]),
         ("t/alias/entry", &["-name", "*.tmp"]),
         ("t/alias/entry/inner/g.tmp", &[]),
         ("t/alias/keep", &["-type", "f"]),
-    ] {
-        let target = remote(&ctx, start);
-        let mut args = vec!["find", target.as_str()];
-        args.extend(expression);
-        // What it lists, through the link.
-        let listing = blit(&ctx, &args);
-        assert_eq!(listing.code, Some(0), "{start}: {}", listing.all());
-        assert!(!listing.stdout.is_empty(), "{start}: {}", listing.all());
-        args.extend(["-delete", "-y"]);
-        let ran = blit(&ctx, &args);
-        let what = format!("find {start} {expression:?} -delete\n{}", ran.all());
-        assert_eq!(ran.code, Some(1), "{what}");
-        assert!(ran.stdout.is_empty(), "{what}");
-        assert_eq!(
-            ran.stderr,
-            format!(
-                "blit find: cannot delete \u{2018}{target}\u{2019}: its path goes through the \
-                 symbolic link \u{2018}t/alias\u{2019}, and -delete removes nothing through a \
-                 link: name the directory itself\n"
-            ),
-            "{what}"
-        );
-        assert_eq!(listed(&ctx.module_dir), whole, "{what}");
+        ("t/chain/sub", &[]),
+        ("t/abs-in/sub", &[]),
+        ("t/link/kept.txt", &[]),
+        ("t/loop1/x", &[]),
+        // 2. A start that is a link typed with a separator after it.
+        ("t/link/", &[]),
+        ("t/link/.", &[]),
+        ("t/link//", &[]),
+        ("t/link/", &["-name", "*.txt"]),
+        ("t/link/", &["-type", "d"]),
+        ("t/link/", &["-maxdepth", "0"]),
+        ("t/chain/", &[]),
+        ("t/abs-in/", &[]),
+        ("t/to-file/", &[]),
+        ("t/to-nothing/", &[]),
+        ("t/loop1/", &[]),
+        ("t/real/self/", &[]),
+        // 3. Typed without one.
+        ("t/link", &[]),
+        ("t/chain", &["-type", "l"]),
+        // 4. A link met below the start.
+        ("t/target", &[]),
+        ("t/real", &[]),
+        ("t", &["-type", "l"]),
+    ];
+    if is_root {
+        eprintln!("running as root: a directory that cannot be written stops nothing; that case is skipped");
+    } else {
+        cases.push(("t/to-locked/", &[]));
+        cases.push(("t/to-blind/", &[]));
     }
-    // Named by itself, the directory is emptied and goes.
+    for (start, expression) in cases {
+        let ctx = TestContext::new();
+        let system_root = ctx.workspace.join("system");
+        for root in [system_root.as_path(), ctx.module_dir.as_path()] {
+            build(root);
+        }
+        let mut theirs_args = vec![start];
+        theirs_args.extend(expression);
+        theirs_args.push("-delete");
+        let theirs = system_find(&system_root, &theirs_args);
+        let target = remote(&ctx, start);
+        let mut ours_args = vec!["find", target.as_str()];
+        ours_args.extend(expression);
+        ours_args.extend(["-delete", "-y"]);
+        let ours = blit(&ctx, &ours_args);
+        let what = format!("find {start} {expression:?} -delete\n{}", ours.all());
+        for root in [system_root.as_path(), ctx.module_dir.as_path()] {
+            unlock_all(&root.join("t"));
+        }
+        assert_eq!(listed(&ctx.module_dir), listed(&system_root), "{what}");
+        assert_eq!(ours.code, theirs.status.code(), "{what}");
+        assert!(ours.stdout.is_empty(), "{what}");
+        let mut said: Vec<String> = ours
+            .stderr
+            .lines()
+            .map(|line| {
+                line.replacen("blit find: ", "find: ", 1)
+                    .replace(&remote(&ctx, ""), "")
+            })
+            .collect();
+        said.sort();
+        let mut they_said: Vec<String> = String::from_utf8_lossy(&theirs.stderr)
+            .lines()
+            .map(str::to_string)
+            .collect();
+        they_said.sort();
+        assert_eq!(said, they_said, "{what}");
+    }
+}
+
+/// What `find -delete` does with a start that is a link to the module's
+/// root, typed with a separator after it (`up -> .`): find's rule for the
+/// root is unchanged by D-2026-11-27-5 — `find HOST:/m/ -delete` removes
+/// everything in the module and passes over the module itself, exit 0 —
+/// and through the link the same goes, and the module stays; then the
+/// link is tried as a directory, and it went with everything else, so it
+/// is `No such file or directory`, exit 1, as GNU `find self/ -delete`
+/// says (`find_delete_follows_links_as_the_system_find_does`).
+#[cfg(unix)]
+#[test]
+fn find_delete_through_a_link_to_the_module_empties_it_as_find_of_the_module_does() {
+    let build = |root: &Path| {
+        let _ = fs::remove_dir_all(root.join("t"));
+        fs::create_dir_all(root.join("t/sub")).unwrap();
+        fs::write(root.join("t/sub/f"), b"x").unwrap();
+        fs::write(root.join("top.txt"), b"x").unwrap();
+        let _ = fs::remove_file(root.join("up"));
+        std::os::unix::fs::symlink(".", root.join("up")).unwrap();
+    };
+    let ctx = TestContext::new();
+    build(&ctx.module_dir);
+    let module = remote(&ctx, "");
+    let ran = blit(&ctx, &["find", &module, "-delete", "-y"]);
+    assert_eq!(
+        (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+        (Some(0), &b""[..], ""),
+        "{}",
+        ran.all()
+    );
+    assert!(ctx.module_dir.is_dir() && listed(&ctx.module_dir).is_empty());
+
+    build(&ctx.module_dir);
+    let up = remote(&ctx, "up/");
+    let ran = blit(&ctx, &["find", &up, "-delete", "-y"]);
+    assert_eq!(
+        (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+        (
+            Some(1),
+            &b""[..],
+            format!("blit find: cannot delete \u{2018}{up}\u{2019}: No such file or directory\n")
+                .as_str()
+        ),
+        "{}",
+        ran.all()
+    );
+    assert!(ctx.module_dir.is_dir(), "the module stays");
+    assert!(listed(&ctx.module_dir).is_empty(), "and nothing in it");
+}
+
+/// D-2026-11-27-5's boundary, which "as local" does not lift: a start of
+/// `find -delete` whose path leads out of the module — through a link in
+/// the middle or a link typed with a separator after it, by its own text,
+/// relative or absolute, or by a link it leads to — is refused before
+/// anything is read, as such a start always was, and NOTHING outside is
+/// touched, byte for byte. Typed plainly, such a link is an entry of the
+/// module and goes as the link.
+#[cfg(unix)]
+#[test]
+fn find_delete_never_leaves_the_module_through_a_link() {
+    use std::os::unix::fs::symlink;
+    fn snapshot(root: &Path) -> Vec<(String, Vec<u8>)> {
+        fn walk(dir: &Path, base: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let name = path.strip_prefix(base).unwrap().display().to_string();
+                let kind = entry.file_type().unwrap();
+                if kind.is_symlink() {
+                    use std::os::unix::ffi::OsStrExt;
+                    let text = fs::read_link(&path).unwrap();
+                    out.push((name, text.as_os_str().as_bytes().to_vec()));
+                } else if kind.is_dir() {
+                    out.push((name, b"/".to_vec()));
+                    walk(&path, base, out);
+                } else {
+                    out.push((name, fs::read(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(root, root, &mut out);
+        out.sort();
+        out
+    }
+    let ctx = TestContext::new();
+    let outside = ctx.workspace.join("outside");
+    fs::create_dir_all(outside.join("victim/sub/deeper")).unwrap();
+    fs::write(outside.join("victim/v.tmp"), b"not yours").unwrap();
+    fs::write(outside.join("victim/sub/w.tmp"), b"not yours").unwrap();
+    fs::write(outside.join("victim/sub/deeper/x.tmp"), b"not yours").unwrap();
+    let t = ctx.module_dir.join("t");
+    fs::create_dir_all(&t).unwrap();
+    fs::write(t.join("inside.tmp"), b"x").unwrap();
+    symlink(
+        fs::canonicalize(&outside).unwrap().join("victim"),
+        t.join("out-abs"),
+    )
+    .unwrap();
+    symlink("../../outside/victim", t.join("out-rel")).unwrap();
+    symlink("out-abs", t.join("chain-out")).unwrap();
+    let whole = snapshot(&outside);
+    let links = ["out-abs", "out-rel", "chain-out"];
+
+    for start in [
+        "t/out-abs/",
+        "t/out-rel/",
+        "t/chain-out/",
+        "t/out-abs/sub",
+        "t/out-rel/sub/",
+        "t/chain-out/sub/deeper",
+        "t/out-abs/v.tmp",
+    ] {
+        for expression in [&[][..], &["-name", "*.tmp"]] {
+            let target = remote(&ctx, start);
+            let mut args = vec!["find", target.as_str()];
+            args.extend(expression);
+            args.extend(["-delete", "-y"]);
+            let ran = blit(&ctx, &args);
+            let what = format!("find {start} {expression:?} -delete\n{}", ran.all());
+            assert_ne!(ran.code, Some(0), "{what}");
+            assert!(ran.stdout.is_empty(), "{what}");
+            assert!(
+                ran.stderr.contains("path containment"),
+                "refused for leaving the module: {what}"
+            );
+            assert_eq!(snapshot(&outside), whole, "{what}: outside, byte for byte");
+            for link in links {
+                assert!(t.join(link).is_symlink(), "{what}: {link} stands");
+            }
+        }
+    }
+    // Typed plainly, a start that is such a link is refused too — as every
+    // read's start that is a link out of the module has been refused since
+    // F2, where `find` would remove the link; that is not this ruling's.
+    for link in links {
+        let ran = blit(
+            &ctx,
+            &["find", &remote(&ctx, &format!("t/{link}")), "-delete", "-y"],
+        );
+        assert_ne!(ran.code, Some(0), "{link}: {}", ran.all());
+        assert!(
+            ran.stderr.contains("path containment"),
+            "{link}: {}",
+            ran.all()
+        );
+        assert!(t.join(link).is_symlink(), "{link} stands");
+    }
+    // Below the start, such a link is an entry, and goes as the link.
     let ran = blit(
         &ctx,
-        &["find", &remote(&ctx, "t/real/entry"), "-delete", "-y"],
+        &["find", &remote(&ctx, "t"), "-type", "l", "-delete", "-y"],
     );
     assert_eq!(ran.code, Some(0), "{}", ran.all());
     assert!(ran.stderr.is_empty(), "{}", ran.all());
-    assert_eq!(
-        listed(&ctx.module_dir),
-        ["t", "t/alias", "t/real", "t/real/keep"]
-    );
+    for link in links {
+        assert!(!t.join(link).is_symlink(), "{link} went");
+    }
+    assert!(t.join("inside.tmp").exists());
+    assert_eq!(snapshot(&outside), whole, "outside, byte for byte");
 }

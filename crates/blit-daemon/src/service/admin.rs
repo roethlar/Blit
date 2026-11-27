@@ -27,8 +27,10 @@ pub(crate) struct TypedOperand {
     pub as_directory: bool,
 }
 
-/// Why the module's own root is not removed.
-const THE_MODULE_ROOT: &str = "refusing to remove the module's root; name a path inside it";
+/// Why the module's own root is not removed — typed as the root, or
+/// reached as it through a link (D-2026-11-27-5): one refusal, one set of
+/// words.
+const THE_MODULE_ROOT: &str = blit_core::deletion::THE_ROOT_ITSELF;
 
 /// A move's removal of a path no ticket it presents is for (cr-uv4-1).
 use blit_core::moved::NOT_THE_PATH_THAT_WAS_SENT;
@@ -362,13 +364,20 @@ fn remove_each(
             Some(called_off),
             keep,
             &mut |failure| {
+                // The root reached through a link is refused as the root
+                // typed is: the same failure, in the same words.
+                let reason = if blit_core::deletion::is_the_root_itself(&failure.error) {
+                    THE_MODULE_ROOT.to_string()
+                } else {
+                    os_reason(&failure.error)
+                };
                 failed(RmFailure {
                     operand: operand as u32,
                     relative_path: wire_path(&failure.relative_path),
                     raw_relative_path: blit_core::raw_name::raw_relative_bytes(
                         &failure.relative_path,
                     ),
-                    reason: os_reason(&failure.error),
+                    reason,
                 })
             },
         );
@@ -747,13 +756,19 @@ fn wire_path(relative: &Path) -> String {
 /// sent but what could not be: an entry that would not go, in the
 /// system's words, the walk going on past it.
 ///
-/// Nothing is removed THROUGH a link, wherever in the path typed it
-/// stands (cr-uv4-3). A start that is a link typed with a separator after
-/// it (`find link/ -delete`) is told in `find`'s words, with `find`'s
-/// exit status, and what it points to is left whole, where `find` empties
-/// it first. A start reached through a link (`find alias/entry -delete`)
-/// is told in words of this command's own — `find` has none for it, and
-/// removes through it — and nothing is walked.
+/// Links are treated as `find` treats them (D-2026-11-27-5), inside the
+/// module. On Unix a link on the way to the start is followed, and so is
+/// a start that is a link typed with a separator after it
+/// (`find link/ -delete`): what is in the directory it leads to is removed
+/// and the start itself is tried as `find` tries it, the system saying
+/// `Not a directory` of the link. A link met below the start goes as the
+/// link and is never entered. One that leads out of the module is refused
+/// before anything is read ([`start_is_contained`]), or — where only the
+/// rule the removal follows links by finds it out — with nothing walked.
+/// Elsewhere (Windows) nothing is removed through a link, as before:
+/// cr-uv4-3's refusal of a start reached through one, and a start that is
+/// one typed with a separator after it told in `find`'s words with
+/// nothing removed.
 pub(crate) fn stream_find(
     module_root: PathBuf,
     start: TypedOperand,
@@ -797,6 +812,7 @@ pub(crate) fn stream_find(
     // or `.` after it to make the system look through a link standing
     // there, and nothing resolved.
     let named: PathBuf = start_abs.components().collect();
+    #[cfg(not(unix))]
     if let Some(asked) = &delete {
         // cr-uv4-3: a link ON THE WAY to the start. The system would look
         // through it for every entry the walk reads; nothing is removed
@@ -829,8 +845,20 @@ pub(crate) fn stream_find(
                 .map_err(|Stopped| response_channel_closed("sending find result"));
         }
     }
-    let mut deleting =
-        delete.map(|asked| Deleting::at(&module_root, &named, start_as_directory, asked));
+    let mut deleting = match delete {
+        None => None,
+        Some(asked) => match Deleting::at(&module_root, &named, start_as_directory, asked) {
+            Ok(deleting) => Some(deleting),
+            // D-2026-11-27-5: where the start leads, followed as the
+            // removal follows it, is out of the module: refused, and
+            // nothing walked.
+            Err(error) => {
+                return found
+                    .reply(failure(Path::new(""), &error, true))
+                    .map_err(|Stopped| response_channel_closed("sending find result"));
+            }
+        },
+    };
     let walked = {
         let mut emit = |event: FindEvent| match event {
             // cr-uv4-2: nobody is waiting for this walk any more — the
@@ -891,7 +919,9 @@ pub(crate) struct DeleteFound {
 /// The first link among the directories ON THE WAY from `root` to
 /// `named` — every name of the path but its last — as the path below
 /// `root` that reaches it. `None` when each is a directory, or is not
-/// there (the walk says so itself).
+/// there (the walk says so itself). Elsewhere than Unix only: on Unix a
+/// link on the way is followed, within the module (D-2026-11-27-5).
+#[cfg(not(unix))]
 fn link_on_the_way(root: &Path, named: &Path) -> Option<String> {
     let below = named.strip_prefix(root).ok()?;
     let mut at = root.to_path_buf();
@@ -911,13 +941,20 @@ fn link_on_the_way(root: &Path, named: &Path) -> Option<String> {
 /// its name in the directory that holds it (`blit_core::deletion::Remover`).
 struct Deleting {
     remover: blit_core::deletion::Remover,
-    /// Where the start is: its names as typed, below the module's root,
-    /// with NOTHING resolved (cr-uv4-3). The remover opens each directory
-    /// of a path in the one before it and never through a link, so a
-    /// link anywhere in this path — put there while the walk runs, where
-    /// none stood when the request was read — is an error for each entry
-    /// below it and never a way through.
+    /// Where the start's own entry is: the directory its path leads to
+    /// below the module's root — on Unix every link on the way followed
+    /// there, as `find` follows it, and never out of the module
+    /// (D-2026-11-27-5) — and the start's last name as typed. Resolved
+    /// ONCE, when the request is read, to a path with no link in it but,
+    /// it may be, the last name. The remover opens each directory of a
+    /// path in the one before it and never through a link, so a link put
+    /// anywhere in this path while the walk runs is an error for each
+    /// entry below it and never a way through.
     start_at: PathBuf,
+    /// Where what is below the start is: `start_at`, or for a start that
+    /// is a link typed with a separator after it, the directory the link
+    /// leads to — a path with no link in it, resolved as `start_at` is.
+    contents_at: PathBuf,
     /// The start was typed with a separator after it.
     start_as_directory: bool,
     asked: DeleteFound,
@@ -927,14 +964,26 @@ impl Deleting {
     /// To remove what a walk finds from the start at `named` — the
     /// start's names as typed, below `module_root`, which is the module's
     /// root as the daemon holds it: a path with no link in it
-    /// (`runtime.rs` resolves it once, when the module is read).
-    fn at(module_root: &Path, named: &Path, start_as_directory: bool, asked: DeleteFound) -> Self {
-        Self {
+    /// (`runtime.rs` resolves it once, when the module is read). `Err`
+    /// where the start leads out of the module.
+    fn at(
+        module_root: &Path,
+        named: &Path,
+        start_as_directory: bool,
+        asked: DeleteFound,
+    ) -> std::io::Result<Self> {
+        let (start_at, contents_at) = if asked.start_is_module {
+            (module_root.to_path_buf(), module_root.to_path_buf())
+        } else {
+            places_of_the_start(module_root, named, start_as_directory)?
+        };
+        Ok(Self {
             remover: blit_core::deletion::Remover::below(module_root),
-            start_at: named.to_path_buf(),
+            start_at,
+            contents_at,
             start_as_directory,
             asked,
-        }
+        })
     }
 
     /// Remove the entry `relative` below the start (empty: the start).
@@ -958,7 +1007,7 @@ impl Deleting {
         if !relative.as_os_str().is_empty() {
             return self
                 .remover
-                .remove_found(&self.start_at.join(relative), directory, seen);
+                .remove_found(&self.contents_at.join(relative), directory, seen);
         }
         // The module itself is never removed, and is passed over without
         // a word — as `find . -delete` passes over `.`, with everything
@@ -976,8 +1025,63 @@ impl Deleting {
         // Typed with a separator after it, it goes as a directory or not
         // at all.
         let directory = directory || self.start_as_directory;
+        // A start that is a link typed with a separator after it was read
+        // through: what the walk saw of it is the directory it leads to,
+        // not the link that has its name. It is tried as `find` tries it —
+        // as a directory, by that name — and the system says what it is.
+        let seen = if self.contents_at == self.start_at {
+            seen
+        } else {
+            None
+        };
         self.remover.remove_found(&self.start_at, directory, seen)
     }
+}
+
+/// Where a start of `find -delete` lies below `root`, and where what is
+/// below it lies (D-2026-11-27-5): its directory, every link on the way
+/// followed beneath the root as `find` follows it
+/// (`blit_core::deletion::directory_beneath`), with its last name after
+/// it; and, typed with a separator after it, the directory it leads to.
+/// A way out of the module is the error. What cannot be followed for
+/// another reason is the walk's to tell, in `find`'s words: the remover is
+/// then given the names as typed, which it never goes through a link by.
+#[cfg(unix)]
+fn places_of_the_start(
+    root: &Path,
+    named: &Path,
+    as_directory: bool,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    use blit_core::deletion::{directory_beneath, leads_out_of_the_root};
+    let (Ok(below), Some(name)) = (named.strip_prefix(root), named.file_name()) else {
+        return Ok((named.to_path_buf(), named.to_path_buf()));
+    };
+    let start_at = match directory_beneath(root, below.parent().unwrap_or(Path::new(""))) {
+        Ok(directory) => directory.join(name),
+        Err(error) if leads_out_of_the_root(&error) => return Err(error),
+        Err(_) => named.to_path_buf(),
+    };
+    let contents_at = if as_directory {
+        match directory_beneath(root, below) {
+            Ok(directory) => directory,
+            Err(error) if leads_out_of_the_root(&error) => return Err(error),
+            Err(_) => start_at.clone(),
+        }
+    } else {
+        start_at.clone()
+    };
+    Ok((start_at, contents_at))
+}
+
+/// Elsewhere: the start's names as typed, with nothing resolved (cr-uv4-3);
+/// a start reached through a link was refused before.
+#[cfg(not(unix))]
+fn places_of_the_start(
+    _root: &Path,
+    named: &Path,
+    _as_directory: bool,
+) -> std::io::Result<(PathBuf, PathBuf)> {
+    Ok((named.to_path_buf(), named.to_path_buf()))
 }
 
 /// The paths found and not yet sent.
@@ -2206,19 +2310,31 @@ mod status_mapping_tests {
         assert!(module_root.join("t/b/keep.txt").exists());
     }
 
-    /// Slice 4: nothing goes THROUGH a link. A start that is a link typed
-    /// with a separator after it is told before the walk; were a link put
-    /// where the start was while the walk runs, what was found below it
-    /// still does not go from the directory the link points to, and the
-    /// link is not removed for the directory that was typed.
+    /// D-2026-11-27-5: `-delete` follows a link as `find` does — on the
+    /// way to the start, and at a start typed with a separator after it —
+    /// inside the module and never out of it. Where the start leads is
+    /// resolved once, when the request is read; a link put on the way
+    /// while the walk runs is an error for what is below it, never a way
+    /// through. A start that is the directory goes; a link typed plainly
+    /// goes as the link.
     #[cfg(unix)]
     #[test]
-    fn find_delete_removes_nothing_through_a_link_standing_where_the_start_was() {
+    fn find_delete_follows_a_link_within_the_module_and_never_out() {
         let temp = tempdir().expect("tempdir");
         let root = std::fs::canonicalize(temp.path()).expect("canonical tempdir");
-        std::fs::create_dir_all(root.join("t/real")).unwrap();
+        let elsewhere = tempdir().expect("tempdir");
+        let outside = std::fs::canonicalize(elsewhere.path()).expect("canonical tempdir");
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(outside.join("deep/g"), b"not yours").unwrap();
+        std::fs::write(outside.join("f"), b"not yours").unwrap();
+        std::fs::create_dir_all(root.join("t/real/deep")).unwrap();
         std::fs::write(root.join("t/real/f"), b"x").unwrap();
+        std::fs::write(root.join("t/real/deep/g"), b"x").unwrap();
         std::os::unix::fs::symlink("real", root.join("t/start")).unwrap();
+        std::os::unix::fs::symlink(root.join("t/real"), root.join("t/absolute")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("t/out")).unwrap();
+        std::os::unix::fs::symlink("../../../elsewhere", root.join("t/up")).unwrap();
+        std::os::unix::fs::symlink("out", root.join("t/to-out")).unwrap();
         let deleting = |start_at: PathBuf, start_as_directory: bool| {
             Deleting::at(
                 &root,
@@ -2230,45 +2346,92 @@ mod status_mapping_tests {
                 },
             )
         };
-        // cr-uv4-3: and a link ON THE WAY to the start — put there after
-        // the request was read — is no way through either.
-        std::fs::create_dir(root.join("t/real/deep")).unwrap();
+
+        // Out of the module — by the link's own text, relative or not, or
+        // by a link it leads to — whether on the way or at the start typed
+        // as a directory: refused, and nothing touched.
+        for (start, as_directory) in [
+            ("t/out/deep", false),
+            ("t/out", true),
+            ("t/up/x", false),
+            ("t/to-out/deep", false),
+            ("t/to-out", true),
+        ] {
+            let refused = deleting(root.join(start), as_directory)
+                .err()
+                .unwrap_or_else(|| panic!("{start}: out of the module"));
+            assert!(
+                blit_core::deletion::leads_out_of_the_root(&refused),
+                "{start}: {refused}"
+            );
+        }
+        assert_eq!(std::fs::read(outside.join("deep/g")).unwrap(), b"not yours");
+        // Typed plainly, a link that leads out is an entry of the module,
+        // and is removed as the link it is.
+        let mut link_out = deleting(root.join("t/to-out"), false).expect("the link itself");
+        link_out
+            .remove(Path::new(""), false, None)
+            .expect("the link");
+        assert!(!root.join("t/to-out").is_symlink() && outside.join("f").exists());
+
+        // On the way to the start, a link inside the module — relative or
+        // absolute — is followed.
+        for by in ["t/start/deep", "t/absolute/deep"] {
+            std::fs::create_dir_all(root.join("t/real/deep")).unwrap();
+            std::fs::write(root.join("t/real/deep/g"), b"x").unwrap();
+            let mut followed = deleting(root.join(by), false).expect("inside the module");
+            followed
+                .remove(Path::new("g"), false, None)
+                .expect("the entry, through the link");
+            followed
+                .remove(Path::new(""), true, None)
+                .expect("the start, through the link");
+            assert!(!root.join("t/real/deep").exists(), "{by}");
+            assert!(root.join("t/start").is_symlink() && root.join("t/real/f").exists());
+        }
+
+        // A link put on the way AFTER the request was read leads nowhere:
+        // what is below it is an error, inside or out of the module.
+        std::fs::create_dir_all(root.join("t/real/deep")).unwrap();
         std::fs::write(root.join("t/real/deep/g"), b"x").unwrap();
-        let mut by_a_link = deleting(root.join("t/start/deep"), false);
-        by_a_link
+        let mut raced = deleting(root.join("t/real/deep"), false).expect("a directory");
+        std::fs::rename(root.join("t/real"), root.join("t/moved")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("t/real")).unwrap();
+        raced
             .remove(Path::new("g"), false, None)
-            .expect_err("nothing goes by a path through a link");
-        by_a_link
+            .expect_err("nothing goes through a link put on the way");
+        raced
             .remove(Path::new(""), true, None)
             .expect_err("nor the start itself");
-        assert!(root.join("t/real/deep/g").exists());
-        std::fs::remove_dir_all(root.join("t/real/deep")).unwrap();
-        assert_eq!(
-            link_on_the_way(&root, &root.join("t/start/deep")).as_deref(),
-            Some("t/start")
-        );
-        // The start's own name is not on the way to it, and what is not
-        // there is no link.
-        assert_eq!(link_on_the_way(&root, &root.join("t/start")), None);
-        assert_eq!(link_on_the_way(&root, &root.join("t/real/f")), None);
-        assert_eq!(link_on_the_way(&root, &root.join("t/missing/x/y")), None);
-        assert_eq!(link_on_the_way(&root, &root), None);
+        assert_eq!(std::fs::read(outside.join("deep/g")).unwrap(), b"not yours");
+        assert!(root.join("t/moved/deep/g").exists());
+        std::fs::remove_file(root.join("t/real")).unwrap();
+        std::fs::rename(root.join("t/moved"), root.join("t/real")).unwrap();
 
-        let mut through = deleting(root.join("t/start"), true);
+        // A start that is a link typed as a directory: what is in the
+        // directory it leads to goes, and the link is tried as a directory
+        // — the system's `Not a directory` — and stands.
+        let mut through = deleting(root.join("t/start"), true).expect("inside the module");
         through
             .remove(Path::new("f"), false, None)
-            .expect_err("nothing goes through the link");
-        assert!(root.join("t/real/f").exists());
-        // The start was typed as a directory: what stands there now goes
-        // as one, or not at all.
-        through
-            .remove(Path::new(""), false, None)
+            .expect("the entry, through the link");
+        assert!(!root.join("t/real/f").exists());
+        let refused = through
+            .remove(Path::new(""), true, None)
             .expect_err("a link is no directory");
-        assert!(root.join("t/start").is_symlink());
+        assert_eq!(
+            refused.kind(),
+            std::io::ErrorKind::NotADirectory,
+            "{refused}"
+        );
+        assert_eq!(os_reason(&refused), "Not a directory");
+        assert!(root.join("t/start").is_symlink() && root.join("t/real").is_dir());
 
         // A start that IS the directory loses what was found in it, then
         // goes itself.
-        let mut plain = deleting(root.join("t/real"), true);
+        std::fs::write(root.join("t/real/f"), b"x").unwrap();
+        std::fs::remove_dir_all(root.join("t/real/deep")).unwrap();
+        let mut plain = deleting(root.join("t/real"), true).expect("a directory");
         plain
             .remove(Path::new("f"), false, None)
             .expect("the entry found");
@@ -2277,8 +2440,9 @@ mod status_mapping_tests {
         assert!(!root.join("t/real").exists());
         // And a link typed plainly goes as the link.
         std::fs::create_dir(root.join("t/real")).unwrap();
-        let mut link = deleting(root.join("t/start"), false);
+        let mut link = deleting(root.join("t/start"), false).expect("the link itself");
         link.remove(Path::new(""), false, None).expect("the link");
         assert!(!root.join("t/start").is_symlink() && root.join("t/real").is_dir());
+        assert_eq!(std::fs::read(outside.join("f")).unwrap(), b"not yours");
     }
 }

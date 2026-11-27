@@ -294,8 +294,8 @@ pub fn find_in(
     }
     let kind = Kind::of(metadata.kind);
     let start_holds = options.holds(start_name, kind) && options.facts_hold(&metadata);
-    // A start read through a link is not removed by its name (the daemon
-    // refuses that first); nothing is said of where it was.
+    // A start read through a link here is not what has its name — the
+    // link has — so nothing is said of where it was.
     let start_seen = if options.seen && !through {
         start.seen(&metadata).map(|(within, entry)| Seen {
             within,

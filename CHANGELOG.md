@@ -449,9 +449,11 @@ asks before it deletes.
   HOST:/m/doc/` used to unlink the file. `report ` with a space after it
   is that file and not `report`. `du link/` and `find link/.` measure and
   search the directory a link points to, and say `Not a directory` of a
-  file typed so. One place is deliberately not `rm`: `rm -r link/`, on a
-  link to a directory, says `Not a directory` as `rm` does and removes
-  nothing, where `rm` first empties the directory the link points to.
+  file typed so. `rm -r link/`, on a link to a directory, empties the
+  directory the link points to and then says `Not a directory`, as `rm`
+  does — inside the module: a link that leads out of it is refused, and a
+  link to the module itself is refused as the module is. (A Windows daemon
+  still removes nothing through such a link.)
 - **It still asks first**, once for the whole command and before anything
   is sent, naming the paths: `Remove 'a' and 'b'? [y/N]`. `-y` skips the
   question, and so does `-f`, which means "never ask" in `rm` itself — so
@@ -564,17 +566,14 @@ none of the options it had.**
   read-only module refuses it, and a module itself is never removed
   (`blit find HOST:/module/ -delete` empties it). The same expression
   without `-delete` lists exactly what it would try to remove.
-- **One deliberate difference from `find`: `-delete` removes nothing
-  through a symbolic link, wherever in the path typed the link stands.**
+- **`-delete` follows links as `find` does**: a link on the way to the
+  path, and the path itself when it is a link typed with a `/` after it.
   `find link/ -delete` empties the directory the link points to and then
-  says `Not a directory`; `blit find HOST:/m/link/ -delete` says the
-  same words with the same exit status and removes nothing, as `blit rm
-  -r HOST:/m/link/` does. And a path that goes THROUGH a link —
-  `HOST:/m/alias/entry`, `alias` a link — is refused whole, nothing
-  walked (`cannot delete ‘…’: its path goes through the symbolic link
-  ‘alias’`), where `find` removes through it, and so does `blit rm`.
-  Such a path is still listed; name the directory itself to delete in
-  it.
+  says `Not a directory`, and so does `blit find HOST:/m/link/ -delete`;
+  `HOST:/m/alias/entry`, `alias` a link, is removed through `alias`, as
+  `blit rm` removes through it. Only within the module: a path a link
+  leads out of it is refused. (A Windows daemon still refuses a path
+  that goes through a link.)
 - **The old options are refused, each with what replaces it**:
   `--pattern X` → `-name 'X'` (it was a glob against the whole path below
   the module, with `**/`; `-name` is against the entry's name, at any

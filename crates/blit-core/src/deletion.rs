@@ -501,8 +501,10 @@ impl Report<'_> {
 ///   (`No such file or directory`), unless `force`;
 /// - a directory fails with `Is a directory` unless `recursive`, and
 ///   nothing in it is touched;
-/// - a symbolic link is removed as the link it is and never followed, at
-///   the operand and below it;
+/// - a symbolic link named as the operand, or met below it, is removed as
+///   the link it is and never followed; one on the way to the operand, or
+///   named with a separator after it, is followed, as `rm` follows it,
+///   within the root (below);
 /// - a tree is removed contents first, and an entry that cannot be removed
 ///   is REPORTED and passed over — the walk goes on, and every directory
 ///   above the failure is left standing without a second report, as
@@ -513,11 +515,17 @@ impl Report<'_> {
 /// separator after it. `rm` then removes it only if it is a directory —
 /// `rm doc/` of a file is `Not a directory`, which `-f` passes over as it
 /// does a missing operand, the file left where it is. A link typed so is
-/// not removed and NOT GONE THROUGH: `Is a directory` without `-r` when it
-/// points to one, as `rm` says, and `Not a directory` with it. That last
-/// is where this is not `rm`, which empties the directory the link points
-/// to before saying the same words; nothing here is ever removed through
-/// a link.
+/// FOLLOWED, as `rm` follows it (D-2026-11-27-5, measured with GNU
+/// coreutils 9.12): to a directory, it is `Is a directory` without `-r`;
+/// with `-r` what is in that directory is removed and then the name typed
+/// is not, the system's own `Not a directory` for it — which `-f` passes
+/// over — unless something in it stayed, when that alone is told, as `rm`
+/// tells it. A link typed so to anything else, to nothing, or round in a
+/// ring is `Not a directory`. A link typed so to the ROOT itself — `.` at
+/// the top, `..` below it, its absolute path, a chain — is the root, and
+/// is refused as the root is ([`THE_ROOT_ITSELF`], [`is_the_root_itself`]),
+/// whatever the options, with nothing touched (AC-3). On Unix; elsewhere a
+/// link typed so is not gone through, and nothing is removed.
 ///
 /// `target` must lie in `canonical_root`, and that is found out before
 /// anything is removed. One that does not — or whose place cannot be found
@@ -526,20 +534,31 @@ impl Report<'_> {
 /// `c` and says why `blocked/b` stays. `Err` is for what is not about one
 /// operand: a cancelled operation.
 ///
+/// # Links on the way (D-2026-11-27-5)
+///
+/// A link on the way to the operand is followed, as `rm` follows it —
+/// beneath the root, and never out of it (`anchored::reach`): one that
+/// leads out, by its own text or by any link after it, is the operand's
+/// failure, `the path leaves the module` ([`leads_out_of_the_root`]), `-f`
+/// or not, and nothing is removed; nothing outside the root is even looked
+/// at. With no root, the root is `/`.
+///
 /// # Anchoring (cr-uv1-2)
 ///
 /// A check made on a path says nothing about what that path names a
 /// moment later: a directory inside the root can be swapped for a link
 /// that leaves it. So on Unix nothing here is found by a path twice. The
 /// operand's directory is reached from the root one name at a time, each
-/// opened IN the directory before it and never through a link; every
-/// directory of the tree is opened the same way, IN the one that listed
-/// it; and a directory is listed, and emptied, through the one descriptor
-/// it was opened with (`anchored::Dir`). The directories on the way to
-/// the operand are opened to be searched and no more (`anchored::Passage`,
-/// cr-uv2-4): `rm` asks nothing else of them. What cannot be opened so — a
-/// directory that became a link, one that cannot be read — is one
-/// reported failure, and nothing is removed by its path instead.
+/// looked up IN the directory before it, a link read where it stands and
+/// followed by the same rule; every directory of the tree is opened IN the
+/// one that listed it, never through a link; and a directory is listed,
+/// and emptied, through the one descriptor it was opened with
+/// (`anchored::Dir`). The directories on the way to the operand are opened
+/// to be searched and no more (`anchored::Passage`, cr-uv2-4): `rm` asks
+/// nothing else of them. What cannot be opened so — one that cannot be
+/// read — is one reported failure, and nothing is removed by its path
+/// instead. A link put on the way while this runs is followed by the rule
+/// every link is, and so leads nowhere out either.
 ///
 /// Elsewhere the standard library's own recursive removal does the tree:
 /// it is anchored to handles in the same way, but it stops at the first
@@ -643,10 +662,69 @@ const RM_OPERATION: &str = "rm";
 
 /// Why an operand that leaves the root is not removed.
 fn leaves_the_root() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::PermissionDenied,
-        "the path leaves the module",
-    )
+    std::io::Error::new(std::io::ErrorKind::PermissionDenied, LeavesTheRoot)
+}
+
+/// The refusal of a path that leads out of the root it is removed in — a
+/// type of its own (D-2026-11-24-1), so that it is told from any other
+/// `Permission denied` by what it is, never by its words.
+#[derive(Debug)]
+struct LeavesTheRoot;
+
+impl fmt::Display for LeavesTheRoot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("the path leaves the module")
+    }
+}
+
+impl std::error::Error for LeavesTheRoot {}
+
+/// Whether `error` is this module's refusal of a path that leads out of
+/// the root ([`directory_beneath`], [`remove_as_rm`], [`Remover`]).
+pub fn leads_out_of_the_root(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<LeavesTheRoot>())
+}
+
+/// D-2026-11-27-5: the directory `below` names in `canonical_root` — a
+/// path with no link in it — every link on the way followed as the system
+/// follows it for `rm` and `find`, beneath the root and never out of it,
+/// by descriptors (`anchored::reach`): as a path with no link in it, for
+/// a [`Remover`] to be given. A link that leads out of the root is
+/// [`leads_out_of_the_root`]; anything else is the system's error for the
+/// name that met it. Unix.
+#[cfg(unix)]
+pub fn directory_beneath(canonical_root: &Path, below: &Path) -> std::io::Result<PathBuf> {
+    anchored::reach(canonical_root, below).map(|reached| canonical_root.join(reached.names))
+}
+
+/// The words for an operand that is the module's root itself — the one
+/// refusal a removal gives it, typed as the root or reached as it
+/// (AC-3; D-2026-11-27-5).
+pub const THE_ROOT_ITSELF: &str = "refusing to remove the module's root; name a path inside it";
+
+/// The refusal of an operand that is the root itself, reached through a
+/// link typed as a directory — a type of its own, as [`LeavesTheRoot`] is.
+/// Made on Unix only, where such a link is followed.
+#[derive(Debug)]
+#[cfg_attr(not(unix), allow(dead_code))]
+struct TheRootItself;
+
+impl fmt::Display for TheRootItself {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(THE_ROOT_ITSELF)
+    }
+}
+
+impl std::error::Error for TheRootItself {}
+
+/// Whether `error` is the refusal of an operand that is the root itself
+/// ([`THE_ROOT_ITSELF`]): `rm -r HOST:/m/up/`, `up` a link to the module.
+pub fn is_the_root_itself(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<TheRootItself>())
 }
 
 /// `rm`'s words for a directory without `-r`, on every platform.
@@ -683,32 +761,45 @@ fn remove_operand(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             )
     };
-    let name = target
-        .file_name()
-        .and_then(|name| std::ffi::CString::new(name.as_bytes()).ok());
-    let Some(name) = name else {
+    let (Some(own_name), Some(name)) = (
+        target.file_name(),
+        target
+            .file_name()
+            .and_then(|name| std::ffi::CString::new(name.as_bytes()).ok()),
+    ) else {
         removal.fail(
             PathBuf::new(),
             std::io::Error::from(std::io::ErrorKind::InvalidInput),
         );
         return Ok(());
     };
-    let parent = match target.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
+    // D-2026-11-27-5: the operand's directory is where its path leads,
+    // every link on the way followed as `rm` follows it — beneath the
+    // root, by descriptors, and never out of it (`anchored::reach`).
+    let root = canonical_root.unwrap_or(Path::new("/"));
+    let absolute;
+    let target = if target.is_absolute() {
+        target
+    } else {
+        absolute = match std::path::absolute(target) {
+            Ok(absolute) => absolute,
+            Err(error) => {
+                removal.fail(PathBuf::new(), error);
+                return Ok(());
+            }
+        };
+        absolute.as_path()
     };
-    let canonical = match std::fs::canonicalize(parent) {
-        Ok(canonical) => canonical,
+    let Some(below) = target
+        .parent()
+        .and_then(|parent| parent.strip_prefix(root).ok())
+    else {
+        removal.fail(PathBuf::new(), leaves_the_root());
+        return Ok(());
+    };
+    let (above, above_names) = match anchored::reach(root, below) {
+        Ok(reached) => (reached.directory, reached.names),
         Err(error) if absent(&error) => return Ok(()),
-        Err(error) => {
-            removal.fail(PathBuf::new(), error);
-            return Ok(());
-        }
-    };
-    // Never "not there": the directory was there a moment ago, and one
-    // that cannot be reached now is reported, `-f` or not.
-    let above = match anchored::Passage::open_canonical(&canonical, canonical_root) {
-        Ok(above) => above,
         Err(error) => {
             removal.fail(PathBuf::new(), error);
             return Ok(());
@@ -722,31 +813,70 @@ fn remove_operand(
             return Ok(());
         }
     };
+    // D-2026-11-27-5: a link typed as a directory with `-r` — the
+    // directory it leads to, to be emptied as `rm -r link/` empties it.
+    let mut led_to = None;
     if !is_dir {
-        if as_directory {
-            // Typed as a directory, and no directory stands there. A link
-            // to one is a directory to `rm` without `-r`; anything else
-            // is none, and nothing is removed either way.
-            let error = if !options.recursive && above.points_to_directory(&name) {
-                is_a_directory()
-            } else {
-                not_a_directory()
-            };
-            if !absent(&error) {
-                removal.fail(PathBuf::new(), error);
+        if !as_directory {
+            match remove_asking(keep, &mut own, &above, &name, Path::new("")) {
+                Ok(()) => removal.removed += 1,
+                Err(error) => removal.fail(PathBuf::new(), error),
             }
             return Ok(());
         }
-        match remove_asking(keep, &mut own, &above, &name, Path::new("")) {
-            Ok(()) => removal.removed += 1,
-            Err(error) => removal.fail(PathBuf::new(), error),
+        // Typed as a directory, and no directory stands there. A link is
+        // followed, beneath the root, to what it leads to.
+        let is_link = above.met(&name).is_ok_and(|met| met.kind == MetKind::Link);
+        let followed = is_link.then(|| anchored::reach(root, &above_names.join(own_name)));
+        match followed {
+            // A link to the root is the root: refused as the root is,
+            // whatever the options, and nothing in it touched (AC-3) —
+            // told by which directory the link leads to, not its text.
+            Some(Ok(reached)) if reached.is_the_root => {
+                removal.fail(
+                    PathBuf::new(),
+                    std::io::Error::new(std::io::ErrorKind::PermissionDenied, TheRootItself),
+                );
+                return Ok(());
+            }
+            Some(Ok(reached)) if options.recursive => led_to = Some(reached.directory),
+            // A directory to `rm` without `-r`, with `-f` too.
+            Some(Ok(_)) => {
+                removal.fail(PathBuf::new(), is_a_directory());
+                return Ok(());
+            }
+            // Out of the root: refused, whatever the options.
+            Some(Err(error)) if leads_out_of_the_root(&error) => {
+                removal.fail(PathBuf::new(), error);
+                return Ok(());
+            }
+            // Not to be followed for another reason than what it leads
+            // to: that reason.
+            Some(Err(error))
+                if !matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+                ) =>
+            {
+                removal.fail(PathBuf::new(), error);
+                return Ok(());
+            }
+            // A file, a link to one, to nothing or round in a ring — no
+            // directory, and nothing is removed: `rm`'s words for each.
+            _ => {
+                let error = not_a_directory();
+                if !absent(&error) {
+                    removal.fail(PathBuf::new(), error);
+                }
+                return Ok(());
+            }
         }
-        return Ok(());
     }
-    if !options.recursive {
+    if is_dir && !options.recursive {
         removal.fail(PathBuf::new(), is_a_directory());
         return Ok(());
     }
+    let through_a_link = led_to.is_some();
 
     /// One directory being emptied.
     struct Frame {
@@ -759,7 +889,13 @@ fn remove_operand(
         kept: bool,
     }
     let mut frames: Vec<Frame> = Vec::new();
-    match above.open_child(&name) {
+    let opened = match &led_to {
+        // The directory the link leads to, held as it was reached: opened
+        // again, to be listed, by itself.
+        Some(directory) => directory.open_child(c"."),
+        None => above.open_child(&name),
+    };
+    match opened {
         Ok(dir) => frames.push(Frame {
             relative_path: PathBuf::new(),
             name,
@@ -767,12 +903,16 @@ fn remove_operand(
             kept: false,
         }),
         // It cannot be read, so it cannot be emptied — and it may be
-        // empty: `rm` finds out by removing it (cr-uv2-4).
+        // empty: `rm` finds out by removing it (cr-uv2-4). Reached
+        // through a link typed `link/`, `rm` tries the link's name as a
+        // directory the same way, and with `-f` says nothing of the
+        // system's `Not a directory` for it (GNU coreutils 9.12).
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             match directory_stays(keep, &above, &name, Path::new("")) {
                 Some(stays) => removal.fail(PathBuf::new(), stays),
                 None => match above.remove(&name, true) {
                     Ok(()) => removal.removed += 1,
+                    Err(removing) if through_a_link && absent(&removing) => {}
                     Err(_) => removal.fail(PathBuf::new(), error),
                 },
             }
@@ -801,7 +941,10 @@ fn remove_operand(
             if !kept {
                 // By its name, in the directory that listed it — and, for
                 // a move (local-move-loses-uncarried), only a directory
-                // its walk read.
+                // its walk read. The operand typed `link/` is the link's
+                // name, which `rm` tries as a directory too: the system
+                // says what it is (`Not a directory`), and `-f` passes
+                // over that.
                 let within: &dyn anchored::ByName = match frames.last() {
                     Some(frame) => &frame.dir,
                     None => &above,
@@ -812,6 +955,7 @@ fn remove_operand(
                 };
                 match removed {
                     Ok(()) => removal.removed += 1,
+                    Err(error) if through_a_link && frames.is_empty() && absent(&error) => {}
                     Err(error) => {
                         removal.fail(relative_path, error);
                         kept = true;
@@ -1462,15 +1606,33 @@ mod anchored {
             Ok(version_held(&held).ok())
         }
 
-        /// Whether the entry called `name` here is a directory once a link
-        /// is resolved. Asked only to choose the words of a refusal.
-        fn points_to_directory(&self, name: &CStr) -> bool {
-            let mut found = std::mem::MaybeUninit::<stat>::uninit();
-            // SAFETY: as in `is_directory`.
-            let answered =
-                unsafe { fstatat(self.descriptor(), name.as_ptr(), found.as_mut_ptr(), 0) };
-            // SAFETY: read only when the call succeeded and filled it in.
-            answered == 0 && unsafe { found.assume_init() }.st_mode & libc::S_IFMT == libc::S_IFDIR
+        /// Where the link called `name` here points: its text, as the
+        /// directory holds it.
+        fn link_text(&self, name: &CStr) -> io::Result<std::path::PathBuf> {
+            use std::os::unix::ffi::OsStringExt as _;
+            let mut buffer = vec![0u8; 256];
+            loop {
+                // SAFETY: the descriptor is this open directory's and `name`
+                // a NUL-terminated string, both for the length of the call;
+                // `buffer` is writable for its length, and the call writes
+                // at most that many bytes.
+                let read = unsafe {
+                    libc::readlinkat(
+                        self.descriptor(),
+                        name.as_ptr(),
+                        buffer.as_mut_ptr().cast(),
+                        buffer.len(),
+                    )
+                };
+                let Ok(read) = usize::try_from(read) else {
+                    return Err(io::Error::last_os_error());
+                };
+                if read < buffer.len() {
+                    buffer.truncate(read);
+                    return Ok(std::ffi::OsString::from_vec(buffer).into());
+                }
+                buffer.resize(buffer.len() * 2, 0);
+            }
         }
 
         /// Remove the entry called `name` in this directory: an empty
@@ -1565,11 +1727,228 @@ mod anchored {
         pub(super) fn version(&self) -> io::Result<crate::moved::Version> {
             version_held(&self.fd)
         }
+
+        /// Which directory this is: its device, and its number there.
+        fn identity(&self) -> io::Result<(u64, u64)> {
+            self.version().map(|held| (held.device, held.inode))
+        }
     }
 
     impl ByName for Passage {
         fn descriptor(&self) -> RawFd {
             self.fd.as_raw_fd()
+        }
+    }
+
+    /// How many links one path's resolution follows before the system
+    /// refuses it (`ELOOP`): Linux's 40; elsewhere — macOS and the BSDs,
+    /// `MAXSYMLINKS` — 32. The count a copy's resolution keeps too
+    /// (`copy::file_copy::resume::MAX_FOLLOWED_LINKS`).
+    const MOST_LINKS: usize = if cfg!(target_os = "linux") { 40 } else { 32 };
+
+    /// D-2026-11-27-5: the directory `below` names in `root` — a path
+    /// with no link in it — with EVERY LINK ON THE WAY FOLLOWED, as the
+    /// system follows one for `rm` and `find` on its own disk, and never
+    /// out of `root`. Returned held to be searched, with its names below
+    /// `root`: a path with no link in it.
+    ///
+    /// It is followed by descriptors, never by a path. Each name is looked
+    /// up IN the directory reached before it and entered there, never
+    /// through a link. A link is read where it stands, and its text walked
+    /// in its place: a relative one from the directory that holds it, an
+    /// absolute one from `/`. `..` is walked back by the names the walk
+    /// came down — found again from `root`, and only while each is still
+    /// the directory it came through — and never asked of the system, so
+    /// a directory moved meanwhile leads nowhere new.
+    ///
+    /// Where the walk stands OUTSIDE `root` — an absolute link's text, or
+    /// `..` above `root` — it stands among `root`'s own ancestors, known by
+    /// their names alone (`root` has no link in it, so neither has any of
+    /// them), and NOTHING there is looked up: a name that is not the next
+    /// on the way down to `root` leads out of it, and that is the refusal
+    /// ([`super::leaves_the_root`]). So a link to `/etc` is refused without
+    /// a look at `/etc`, and a link to `root`'s own path, or to `../m/x`
+    /// from `root` called `m`, is walked back in. A link that names `root`
+    /// by another path of its own — through a link outside it — is
+    /// refused: finding that out would mean looking outside.
+    ///
+    /// A name that is no directory is the system's `Not a directory`; one
+    /// that is not there, `No such file or directory`; more links than the
+    /// system follows, `Too many levels of symbolic links` — each the
+    /// error of the call that met it.
+    pub(super) fn reach(root: &Path, below: &Path) -> io::Result<Reached> {
+        use std::collections::VecDeque;
+        use std::ffi::OsString;
+        let mut rest: VecDeque<OsString> = VecDeque::new();
+        for component in below.components() {
+            match component {
+                Component::Normal(name) => rest.push_back(name.to_os_string()),
+                Component::ParentDir => rest.push_back("..".into()),
+                Component::CurDir => {}
+                _ => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
+            }
+        }
+        let here = Passage::open_path(root)?;
+        let root_identity = here.identity()?;
+        let mut walk = Reach {
+            root,
+            here,
+            names: Vec::new(),
+            ids: Vec::new(),
+            outside: None,
+            links: 0,
+        };
+        while let Some(name) = rest.pop_front() {
+            if cfg!(test) {
+                let at: std::path::PathBuf = walk.names.iter().collect();
+                super::between("reaching", &at.join(&name));
+            }
+            walk.step(name, &mut rest)?;
+        }
+        if walk.outside.is_some() {
+            return Err(super::leaves_the_root());
+        }
+        let is_the_root = walk.here.identity()? == root_identity;
+        Ok(Reached {
+            directory: walk.here,
+            names: walk.names.into_iter().collect(),
+            is_the_root,
+        })
+    }
+
+    /// Where [`reach`] led.
+    pub(super) struct Reached {
+        /// The directory, held to be searched.
+        pub(super) directory: Passage,
+        /// Its names below the root: a path with no link in it.
+        pub(super) names: std::path::PathBuf,
+        /// It IS the root — told by which directory it is, the one the
+        /// walk began in, not by its names (D-2026-11-27-5, AC-3).
+        pub(super) is_the_root: bool,
+    }
+
+    /// A walk [`reach`] makes.
+    struct Reach<'a> {
+        root: &'a Path,
+        /// The directory it stands in, held; `root` while it is outside.
+        here: Passage,
+        /// The names of the directories it came down below `root`.
+        names: Vec<std::ffi::OsString>,
+        /// Which directory each of `names` was when it was entered.
+        ids: Vec<(u64, u64)>,
+        /// Where it stands when it is out of `root`: one of `root`'s
+        /// ancestors, by its path.
+        outside: Option<std::path::PathBuf>,
+        /// Links followed so far.
+        links: usize,
+    }
+
+    impl Reach<'_> {
+        /// One name of the path, the names a link puts in place of
+        /// itself going to the front of `rest`.
+        fn step(
+            &mut self,
+            name: std::ffi::OsString,
+            rest: &mut std::collections::VecDeque<std::ffi::OsString>,
+        ) -> io::Result<()> {
+            if name.is_empty() || name == "." {
+                return Ok(());
+            }
+            if let Some(at) = self.outside.as_mut() {
+                // Among `root`'s ancestors, by name: nothing is looked up.
+                if name == ".." {
+                    at.pop();
+                    return Ok(());
+                }
+                at.push(&name);
+                if at.as_path() == self.root {
+                    self.outside = None;
+                    return self.back_to_root();
+                }
+                if self.root.starts_with(at.as_path()) {
+                    return Ok(());
+                }
+                return Err(super::leaves_the_root());
+            }
+            if name == ".." {
+                return self.up();
+            }
+            let c_name = CString::new(name.as_bytes())?;
+            match self.here.through(&c_name) {
+                Ok(next) => {
+                    let identity = next.identity()?;
+                    self.names.push(name);
+                    self.ids.push(identity);
+                    self.here = next;
+                    Ok(())
+                }
+                // A link stands there — or something else that is no
+                // directory, whose error this is.
+                Err(error) if is_no_directory(&error) => {
+                    if self.here.met(&c_name)?.kind != super::MetKind::Link {
+                        return Err(error);
+                    }
+                    self.links += 1;
+                    if self.links > MOST_LINKS {
+                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                    }
+                    let text = self.here.link_text(&c_name)?;
+                    if text.is_absolute() {
+                        if self.root == Path::new("/") {
+                            self.back_to_root()?;
+                        } else {
+                            self.outside = Some(std::path::PathBuf::from("/"));
+                        }
+                    }
+                    let spliced: Vec<std::ffi::OsString> = text
+                        .components()
+                        .filter_map(|component| match component {
+                            Component::Normal(name) => Some(name.to_os_string()),
+                            Component::ParentDir => Some("..".into()),
+                            _ => None,
+                        })
+                        .collect();
+                    for name in spliced.into_iter().rev() {
+                        rest.push_front(name);
+                    }
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            }
+        }
+
+        /// `..`: the directory above, found again from `root` by the
+        /// names that came down to it — the one it came through, or an
+        /// error. Above `root`, its parent, by name.
+        fn up(&mut self) -> io::Result<()> {
+            if self.names.pop().is_none() {
+                if let Some(parent) = self.root.parent() {
+                    self.outside = Some(parent.to_path_buf());
+                }
+                return Ok(());
+            }
+            self.ids.pop();
+            let mut here = Passage::open_path(self.root)?;
+            for name in &self.names {
+                here = here.through(&CString::new(name.as_bytes())?)?;
+            }
+            if let Some(&came_through) = self.ids.last() {
+                if here.identity()? != came_through {
+                    return Err(io::Error::other(
+                        "a directory on the way was moved while the path was followed",
+                    ));
+                }
+            }
+            self.here = here;
+            Ok(())
+        }
+
+        /// Back in `root` itself.
+        fn back_to_root(&mut self) -> io::Result<()> {
+            self.here = Passage::open_path(self.root)?;
+            self.names.clear();
+            self.ids.clear();
+            Ok(())
         }
     }
 
@@ -1781,49 +2160,301 @@ mod rm_tests {
         assert_eq!(gone.removed, 6);
     }
 
-    /// cr-uv1-1: a link typed as a directory — `link/` — is not removed,
-    /// and what it points to is not touched: `Is a directory` without
-    /// `-r`, as `rm` says of a link to one; `Not a directory` with it, as
-    /// `rm` says too — after emptying the directory the link points to,
-    /// which this never does. A link to a file, or to nothing, is
-    /// `Not a directory` either way.
+    /// D-2026-11-27-5 (it was cr-uv1-1's deliberate difference): a link
+    /// typed as a directory — `link/` — is followed, as `rm` follows it
+    /// (GNU coreutils 9.12, measured 2026-11-27). To a directory: `Is a
+    /// directory` without `-r`, `-f` or not, and nothing touched; with
+    /// `-r` what is in the directory goes, and then the link is tried as a
+    /// directory, `Not a directory`, which `-f` passes over — the link and
+    /// the directory stand. To a file, to nothing, or round in a ring:
+    /// `Not a directory`, and nothing touched.
     #[cfg(unix)]
     #[test]
-    fn a_link_typed_as_a_directory_is_never_gone_through() {
+    fn a_link_typed_as_a_directory_is_followed_as_rm_follows_it() {
         use std::io::ErrorKind::{IsADirectory, NotADirectory};
-        for (link, recursive, force, kind) in [
-            ("to-dir", false, false, Some(IsADirectory)),
-            ("to-dir", false, true, Some(IsADirectory)),
-            ("to-dir", true, false, Some(NotADirectory)),
-            ("to-dir", true, true, None),
-            ("to-file", false, false, Some(NotADirectory)),
-            ("to-file", true, false, Some(NotADirectory)),
-            ("to-nothing", true, false, Some(NotADirectory)),
-            ("to-nothing", true, true, None),
+        for (link, recursive, force, kind, emptied) in [
+            ("to-dir", false, false, Some(IsADirectory), false),
+            ("to-dir", false, true, Some(IsADirectory), false),
+            ("to-dir", true, false, Some(NotADirectory), true),
+            ("to-dir", true, true, None, true),
+            ("chain", true, false, Some(NotADirectory), true),
+            ("to-file", false, false, Some(NotADirectory), false),
+            ("to-file", true, false, Some(NotADirectory), false),
+            ("to-file", true, true, None, false),
+            ("to-nothing", true, false, Some(NotADirectory), false),
+            ("to-nothing", true, true, None, false),
+            ("loop", false, false, Some(NotADirectory), false),
+            ("loop", true, false, Some(NotADirectory), false),
+            ("loop", true, true, None, false),
         ] {
             let (_tmp, root) = tree();
             std::os::unix::fs::symlink("dir", root.join("to-dir")).unwrap();
+            std::os::unix::fs::symlink("to-dir", root.join("chain")).unwrap();
             std::os::unix::fs::symlink("a.txt", root.join("to-file")).unwrap();
             std::os::unix::fs::symlink("nowhere", root.join("to-nothing")).unwrap();
+            std::os::unix::fs::symlink("loop", root.join("loop")).unwrap();
             let removal = typed(&root, link, true, recursive, force);
+            let what = format!("{link}/ recursive {recursive} force {force}");
             let found: Vec<_> = removal.failures.iter().map(|f| f.error.kind()).collect();
             let expected: Vec<_> = kind.into_iter().collect();
-            assert_eq!(
-                found, expected,
-                "{link}/ recursive {recursive} force {force}"
-            );
-            assert_eq!(removal.removed, 0, "{link}/");
+            assert_eq!(found, expected, "{what}");
+            if let Some(failure) = removal.failures.first() {
+                assert!(failure.relative_path.as_os_str().is_empty(), "{what}");
+            }
             assert!(
                 root.join(link).symlink_metadata().is_ok(),
-                "{link}: the link stands"
+                "{what}: the link stands"
             );
-            assert!(
-                root.join("dir/x.txt").exists()
-                    && root.join("dir/sub/deep/z.txt").exists()
-                    && root.join("a.txt").exists(),
-                "{link}/: nothing it points to is touched"
-            );
+            assert!(root.join("a.txt").exists(), "{what}");
+            if emptied {
+                // `x.txt`, `sub/y.txt`, `sub/deep/z.txt`, `sub/deep`, `sub`.
+                assert_eq!(removal.removed, 5, "{what}");
+                assert!(root.join("dir").is_dir(), "{what}: the directory stands");
+                assert_eq!(fs::read_dir(root.join("dir")).unwrap().count(), 0, "{what}");
+            } else {
+                assert_eq!(removal.removed, 0, "{what}");
+                assert!(
+                    root.join("dir/x.txt").exists() && root.join("dir/sub/deep/z.txt").exists(),
+                    "{what}: nothing it points to is touched"
+                );
+            }
         }
+        // The system's words for the link tried as a directory.
+        let (_tmp, root) = tree();
+        std::os::unix::fs::symlink("dir", root.join("to-dir")).unwrap();
+        let removal = typed(&root, "to-dir", true, true, false);
+        assert_eq!(
+            crate::disk_usage::os_reason(&removal.failures[0].error),
+            "Not a directory"
+        );
+    }
+
+    /// D-2026-11-27-5: what `rm -r link/` meets inside the directory the
+    /// link leads to is what `rm -r` meets in any tree. An entry that
+    /// cannot be removed is told, and then the link is not tried — `rm`
+    /// tells that one entry alone. A link in there goes as the link; one
+    /// that leads to the directory holding the operand empties that too,
+    /// and the operand is then not there.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_met_through_a_link_typed_as_a_directory_is_met_as_in_any_tree() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_tmp, root) = tree();
+        std::os::unix::fs::symlink("dir", root.join("to-dir")).unwrap();
+        std::os::unix::fs::symlink("../a.txt", root.join("dir/sub/to-a")).unwrap();
+        fs::create_dir_all(root.join("dir/locked")).unwrap();
+        fs::write(root.join("dir/locked/held.txt"), b"x").unwrap();
+        fs::set_permissions(root.join("dir/locked"), fs::Permissions::from_mode(0o555)).unwrap();
+        let privileged = fs::write(root.join("dir/locked/probe"), b"x").is_ok();
+        let removal = typed(&root, "to-dir", true, true, false);
+        fs::set_permissions(root.join("dir/locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        if !privileged {
+            assert_eq!(
+                reasons(&removal),
+                [(
+                    "locked/held.txt".to_string(),
+                    std::io::ErrorKind::PermissionDenied
+                )],
+                "the one entry, and not the link"
+            );
+            assert!(root.join("dir/locked/held.txt").exists());
+        }
+        assert!(
+            root.join("a.txt").exists(),
+            "a link in there went as the link"
+        );
+        assert!(!root.join("dir/sub").exists() && root.join("to-dir").is_symlink());
+
+        // A link to the directory that holds it: everything in it goes, the
+        // link among it, and then the operand is not there.
+        let (_tmp, root) = tree();
+        std::os::unix::fs::symlink(".", root.join("dir/sub/self")).unwrap();
+        let removal = typed(&root, "dir/sub/self", true, true, false);
+        assert_eq!(
+            reasons(&removal),
+            [(String::new(), std::io::ErrorKind::NotFound)]
+        );
+        assert_eq!(fs::read_dir(root.join("dir/sub")).unwrap().count(), 0);
+        assert!(root.join("dir/x.txt").exists());
+        let (_tmp, root) = tree();
+        std::os::unix::fs::symlink(".", root.join("dir/sub/self")).unwrap();
+        let forced = typed(&root, "dir/sub/self", true, true, true);
+        assert!(forced.failures.is_empty(), "{:?}", forced.failures);
+    }
+
+    /// AC-3 through a link: a link typed as a directory that leads to the
+    /// ROOT itself — `.` at the top, `../..` from below, the root's
+    /// absolute path, out by `..` and back in by the root's own name, or a
+    /// chain to one of those — is the root, and is refused as the root is
+    /// (`THE_ROOT_ITSELF`), `-r`, `-f`, both or neither, with NOTHING
+    /// removed. It is told by which directory the link leads to. Typed
+    /// plainly, such a link is an entry, and goes as the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_the_root_is_the_root_and_is_refused() {
+        fn everything(root: &Path) -> Vec<PathBuf> {
+            let mut all: Vec<PathBuf> = walkdir::WalkDir::new(root)
+                .follow_links(false)
+                .into_iter()
+                .map(|entry| entry.unwrap().path().to_path_buf())
+                .collect();
+            all.sort();
+            all
+        }
+        let build = || {
+            let (tmp, root) = tree();
+            std::os::unix::fs::symlink(".", root.join("up")).unwrap();
+            std::os::unix::fs::symlink("../..", root.join("dir/sub/top")).unwrap();
+            std::os::unix::fs::symlink(&root, root.join("abs")).unwrap();
+            let back = Path::new("..").join(root.file_name().unwrap());
+            std::os::unix::fs::symlink(back, root.join("back")).unwrap();
+            std::os::unix::fs::symlink("up", root.join("chain")).unwrap();
+            (tmp, root)
+        };
+        for link in ["up", "dir/sub/top", "abs", "back", "chain"] {
+            for (recursive, force) in [(true, false), (true, true), (false, false), (false, true)] {
+                let (_tmp, root) = build();
+                let whole = everything(&root);
+                let what = format!("{link}/ -r {recursive} -f {force}");
+                let removal = typed(&root, link, true, recursive, force);
+                assert_eq!(removal.removed, 0, "{what}");
+                assert_eq!(removal.failures.len(), 1, "{what}: {:?}", removal.failures);
+                let failure = &removal.failures[0];
+                assert!(failure.relative_path.as_os_str().is_empty(), "{what}");
+                assert!(is_the_root_itself(&failure.error), "{what}: {failure:?}");
+                assert_eq!(
+                    crate::disk_usage::os_reason(&failure.error),
+                    THE_ROOT_ITSELF,
+                    "{what}"
+                );
+                assert_eq!(everything(&root), whole, "{what}: nothing removed");
+            }
+        }
+        // Typed plainly, it is a link like any other.
+        let (_tmp, root) = build();
+        let plain = typed(&root, "up", false, true, false);
+        assert_eq!((plain.removed, plain.failures.len()), (1, 0));
+        assert!(!root.join("up").is_symlink() && root.join("dir/x.txt").exists());
+    }
+
+    /// D-2026-11-27-5, and the module stays the boundary: a link is
+    /// followed on the way to an operand and at an operand typed as a
+    /// directory — relative or absolute, alone or in a chain — while what
+    /// it leads to is in the root, and refused, `-f` or not, the moment it
+    /// leads out: by its own text, by `..` above the root, or by a link it
+    /// leads to. What is outside is never touched, nor even looked at — a
+    /// link to a place that is not there is refused for leading out, not
+    /// told that it is not there. A ring is the system's refusal.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_followed_within_the_root_and_never_out_of_it() {
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside = fs::canonicalize(outside_dir.path()).unwrap();
+        let build = || {
+            let (tmp, root) = tree();
+            fs::create_dir_all(outside.join("victim/sub")).unwrap();
+            fs::write(outside.join("victim/v.txt"), b"not yours").unwrap();
+            fs::write(outside.join("victim/sub/w.txt"), b"not yours").unwrap();
+            let link = |text: &Path, at: &str| std::os::unix::fs::symlink(text, root.join(at));
+            link(&outside.join("victim"), "out-abs").unwrap();
+            // Up out of the root by `..`, to `/`, and down elsewhere.
+            let mut climb = PathBuf::new();
+            for _ in root.components().skip(1) {
+                climb.push("..");
+            }
+            link(
+                &climb
+                    .join(outside.strip_prefix("/").unwrap())
+                    .join("victim"),
+                "out-rel",
+            )
+            .unwrap();
+            link(Path::new("out-abs"), "chain-out").unwrap();
+            link(Path::new("/no/such/place/at/all"), "ghost").unwrap();
+            // Inside: absolute, out by `..` and back in by the root's own
+            // name, and a chain.
+            link(&root.join("dir"), "abs-in").unwrap();
+            let back_in = Path::new("..").join(root.file_name().unwrap()).join("dir");
+            link(&back_in, "back-in").unwrap();
+            link(Path::new("abs-in"), "chain-in").unwrap();
+            link(Path::new("ring-b"), "ring-a").unwrap();
+            link(Path::new("ring-a"), "ring-b").unwrap();
+            (tmp, root)
+        };
+        let outside_whole = || {
+            fs::read(outside.join("victim/v.txt")).unwrap() == b"not yours"
+                && fs::read(outside.join("victim/sub/w.txt")).unwrap() == b"not yours"
+        };
+        // Out of the root: refused, as the operand's one failure.
+        for (operand, as_directory) in [
+            ("out-abs/v.txt", false),
+            ("out-abs/sub", false),
+            ("out-rel/v.txt", false),
+            ("chain-out/v.txt", false),
+            ("out-abs", true),
+            ("out-rel", true),
+            ("chain-out", true),
+            ("ghost", true),
+            ("ghost/x", false),
+        ] {
+            for (recursive, force) in [(true, false), (true, true), (false, false)] {
+                let (_tmp, root) = build();
+                let what =
+                    format!("{operand} as directory {as_directory}, -r {recursive} -f {force}");
+                let removal = typed(&root, operand, as_directory, recursive, force);
+                assert_eq!(removal.removed, 0, "{what}");
+                assert_eq!(removal.failures.len(), 1, "{what}: {:?}", removal.failures);
+                assert!(
+                    leads_out_of_the_root(&removal.failures[0].error),
+                    "{what}: {:?}",
+                    removal.failures
+                );
+                assert_eq!(
+                    crate::disk_usage::os_reason(&removal.failures[0].error),
+                    "the path leaves the module"
+                );
+                assert!(outside_whole(), "{what}: outside untouched");
+                assert!(root.join(operand.split('/').next().unwrap()).is_symlink());
+            }
+        }
+        // Typed plainly, a link that leads out is an entry of the root,
+        // and goes as the link.
+        let (_tmp, root) = build();
+        let link = typed(&root, "out-abs", false, true, false);
+        assert_eq!((link.removed, link.failures.len()), (1, 0));
+        assert!(!root.join("out-abs").is_symlink() && outside_whole());
+
+        // Inside the root: followed, on the way and at the operand.
+        for (operand, as_directory, gone) in [
+            ("abs-in/x.txt", false, "dir/x.txt"),
+            ("back-in/x.txt", false, "dir/x.txt"),
+            ("chain-in/sub", false, "dir/sub"),
+            ("abs-in", true, "dir/sub"),
+            ("back-in", true, "dir/sub"),
+            ("chain-in", true, "dir/x.txt"),
+        ] {
+            let (_tmp, root) = build();
+            let removal = typed(&root, operand, as_directory, true, true);
+            assert!(
+                removal.failures.is_empty(),
+                "{operand}: {:?}",
+                removal.failures
+            );
+            assert!(!root.join(gone).exists(), "{operand}: {gone} went");
+            assert!(
+                root.join("dir").is_dir() && root.join("a.txt").exists(),
+                "{operand}"
+            );
+            assert!(outside_whole(), "{operand}");
+        }
+        // A ring on the way: the system's words for it.
+        let (_tmp, root) = build();
+        let ring = typed(&root, "ring-a/x", false, true, true);
+        assert_eq!(ring.failures.len(), 1, "{:?}", ring.failures);
+        assert_eq!(
+            crate::disk_usage::os_reason(&ring.failures[0].error),
+            "Too many levels of symbolic links"
+        );
     }
 
     fn reasons(removal: &Removal) -> Vec<(String, std::io::ErrorKind)> {
@@ -2656,26 +3287,35 @@ mod rm_tests {
         );
     }
 
-    /// cr-uv1-2: the operand's own directory is reached from the root one
-    /// name at a time, never through a link. The operand `dir/sub/y.txt`
-    /// is checked to lie in the root; then `dir` is moved away and a link
-    /// to another tree, holding `sub/y.txt` too, is put in its place. The
-    /// removal by path deleted the other tree's file. Now the directory
-    /// cannot be reached, that is the one failure, and nothing is removed.
+    /// cr-uv1-2, as D-2026-11-27-5 has it: the way to an operand is
+    /// followed one name at a time from the root, each looked up IN the
+    /// directory before it — never by a path checked once and opened
+    /// later. While the removal walks to the operand `dir/sub/y.txt`, the
+    /// moment before it looks at `dir`, `dir` is moved away and a link put
+    /// in its place: to another tree outside the root, holding `sub/y.txt`
+    /// too, the operand is refused for leading out and nothing is removed
+    /// in either tree; to a tree inside the root, the link is followed as
+    /// `rm` would follow it then, and that tree's file goes. A link put in
+    /// below the operand once it is reached is met by the walk of the tree,
+    /// which never enters one (`a_directory_swapped_for_a_link_mid_walk_is_not_followed`).
     #[cfg(unix)]
     #[test]
-    fn an_operand_is_not_reached_through_a_directory_swapped_for_a_link() {
-        for force in [false, true] {
+    fn a_link_swapped_onto_the_way_to_an_operand_leads_nowhere_out() {
+        for (force, out) in [(false, true), (true, true), (false, false)] {
             let (_tmp, root) = tree();
             let elsewhere = tempfile::tempdir().unwrap();
-            let other = fs::canonicalize(elsewhere.path()).unwrap();
+            let other = if out {
+                fs::canonicalize(elsewhere.path()).unwrap()
+            } else {
+                root.join("inside")
+            };
             fs::create_dir_all(other.join("sub")).unwrap();
             fs::write(other.join("sub/y.txt"), b"not yours").unwrap();
             let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
             let _hook = {
                 let (root, other, swapped) = (root.clone(), other.clone(), swapped.clone());
-                between_each(move |stage, _| {
-                    if stage == "opening the operand's directory" && !swapped.get() {
+                between_each(move |stage, path| {
+                    if stage == "reaching" && path == Path::new("dir") && !swapped.get() {
                         fs::rename(root.join("dir"), root.join("moved-away")).unwrap();
                         std::os::unix::fs::symlink(&other, root.join("dir")).unwrap();
                         swapped.set(true);
@@ -2683,17 +3323,35 @@ mod rm_tests {
                 })
             };
             let removal = rm(&root, "dir/sub/y.txt", false, force);
-            assert!(swapped.get(), "the swap happened after the check");
-            assert_eq!(removal.removed, 0, "force {force}");
-            assert_eq!(removal.failures.len(), 1, "{:?}", removal.failures);
-            assert!(
-                removal.failures[0].relative_path.as_os_str().is_empty()
-                    && anchored::is_no_directory(&removal.failures[0].error),
-                "{:?}",
-                removal.failures
-            );
-            assert!(other.join("sub/y.txt").exists(), "the other tree's file");
-            assert!(root.join("moved-away/sub/y.txt").exists());
+            let what = format!("force {force}, out of the root {out}");
+            assert!(swapped.get(), "{what}: the swap happened as the walk ran");
+            assert!(root.join("moved-away/sub/y.txt").exists(), "{what}");
+            if out {
+                assert_eq!(removal.removed, 0, "{what}");
+                assert_eq!(removal.failures.len(), 1, "{:?}", removal.failures);
+                assert!(
+                    removal.failures[0].relative_path.as_os_str().is_empty()
+                        && leads_out_of_the_root(&removal.failures[0].error),
+                    "{what}: {:?}",
+                    removal.failures
+                );
+                assert_eq!(
+                    fs::read(other.join("sub/y.txt")).unwrap(),
+                    b"not yours",
+                    "{what}: the other tree's file"
+                );
+            } else {
+                assert!(
+                    removal.failures.is_empty(),
+                    "{what}: {:?}",
+                    removal.failures
+                );
+                assert_eq!(removal.removed, 1, "{what}");
+                assert!(
+                    !other.join("sub/y.txt").exists(),
+                    "{what}: followed, as rm would"
+                );
+            }
         }
     }
 

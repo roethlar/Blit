@@ -278,8 +278,9 @@ about, not a device's name, and there is no `Mounted on` column.
 Removes each path, one request to each daemon named. Nothing is printed
 when everything went; each entry that could not be removed is reported as
 `rm` reports it, and the other paths are still processed. A symbolic link
-is removed as the link. A wildcard in a path is not expanded: it is a
-name.
+is treated as `rm` treats it: named plainly, or met inside a tree, it is
+removed as the link; on the way to a path, or typed with a `/` after it,
+it is followed. A wildcard in a path is not expanded: it is a name.
 
 - `-r`, `-R`, `--recursive` — remove directories and what is in them. A
   directory without it is refused (`Is a directory`).
@@ -288,10 +289,10 @@ name.
 
 Unlike `rm`: **it asks once, before anything is removed**, as `mirror` and
 `move` do, naming the paths; `-y` or `-f` skips the question. A module
-itself, and anything in a read-only module, is refused. A path that is a
-symbolic link typed with a `/` after it (`link/`) is not removed through:
-`rm` empties the directory the link points to, `blit rm` says
-`Not a directory` and removes nothing.
+itself — also when a link leads to it — and anything in a read-only
+module, is refused. And no link is followed out of its module: such a path
+is refused. On a Windows daemon a link typed with a `/` after it is not
+removed through.
 
 #### find
 `blit find [--json] [-y] TARGET [EXPRESSION...]`
@@ -324,11 +325,10 @@ directory before what is in it.
 Unlike `find`: one path to a command; no operators (`-o`, `!`,
 parentheses) and no other test or action — every test given must hold.
 `-delete` **asks once before anything is removed**; it is refused in a
-read-only module and never removes a module itself; and it removes nothing
-by a path that goes through a symbolic link — `find link/ -delete` empties
-the directory the link points to, and `find alias/entry -delete` removes
-through `alias`, where `blit find` says so and removes nothing. Such a path
-is still listed. Stopping the command stops the removal on the daemon; what
+read-only module and never removes a module itself. A link on the way to
+PATH, and PATH itself when it is a link typed with a `/` after it, is
+followed as `find` follows it — but never out of the module, which is
+refused; a Windows daemon refuses such a path instead. Stopping the command stops the removal on the daemon; what
 had gone by then is gone.
 
 ### completions

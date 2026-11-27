@@ -110,7 +110,14 @@ use crate::generated::{
 ///     the whole exchange: what is asked, and what is answered. Nothing
 ///     else gates it — the contract version is compared between the two
 ///     daemons, never with the machine that asks.
-pub const SUPPORTED_SPEC_VERSION: u32 = 13;
+///   - 14: no new field — the rule a move's removal follows changed
+///     (local-move-loses-uncarried): on the daemon-to-daemon route too, a
+///     move removes only what its sessions sent, and a directory only if
+///     the move's walk read it. A version-13 daemon, asked by a newer
+///     CLI, would remove every empty directory of the source; the request
+///     names the version of the rule it expects, and each refuses the
+///     other's number.
+pub const SUPPORTED_SPEC_VERSION: u32 = 14;
 
 /// Normalized, internal-friendly view of a transfer operation. Folds
 /// proto-`Unspecified` into concrete defaults, converts `FilterSpec`
@@ -1048,6 +1055,32 @@ mod tests {
         );
         NormalizedTransferOperation::from_spec(empty_spec()).expect("this build's own");
         for other in [12, version + 1] {
+            let mut spec = empty_spec();
+            spec.spec_version = other;
+            let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();
+            let said = error.to_string();
+            assert!(
+                said.contains(&format!("spec_version {other}"))
+                    && said.contains(&format!("expected {version}")),
+                "{said}"
+            );
+        }
+    }
+
+    /// local-move-loses-uncarried: the rule a move's removal follows is of
+    /// version 14 — a directory only if the move's walk read it. A daemon
+    /// of version 13, which would remove every empty directory of the
+    /// source, is not asked by this build, and does not answer it: each
+    /// refuses the other's number, naming both.
+    #[test]
+    fn a_daemon_of_the_removal_rule_before_14_is_not_asked() {
+        // Read at run time: the number is what a daemon is told.
+        let version = std::hint::black_box(SUPPORTED_SPEC_VERSION);
+        assert!(
+            version >= 14,
+            "a move's removal takes only a directory its walk read since version 14, not {version}"
+        );
+        for other in [13, version + 1] {
             let mut spec = empty_spec();
             spec.spec_version = other;
             let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();

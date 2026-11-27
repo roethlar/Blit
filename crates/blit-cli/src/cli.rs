@@ -143,8 +143,12 @@ pub enum Commands {
     /// that is not there is an error unless -f, the other paths are still
     /// processed, and the exit status is 0 only when every path is gone.
     /// Nothing is printed on success; each entry that could not be removed
-    /// is reported as rm reports it. A symbolic link is removed and never
-    /// followed; a wildcard in a path is not expanded. Unlike rm, it asks
+    /// is reported as rm reports it. A symbolic link is treated as rm
+    /// treats it: named plainly, or met inside a directory being removed,
+    /// it is removed as the link and never followed; on the way to a path,
+    /// or named with a `/` after it, it is followed — but never out of the
+    /// module, which is refused, and a link to the module itself is the
+    /// module. A wildcard in a path is not expanded. Unlike rm, it asks
     /// once before anything is removed, as `mirror` and `move` do; -y
     /// skips the question, and so does -f — and when no answer can be
     /// read, nothing is removed and the exit status is 1. A whole module,
@@ -172,7 +176,10 @@ pub enum Commands {
     /// reporting it. It must be the LAST word — in find a test written
     /// after it does not limit it — and it asks once before anything is
     /// removed; -y skips the question. The same expression without it
-    /// lists what it would try to remove.
+    /// lists what it would try to remove. A link on the way to PATH, and
+    /// PATH itself when it is a link typed with a `/` after it, is
+    /// followed as find follows it — but never out of the module, which
+    /// is refused.
     ///
     /// Any other test, action or operator of find is refused by name
     /// before anything is asked of the daemon.

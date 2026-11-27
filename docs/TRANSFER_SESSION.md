@@ -2,7 +2,10 @@
 
 **Status**: Active (contract; the session is the ONLY remote transfer
 path since cutover, otp-10c-2)
-**Contract version**: 29 (a move's account holds each file as the file it
+**Contract version**: 34 (v34 = `Rm` and `FindPaths` follow links within the
+module as the local commands do, and a move removes a directory only if it
+read it — no message changed; v30 to v33 are told where the number is
+defined; v29 = a move's account holds each file as the file it
 was, is of the path its session read, and answers a removal only once the
 destination's summary has reached the source — no message changed; v28 =
 `Ls` replaces `List`: a listing that says what its path is; v27 = `FindPaths` carries `-size`, `-mtime` and
