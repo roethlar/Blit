@@ -31,11 +31,14 @@ fn comparable(dst: &Path) -> Option<std::fs::Metadata> {
 /// cr-r50-4: a pair the comparison cannot compare (a time it needs could
 /// not be read) is an error — the [`crate::manifest::Uncomparable`] kind
 /// itself, for a caller to find by its type — and is not copied.
+/// cr-r50-7: both hashes are by `algorithm`, which `hash_source` hashes by
+/// too.
 fn needs_copy(
     src_meta: &std::fs::Metadata,
     hash_source: impl FnOnce() -> Result<Vec<u8>>,
     dst: &Path,
     mode: CompareMode,
+    algorithm: ChecksumType,
 ) -> Result<bool> {
     let Some(dst_meta) = comparable(dst) else {
         return Ok(true);
@@ -45,7 +48,7 @@ fn needs_copy(
     let (src_hash, dst_hash) = if needs_checksums(source.size, target.size, mode) {
         (
             hash_source()?,
-            checksum::hash_file(dst, ChecksumType::Blake3)
+            checksum::hash_file(dst, algorithm)
                 .with_context(|| format!("hashing dest {}", dst.display()))?,
         )
     } else {
@@ -74,14 +77,36 @@ pub fn file_needs_copy(src: &Path, dst: &Path, use_checksum: bool) -> Result<boo
     )
 }
 
-/// Like file_needs_copy, but with explicit checksum selection: Blake3 is
-/// `--checksum`; anything else is the default comparison.
+/// Like file_needs_copy, but with explicit checksum selection: a file of
+/// the source's size is compared by its hash in the algorithm named —
+/// copied when the two differ, whatever their times — and with `None` by
+/// the default comparison.
+///
+/// cr-r50-7: hashed by the algorithm named. Only Blake3 was a hash
+/// comparison here; `XxHash3` and `Md5` fell to the default, size and
+/// second, so two files of one size and second and other bytes were "no
+/// copy" under each.
 pub fn file_needs_copy_with_checksum_type(
     src: &Path,
     dst: &Path,
     checksum: Option<ChecksumType>,
 ) -> Result<bool> {
-    file_needs_copy(src, dst, checksum == Some(ChecksumType::Blake3))
+    let Some(algorithm) = checksum else {
+        return file_needs_copy(src, dst, false);
+    };
+    let src_meta = src
+        .metadata()
+        .with_context(|| format!("stat source {} to compare", src.display()))?;
+    needs_copy(
+        &src_meta,
+        || {
+            checksum::hash_file(src, algorithm)
+                .with_context(|| format!("hashing source {}", src.display()))
+        },
+        dst,
+        CompareMode::Checksum,
+        algorithm,
+    )
 }
 
 /// Per-mode comparison predicate. Returns `true` when the source file
@@ -111,6 +136,7 @@ pub fn file_needs_copy_with_mode(src: &Path, dst: &Path, mode: ComparisonMode) -
         },
         dst,
         mode.into(),
+        ChecksumType::Blake3,
     )
 }
 
@@ -137,6 +163,7 @@ pub fn file_needs_copy_with_mode_opened(
         },
         dst,
         mode.into(),
+        ChecksumType::Blake3,
     )
 }
 
@@ -201,6 +228,48 @@ mod tests {
         assert!(!file_needs_copy(&src, &copy, true).unwrap());
         // And nothing there needs copying.
         assert!(file_needs_copy(&src, &tmp.path().join("missing"), false).unwrap());
+    }
+
+    /// cr-r50-7: the public helper hashes by the algorithm its caller
+    /// names. Two files of one size and one second with other bytes are a
+    /// copy under each algorithm the type offers — `XxHash3` and `Md5` said
+    /// "no copy" — and two of the same bytes are not; with none named the
+    /// default comparison reads no bytes, as it does everywhere.
+    #[test]
+    fn the_helper_hashes_by_the_algorithm_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, other, same) = (
+            tmp.path().join("source"),
+            tmp.path().join("other bytes"),
+            tmp.path().join("same bytes"),
+        );
+        std::fs::write(&src, b"the source's bytes").unwrap();
+        std::fs::write(&other, b"THE SOURCE'S BYTES").unwrap();
+        std::fs::write(&same, b"the source's bytes").unwrap();
+        let second = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        for path in [&src, &other, &same] {
+            filetime::set_file_mtime(path, second).unwrap();
+        }
+        assert_eq!(
+            std::fs::metadata(&src).unwrap().len(),
+            std::fs::metadata(&other).unwrap().len(),
+            "one size"
+        );
+        for algorithm in [
+            ChecksumType::Blake3,
+            ChecksumType::XxHash3,
+            ChecksumType::Md5,
+        ] {
+            assert!(
+                file_needs_copy_with_checksum_type(&src, &other, Some(algorithm)).unwrap(),
+                "{algorithm:?}: other bytes are a copy"
+            );
+            assert!(
+                !file_needs_copy_with_checksum_type(&src, &same, Some(algorithm)).unwrap(),
+                "{algorithm:?}: the same bytes are not"
+            );
+        }
+        assert!(!file_needs_copy_with_checksum_type(&src, &other, None).unwrap());
     }
 
     /// cr-r50-4: the local sink's second look gives the one comparison's
