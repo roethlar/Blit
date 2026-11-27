@@ -400,7 +400,7 @@ asks before it deletes.
   the time it was last changed in any way and which file it is, so that
   one rewritten with as many bytes in the same second, or put back under
   an older time, stays, whenever in the move that was done — and each
-  directory this leaves empty. (A daemon on Windows holds a file by its
+  directory a file it carried was in, once that is empty. (A daemon on Windows holds a file by its
   size and the time it was last written only.) A file with several names goes by
   each name that was sent — a later name only while it holds what the
   daemon read of it, which no look at the file can stand in for. An account
