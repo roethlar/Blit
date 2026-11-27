@@ -923,13 +923,13 @@ impl<'a> Walk<'a> {
     ) -> std::io::Result<std::collections::VecDeque<std::ffi::OsString>> {
         if target.is_absolute() {
             let place = match self.within.place(target) {
-                Some(place) => place,
+                Some(place) => Self::names(&place),
                 None => self.alias_place(target)?.ok_or_else(|| self.leads_out())?,
             };
             self.here = None;
             self.names.clear();
             self.ids.clear();
-            Ok(Self::names(&place))
+            Ok(place)
         } else {
             Ok(Self::names(target))
         }
@@ -953,7 +953,10 @@ impl<'a> Walk<'a> {
     /// own count; what the kernel refuses is refused, in its words — `None`
     /// only where it leads out. alias-path-too-long: and by descriptors,
     /// the root known by its identity among the directories on the way.
-    fn alias_place(&mut self, target: &Path) -> std::io::Result<Option<std::path::PathBuf>> {
+    fn alias_place(
+        &mut self,
+        target: &Path,
+    ) -> std::io::Result<Option<std::collections::VecDeque<std::ffi::OsString>>> {
         let root = identity_of(self.root)?;
         real_place(target, root, &mut self.links)
     }
@@ -1063,12 +1066,22 @@ fn identity_of(directory: std::os::unix::io::RawFd) -> std::io::Result<(libc::de
 /// by a path built from `/`. Built so, a place the kernel reaches a name at
 /// a time, whose whole path is longer than `PATH_MAX`, was refused (`File
 /// name too long`) where the kernel opened it.
+///
+/// cr-alr1-2: the place is given as names, the walk's to take on: the
+/// directories below `root`, then what was not resolved — from the first
+/// name that is not there, with every name after it. The walk that asked
+/// knows whether directories are to be made; a walk that makes them makes
+/// the missing ones beneath the root, one that opens is refused where the
+/// kernel refuses (`ENOENT`). Beneath no directory of the root, a missing
+/// name with more after it is the kernel's `ENOENT`, as before. Refused at
+/// once, an alias into the destination that named directories not yet made
+/// failed the file, where the copy had made them before.
 #[cfg(target_os = "linux")]
 fn real_place(
     path: &Path,
     root: (libc::dev_t, libc::ino_t),
     links: &mut usize,
-) -> std::io::Result<Option<std::path::PathBuf>> {
+) -> std::io::Result<Option<std::collections::VecDeque<std::ffi::OsString>>> {
     use std::collections::VecDeque;
     use std::ffi::OsString;
     use std::os::unix::io::AsRawFd as _;
@@ -1104,6 +1117,8 @@ fn real_place(
     let mut entered: Vec<(OsString, (libc::dev_t, libc::ino_t))> = Vec::new();
     // A last name that is no directory, or is not there.
     let mut leaf: Option<OsString> = None;
+    // cr-alr1-2: a name not there with more after it, and what follows it.
+    let mut unresolved: VecDeque<OsString> = VecDeque::new();
     let mut found = Found::Directory;
     let mut rest = names_of(path);
     while let Some(name) = rest.pop_front() {
@@ -1113,8 +1128,14 @@ fn real_place(
             Found::Other => return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR)),
             // Missing, and not the last name — whatever follows it, a `.`
             // too: the kernel's word for `absent/.` is that `absent` is not
-            // there (alias-kernel-words; `ENOTDIR` was said of it).
-            Found::Missing => return Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
+            // there (alias-kernel-words; `ENOTDIR` was said of it). Left to
+            // the walk, which makes it where it is to be made.
+            Found::Missing => {
+                unresolved.extend(leaf.take());
+                unresolved.push_back(name);
+                unresolved.extend(rest.drain(..));
+                break;
+            }
         }
         if name == "." {
             continue;
@@ -1165,12 +1186,15 @@ fn real_place(
     let below = match entered.iter().rposition(|(_, identity)| *identity == root) {
         Some(at) => &entered[at + 1..],
         None if top == root => &entered[..],
+        // Outside, where nothing is made: what the kernel says of it.
+        None if !unresolved.is_empty() => {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+        }
         None => return Ok(None),
     };
-    let mut place: std::path::PathBuf = below.iter().map(|(name, _)| name).collect();
-    if let Some(leaf) = leaf {
-        place.push(leaf);
-    }
+    let mut place: VecDeque<OsString> = below.iter().map(|(name, _)| name.clone()).collect();
+    place.extend(leaf);
+    place.extend(unresolved);
     Ok(Some(place))
 }
 

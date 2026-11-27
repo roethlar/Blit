@@ -1794,6 +1794,71 @@ mod mode_tests {
         }
     }
 
+    /// cr-alr1-2 (Linux): an alias into a directory of the destination whose
+    /// link names directories not there yet has them made beneath the root —
+    /// as a copy makes the directories a file needs — and the file made and
+    /// written there, with `openat2` and without; to write it before they are
+    /// made is refused in the kernel's own word (`ENOENT`). One whose missing
+    /// directories lie outside has nothing made there. Resolved with only a
+    /// last name allowed not to be there, the alias was refused (`ENOENT`)
+    /// and the file failed, where it had been copied before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_directories_an_alias_names_are_made_beneath_the_root() {
+        for refused in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("dst").join("existing")).unwrap();
+            std::fs::create_dir_all(dir.path().join("outside")).unwrap();
+            let root = std::fs::canonicalize(dir.path().join("dst")).unwrap();
+            let elsewhere = dir.path().join("elsewhere");
+            std::os::unix::fs::symlink(root.join("existing"), &elsewhere).unwrap();
+            std::os::unix::fs::symlink(elsewhere.join("new").join("sub"), root.join("entry"))
+                .unwrap();
+            let outalias = dir.path().join("outalias");
+            std::os::unix::fs::symlink(dir.path().join("outside"), &outalias).unwrap();
+            std::os::unix::fs::symlink(outalias.join("new").join("sub"), root.join("out")).unwrap();
+            let file = root.join("entry").join("child").join("file");
+            let what = format!("no openat2: {refused}");
+            let kernel = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&file)
+                .unwrap_err()
+                .raw_os_error();
+            assert_eq!(kernel, Some(libc::ENOENT), "{what}: the kernel's own open");
+            let within = Within::hold(&root);
+            super::NO_OPENAT2.with(|seam| seam.set(refused));
+            let early = create_regular_within(&file, Some(&within)).map(|_| ());
+            let made = create_dirs_within(file.parent().unwrap(), Some(&within));
+            let opened = made
+                .as_ref()
+                .map_err(|e| std::io::Error::new(e.kind(), e.to_string()))
+                .and_then(|()| create_regular_within(&file, Some(&within)));
+            let out = create_dirs_within(&root.join("out").join("child"), Some(&within));
+            super::NO_OPENAT2.with(|seam| seam.set(false));
+            assert_eq!(
+                early.unwrap_err().raw_os_error(),
+                kernel,
+                "{what}: before they are made"
+            );
+            made.unwrap_or_else(|e| panic!("{what}: made: {e}"));
+            let mut opened = opened.unwrap_or_else(|e| panic!("{what}: opened: {e}"));
+            std::io::Write::write_all(&mut opened, b"new").unwrap();
+            drop(opened);
+            assert_eq!(
+                std::fs::read(root.join("existing/new/sub/child/file")).unwrap(),
+                b"new",
+                "{what}: where the alias leads"
+            );
+            assert!(out.is_err(), "{what}: out of the destination: {out:?}");
+            assert!(
+                !dir.path().join("outside").join("new").exists(),
+                "{what}: nothing made outside"
+            );
+        }
+    }
+
     /// cr-ecm41-4 (Linux): an absolute link within the destination to an
     /// alias of a regular FILE beneath the root is followed — written
     /// through, with `openat2` and without — and an alias of a file outside
