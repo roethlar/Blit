@@ -1,9 +1,12 @@
 use clap::Parser;
 use eyre::{eyre, Context, Result};
+use serde::de::{DeserializeOwned, Visitor};
 use serde::Deserialize;
 use std::collections::HashMap;
+use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use toml::de::{DeTable, DeValue};
 
 use crate::delegation_gate::{parse_allow_entry, DelegationConfig};
 
@@ -84,6 +87,7 @@ pub(crate) struct DaemonRuntime {
 )]
 pub(crate) struct DaemonArgs {
     /// Path to the daemon configuration file (TOML). Defaults to /etc/blit/config.toml when present.
+    /// A key the daemon does not know stops it from starting.
     #[arg(long)]
     pub(crate) config: Option<PathBuf>,
     /// Host/IP address to bind (overrides config file)
@@ -115,7 +119,12 @@ pub(crate) struct DaemonArgs {
     pub(crate) metrics: bool,
 }
 
+// Every struct below is the whole of what its table may hold
+// (daemon-config-unknown-key): a key none of them reads stops the daemon
+// before it starts (`unknown_keys`), and `deny_unknown_fields` refuses it
+// again here, so a table that is not checked there still cannot drop one.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawConfig {
     #[serde(default)]
     daemon: RawDaemonSection,
@@ -129,12 +138,14 @@ struct RawConfig {
 
 /// `[jobs]` block from the daemon config (JOB_LOGS jl-1b).
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawJobsSection {
     /// How many finished job logs to keep; the newest stay.
     keep: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawDaemonSection {
     bind: Option<String>,
     port: Option<u16>,
@@ -152,6 +163,7 @@ struct RawDaemonSection {
 /// See `delegation_gate.rs` for matching semantics; entries are parsed
 /// (and validated) at config load.
 #[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawDelegationSection {
     #[serde(default)]
     allow_delegated_pull: bool,
@@ -160,6 +172,7 @@ struct RawDelegationSection {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawModule {
     name: String,
     path: PathBuf,
@@ -175,6 +188,386 @@ struct RawModule {
 
 fn default_true() -> bool {
     true
+}
+
+/// Read the configuration file at `path`, refusing one the daemon does not
+/// wholly understand (daemon-config-unknown-key): a file that is not TOML,
+/// a key or table that no struct above reads, a value of the wrong type, or
+/// a setting that has nothing to act on. A daemon that started on such a
+/// file would leave out what it did not understand, and a misspelt
+/// `read_only` would leave its module writable.
+fn read_config_file(path: &Path) -> Result<RawConfig> {
+    let contents = fs::read_to_string(path)
+        .with_context(|| format!("failed to read config file {}", path.display()))?;
+    let unknown = unknown_keys(&contents);
+    if !unknown.is_empty() {
+        return Err(UnknownConfigKeys {
+            path: path.to_path_buf(),
+            keys: unknown,
+        }
+        .into());
+    }
+    let raw = toml::from_str::<RawConfig>(&contents)
+        .with_context(|| format!("failed to parse config file {}", path.display()))?;
+    // With no root, `root_read_only` protects nothing; the daemon would
+    // serve its working directory read-write when it has no module either.
+    if raw.daemon.root_read_only && raw.daemon.root.is_none() {
+        return Err(eyre!(
+            "config file {}: [daemon] has root_read_only = true but no root, so there is no \
+             root for it to make read-only (--root is always read-write); set root, or remove \
+             root_read_only",
+            path.display()
+        ));
+    }
+    Ok(raw)
+}
+
+// ---------------------------------------------------------------
+// Keys the daemon does not know (daemon-config-unknown-key).
+// ---------------------------------------------------------------
+
+/// The table of the file that holds one entry per module, written
+/// `[[module]]`: the one array of tables; every other table is written once.
+const MODULE_TABLE: &str = "module";
+
+/// The keys a table of the configuration file takes: the field names serde
+/// derives for the struct that reads it. The check for keys the daemon does
+/// not know, its refusal and its suggestions all come from here, so the
+/// structs above are the one list of what each table means.
+fn keys_of<T: DeserializeOwned>() -> &'static [&'static str] {
+    /// A deserializer that holds nothing and records the field names a
+    /// derived struct hands to `deserialize_struct`.
+    struct FieldNames(Option<&'static [&'static str]>);
+
+    impl<'de> serde::Deserializer<'de> for &mut FieldNames {
+        type Error = serde::de::value::Error;
+
+        fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+            Err(serde::de::Error::custom("not a struct"))
+        }
+
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _name: &'static str,
+            fields: &'static [&'static str],
+            _visitor: V,
+        ) -> Result<V::Value, Self::Error> {
+            self.0 = Some(fields);
+            Err(serde::de::Error::custom("field names recorded"))
+        }
+
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+            bytes byte_buf option unit unit_struct newtype_struct seq tuple
+            tuple_struct map enum identifier ignored_any
+        }
+    }
+
+    let mut names = FieldNames(None);
+    // Reading stops at `deserialize_struct`; the error it returns is the
+    // expected end, not a fault.
+    let _ = T::deserialize(&mut names);
+    names
+        .0
+        .expect("each table of the configuration file is read by a derived struct")
+}
+
+/// The keys the table `name` takes, for each table `RawConfig` reads; none
+/// for a name it does not read.
+fn table_keys(name: &str) -> &'static [&'static str] {
+    match name {
+        "daemon" => keys_of::<RawDaemonSection>(),
+        MODULE_TABLE => keys_of::<RawModule>(),
+        "delegation" => keys_of::<RawDelegationSection>(),
+        "jobs" => keys_of::<RawJobsSection>(),
+        _ => &[],
+    }
+}
+
+/// How the file writes the table `name`: `[[module]]`, `[daemon]`.
+fn table_header(name: &str) -> String {
+    if name == MODULE_TABLE {
+        format!("[[{name}]]")
+    } else {
+        format!("[{name}]")
+    }
+}
+
+/// Where in the configuration file a key the daemon does not know sits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConfigTable {
+    /// Outside every table, where the tables themselves are named.
+    TopLevel,
+    /// `[daemon]`, `[delegation]` or `[jobs]`: a table written once.
+    Named(&'static str),
+    /// The `number`-th `[[module]]` of the file, counting from 1, with the
+    /// name it gives when it gives one.
+    Module { number: usize, name: Option<String> },
+}
+
+impl fmt::Display for ConfigTable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConfigTable::TopLevel => f.write_str("the top level of the file"),
+            ConfigTable::Named(name) => f.write_str(&table_header(name)),
+            ConfigTable::Module {
+                number,
+                name: Some(name),
+            } => write!(f, "[[module]] #{number} (name = {name:?})"),
+            ConfigTable::Module { number, name: None } => write!(f, "[[module]] #{number}"),
+        }
+    }
+}
+
+/// How a key the daemon does not know is written: as a plain key, or as the
+/// name of a table (`[x]`) or of an array of tables (`[[x]]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyShape {
+    Key,
+    Table,
+    ArrayOfTables,
+}
+
+/// One key of a configuration file that no table of it takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UnknownKey {
+    pub(crate) key: String,
+    pub(crate) shape: KeyShape,
+    pub(crate) table: ConfigTable,
+    /// The file's line the key is on, counting from 1.
+    pub(crate) line: usize,
+    /// What `table` takes.
+    pub(crate) takes: &'static [&'static str],
+    /// A key `table` takes that is spelt nearly as `key` is. Only a hint:
+    /// whether a key is refused never depends on it.
+    pub(crate) closest: Option<&'static str>,
+    /// Another table that takes exactly `key`. Only a hint, as `closest`.
+    pub(crate) belongs_in: Option<&'static str>,
+}
+
+impl UnknownKey {
+    fn new(
+        text: &str,
+        key: &toml::Spanned<toml::de::DeString<'_>>,
+        value: &DeValue<'_>,
+        table: ConfigTable,
+        takes: &'static [&'static str],
+    ) -> Self {
+        let name: &str = key.get_ref();
+        let shape = match value {
+            DeValue::Table(_) => KeyShape::Table,
+            DeValue::Array(items)
+                if !items.is_empty()
+                    && items
+                        .iter()
+                        .all(|item| matches!(item.get_ref(), DeValue::Table(_))) =>
+            {
+                KeyShape::ArrayOfTables
+            }
+            _ => KeyShape::Key,
+        };
+        let own = match &table {
+            ConfigTable::TopLevel => None,
+            ConfigTable::Named(own) => Some(*own),
+            ConfigTable::Module { .. } => Some(MODULE_TABLE),
+        };
+        let belongs_in = (shape == KeyShape::Key)
+            .then(|| {
+                keys_of::<RawConfig>()
+                    .iter()
+                    .copied()
+                    .filter(|other| Some(*other) != own)
+                    .find(|other| table_keys(other).contains(&name))
+            })
+            .flatten();
+        let start = key.span().start.min(text.len());
+        UnknownKey {
+            key: name.to_string(),
+            shape,
+            table,
+            line: 1 + text.as_bytes()[..start]
+                .iter()
+                .filter(|&&byte| byte == b'\n')
+                .count(),
+            takes,
+            closest: closest_key(name, takes),
+            belongs_in,
+        }
+    }
+}
+
+impl fmt::Display for UnknownKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let top = self.table == ConfigTable::TopLevel;
+        match (top, self.shape) {
+            (true, KeyShape::Table) => write!(f, "unknown table [{}]", self.key)?,
+            (true, KeyShape::ArrayOfTables) => write!(f, "unknown table [[{}]]", self.key)?,
+            (true, KeyShape::Key) => {
+                write!(f, "unknown key `{}` at the top level of the file", self.key)?
+            }
+            (false, _) => write!(f, "unknown key `{}` in {}", self.key, self.table)?,
+        }
+        match (top, self.closest) {
+            (true, Some(closest)) => write!(f, "; did you mean {}?", table_header(closest))?,
+            (false, Some(closest)) => write!(f, "; did you mean `{closest}`?")?,
+            (_, None) => {}
+        }
+        if let Some(other) = self.belongs_in {
+            write!(
+                f,
+                "; `{}` is a key of {header}: write it below the {header} header",
+                self.key,
+                header = table_header(other)
+            )?;
+        }
+        let (who, takes): (String, Vec<String>) = match &self.table {
+            ConfigTable::TopLevel => (
+                "the top level of the file takes the tables".to_string(),
+                self.takes.iter().map(|name| table_header(name)).collect(),
+            ),
+            ConfigTable::Named(name) => (
+                format!("{} takes", table_header(name)),
+                self.takes.iter().map(|key| key.to_string()).collect(),
+            ),
+            ConfigTable::Module { .. } => (
+                "a [[module]] takes".to_string(),
+                self.takes.iter().map(|key| key.to_string()).collect(),
+            ),
+        };
+        write!(f, "\n    {who}: {}", takes.join(", "))
+    }
+}
+
+/// The daemon's refusal of a configuration file with keys it does not
+/// know. Each key carries where it is; the text is for the operator.
+#[derive(Debug)]
+pub(crate) struct UnknownConfigKeys {
+    pub(crate) path: PathBuf,
+    pub(crate) keys: Vec<UnknownKey>,
+}
+
+impl fmt::Display for UnknownConfigKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let what = match self.keys.len() {
+            1 => "a key".to_string(),
+            count => format!("{count} keys"),
+        };
+        write!(
+            f,
+            "config file {} has {what} the daemon does not know; it does not start on a \
+             configuration it does not understand",
+            self.path.display()
+        )?;
+        for key in &self.keys {
+            write!(f, "\n  line {}: {key}", key.line)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for UnknownConfigKeys {}
+
+/// Every key of `text` that no table of the configuration takes, in the
+/// order of the file. A file that is not TOML yields none here: the typed
+/// read that follows refuses it, with the line it fails on.
+fn unknown_keys(text: &str) -> Vec<UnknownKey> {
+    let Ok(document) = DeTable::parse(text) else {
+        return Vec::new();
+    };
+    let tables = keys_of::<RawConfig>();
+    let mut found = Vec::new();
+    for (key, value) in document.get_ref() {
+        let name: &str = key.get_ref();
+        let Some(&table) = tables.iter().find(|known| **known == name) else {
+            found.push(UnknownKey::new(
+                text,
+                key,
+                value.get_ref(),
+                ConfigTable::TopLevel,
+                tables,
+            ));
+            continue;
+        };
+        let takes = table_keys(table);
+        match value.get_ref() {
+            DeValue::Array(modules) if table == MODULE_TABLE => {
+                for (index, module) in modules.iter().enumerate() {
+                    if let DeValue::Table(entries) = module.get_ref() {
+                        let name = entries
+                            .get("name")
+                            .and_then(|name| name.get_ref().as_str())
+                            .map(str::to_string);
+                        let at = ConfigTable::Module {
+                            number: index + 1,
+                            name,
+                        };
+                        unknown_in(text, entries, &at, takes, &mut found);
+                    }
+                }
+            }
+            DeValue::Table(entries) if table != MODULE_TABLE => {
+                unknown_in(text, entries, &ConfigTable::Named(table), takes, &mut found);
+            }
+            // A table of the wrong shape is the typed read's to refuse.
+            _ => {}
+        }
+    }
+    found.sort_by_key(|unknown| unknown.line);
+    found
+}
+
+/// Add each key of `entries` that `takes` does not name to `found`.
+fn unknown_in(
+    text: &str,
+    entries: &DeTable<'_>,
+    table: &ConfigTable,
+    takes: &'static [&'static str],
+    found: &mut Vec<UnknownKey>,
+) {
+    for (key, value) in entries {
+        let name: &str = key.get_ref();
+        if !takes.contains(&name) {
+            found.push(UnknownKey::new(
+                text,
+                key,
+                value.get_ref(),
+                table.clone(),
+                takes,
+            ));
+        }
+    }
+}
+
+/// The known key spelt most nearly as `key` (two edits at most, ignoring
+/// case), for the refusal's "did you mean".
+fn closest_key(key: &str, known: &'static [&'static str]) -> Option<&'static str> {
+    let key = key.to_lowercase();
+    known
+        .iter()
+        .map(|candidate| (edit_distance(&key, candidate), *candidate))
+        .filter(|(distance, _)| *distance <= 2)
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, candidate)| candidate)
+}
+
+/// Levenshtein distance between `a` and `b`, counted in characters.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, from) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, to) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = if from == *to {
+                diagonal
+            } else {
+                1 + diagonal.min(above).min(row[j])
+            };
+            diagonal = above;
+        }
+    }
+    row[b.len()]
 }
 
 fn default_config_path() -> PathBuf {
@@ -199,13 +592,9 @@ pub(crate) fn load_runtime(args: &DaemonArgs) -> Result<DaemonRuntime> {
         }
     };
 
-    let raw = if let Some(ref path) = config_path {
-        let contents = fs::read_to_string(path)
-            .with_context(|| format!("failed to read config file {}", path.display()))?;
-        toml::from_str::<RawConfig>(&contents)
-            .with_context(|| format!("failed to parse config file {}", path.display()))?
-    } else {
-        RawConfig::default()
+    let raw = match &config_path {
+        Some(path) => read_config_file(path)?,
+        None => RawConfig::default(),
     };
 
     let bind_host = args
@@ -522,6 +911,345 @@ mod delegation_config_tests {
         assert_eq!(load_runtime(&args).expect("default load").jobs_keep, 50);
         let (_dir, args) = with_config("[jobs]\nkeep = 7\n");
         assert_eq!(load_runtime(&args).expect("config loads").jobs_keep, 7);
+    }
+}
+
+#[cfg(test)]
+mod unknown_key_tests {
+    //! daemon-config-unknown-key: a configuration file with a key the
+    //! daemon does not know stops it before it starts, naming the key, the
+    //! table it is in and the file. Measured before the fix: a module with
+    //! `readonly = true` took pushes, and the daemon said nothing.
+    use super::*;
+    use std::collections::BTreeSet;
+    use tempfile::TempDir;
+
+    /// `text` as `config.toml` in a new directory holding `mod/` and
+    /// `root/`, written into `text` as `{mod}` and `{root}`, and the
+    /// arguments that load it.
+    fn config(text: &str) -> (TempDir, DaemonArgs) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut text = text.to_string();
+        for name in ["mod", "root"] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).expect("create dir");
+            let quoted = toml::Value::String(path.to_str().expect("utf-8 path").to_string());
+            text = text.replace(&format!("{{{name}}}"), &quoted.to_string());
+        }
+        let cfg_path = dir.path().join("config.toml");
+        std::fs::write(&cfg_path, text).expect("write config");
+        let args = DaemonArgs {
+            config: Some(cfg_path),
+            bind: None,
+            port: None,
+            root: None,
+            no_mdns: false,
+            mdns_name: None,
+            force_grpc_data: false,
+            no_server_checksums: false,
+            metrics: false,
+        };
+        (dir, args)
+    }
+
+    /// The unknown keys `args`' file is refused for, and the refusal's text,
+    /// which must name the file.
+    fn refused(args: &DaemonArgs) -> (Vec<UnknownKey>, String) {
+        let error = load_runtime(args).expect_err("the daemon must refuse this file");
+        let text = error.to_string();
+        let refusal = error
+            .downcast_ref::<UnknownConfigKeys>()
+            .unwrap_or_else(|| panic!("not the unknown-key refusal: {error:#}"));
+        assert_eq!(Some(&refusal.path), args.config.as_ref());
+        let path = refusal.path.display().to_string();
+        assert!(text.contains(&path), "the refusal names {path}: {text}");
+        (refusal.keys.clone(), text)
+    }
+
+    #[test]
+    fn a_misspelt_read_only_is_refused_naming_the_key_the_module_and_the_file() {
+        let (_dir, args) = config("[[module]]\nname = \"backup\"\npath = {mod}\nreadonly = true\n");
+        let (keys, text) = refused(&args);
+        assert_eq!(
+            keys,
+            vec![UnknownKey {
+                key: "readonly".into(),
+                shape: KeyShape::Key,
+                table: ConfigTable::Module {
+                    number: 1,
+                    name: Some("backup".into()),
+                },
+                line: 4,
+                takes: keys_of::<RawModule>(),
+                closest: Some("read_only"),
+                belongs_in: None,
+            }]
+        );
+        assert_eq!(
+            text,
+            format!(
+                "config file {} has a key the daemon does not know; it does not start on a \
+                 configuration it does not understand\n  \
+                 line 4: unknown key `readonly` in [[module]] #1 (name = \"backup\"); did you \
+                 mean `read_only`?\n    \
+                 a [[module]] takes: name, path, comment, read_only, delegation_allowed",
+                args.config.as_ref().unwrap().display()
+            )
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_in_any_table_is_refused_naming_key_table_and_what_it_takes() {
+        let cases = [
+            ("", ConfigTable::TopLevel),
+            ("[daemon]\n", ConfigTable::Named("daemon")),
+            (
+                "[[module]]\nname = \"m\"\npath = {mod}\n",
+                ConfigTable::Module {
+                    number: 1,
+                    name: Some("m".into()),
+                },
+            ),
+            ("[delegation]\n", ConfigTable::Named("delegation")),
+            ("[jobs]\n", ConfigTable::Named("jobs")),
+        ];
+        // Every table the code reads is a case here: a table added later
+        // must be added above too.
+        let covered: BTreeSet<&str> = cases
+            .iter()
+            .filter_map(|(_, table)| match table {
+                ConfigTable::TopLevel => None,
+                ConfigTable::Named(name) => Some(*name),
+                ConfigTable::Module { .. } => Some(MODULE_TABLE),
+            })
+            .collect();
+        assert_eq!(
+            covered,
+            keys_of::<RawConfig>()
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+        );
+        for (header, table) in cases {
+            let (_dir, args) = config(&format!("{header}bogus_setting = 1\n"));
+            let (keys, text) = refused(&args);
+            assert_eq!(keys.len(), 1, "{text}");
+            let unknown = &keys[0];
+            assert_eq!(unknown.key, "bogus_setting", "{text}");
+            assert_eq!(unknown.table, table, "{text}");
+            assert_eq!(unknown.closest, None, "no hint is needed to refuse: {text}");
+            assert!(text.contains("unknown key `bogus_setting`"), "{text}");
+            assert!(text.contains(&table.to_string()), "names {table}: {text}");
+            let takes = match &table {
+                ConfigTable::TopLevel => keys_of::<RawConfig>(),
+                ConfigTable::Named(name) => table_keys(name),
+                ConfigTable::Module { .. } => table_keys(MODULE_TABLE),
+            };
+            assert!(!takes.is_empty());
+            assert_eq!(unknown.takes, takes);
+            for key in takes {
+                assert!(text.contains(key), "lists `{key}`: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_unknown_or_misspelt_table_is_refused() {
+        let (_dir, args) = config("[mdns]\nname = \"nas\"\n");
+        let (keys, text) = refused(&args);
+        assert_eq!(keys.len(), 1, "{text}");
+        assert_eq!(
+            (keys[0].key.as_str(), keys[0].shape, &keys[0].table),
+            ("mdns", KeyShape::Table, &ConfigTable::TopLevel)
+        );
+        assert!(text.contains("unknown table [mdns]"), "{text}");
+        assert!(
+            text.contains("[daemon], [[module]], [delegation], [jobs]"),
+            "{text}"
+        );
+
+        let (_dir, args) = config("[deamon]\nport = 9031\n");
+        let (keys, text) = refused(&args);
+        assert_eq!(keys[0].closest, Some("daemon"), "{text}");
+        assert!(text.contains("did you mean [daemon]?"), "{text}");
+
+        let (_dir, args) = config("[[modules]]\nname = \"m\"\npath = {mod}\n");
+        let (keys, text) = refused(&args);
+        assert_eq!(keys[0].shape, KeyShape::ArrayOfTables, "{text}");
+        assert!(
+            text.contains("unknown table [[modules]]; did you mean [[module]]?"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_key_in_the_wrong_table_is_refused_and_told_where_it_belongs() {
+        // Written before any header, `port` is no part of [daemon].
+        let (_dir, args) = config("port = 9031\n[daemon]\nbind = \"127.0.0.1\"\n");
+        let (keys, text) = refused(&args);
+        assert_eq!(keys[0].belongs_in, Some("daemon"), "{text}");
+        assert!(text.contains("`port` is a key of [daemon]"), "{text}");
+
+        // Below a module's header, a key is the module's.
+        let (_dir, args) = config("[[module]]\nname = \"m\"\npath = {mod}\nport = 9031\n");
+        let (keys, text) = refused(&args);
+        assert_eq!(keys[0].belongs_in, Some("daemon"), "{text}");
+        assert!(text.contains("in [[module]] #1 (name = \"m\")"), "{text}");
+    }
+
+    #[test]
+    fn every_unknown_key_is_named_in_file_order_and_a_module_by_its_place() {
+        let (_dir, args) = config(
+            "[daemon]\nprot = 9031\n\
+             [[module]]\nname = \"a\"\npath = {mod}\n\
+             [[module]]\npath = {mod}\nRead_Only = true\n\
+             [jobs]\nkeeps = 3\n",
+        );
+        let (keys, text) = refused(&args);
+        let found: Vec<(&str, &ConfigTable, usize, Option<&str>)> = keys
+            .iter()
+            .map(|key| (key.key.as_str(), &key.table, key.line, key.closest))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                ("prot", &ConfigTable::Named("daemon"), 2, Some("port")),
+                (
+                    "Read_Only",
+                    &ConfigTable::Module {
+                        number: 2,
+                        name: None
+                    },
+                    8,
+                    Some("read_only")
+                ),
+                ("keeps", &ConfigTable::Named("jobs"), 10, Some("keep")),
+            ],
+            "{text}"
+        );
+        assert!(
+            text.contains("has 3 keys the daemon does not know"),
+            "{text}"
+        );
+        assert!(
+            text.contains("unknown key `Read_Only` in [[module]] #2; did you mean `read_only`?"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn every_key_the_code_reads_loads_and_takes_effect() {
+        let text = "\
+[daemon]
+bind = \"127.0.0.1\"
+port = 9555
+motd = \"hello\"
+no_mdns = true
+mdns_name = \"nas\"
+root = {root}
+root_read_only = true
+no_server_checksums = true
+
+[[module]]
+name = \"backup\"
+path = {mod}
+read_only = true
+comment = \"kept for people\"
+delegation_allowed = false
+
+[delegation]
+allow_delegated_pull = true
+allowed_source_hosts = [\"10.0.0.0/8\"]
+
+[jobs]
+keep = 7
+";
+        let (dir, args) = config(text);
+        // This file names every key each table takes, and no other: a key
+        // added to the code must be added here, where it is shown to load.
+        let written: toml::Table =
+            toml::from_str(&std::fs::read_to_string(args.config.as_ref().unwrap()).unwrap())
+                .expect("TOML");
+        assert_eq!(
+            written.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+            keys_of::<RawConfig>()
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+        );
+        for (table, value) in &written {
+            let entries = match value {
+                toml::Value::Array(modules) => modules[0].as_table().expect("a module table"),
+                other => other.as_table().expect("a table"),
+            };
+            assert_eq!(
+                entries.keys().map(String::as_str).collect::<BTreeSet<_>>(),
+                table_keys(table).iter().copied().collect::<BTreeSet<_>>(),
+                "the keys of [{table}]"
+            );
+        }
+
+        let runtime = load_runtime(&args).expect("every key the code reads loads");
+        assert_eq!(runtime.bind_host, "127.0.0.1");
+        assert_eq!(runtime.port, 9555);
+        assert_eq!(runtime.motd.as_deref(), Some("hello"));
+        assert!(runtime.mdns.disabled);
+        assert_eq!(runtime.mdns.name.as_deref(), Some("nas"));
+        let root = runtime.default_root.as_ref().expect("the root is served");
+        assert_eq!(root.path, dir.path().join("root").canonicalize().unwrap());
+        assert!(root.read_only);
+        assert!(!runtime.server_checksums_enabled);
+        let module = &runtime.modules["backup"];
+        assert_eq!(module.path, dir.path().join("mod").canonicalize().unwrap());
+        assert!(module.read_only);
+        assert_eq!(module._comment.as_deref(), Some("kept for people"));
+        assert!(!module.delegation_allowed);
+        assert!(runtime.delegation.allow_delegated_pull);
+        assert_eq!(runtime.delegation.allowed_source_hosts.len(), 1);
+        assert_eq!(runtime.jobs_keep, 7);
+    }
+
+    #[test]
+    fn nonsense_of_other_kinds_is_refused_too() {
+        // The wrong type, a module named twice: refused before this fix
+        // as well; pinned so they stay refused.
+        let (_dir, args) = config("[[module]]\nname = \"m\"\npath = {mod}\nread_only = \"yes\"\n");
+        let error = format!("{:#}", load_runtime(&args).unwrap_err());
+        assert!(error.contains("expected a boolean"), "{error}");
+        let (_dir, args) = config(
+            "[[module]]\nname = \"m\"\npath = {mod}\n[[module]]\nname = \"m\"\npath = {mod}\n",
+        );
+        let error = format!("{:#}", load_runtime(&args).unwrap_err());
+        assert!(error.contains("duplicate module 'm'"), "{error}");
+
+        // `root_read_only = true` with no root protected nothing, and with
+        // no module the daemon then served its working directory writable.
+        let (_dir, args) = config("[daemon]\nroot_read_only = true\n");
+        let error = load_runtime(&args).unwrap_err();
+        assert!(error.downcast_ref::<UnknownConfigKeys>().is_none());
+        let error = error.to_string();
+        assert!(
+            error.contains("root_read_only = true but no root"),
+            "{error}"
+        );
+        assert!(
+            error.contains(&args.config.as_ref().unwrap().display().to_string()),
+            "{error}"
+        );
+        let (_dir, args) =
+            config("[daemon]\nroot_read_only = false\n[[module]]\nname = \"m\"\npath = {mod}\n");
+        load_runtime(&args).expect("root_read_only = false promises nothing");
+    }
+
+    #[test]
+    fn the_closest_key_is_a_hint_within_two_edits() {
+        assert_eq!(edit_distance("readonly", "read_only"), 1);
+        assert_eq!(edit_distance("", "keep"), 4);
+        assert_eq!(edit_distance("deamon", "daemon"), 2);
+        let module = keys_of::<RawModule>();
+        assert_eq!(closest_key("readonly", module), Some("read_only"));
+        assert_eq!(closest_key("READ_ONLY", module), Some("read_only"));
+        assert_eq!(closest_key("bogus_key", module), None);
     }
 }
 

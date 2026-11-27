@@ -666,6 +666,14 @@ holding one entry.
 
 ### Fixes
 
+- **A daemon no longer starts on a configuration it does not understand.**
+  A key or table it does not know used to be dropped in silence: a module
+  written with `readonly = true` — the key is `read_only` — started
+  writable. Each such key now stops the daemon before it listens, exit 1,
+  named with its line, its table and the keys that table takes. **A
+  configuration that still holds the retired `use_chroot` or
+  `root_use_chroot` must have those lines removed**, and `root_read_only =
+  true` with no `root` is refused: it protected nothing.
 - A transfer through a daemon no longer fails because its data connections
   were quiet for 30 seconds while nothing was due on them. The stall limit
   now counts only while bytes are owed: a `--checksum` run over a large tree

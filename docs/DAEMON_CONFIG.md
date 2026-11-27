@@ -168,8 +168,9 @@ points outside it cannot be traversed by daemon operations.
 There is no opt-out. The previous `use_chroot` and `root_use_chroot`
 config options were removed (they never enforced anything beyond
 the lexical `safe_join` check, which doesn't follow symlinks).
-Configs containing those keys will silently ignore them — TOML
-unknown-field tolerance — and the runtime behavior is the always-on
+A config that still contains those keys is refused at startup, as any
+key the daemon does not know is (`daemon-config-unknown-key`,
+2026-11-27): remove the lines. The runtime behavior is the always-on
 containment described above.
 
 **TOCTOU caveat:** the check is "canonicalize then operate," so a

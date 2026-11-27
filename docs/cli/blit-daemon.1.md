@@ -40,8 +40,10 @@ An option given on the command line overrides the configuration file.
 - `--config PATH` — read the configuration from PATH. Without it the
   daemon reads `/etc/blit/config.toml` on Unix, or
   `C:\ProgramData\Blit\config.toml` on Windows, when that file exists, and
-  runs with no configuration file otherwise. A file given that cannot be
-  read or parsed stops the daemon.
+  runs with no configuration file otherwise. A configuration file that
+  cannot be read or parsed, or that holds a key or table the daemon does
+  not know, stops the daemon — the file named here and the default one
+  alike.
 - `--bind ADDR` — the address to listen on for clients (default
   `0.0.0.0`).
 - `--port PORT` — the port to listen on for clients (default 9031).
@@ -63,9 +65,12 @@ An option given on the command line overrides the configuration file.
   followed by the commit it was built from.
 
 ## CONFIGURATION
-The configuration file is TOML. Every key is optional. A key the daemon
-does not know is ignored without a word: a misspelt `readonly = true`
-leaves the module writable.
+The configuration file is TOML. Every key is optional but a module's
+`name` and `path`. **A key or table the daemon does not know stops it from
+starting**: each is named with its line, the table it is in and the keys
+that table takes (`unknown key `readonly` in [[module]] #1 (name =
+"test"); did you mean `read_only`?`). Nothing is taken under two
+spellings and nothing is guessed.
 
 ```toml
 [daemon]
@@ -106,7 +111,8 @@ read-only, and its path on this machine.
 
 ### The default root
 `root` (or `--root`) is served as `HOST://PATH`, read-write unless
-`root_read_only = true`; `--root` is always read-write.
+`root_read_only = true`; `--root` is always read-write. `root_read_only =
+true` with no `root` in the file is refused: it would protect nothing.
 
 With no module defined, the default root is served as the module
 `default` as well. With no module and no root, the daemon serves its
@@ -153,8 +159,8 @@ on.
 
 ## EXIT STATUS
 The daemon runs until it is stopped. It exits 1 when it cannot start: a
-configuration file that cannot be read or parsed, a module path that does
-not exist, a bad `allowed_source_hosts` entry, an address it cannot listen
+configuration file that cannot be read or parsed, or holds a key or table
+it does not know, a module path that does not exist, a bad `allowed_source_hosts` entry, an address it cannot listen
 on. It exits 2 when its command line cannot be read.
 
 ## SECURITY

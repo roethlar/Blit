@@ -445,25 +445,7 @@ pub fn spawn_daemon(
     module_dir: &Path,
     opts: &DaemonOptions,
 ) -> SpawnedDaemon {
-    ensure_daemon_built();
-
-    // What is already there is exported as it stands: a module may be
-    // one file (cr-uv5-5).
-    if !module_dir.exists() {
-        fs::create_dir_all(module_dir).expect("module dir");
-    }
-    let config_path = workspace.join(format!("{name}.toml"));
-    // The daemon canonicalizes exported roots before serving them. Matching
-    // the unique temporary module path proves the RPC response came from this
-    // child, rather than from any process that happened to own the port first.
-    let expected_module_path = module_dir.canonicalize().expect("canonical module dir");
-    let readiness_runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .expect("daemon readiness runtime");
-
-    for attempt in 1..=DAEMON_STARTUP_ATTEMPTS {
-        let port = pick_unused_port();
+    spawn_daemon_with_config(workspace, name, module_dir, &opts.extra_args, |port| {
         let config = DaemonConfig {
             daemon: DaemonSection {
                 bind: "127.0.0.1".into(),
@@ -484,8 +466,42 @@ pub fn spawn_daemon(
                 allowed_source_hosts: vec!["127.0.0.1".to_string()],
             }),
         };
-        let toml = toml::to_string(&config).expect("serialize config");
-        fs::write(&config_path, toml).expect("write config");
+        toml::to_string(&config).expect("serialize config")
+    })
+}
+
+/// [`spawn_daemon`] with the config file's text written by `config_text`
+/// for the port picked, for a test that writes the file by hand. The
+/// module it serves must be `module_dir`, named `test`: readiness is the
+/// daemon listing that path. `--bind 127.0.0.1 --port <port>` are passed
+/// on the command line either way.
+pub fn spawn_daemon_with_config(
+    workspace: &Path,
+    name: &str,
+    module_dir: &Path,
+    extra_args: &[String],
+    config_text: impl Fn(u16) -> String,
+) -> SpawnedDaemon {
+    ensure_daemon_built();
+
+    // What is already there is exported as it stands: a module may be
+    // one file (cr-uv5-5).
+    if !module_dir.exists() {
+        fs::create_dir_all(module_dir).expect("module dir");
+    }
+    let config_path = workspace.join(format!("{name}.toml"));
+    // The daemon canonicalizes exported roots before serving them. Matching
+    // the unique temporary module path proves the RPC response came from this
+    // child, rather than from any process that happened to own the port first.
+    let expected_module_path = module_dir.canonicalize().expect("canonical module dir");
+    let readiness_runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("daemon readiness runtime");
+
+    for attempt in 1..=DAEMON_STARTUP_ATTEMPTS {
+        let port = pick_unused_port();
+        fs::write(&config_path, config_text(port)).expect("write config");
 
         let mut cmd = Command::new(daemon_bin());
         cmd.arg("--config")
@@ -494,7 +510,7 @@ pub fn spawn_daemon(
             .arg("127.0.0.1")
             .arg("--port")
             .arg(port.to_string());
-        for arg in &opts.extra_args {
+        for arg in extra_args {
             cmd.arg(arg);
         }
         // The daemon's own state (job logs, perf history) stays in this

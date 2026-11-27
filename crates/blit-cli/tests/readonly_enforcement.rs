@@ -12,11 +12,16 @@
 //! primitives (consolidated by w9-3).
 
 use std::fs;
-use std::process::Command;
-use std::time::Duration;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 mod common;
-use common::{run_with_timeout, DaemonOptions, TestContext};
+use common::{
+    cli_bin, daemon_bin, ensure_daemon_built, pick_unused_port, run_with_timeout,
+    spawn_daemon_with_config, DaemonOptions, TestContext,
+};
 
 fn assert_read_only_rejection(output: &std::process::Output, what: &str) {
     assert!(
@@ -164,5 +169,118 @@ fn delegated_pull_to_read_only_destination_is_rejected() {
             .next()
             .is_none(),
         "read-only destination module must stay untouched"
+    );
+}
+
+// ---------------------------------------------------------------
+// daemon-config-unknown-key: one letter wrong in `read_only` once left
+// the module writable, and the daemon said nothing (measured: the push
+// exited 0 and its file landed). Misspelt, the daemon must refuse the
+// file and never listen; spelt right, the module refuses the push.
+// ---------------------------------------------------------------
+
+/// A hand-written config serving `module` as `test`, with
+/// `<read_only_key> = true` — the one line the two tests differ in.
+fn read_only_config(module: &Path, read_only_key: &str) -> String {
+    let path = toml::Value::String(module.to_str().expect("utf-8 path").to_string());
+    format!(
+        "[daemon]\nno_mdns = true\n\n[[module]]\nname = \"test\"\npath = {path}\n\
+         {read_only_key} = true\n"
+    )
+}
+
+#[test]
+fn a_misspelt_read_only_key_stops_the_daemon_before_it_listens() {
+    ensure_daemon_built();
+    let work = tempfile::tempdir().expect("tempdir");
+    let module = work.path().join("module");
+    fs::create_dir_all(&module).expect("module dir");
+    let config = work.path().join("blitd.toml");
+    fs::write(&config, read_only_config(&module, "readonly")).expect("write config");
+    let stdout_path = work.path().join("daemon.stdout");
+    let stderr_path = work.path().join("daemon.stderr");
+    let port = pick_unused_port();
+    let mut daemon = Command::new(daemon_bin())
+        .arg("--config")
+        .arg(&config)
+        .arg("--bind")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .env("STATE_DIRECTORY", work.path().join("state"))
+        .stdin(Stdio::null())
+        .stdout(fs::File::create(&stdout_path).expect("stdout file"))
+        .stderr(fs::File::create(&stderr_path).expect("stderr file"))
+        .spawn()
+        .expect("spawn daemon");
+
+    // A daemon that refuses its file exits at once; one that took it says
+    // it is listening (stdout is line-buffered) and runs until stopped.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = daemon.try_wait().expect("poll daemon") {
+            break status;
+        }
+        let said = fs::read_to_string(&stdout_path).unwrap_or_default();
+        if said.contains("listening") || Instant::now() > deadline {
+            let _ = daemon.kill();
+            let _ = daemon.wait();
+            panic!(
+                "the daemon started on a config with `readonly = true`\nstdout:\n{said}\n\
+                 stderr:\n{}",
+                fs::read_to_string(&stderr_path).unwrap_or_default()
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let stdout = fs::read_to_string(&stdout_path).expect("daemon stdout");
+    let stderr = fs::read_to_string(&stderr_path).expect("daemon stderr");
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "exits as its other startup failures do\nstderr:\n{stderr}"
+    );
+    assert!(!stdout.contains("listening"), "never listens:\n{stdout}");
+    for said in [
+        config.display().to_string(),
+        "unknown key `readonly` in [[module]] #1 (name = \"test\")".to_string(),
+        "did you mean `read_only`?".to_string(),
+        "a [[module]] takes: name, path, comment, read_only, delegation_allowed".to_string(),
+    ] {
+        assert!(stderr.contains(&said), "stderr says {said:?}:\n{stderr}");
+    }
+}
+
+#[test]
+fn the_read_only_key_spelt_right_refuses_the_push() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let module = work.path().join("module");
+    let daemon = spawn_daemon_with_config(work.path(), "blitd", &module, &[], |_| {
+        read_only_config(&module, "read_only")
+    });
+
+    let src_dir = work.path().join("src");
+    fs::create_dir_all(&src_dir).expect("src dir");
+    fs::write(src_dir.join("payload.txt"), b"must-not-land").expect("write src");
+    let mut cmd = Command::new(cli_bin());
+    cmd.arg("--config-dir")
+        .arg(work.path().join("cli-config"))
+        .arg("copy")
+        .arg(format!("{}/", src_dir.display()))
+        .arg(format!("127.0.0.1:{}:/test/in/", daemon.port));
+    let output = run_with_timeout(cmd, Duration::from_secs(60));
+
+    assert_read_only_rejection(&output, "push");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("READ_ONLY"),
+        "refused as READ_ONLY:\n{stderr}"
+    );
+    assert!(
+        fs::read_dir(&module)
+            .expect("module dir readable")
+            .next()
+            .is_none(),
+        "read-only module must stay untouched after a rejected push"
     );
 }
