@@ -74,8 +74,12 @@ fn remote(ctx: &TestContext, below: &str) -> String {
 /// fold-ls-twins: `A.txt` beside `a.txt` only where the filesystem keeps
 /// the two apart — where it folds case they are one file, and the second
 /// written was the first — and so says whether it did.
+///
+/// ci-macos-ls-raw: and the name that is not text only where the filesystem
+/// takes one — APFS refuses it (`Illegal byte sequence`), and the tree was
+/// never made there.
 #[cfg(unix)]
-fn tree(root: &Path) -> bool {
+fn tree(root: &Path) -> Made {
     use filetime::FileTime;
     use std::os::unix::ffi::OsStrExt;
 
@@ -113,7 +117,7 @@ fn tree(root: &Path) -> bool {
         .unwrap()
         .flatten()
         .any(|entry| entry.file_name() == "A.txt");
-    fs::write(t.join(std::ffi::OsStr::from_bytes(b"bad\xffname")), b"x").unwrap();
+    let raw_name = fs::write(t.join(std::ffi::OsStr::from_bytes(b"bad\xffname")), b"x").is_ok();
     std::os::unix::fs::symlink("sub", t.join("link")).unwrap();
     std::os::unix::fs::symlink("a.txt", t.join("flink")).unwrap();
     std::os::unix::fs::symlink("nowhere", t.join("broken")).unwrap();
@@ -153,7 +157,16 @@ fn tree(root: &Path) -> bool {
     for dir in dirs {
         filetime::set_symlink_file_times(&dir, recent, recent).unwrap();
     }
-    twins
+    Made { twins, raw_name }
+}
+
+/// What [`tree`] could make of the names not every filesystem holds.
+#[cfg(unix)]
+struct Made {
+    /// `A.txt` beside `a.txt`.
+    twins: bool,
+    /// A name that is not text.
+    raw_name: bool,
 }
 
 /// The system `ls`, in the reference locale and UTC, from `root`.
@@ -474,7 +487,7 @@ fn ls_of_a_local_path_equals_the_system_ls() {
 #[test]
 fn ls_prints_names_and_tells_a_file_from_a_directory_holding_one() {
     let ctx = TestContext::new();
-    let twins = tree(&ctx.module_dir);
+    let twins = tree(&ctx.module_dir).twins;
     let lines = |ran: &Ran| -> Vec<String> {
         String::from_utf8_lossy(&ran.stdout)
             .lines()
@@ -550,7 +563,7 @@ fn ls_prints_names_and_tells_a_file_from_a_directory_holding_one() {
 #[test]
 fn ls_json_gives_the_entries_and_what_the_path_was() {
     let ctx = TestContext::new();
-    tree(&ctx.module_dir);
+    let made = tree(&ctx.module_dir);
     let json = |args: &[&str]| -> (Option<i32>, serde_json::Value) {
         let ran = blit(&ctx, args);
         let value = serde_json::from_slice(&ran.stdout)
@@ -580,7 +593,10 @@ fn ls_json_gives_the_entries_and_what_the_path_was() {
     assert_eq!(named("link")["target"], "sub");
     assert_eq!(named("pipe")["kind"], "fifo");
     assert_eq!(named("Z")["mtime_seconds"], 1_735_787_045);
-    assert_eq!(named("bad\u{fffd}name")["raw"], "bad\\xffname");
+    // ci-macos-ls-raw: where the filesystem takes such a name.
+    if made.raw_name {
+        assert_eq!(named("bad\u{fffd}name")["raw"], "bad\\xffname");
+    }
 
     let file = remote(&ctx, "t/a.txt");
     let (code, listed) = json(&["ls", "--json", &file]);
