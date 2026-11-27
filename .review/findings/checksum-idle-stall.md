@@ -1,7 +1,7 @@
 # checksum-idle-stall: a `--checksum` transfer fails when hashing keeps the data plane idle past the stall limit
 
 **Severity**: HIGH — a transfer that has nothing wrong with it fails, exit 1; verifying a large tree that is already in step is the case that always meets it.
-**Status**: Admitted — open. The fix touches the owner's stall rule; the owner's word is owed (options below).
+**Status**: Admitted — open. Ruled 2026-11-27 (D-2026-11-27-1): option (a), the limit counts only while bytes are owed; the fix is to be made.
 **Branch**: — (default-branch mode; fixes land on master)
 **Commit**: —
 **Reviewer**: none — found by GitHub CI run 45957225651 (`c8d5bbb5`, 2026-11-27) on macOS and reproduced on Linux; for the next openreview.
