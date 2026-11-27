@@ -2955,6 +2955,82 @@ mod retry_name_tests {
         assert!(logged.settled.is_empty(), "{:?}", logged.settled);
     }
 
+    /// cr-jlr1-2: what follows the end of a run's own log gives a retry
+    /// nothing — no failed file, and no word on what a failure left. Another
+    /// run's whole log joined to this run's: the files it failed were added
+    /// to the ones retried, and its word that a failure left its copy was
+    /// taken for this run's.
+    #[test]
+    fn nothing_past_the_end_of_a_runs_own_log_is_retried() {
+        use blit_core::job_log::{EventBody, Outcome, Role, RunInfo};
+        use blit_core::run_log::LogPlace;
+        let dir = tempfile::tempdir().unwrap();
+        let logged = |logs: std::path::PathBuf, run_id: &str, failures: &[(&str, bool)]| {
+            let place = LogPlace {
+                dir: logs,
+                participant: "m1".into(),
+                keep: 50,
+                finished: None,
+            };
+            let writer = place
+                .start(run_id, 1, Role::Initiator, RunInfo::default())
+                .expect("a log");
+            for (path, left) in failures {
+                writer.record(EventBody::FileFailed {
+                    path: path.to_string(),
+                    reason: "denied".into(),
+                    raw: None,
+                    left_in_place: Some(*left),
+                });
+            }
+            writer.record(EventBody::Summary(blit_core::job_log::Summary {
+                files_failed: failures.len() as u64,
+                all_events_logged: true,
+                ..Default::default()
+            }));
+            let report = writer.finish(Outcome::Failed, None);
+            assert!(report.complete, "{report:?}");
+            report.path.expect("a log")
+        };
+        let run = "9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a9a";
+        let own = logged(
+            dir.path().join("jobs").join("logs"),
+            run,
+            &[("a.txt", false)],
+        );
+        let theirs = logged(
+            dir.path().join("elsewhere"),
+            "9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b",
+            &[("a.txt", true), ("other.txt", false)],
+        );
+        let mut joined = std::fs::read(&own).unwrap();
+        joined.extend(std::fs::read(&theirs).unwrap());
+        std::fs::write(&own, joined).unwrap();
+        let mut record = RunRecord::starting(
+            run,
+            &JobSpec::new(
+                "m1",
+                "copy",
+                "/".into(),
+                blit_core::job_record::SpecEndpoint::Local { path: "/a/".into() },
+                blit_core::job_record::SpecEndpoint::Local { path: "/b/".into() },
+                Default::default(),
+                None,
+            ),
+        );
+        record.files_failed = 1;
+        record.failures = vec![blit_core::job_record::Failure {
+            path: "a.txt".into(),
+            reason: "denied".into(),
+            raw: None,
+        }];
+        let (failed, logged) =
+            failed_identities(dir.path(), &record, true).expect("the record's own list");
+        assert_eq!(failed, [("a.txt".to_string(), None)].into());
+        assert!(logged.left.is_empty(), "{:?}", logged.left);
+        assert!(logged.read && !logged.complete);
+    }
+
     /// cr-ecm38-7: a record whose list was cut, completed from a whole log
     /// that names a long file and a shortened rendering of it, names more
     /// files than it failed: nothing is retried. Retried, the rendering was

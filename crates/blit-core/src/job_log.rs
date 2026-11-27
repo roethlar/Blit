@@ -1725,8 +1725,8 @@ pub enum LogLine {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LogShape {
     expected: Option<LogKey>,
-    /// log-not-its-own: an event was taken; and the first one was the
-    /// `run-start` of the log expected.
+    /// log-not-its-own: an event was taken; and the event last taken is the
+    /// log's own (see [`its_own`](Self::its_own)).
     seen: bool,
     own: bool,
     started: bool,
@@ -1750,6 +1750,13 @@ impl LogShape {
     pub fn take(&mut self, event: &Event) {
         let first = !self.seen;
         self.seen = true;
+        // cr-jlr1-2: the log's own stream ends at its `run-end`; and an event
+        // numbered at or before one already taken is no part of it — its
+        // writer numbers on, never back: another stream, joined on with its
+        // header lost. From either on, nothing in the log is its own.
+        if self.ended || (!first && event.seq < self.next_seq) {
+            self.own = false;
+        }
         if self.ended || event.seq != self.next_seq {
             self.broken = true;
         }
@@ -1768,9 +1775,9 @@ impl LogShape {
                 if self.started || !named {
                     self.broken = true;
                 }
-                if first {
-                    self.own = named;
-                }
+                // cr-jlr1-2: a second run-start, its own key or another's,
+                // opens another stream: from it on, nothing is the log's own.
+                self.own = first && named;
                 self.started = true;
             }
             _ if !self.started => self.broken = true,
@@ -1791,12 +1798,17 @@ impl LogShape {
         self.broken = true;
     }
 
-    /// log-not-its-own: the log is the one asked for, as far as it has been
-    /// read — its first event is its `run-start`, naming the key expected.
-    /// A reader takes a log's events only while this holds: one that is
-    /// another run's, or that does not say whose it is, gives it nothing.
-    /// Held only not to be whole, another run's log still gave a detached
-    /// run its outcome, and a retry the files that run had failed.
+    /// log-not-its-own: the event last taken is the log's own — the log's
+    /// first event is its `run-start`, naming the key expected, its writer's
+    /// (cr-jlr1-1) — and (cr-jlr1-2) it belongs to the stream that run-start
+    /// opened, which ends at the log's `run-end`: nothing after the end, from
+    /// a second `run-start` on, or from an event numbered back on is the
+    /// log's own. A reader takes a log's events only while this holds: one
+    /// that is another run's, or that does not say whose it is, gives it
+    /// nothing, and nor does what follows a log's own end. Held only not to
+    /// be whole, another run's log still gave a detached run its outcome, and
+    /// a retry the files that run had failed; and a second log joined to a
+    /// run's whole one ended the run as the second had ended.
     pub fn its_own(&self) -> bool {
         self.own
     }
@@ -2019,7 +2031,35 @@ mod tests {
             shape.its_own()
         };
         assert!(owned(vec![note()]));
-        assert!(owned(vec![note(), line(), summary(true), end(), line()]));
+        assert!(owned(vec![note(), line(), summary(true), end()]));
+        // cr-jlr1-2: the log's own stream ends where it ends: nothing after
+        // its end is its own, nor anything from a second run-start on — its
+        // own or another's — nor an event numbered back, nor anything after
+        // one of those. Taken, a second log joined to a run's whole log ended
+        // that run as the second had ended.
+        assert!(
+            !owned(vec![note(), line(), summary(true), end(), line()]),
+            "after its end"
+        );
+        assert!(
+            !owned(vec![note(), line(), summary(true), end(), note()]),
+            "its own run-start again, after its end"
+        );
+        assert!(!owned(vec![note(), line(), note()]), "a second run-start");
+        assert!(
+            !owned(vec![note(), line(), note(), line()]),
+            "nor after a second run-start"
+        );
+        let numbered = |seqs: &[u64]| {
+            let mut shape = LogShape::of(key());
+            for (n, seq) in seqs.iter().enumerate() {
+                shape.take(&event(*seq, if n == 0 { note() } else { line() }));
+            }
+            shape.its_own()
+        };
+        assert!(numbered(&[0, 1, 2, 5, 6]), "a gap: its own events lost");
+        assert!(!numbered(&[0, 1, 2, 2]), "an event numbered again");
+        assert!(!numbered(&[0, 1, 2, 1, 2, 3, 4]), "numbered back, and on");
         assert!(!owned(vec![]), "nothing read yet");
         assert!(
             !owned(vec![start_of(

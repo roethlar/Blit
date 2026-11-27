@@ -1819,6 +1819,126 @@ mod tests {
         }
     }
 
+    /// cr-jlr1-2: from the end of the run's own log on — anything after its
+    /// `run-end`, a second `run-start` — nothing read changes how the run
+    /// ended, its counts or its failed files. The reviewer's: two genuine
+    /// gzip logs joined in one file; the read was rightly not complete, and
+    /// with the daemon no longer knowing the job, the first run was settled
+    /// with the second's success and no failures.
+    #[test]
+    fn nothing_past_the_end_of_a_runs_own_log_settles_it() {
+        use crate::admin::jobs::WatchSnapshot;
+        use crate::job_log::{
+            Event, EventBody, LogKey, LogLine, LogLines, LogWriter, Role, Summary,
+        };
+        let log = |key: LogKey, failed: Option<&str>, outcome| {
+            let dir = tempfile::tempdir().unwrap();
+            let writer = LogWriter::start(dir.path(), key, Default::default(), 50);
+            if let Some(path) = failed {
+                writer.record(EventBody::FileFailed {
+                    path: path.into(),
+                    reason: "denied".into(),
+                    raw: None,
+                    left_in_place: Some(false),
+                });
+            }
+            writer.record(EventBody::Summary(Summary {
+                files_copied: 4,
+                files_failed: u64::from(failed.is_some()),
+                all_events_logged: true,
+                ..Summary::default()
+            }));
+            fs::read(writer.finish(outcome, None).path.expect("a log")).unwrap()
+        };
+        let lines = |bytes: Vec<u8>| -> Vec<LogLine> {
+            LogLines::new(crate::job_log::decode(std::io::Cursor::new(bytes)).unwrap())
+                .map(Result::unwrap)
+                .collect()
+        };
+        let ours = log(asked(), Some("missing"), Outcome::Failed);
+        let mut waiting = RunRecord::starting(RUN, &spec());
+        waiting.state = RunState::Waiting {
+            daemon: "server:9031".into(),
+            job_id: "t1-0".into(),
+        };
+        let other = LogKey::new(
+            "fedcba9876543210fedcba9876543210",
+            "m1",
+            Role::Destination,
+            1,
+        )
+        .unwrap();
+        // What follows the run's own end: another run's whole log, a second
+        // log under its own key, and events numbered on after its end.
+        let mut numbered_on = lines(ours.clone());
+        let last = match numbered_on.last() {
+            Some(LogLine::Event(event)) => event.clone(),
+            other => panic!("{other:?}"),
+        };
+        for (n, body) in [
+            EventBody::FileCopied {
+                path: "missing".into(),
+                bytes: None,
+                raw: None,
+            },
+            EventBody::Summary(Summary {
+                files_copied: 9,
+                all_events_logged: true,
+                ..Summary::default()
+            }),
+            EventBody::RunEnd {
+                outcome: Outcome::Ok,
+                detail: None,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            numbered_on.push(LogLine::Event(Event {
+                ts_ms: last.ts_ms,
+                seq: last.seq + 1 + n as u64,
+                body,
+            }));
+        }
+        let joined = |theirs: Vec<u8>| {
+            let mut bytes = ours.clone();
+            bytes.extend(theirs);
+            lines(bytes)
+        };
+        for (what, read_in) in [
+            (
+                "another run's log joined on",
+                joined(log(other, None, Outcome::Ok)),
+            ),
+            (
+                "a second log of its own key joined on",
+                joined(log(asked(), None, Outcome::Ok)),
+            ),
+            ("events numbered on after its end", numbered_on),
+        ] {
+            let mut read = LogRead::default();
+            read.begin_log(Some(asked()));
+            for line in read_in {
+                read.read_line(line);
+            }
+            read.end_log();
+            assert!(!read.complete(), "{what}");
+            match settle(&waiting, &read, Some(&WatchSnapshot::NotFound)).unwrap() {
+                DaemonAnswer::Ended(ended) => {
+                    assert_eq!(
+                        (ended.outcome, ended.files_copied, ended.files_failed),
+                        (Some(Outcome::Failed), 4, 1),
+                        "{what}: as its own log ended"
+                    );
+                    let failed: Vec<&str> =
+                        ended.failures.iter().map(|f| f.path.as_str()).collect();
+                    assert_eq!(failed, ["missing"], "{what}");
+                }
+                DaemonAnswer::Going => panic!("{what}: the daemon knows no such job"),
+            }
+        }
+    }
+
     /// cr-ecm41-1: a daemon's log whose summary holds no evidence that every
     /// event reached it — an older blit's, or one whose relay was cut — is
     /// not complete, and settles no detached run.
@@ -2006,22 +2126,27 @@ mod tests {
         read.read_line(event(0, started(RUN)));
         read.read_line(event(1, failed()));
         read.read_line(event(2, failed()));
-        read.read_line(event(
-            3,
-            EventBody::Summary(Summary {
-                all_events_logged: true,
-                ..Summary::default()
-            }),
-        ));
-        read.read_line(event(
-            4,
-            EventBody::RunEnd {
-                outcome: Outcome::Ok,
-                detail: None,
-            },
-        ));
+        // cr-jlr1-2: what each case below reads comes before the log's end —
+        // after it, nothing is the log's own.
+        let ended = |mut read: LogRead, seq: u64| {
+            read.read_line(event(
+                seq,
+                EventBody::Summary(Summary {
+                    all_events_logged: true,
+                    ..Summary::default()
+                }),
+            ));
+            read.read_line(event(
+                seq + 1,
+                EventBody::RunEnd {
+                    outcome: Outcome::Ok,
+                    detail: None,
+                },
+            ));
+            read
+        };
         assert_eq!(read.failures.len(), 1, "each failure once");
-        assert!(read.complete());
+        assert!(ended(read.clone(), 3).complete());
         // Review cr-jl4-1, D-2026-11-24-1: the event says when the write
         // left its own incomplete copy — by its field, not its words.
         assert!(read.left_in_place.is_empty());
@@ -2194,18 +2319,18 @@ mod tests {
         assert_eq!(raw_left.left_in_place.len(), 1);
         let mut gap = read.clone();
         gap.read_line(event(
-            5,
+            3,
             EventBody::LogIncomplete {
                 reason: "disk full".into(),
             },
         ));
-        assert!(!gap.complete());
+        assert!(!ended(gap, 4).complete());
         let mut torn = read.clone();
         torn.read_line(LogLine::Unreadable {
             line: 6,
             torn: true,
         });
-        assert!(!torn.complete());
+        assert!(!ended(torn, 3).complete());
     }
 
     #[test]
