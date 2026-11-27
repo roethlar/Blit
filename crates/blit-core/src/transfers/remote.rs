@@ -212,9 +212,10 @@ fn cli_record_sink(route: RouteTag) -> Option<RecordSink> {
 /// on the DESTINATION (the one delete rule, otp-6b) and surface
 /// through the returned summary's `entries_deleted`.
 ///
-/// A source scan that skips unreadable files fails the call after the
-/// transfer (the readable subset still lands) — same posture as the
-/// old driver; `blit move`'s source-delete gate relies on that error.
+/// What the source scan could not read — a directory, a file — is in the
+/// returned summary's failures, each named (unreadable-dir-exit-0): the
+/// readable rest lands, the exit status says it, and `blit move`'s
+/// source-delete gate refuses on it as on any failure.
 ///
 /// `progress` is borrowed for the duration of the session. The caller
 /// owns the channel + monitor task; this function never spawns or

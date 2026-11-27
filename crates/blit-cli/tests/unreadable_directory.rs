@@ -1,0 +1,386 @@
+//! unreadable-dir-exit-0: a source directory that cannot be read is a
+//! reported failure of that directory — on every route, through the real
+//! binaries.
+//!
+//! `copy` exited 0 without what the directory held (a warning was all
+//! that said it, and on a push the run failed with a count, exit 1). Now
+//! each verb says it as it says an unreadable file: the rest lands, the
+//! directory is in the run's failures by its own name, and the exit status
+//! is 2 — except `move`, which keeps its source and refuses, as it does
+//! for any file that did not land. A `mirror` lands the rest and deletes
+//! nothing; it refused the whole run before. A retry pass tries the
+//! directory again whole.
+//!
+//! Mode 000 does not stop a privileged reader: each test skips itself
+//! then, saying so.
+#![cfg(unix)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+mod common;
+use common::{cli_command, run_with_timeout, DaemonOptions, SpawnedDaemon, TestContext};
+
+const EXIT_PARTIAL_FAILURE: i32 = 2;
+
+/// Gives every directory made unreadable its mode back, so the temporary
+/// tree can be removed whatever the test did.
+struct Unlock(Vec<PathBuf>);
+
+impl Drop for Unlock {
+    fn drop(&mut self) {
+        for dir in &self.0 {
+            let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
+        }
+    }
+}
+
+/// `ok/a`, `top` and `locked/b` (with `locked/deeper/d`) under `root`,
+/// `locked` made unreadable. `None` when the run is privileged and reads
+/// through mode 000 anyway.
+fn tree_with_a_locked_directory(root: &Path) -> Option<Unlock> {
+    fs::create_dir_all(root.join("ok")).unwrap();
+    fs::create_dir_all(root.join("locked/deeper")).unwrap();
+    fs::write(root.join("ok/a"), b"a").unwrap();
+    fs::write(root.join("top"), b"top").unwrap();
+    fs::write(root.join("locked/b"), b"b").unwrap();
+    fs::write(root.join("locked/deeper/d"), b"d").unwrap();
+    lock(&[root.join("locked")])
+}
+
+fn lock(dirs: &[PathBuf]) -> Option<Unlock> {
+    for dir in dirs {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let unlock = Unlock(dirs.to_vec());
+    if dirs.iter().any(|dir| fs::read_dir(dir).is_ok()) {
+        eprintln!("skipping: running privileged, mode 000 does not block reads");
+        return None;
+    }
+    Some(unlock)
+}
+
+/// The three ends a route can be made of: this machine's paths, daemon
+/// A's module and daemon B's (B pulls from A for a daemon-to-daemon run).
+struct Routes {
+    ctx: TestContext,
+    b: SpawnedDaemon,
+}
+
+impl Routes {
+    fn new() -> Self {
+        let ctx = TestContext::new();
+        let b = ctx.spawn_second_daemon(
+            "b",
+            &DaemonOptions {
+                delegation: true,
+                ..Default::default()
+            },
+        );
+        Self { ctx, b }
+    }
+
+    /// The source tree and destination of `route` for a case named `case`:
+    /// where each is on disk, and how the command names it.
+    fn ends(&self, route: &str, case: &str) -> (PathBuf, String, PathBuf, String) {
+        let local = self.ctx.workspace.join("local");
+        let a = &self.ctx.module_dir;
+        let b = &self.b.module_dir;
+        let at_a = |name: &str| format!("127.0.0.1:{}:/test/{name}/", self.ctx.daemon_port);
+        let at_b = |name: &str| format!("127.0.0.1:{}:/test/{name}/", self.b.port);
+        let src = format!("{case}-src");
+        let dst = format!("{case}-dst");
+        let on_disk =
+            |root: &Path, name: &str| (root.join(name), format!("{}/", root.join(name).display()));
+        match route {
+            "local" => {
+                let (s, sn) = on_disk(&local, &src);
+                let (d, dn) = on_disk(&local, &dst);
+                (s, sn, d, dn)
+            }
+            "push" => {
+                let (s, sn) = on_disk(&local, &src);
+                (s, sn, a.join(&dst), at_a(&dst))
+            }
+            "pull" => {
+                let (d, dn) = on_disk(&local, &dst);
+                (a.join(&src), at_a(&src), d, dn)
+            }
+            "daemon to daemon" => (a.join(&src), at_a(&src), b.join(&dst), at_b(&dst)),
+            other => panic!("no route {other}"),
+        }
+    }
+}
+
+const ROUTES: [&str; 4] = ["local", "push", "pull", "daemon to daemon"];
+
+fn blit(args: &[&str]) -> Output {
+    let mut cmd = cli_command();
+    cmd.args(args);
+    run_with_timeout(cmd, Duration::from_secs(120))
+}
+
+fn said(output: &Output) -> String {
+    format!(
+        "status {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+fn json_of(output: &Output) -> serde_json::Value {
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|err| panic!("no JSON summary ({err}):\n{}", said(output)))
+}
+
+/// The failed entries a `--json` summary names, by their paths.
+fn failed_paths(summary: &serde_json::Value) -> Vec<String> {
+    let mut paths: Vec<String> = summary["failures"]
+        .as_array()
+        .expect("a failures list")
+        .iter()
+        .map(|failure| failure["relative_path"].as_str().unwrap().to_string())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// `copy` on every route: the readable rest lands, the directory is the
+/// run's one failure, by its name, and the exit status is 2. It was 0 on
+/// three routes, with only a warning, and 1 on a push, naming no entry.
+#[test]
+fn copy_fails_an_unreadable_directory_on_every_route() {
+    let routes = Routes::new();
+    for route in ROUTES {
+        let (src, src_named, dst, dst_named) = routes.ends(route, "copy");
+        let Some(_unlock) = tree_with_a_locked_directory(&src) else {
+            return;
+        };
+        let output = blit(&["copy", "--json", "--retries", "0", &src_named, &dst_named]);
+        assert_eq!(
+            output.status.code(),
+            Some(EXIT_PARTIAL_FAILURE),
+            "{route}: {}",
+            said(&output)
+        );
+        let summary = json_of(&output);
+        assert_eq!(summary["files_failed"], 1, "{route}: {summary}");
+        assert_eq!(failed_paths(&summary), ["locked"], "{route}: {summary}");
+        assert_eq!(
+            fs::read(dst.join("ok/a")).unwrap(),
+            b"a",
+            "{route}: the rest landed"
+        );
+        assert!(!dst.join("locked/b").exists(), "{route}");
+    }
+}
+
+/// `mirror` on every route lands the rest and deletes nothing — the
+/// destination's own entries and what stands where the directory is — and
+/// says the directory as `copy` does, exit 2. It refused the whole run
+/// before, exit 1, with nothing copied.
+#[test]
+fn mirror_over_an_unreadable_directory_lands_the_rest_and_deletes_nothing() {
+    let routes = Routes::new();
+    for route in ROUTES {
+        let (src, src_named, dst, dst_named) = routes.ends(route, "mirror");
+        fs::create_dir_all(dst.join("locked")).unwrap();
+        fs::write(dst.join("locked/b"), b"the destination's").unwrap();
+        fs::write(dst.join("extraneous"), b"kept").unwrap();
+        let Some(_unlock) = tree_with_a_locked_directory(&src) else {
+            return;
+        };
+        let output = blit(&[
+            "mirror",
+            "--yes",
+            "--json",
+            "--retries",
+            "0",
+            &src_named,
+            &dst_named,
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(EXIT_PARTIAL_FAILURE),
+            "{route}: {}",
+            said(&output)
+        );
+        let summary = json_of(&output);
+        assert_eq!(failed_paths(&summary), ["locked"], "{route}: {summary}");
+        assert_eq!(
+            fs::read(dst.join("ok/a")).unwrap(),
+            b"a",
+            "{route}: the rest landed"
+        );
+        assert_eq!(
+            fs::read(dst.join("extraneous")).unwrap(),
+            b"kept",
+            "{route}"
+        );
+        assert_eq!(
+            fs::read(dst.join("locked/b")).unwrap(),
+            b"the destination's",
+            "{route}"
+        );
+    }
+}
+
+/// `move` on every route keeps its whole source, and fails — as it does
+/// for any file that did not land.
+#[test]
+fn move_keeps_its_source_when_a_directory_cannot_be_read() {
+    let routes = Routes::new();
+    for route in ROUTES {
+        let (src, src_named, _dst, dst_named) = routes.ends(route, "move");
+        let Some(unlock) = tree_with_a_locked_directory(&src) else {
+            return;
+        };
+        let output = blit(&["move", "--yes", "--retries", "0", &src_named, &dst_named]);
+        assert!(!output.status.success(), "{route}: {}", said(&output));
+        drop(unlock);
+        for kept in ["ok/a", "top", "locked/b", "locked/deeper/d"] {
+            assert!(
+                src.join(kept).exists(),
+                "{route}: {kept} kept\n{}",
+                said(&output)
+            );
+        }
+    }
+}
+
+/// The count is exact past the report's cap on names: three directories,
+/// one named, three failed — and the exit status is the same.
+#[test]
+fn every_unreadable_directory_is_counted_past_the_cap_on_names() {
+    let work = tempfile::tempdir().unwrap();
+    let src = work.path().join("src");
+    let dirs: Vec<PathBuf> = ["one", "two", "three"]
+        .iter()
+        .map(|d| src.join(d))
+        .collect();
+    for dir in &dirs {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("f"), b"f").unwrap();
+    }
+    fs::write(src.join("plain"), b"plain").unwrap();
+    let Some(_unlock) = lock(&dirs) else {
+        return;
+    };
+    let output = blit(&[
+        "--diagnostics-scan-failure-name-cap",
+        "1",
+        "copy",
+        "--json",
+        "--retries",
+        "0",
+        &format!("{}/", src.display()),
+        &format!("{}/", work.path().join("dst").display()),
+    ]);
+    assert_eq!(
+        output.status.code(),
+        Some(EXIT_PARTIAL_FAILURE),
+        "{}",
+        said(&output)
+    );
+    let summary = json_of(&output);
+    assert_eq!(summary["files_failed"], 3, "{summary}");
+    assert_eq!(failed_paths(&summary).len(), 1, "one named: {summary}");
+}
+
+fn counter_seen(counters: &Path, event: &str) -> bool {
+    fs::read_to_string(counters)
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line.split_once(' ').is_some_and(|(name, _)| name == event))
+}
+
+/// Start `blit copy --retries 1` from `src_named`, wait until its retry
+/// pass is about to run, unlock the directory, and return how it ended.
+fn freed_during_the_wait(dir: &Path, src_named: &str, dst_named: &str, counters: &Path) -> Output {
+    let mut cmd: Command = cli_command();
+    cmd.arg("--diagnostics-counter-file").arg(counters);
+    cmd.args(["copy", "--json", "--retries", "1", "--retry-wait", "4"]);
+    cmd.arg(src_named).arg(dst_named);
+    let child = cmd
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn blit");
+    let started = Instant::now();
+    while !counter_seen(counters, "retry_wait_seconds") {
+        assert!(
+            started.elapsed() < Duration::from_secs(90),
+            "no retry wait began"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    child.wait_with_output().expect("wait for blit")
+}
+
+/// A retry pass tries the directory again whole: freed while the run
+/// waits, all it holds lands — below it too — and the run ends well. A
+/// retry's list named it and nothing below it, and the pass reported it
+/// missing. Locally and from a daemon, whose scan reads the list.
+#[test]
+fn a_directory_freed_during_the_wait_lands_whole_on_the_retry() {
+    let routes = Routes::new();
+    for route in ["local", "pull"] {
+        let (src, src_named, dst, dst_named) = routes.ends(route, "retry");
+        let Some(_unlock) = tree_with_a_locked_directory(&src) else {
+            return;
+        };
+        let counters = routes.ctx.workspace.join(format!("{route}-counters"));
+        let output = freed_during_the_wait(&src.join("locked"), &src_named, &dst_named, &counters);
+        assert_eq!(output.status.code(), Some(0), "{route}: {}", said(&output));
+        assert_eq!(json_of(&output)["files_failed"], 0, "{route}");
+        assert_eq!(fs::read(dst.join("locked/b")).unwrap(), b"b", "{route}");
+        assert_eq!(
+            fs::read(dst.join("locked/deeper/d")).unwrap(),
+            b"d",
+            "{route}"
+        );
+    }
+}
+
+/// A directory whose name is not text is named by its bytes: freed during
+/// the wait, the retry asks for it by them and lands what it holds — not
+/// the other directory whose name has the same text.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_directory_named_by_bytes_is_retried_by_its_bytes() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let work = tempfile::tempdir().unwrap();
+    let src = work.path().join("src");
+    let dst = work.path().join("dst");
+    let locked = src.join(OsStr::from_bytes(b"dup\xff"));
+    let sibling = src.join(OsStr::from_bytes(b"dup\xfe"));
+    fs::create_dir_all(&locked).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+    fs::write(locked.join("inside"), b"its own").unwrap();
+    fs::write(sibling.join("inside"), b"the sibling's").unwrap();
+    let Some(_unlock) = lock(std::slice::from_ref(&locked)) else {
+        return;
+    };
+    let counters = work.path().join("counters");
+    let output = freed_during_the_wait(
+        &locked,
+        &format!("{}/", src.display()),
+        &format!("{}/", dst.display()),
+        &counters,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert_eq!(
+        fs::read(dst.join(OsStr::from_bytes(b"dup\xff/inside"))).unwrap(),
+        b"its own"
+    );
+    assert_eq!(
+        fs::read(dst.join(OsStr::from_bytes(b"dup\xfe/inside"))).unwrap(),
+        b"the sibling's"
+    );
+}

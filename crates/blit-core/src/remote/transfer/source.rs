@@ -857,6 +857,7 @@ fn spawn_manifest_task_with(
                                 &unreadable,
                                 &rel,
                                 raw_relative_path.clone(),
+                                UnreadableKind::Vanished,
                                 "not found",
                             );
                             return Ok(());
@@ -976,13 +977,31 @@ fn spawn_manifest_task_with(
             sightings.publish_directories(std::mem::take(&mut seen_directories));
         }
         let scan_outcome = scan_outcome?;
+        // unreadable-dir-exit-0: each walk error by the entry it is about —
+        // its path below the source and, where that is not text, its exact
+        // bytes. It was recorded by the path as the walk was given it
+        // (`src/locked`), which names nothing below the source, and so
+        // could be no failure of the run.
         for suppressed in &scan_outcome.suppressed_errors {
-            record_unreadable_entry(
-                &unreadable,
-                &suppressed.path,
-                None,
-                &format!("scan suppressed: {}", suppressed.message),
-            );
+            match &suppressed.relative_path {
+                Some(below) => record_unreadable_entry(
+                    &unreadable,
+                    &crate::path_posix::relative_path_to_posix(below),
+                    crate::raw_name::raw_relative_bytes(below),
+                    UnreadableKind::Subtree,
+                    &format!("cannot read this directory: {}", suppressed.cause),
+                ),
+                None => record_unreadable_entry(
+                    &unreadable,
+                    &suppressed.path,
+                    None,
+                    UnreadableKind::Unplaced,
+                    &format!(
+                        "the scan could not read part of the source: {}",
+                        suppressed.cause
+                    ),
+                ),
+            }
         }
         heartbeat.finish(enumerated);
         Ok(enumerated)
@@ -1040,6 +1059,7 @@ fn file_header_with_windows_metadata(
                 unreadable,
                 &relative_path,
                 None,
+                UnreadableKind::WindowsMetadata,
                 &format!("Windows metadata: {error:#}"),
             );
             return None;
@@ -1060,6 +1080,7 @@ fn record_unreadable_entry(
     list: &Arc<Mutex<Vec<Unreadable>>>,
     rel: &str,
     raw: Option<Vec<u8>>,
+    kind: UnreadableKind,
     reason: &str,
 ) {
     log::warn!("scan skipping '{}' ({})", rel, reason);
@@ -1068,8 +1089,28 @@ fn record_unreadable_entry(
             path: rel.to_string(),
             raw,
             reason: reason.to_string(),
+            kind,
         });
     }
+}
+
+/// What a scan could not read, as a fact (unreadable-dir-exit-0,
+/// D-2026-11-24-1) — never read from the reason, which is for people.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnreadableKind {
+    /// A directory the walk could not read, or not read whole: nothing
+    /// below it was seen. `path` is the directory's.
+    Subtree,
+    /// A walk error that names no entry below the source — walkdir does not
+    /// say which directory a listing that failed partway was of. Somewhere
+    /// in the source something was not seen; `path` is only for people and
+    /// names no entry.
+    Unplaced,
+    /// A file the walk listed that had gone when it was opened.
+    Vanished,
+    /// A file whose Windows metadata could not be read; it is not on the
+    /// manifest.
+    WindowsMetadata,
 }
 
 /// An entry a scan could not read: its path and why, kept apart
@@ -1083,6 +1124,23 @@ pub struct Unreadable {
     /// one text are two entries.
     pub raw: Option<Vec<u8>>,
     pub reason: String,
+    /// unreadable-dir-exit-0: what it is.
+    pub kind: UnreadableKind,
+}
+
+impl Unreadable {
+    /// The entry's name below the source: its exact bytes where it is not
+    /// text, its text's otherwise; `None` when it names no entry
+    /// ([`UnreadableKind::Unplaced`]).
+    pub fn name(&self) -> Option<&[u8]> {
+        if self.kind == UnreadableKind::Unplaced {
+            return None;
+        }
+        Some(match self.raw.as_deref() {
+            Some(raw) if !raw.is_empty() => raw,
+            _ => self.path.as_bytes(),
+        })
+    }
 }
 
 impl std::fmt::Display for Unreadable {

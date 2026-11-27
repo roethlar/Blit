@@ -578,7 +578,8 @@ everything in it, unless something in it is kept. Empty destination
 directories the source does not have are deleted.
 
 `mirror` deletes nothing when the source could not be read completely (a
-directory it was refused): it fails instead.
+directory it was refused): it copies what it could read, names what it
+could not, and exits 2.
 
 ## HOW A FILE IS JUDGED UP TO DATE
 A source file is sent when the destination has no file of its name. When
@@ -670,9 +671,11 @@ At the destination:
 At the source:
 
 - A file that cannot be read is reported as a file that did not land.
-- A directory that cannot be read is skipped with a warning, and what is in
-  it is not sent; `copy` still ends with exit status 0. `mirror` refuses to
-  delete anything after such a scan, and `move` keeps its source.
+- A directory that cannot be read is a failure of the run: it is named
+  with the files that did not land, what is in it is not sent, and the
+  exit status is 2. Everything else is copied. `mirror` deletes nothing
+  after such a scan, and `move` keeps its source. A retry pass tries the
+  directory again, and takes all of it once it can be read.
 
 ## JOBS
 Every `copy`, `mirror` and `move` is a run, and every run is a job of this

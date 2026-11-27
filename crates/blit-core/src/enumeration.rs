@@ -29,6 +29,14 @@ pub struct SuppressedScanError {
     pub kind: Option<std::io::ErrorKind>,
     /// Human-readable error message from WalkDir.
     pub message: String,
+    /// unreadable-dir-exit-0: the entry the error is about, as its path
+    /// below the walk's root — exact, never a rendering — when the error
+    /// names one there. `None` when it names none: walkdir reports a
+    /// listing that failed partway without the directory it was reading.
+    pub relative_path: Option<PathBuf>,
+    /// What went wrong, for people: the I/O error alone when there is one
+    /// (`message` repeats the path, spelled as the walk was given it).
+    pub cause: String,
 }
 
 /// Outcome of a [`FileEnumerator::enumerate_local_streaming_capturing`]
@@ -251,10 +259,20 @@ impl FileEnumerator {
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "<unknown>".to_string());
                     let io_kind = err.io_error().map(|e| e.kind());
+                    let relative_path = err
+                        .path()
+                        .and_then(|at| at.strip_prefix(root).ok())
+                        .filter(|below| !below.as_os_str().is_empty())
+                        .map(Path::to_path_buf);
+                    let cause = err
+                        .io_error()
+                        .map_or_else(|| err.to_string(), ToString::to_string);
                     outcome.suppressed_errors.push(SuppressedScanError {
                         path: path_display,
                         kind: io_kind,
                         message: err.to_string(),
+                        relative_path,
+                        cause,
                     });
                     continue;
                 }

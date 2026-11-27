@@ -304,8 +304,11 @@ message ManifestComplete {
   // `files_from`-scoped scan (a retry pass), every requested path the
   // scan did not enumerate — missing, or unreadable at scan time — as a
   // per-file failure the DESTINATION records verbatim, so a retry pass
-  // can never silently drop a file it was asked to re-land. Absent for
-  // an unscoped scan. Bounded like `TransferSummary.failed_paths`;
+  // can never silently drop a file it was asked to re-land.
+  // unreadable-dir-exit-0: for an unscoped scan, every entry the scan
+  // could not read — a directory it could not read, a file gone when
+  // opened — named exactly; a walk error naming no entry is counted in
+  // `scan_failures_dropped`. Bounded like `TransferSummary.failed_paths`;
   // `scan_failures_dropped` counts entries that did not fit.
   repeated FileFailure scan_failures = 2;
   uint64 scan_failures_dropped = 3;

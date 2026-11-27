@@ -1682,65 +1682,204 @@ fn record_scan_failures(
     }
 }
 
+/// unreadable-dir-exit-0: the failures a scan's walk found, for
+/// `ManifestComplete.scan_failures` — every scan's, not a retry's alone.
+///
+/// Unscoped, each entry the scan could not read is a failure of its own,
+/// named exactly: a directory it could not read (nothing below it was
+/// sent), a file gone when opened, a file whose Windows metadata could not
+/// be read. Before this the list was sent for a retry's scan only, and an
+/// unreadable directory was a warning: `copy` exited 0 without what it
+/// held. A walk error that names no entry is counted with the dropped, as
+/// a failure no name is given for — the count stays exact.
+///
+/// Scoped (a retry, cr-ssc6-1), each requested path the walk did not put
+/// on the manifest, as before — save one now a directory read whole: a
+/// listed path admits what lies below it (`FileFilter::allows_entry`), so
+/// a directory that failed is tried again whole, and is accounted for by
+/// what of it the manifest holds. And each entry the walk could not read
+/// below a requested path is a failure of its own.
+///
+/// `root` is the source the scan walked, where a requested path that is a
+/// directory with nothing on the manifest is looked at (it may hold
+/// nothing); `None` takes every such path for missing.
+/// unreadable-dir-exit-0: for people, how much of the source a scan could
+/// not read, with the first entry named: `1 entry could not be read:
+/// locked (source: cannot read this directory: …)`.
+fn unread_entries(complete: &ManifestComplete) -> String {
+    let count =
+        (complete.scan_failures.len() as u64).saturating_add(complete.scan_failures_dropped);
+    let first = complete
+        .scan_failures
+        .first()
+        .map(|failure| format!(": {} ({})", failure.relative_path, failure.reason))
+        .unwrap_or_default();
+    match count {
+        0 => "unreadable paths".to_string(),
+        1 => format!("1 entry could not be read{first}"),
+        n => format!("{n} entries could not be read, the first{first}"),
+    }
+}
+
 fn requested_but_unscanned(
     scope: Option<&HashSet<PathBuf>>,
     unnamed: &[String],
     scanned: &HashSet<Vec<u8>>,
     sole_name: Option<&str>,
     unreadable: &[crate::remote::transfer::source::Unreadable],
+    root: Option<&Path>,
 ) -> (Vec<crate::generated::FileFailure>, u64) {
+    let mut report = ScanFailureReport::default();
     let Some(scope) = scope else {
-        return (Vec::new(), 0);
+        // Every entry the walk could not read, in a deterministic order.
+        let mut entries: Vec<&crate::remote::transfer::source::Unreadable> =
+            unreadable.iter().collect();
+        entries.sort_by(|a, b| (a.name(), &a.path).cmp(&(b.name(), &b.path)));
+        for entry in entries {
+            if entry.name().is_none() {
+                report.dropped += 1;
+                continue;
+            }
+            report.push(
+                entry.path.clone(),
+                entry.raw.clone().unwrap_or_default(),
+                format!("source: {}", entry.reason),
+            );
+        }
+        return (report.out, report.dropped);
     };
     // The one file a single-file source sent, by the name a list has for it.
     let sole_sent = sole_name.filter(|_| scanned.contains(&b""[..]));
-    let mut out = Vec::new();
-    let mut dropped = 0u64;
-    let mut budget = crate::remote::transfer::sink::MAX_WIRE_FAILED_PATHS_ENCODED_BYTES;
     // Deterministic report order, whatever the set's iteration order.
     // cr-ecm13-3: each with the exact bytes of its name where that is not
     // text. A requested name that was not found was reported by its text
     // alone; the retry after that asked for the text — another name.
-    let mut requested: Vec<(String, Vec<u8>)> = scope
+    let mut requested: Vec<(String, Vec<u8>, Option<&PathBuf>)> = scope
         .iter()
         .map(|requested| {
             (
                 crate::path_posix::relative_path_to_posix(requested),
                 crate::raw_name::raw_relative_bytes(requested).unwrap_or_default(),
+                Some(requested),
             )
         })
-        .filter(|(rel, raw)| {
+        .filter(|(rel, raw, _)| {
             let own: &[u8] = if raw.is_empty() { rel.as_bytes() } else { raw };
             !scanned.contains(own) && Some(rel.as_str()) != sole_sent
         })
-        .chain(unnamed.iter().map(|text| (text.clone(), Vec::new())))
+        .chain(unnamed.iter().map(|text| (text.clone(), Vec::new(), None)))
         .collect();
     requested.sort();
     requested.dedup();
-    for (rel, raw_relative_path) in requested {
+    // The names the scope asks for, each by its own bytes; the empty path
+    // is the mark for the source itself and holds nothing below it here.
+    let asked: Vec<Vec<u8>> = scope
+        .iter()
+        .map(|requested| {
+            let rel = crate::path_posix::relative_path_to_posix(requested);
+            crate::raw_name::raw_relative_bytes(requested).unwrap_or_else(|| rel.into_bytes())
+        })
+        .filter(|own| !own.is_empty())
+        .collect();
+    for (rel, raw_relative_path, native) in requested {
+        let own: Vec<u8> = if raw_relative_path.is_empty() {
+            rel.as_bytes().to_vec()
+        } else {
+            raw_relative_path.clone()
+        };
         // cr-ecm35-8: the scan's own entry for this path, by the path — a
         // prefix of a message found another file's (`a (backup)` for `a`).
         // cr-ecm36-4: and by its bytes — two names of one text are two
         // entries, and one's reason is not the other's.
-        let reason = match unreadable.iter().find(|entry| {
+        // unreadable-dir-exit-0: or for a directory above it, which hid it.
+        let at = unreadable.iter().find(|entry| {
             entry.path == rel
                 && entry.raw.as_deref().unwrap_or_default() == raw_relative_path.as_slice()
-        }) {
-            Some(entry) => format!("source: unreadable at retry: {}", entry.reason),
-            None => "source: missing at retry (not found by the retry scan)".to_string(),
+        });
+        let above = || {
+            unreadable.iter().find(|entry| {
+                entry.kind == crate::remote::transfer::source::UnreadableKind::Subtree
+                    && entry.name().is_some_and(|dir| lies_below(&own, dir))
+            })
         };
-        let cost = rel.len() + reason.len() + 8;
+        let reason = match (at, native) {
+            (Some(entry), _) => format!("source: unreadable at retry: {}", entry.reason),
+            (None, _) if !own.is_empty() && scanned.iter().any(|name| lies_below(name, &own)) => {
+                // A directory, tried again whole: what it holds is on the
+                // manifest.
+                continue;
+            }
+            (None, Some(native))
+                if !own.is_empty()
+                    && root.is_some_and(|root| holds_nothing(&root.join(native))) =>
+            {
+                // A directory read whole that holds nothing.
+                continue;
+            }
+            (None, _) => match above() {
+                Some(dir) => format!("source: unreadable at retry: {}: {}", dir.path, dir.reason),
+                None => "source: missing at retry (not found by the retry scan)".to_string(),
+            },
+        };
+        report.push(rel, raw_relative_path, reason);
+    }
+    // What the walk could not read below a requested directory: each a
+    // failure of its own, which the next pass asks for by its name.
+    let mut below: Vec<&crate::remote::transfer::source::Unreadable> = unreadable
+        .iter()
+        .filter(|entry| {
+            entry
+                .name()
+                .is_some_and(|name| asked.iter().any(|dir| lies_below(name, dir)))
+        })
+        .collect();
+    below.sort_by(|a, b| (a.name(), &a.path).cmp(&(b.name(), &b.path)));
+    for entry in below {
+        report.push(
+            entry.path.clone(),
+            entry.raw.clone().unwrap_or_default(),
+            format!("source: unreadable at retry: {}", entry.reason),
+        );
+    }
+    (report.out, report.dropped)
+}
+
+/// `name` lies strictly below `dir` — by their bytes, `/` between names.
+fn lies_below(name: &[u8], dir: &[u8]) -> bool {
+    name.len() > dir.len() && name.starts_with(dir) && name[dir.len()] == b'/'
+}
+
+/// `path` is a directory, not reached through a link, that holds nothing.
+fn holds_nothing(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|found| found.is_dir())
+        && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
+}
+
+/// The scan failures one `ManifestComplete` carries, bounded by the same
+/// encoded budget as the summary's failed-path list; the overflow is a
+/// count.
+#[derive(Default)]
+struct ScanFailureReport {
+    out: Vec<crate::generated::FileFailure>,
+    dropped: u64,
+    spent: usize,
+}
+
+impl ScanFailureReport {
+    fn push(&mut self, relative_path: String, raw_relative_path: Vec<u8>, reason: String) {
+        let cost = relative_path.len() + raw_relative_path.len() + reason.len() + 8;
         // cr-fix2-2: the diagnostics name cap forces the dropped-count
         // path in tests; production is bounded by the byte budget alone.
         let capped = crate::remote::instrumentation::scan_failure_name_cap()
-            .is_some_and(|cap| out.len() >= cap);
-        if cost > budget || capped {
-            dropped += 1;
-            continue;
+            .is_some_and(|cap| self.out.len() >= cap);
+        let budget = crate::remote::transfer::sink::MAX_WIRE_FAILED_PATHS_ENCODED_BYTES;
+        if self.spent + cost > budget || capped {
+            self.dropped += 1;
+            return;
         }
-        budget -= cost;
-        out.push(crate::generated::FileFailure {
-            relative_path: rel,
+        self.spent += cost;
+        self.out.push(crate::generated::FileFailure {
+            relative_path,
             reason,
             raw_relative_path,
             left_in_place: false,
@@ -1749,7 +1888,6 @@ fn requested_but_unscanned(
             failed_path_at: 0,
         });
     }
-    (out, dropped)
 }
 
 /// cr-g3fix6-2: whether `open` mirrors a filtered subset — the one session
@@ -2526,6 +2664,7 @@ async fn source_send_half(
             &names_found,
             sole_name.as_deref(),
             &unreadable.lock().expect("unreadable list lock poisoned"),
+            Some(scan_source.root()),
         );
         // cr-g3fix6-2: what the walk pruned, complete now that it finished,
         // reaches the destination before the manifest's end — only a
@@ -5102,6 +5241,9 @@ async fn destination_session_inner(
     let mut pending: Vec<FileHeader> = Vec::new();
     let mut needed_paths: Vec<String> = Vec::new();
     let mut manifest_complete = false;
+    // unreadable-dir-exit-0: the source was not read whole, so a mirror
+    // deletes nothing (set at `ManifestComplete`).
+    let mut deletions_withheld = false;
     let mut files_written: u64 = 0;
     let mut bytes_written: u64 = 0;
     // Per-file failures the sink contained instead of faulting
@@ -5341,22 +5483,11 @@ async fn destination_session_inner(
                 // path it could not put on the manifest; each is this
                 // session's contained failure, recorded before the diff so
                 // the summary, the exit status and the move gate all see it.
+                // unreadable-dir-exit-0: and every scan names each entry it
+                // could not read — a directory among them — the same way.
                 record_scan_failures(&mut contained_failures, &complete.scan_failures);
                 if complete.scan_failures_dropped > 0 {
                     contained_failures.record_unnamed_failures(complete.scan_failures_dropped);
-                }
-                // otp-6b: mirror deletions are data-loss-dangerous when the
-                // source scan was incomplete — a source file missing from an
-                // aborted scan would be misclassified extraneous and deleted
-                // at the dest. Refuse here (before any transfer or deletion)
-                // rather than partial-mirror. Matches the old paths'
-                // require-complete-scan guard.
-                if mirror_enabled && !complete.scan_complete {
-                    return Err(eyre::Report::new(SessionFault::internal(
-                        "mirror refused: the source scan did not complete \
-                         (unreadable paths) — deleting now could remove files \
-                         the source still has",
-                    )));
                 }
                 // review otp-9b F1 (R49-F2 on the session): an initiator
                 // that declared "the source will be deleted after this
@@ -5367,10 +5498,29 @@ async fn destination_session_inner(
                 if negotiated.open.require_complete_scan && !complete.scan_complete {
                     return Err(eyre::Report::new(SessionFault::refusal(
                         session_error::Code::ScanIncomplete,
-                        "transfer refused: the source scan did not complete \
-                         (unreadable paths) and the operation requires a \
-                         complete scan (move deletes the source afterwards)",
+                        format!(
+                            "transfer refused: the source scan did not complete \
+                             ({}) and the operation requires a complete scan \
+                             (move deletes the source afterwards)",
+                            unread_entries(&complete)
+                        ),
                     )));
+                }
+                // otp-6b: mirror deletions are data-loss-dangerous when the
+                // source scan was incomplete — a source file missing from an
+                // aborted scan would be misclassified extraneous and deleted
+                // at the dest. unreadable-dir-exit-0 (D-2026-07-09-1): so
+                // such a mirror deletes nothing — and copies all the rest,
+                // with what could not be read reported above, as `copy`
+                // does. It refused the whole mirror here, before any
+                // transfer, over one directory it could not read.
+                if mirror_enabled && !complete.scan_complete {
+                    deletions_withheld = true;
+                    log::warn!(
+                        "mirror deletes nothing: the source was not read whole ({}) — \
+                         deleting now could remove files the source still has",
+                        unread_entries(&complete)
+                    );
                 }
                 // D-2026-11-27-1: from here the source owes every need
                 // asked for in full (before it, it may still be scanning,
@@ -5973,7 +6123,7 @@ async fn destination_session_inner(
                 // complete source manifest (incomplete scans already refused
                 // above), and a write-failed file is IN that manifest, so it
                 // is never classified extraneous.
-                let entries_deleted: u64 = if mirror_enabled {
+                let entries_deleted: u64 = if mirror_enabled && !deletions_withheld {
                     let dst = dst_root.to_path_buf();
                     let canonical = canonical_dst_root.clone();
                     let files = std::mem::take(&mut source_files);
@@ -8165,7 +8315,8 @@ mod tests {
             [("sent.txt".to_string(), FileHeader::default())].into();
         let unnamed = vec!["./dot.txt".to_string(), "/abs.txt".to_string()];
         let sent = names_of(&sent);
-        let (failures, dropped) = requested_but_unscanned(Some(&scope), &unnamed, &sent, None, &[]);
+        let (failures, dropped) =
+            requested_but_unscanned(Some(&scope), &unnamed, &sent, None, &[], None);
         assert_eq!(dropped, 0);
         let reported: Vec<(&str, &str)> = failures
             .iter()
@@ -8181,9 +8332,11 @@ mod tests {
             ]
         );
         // No list in force: nothing was requested.
-        assert!(requested_but_unscanned(None, &unnamed, &sent, None, &[])
-            .0
-            .is_empty());
+        assert!(
+            requested_but_unscanned(None, &unnamed, &sent, None, &[], None)
+                .0
+                .is_empty()
+        );
     }
 
     /// The names a manifest of texts holds, for the guards that write
@@ -8211,7 +8364,7 @@ mod tests {
         .into();
         let missing = |found: &[&[u8]]| -> Vec<(String, Vec<u8>)> {
             let scanned: HashSet<Vec<u8>> = found.iter().map(|name| name.to_vec()).collect();
-            requested_but_unscanned(Some(&scope), &[], &scanned, None, &[])
+            requested_but_unscanned(Some(&scope), &[], &scanned, None, &[], None)
                 .0
                 .into_iter()
                 .map(|failure| (failure.relative_path, failure.raw_relative_path))
@@ -8282,9 +8435,10 @@ mod tests {
             path: "dup\u{FFFD}".into(),
             raw: Some(b"dup\xff".to_vec()),
             reason: "Permission denied".into(),
+            kind: crate::remote::transfer::source::UnreadableKind::Subtree,
         }];
         let (missing, _) =
-            requested_but_unscanned(Some(&scope), &[], &HashSet::new(), None, &unreadable);
+            requested_but_unscanned(Some(&scope), &[], &HashSet::new(), None, &unreadable, None);
         let reasons: HashMap<Vec<u8>, &str> = missing
             .iter()
             .map(|failure| (failure.raw_relative_path.clone(), failure.reason.as_str()))
@@ -8296,6 +8450,106 @@ mod tests {
         assert_eq!(
             reasons[&b"dup\xfe".to_vec()],
             "source: missing at retry (not found by the retry scan)"
+        );
+    }
+
+    fn unread(
+        path: &str,
+        raw: Option<&[u8]>,
+        kind: crate::remote::transfer::source::UnreadableKind,
+    ) -> crate::remote::transfer::source::Unreadable {
+        crate::remote::transfer::source::Unreadable {
+            path: path.into(),
+            raw: raw.map(<[u8]>::to_vec),
+            reason: format!("{kind:?}"),
+            kind,
+        }
+    }
+
+    /// unreadable-dir-exit-0: an unscoped scan names each entry it could
+    /// not read as a failure of its own, by its exact bytes where it is not
+    /// text, and counts the one that names no entry. It named none: the
+    /// list was a retry scan's alone, and a directory the scan could not
+    /// read was no failure of the run.
+    #[test]
+    fn an_unscoped_scan_names_each_entry_it_could_not_read() {
+        use crate::remote::transfer::source::UnreadableKind::*;
+        let unreadable = [
+            unread("locked", None, Subtree),
+            unread("src/<a listing>", None, Unplaced),
+            unread("gone.txt", None, Vanished),
+            unread("dup\u{FFFD}", Some(b"dup\xff"), Subtree),
+        ];
+        let (failures, dropped) =
+            requested_but_unscanned(None, &[], &HashSet::new(), None, &unreadable, None);
+        let named: Vec<(&str, &[u8], &str)> = failures
+            .iter()
+            .map(|failure| {
+                (
+                    failure.relative_path.as_str(),
+                    failure.raw_relative_path.as_slice(),
+                    failure.reason.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("dup\u{FFFD}", &b"dup\xff"[..], "source: Subtree"),
+                ("gone.txt", &b""[..], "source: Vanished"),
+                ("locked", &b""[..], "source: Subtree"),
+            ]
+        );
+        assert_eq!(dropped, 1, "the entry with no name is counted");
+        // And nothing for a scan that read everything.
+        assert_eq!(
+            requested_but_unscanned(None, &[], &HashSet::new(), None, &[], None),
+            (Vec::new(), 0)
+        );
+    }
+
+    /// unreadable-dir-exit-0: a retry of a directory that failed takes it
+    /// whole. What of it is on the manifest accounts for it; what below it
+    /// still cannot be read is a failure of its own; a path a directory
+    /// above it hid is said to be so.
+    #[test]
+    fn a_retry_accounts_for_a_directory_by_what_it_holds() {
+        use crate::remote::transfer::source::UnreadableKind::*;
+        let scope: HashSet<PathBuf> = [PathBuf::from("locked"), PathBuf::from("x/y")].into();
+        let scanned: HashSet<Vec<u8>> = [b"locked/b".to_vec()].into();
+        let unreadable = [
+            unread("locked/deeper", None, Subtree),
+            unread("x", None, Subtree),
+            unread("elsewhere", None, Subtree),
+        ];
+        let (failures, dropped) =
+            requested_but_unscanned(Some(&scope), &[], &scanned, None, &unreadable, None);
+        let named: Vec<(&str, &str)> = failures
+            .iter()
+            .map(|failure| (failure.relative_path.as_str(), failure.reason.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("x/y", "source: unreadable at retry: x: Subtree"),
+                ("locked/deeper", "source: unreadable at retry: Subtree"),
+            ]
+        );
+        assert_eq!(dropped, 0);
+        // Nothing of it on the manifest: missing — unless it is there, read
+        // whole, and holds nothing.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("locked")).unwrap();
+        let scope: HashSet<PathBuf> = [PathBuf::from("locked")].into();
+        let empty = HashSet::new();
+        let missing = |root| requested_but_unscanned(Some(&scope), &[], &empty, None, &[], root).0;
+        assert_eq!(missing(None).len(), 1);
+        assert!(missing(Some(dir.path())).is_empty());
+        std::fs::write(dir.path().join("locked/arrived"), b"").unwrap();
+        assert_eq!(
+            missing(Some(dir.path())).len(),
+            1,
+            "it holds what was not sent"
         );
     }
 
@@ -8312,15 +8566,17 @@ mod tests {
                 path: "a (backup)".into(),
                 raw: None,
                 reason: "not found".into(),
+                kind: crate::remote::transfer::source::UnreadableKind::Vanished,
             },
             Unreadable {
                 path: "b".into(),
                 raw: None,
                 reason: "Permission denied".into(),
+                kind: crate::remote::transfer::source::UnreadableKind::Subtree,
             },
         ];
         let (missing, _) =
-            requested_but_unscanned(Some(&scope), &[], &HashSet::new(), None, &unreadable);
+            requested_but_unscanned(Some(&scope), &[], &HashSet::new(), None, &unreadable, None);
         let reasons: HashMap<&str, &str> = missing
             .iter()
             .map(|failure| (failure.relative_path.as_str(), failure.reason.as_str()))
@@ -8347,7 +8603,7 @@ mod tests {
         ]
         .into();
         let (missing, dropped) =
-            requested_but_unscanned(Some(&scope), &[], &HashSet::new(), None, &[]);
+            requested_but_unscanned(Some(&scope), &[], &HashSet::new(), None, &[], None);
         assert_eq!(dropped, 0);
         let by_text: HashMap<&str, &[u8]> = missing
             .iter()
@@ -8382,6 +8638,7 @@ mod tests {
                 &sent,
                 sole_name_of(root, exact).as_deref(),
                 &[],
+                None,
             )
             .0
             .len()
@@ -8401,7 +8658,7 @@ mod tests {
                 .iter()
                 .map(|path| (path.to_string(), FileHeader::default()))
                 .collect();
-            requested_but_unscanned(Some(&scope), &[], &names_of(&sent), sole, &[])
+            requested_but_unscanned(Some(&scope), &[], &names_of(&sent), sole, &[], None)
                 .0
                 .into_iter()
                 .map(|failure| (failure.relative_path, failure.reason))
@@ -8427,7 +8684,7 @@ mod tests {
             [PathBuf::from("Report.txt"), PathBuf::from("other.txt")].into();
         let sent: HashMap<String, FileHeader> = [(String::new(), FileHeader::default())].into();
         let missing = |sole: Option<&str>, sent: &HashMap<String, FileHeader>| -> Vec<String> {
-            requested_but_unscanned(Some(&scope), &[], &names_of(sent), sole, &[])
+            requested_but_unscanned(Some(&scope), &[], &names_of(sent), sole, &[], None)
                 .0
                 .into_iter()
                 .map(|failure| failure.relative_path)

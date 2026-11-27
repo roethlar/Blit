@@ -292,13 +292,14 @@ fn push_verb_reports_w6_1_progress_events() {
     );
 }
 
-/// Old-push posture on unreadable source entries (the gate `blit move`
-/// relies on): the readable subset still transfers, then the call
-/// errors naming the skip — success must never mask silently-missing
-/// files, because move deletes the source on success.
+/// unreadable-dir-exit-0: what the push's scan could not read is in the
+/// summary's failures, by its name, as on every route — the readable
+/// subset lands, and `blit move`'s source-delete gate refuses on the
+/// failure. The push used to fail after the session with a count of the
+/// entries it skipped, naming none of them as a failure.
 #[cfg(unix)]
 #[test]
-fn push_verb_fails_when_source_has_unreadable_entries() {
+fn push_reports_an_unreadable_directory_as_a_failure() {
     use std::os::unix::fs::PermissionsExt;
 
     let ctx = TestContext::new();
@@ -307,23 +308,23 @@ fn push_verb_fails_when_source_has_unreadable_entries() {
     fs::write(src.join("readable.txt"), b"fine").expect("readable file");
     fs::write(src.join("locked/secret.txt"), b"unreachable").expect("locked file");
     fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o000)).expect("lock dir");
+    if fs::read_dir(src.join("locked")).is_ok() {
+        fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
+        eprintln!("skipping: running privileged, mode 000 does not block reads");
+        return;
+    }
 
     let result = runtime().block_on(run_remote_push(push_execution(&src, ctx.daemon_port), None));
 
     // Restore before asserting so the tempdir always cleans up.
     fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o755)).expect("unlock dir");
 
-    let err = match result {
-        Ok(_) => panic!("unreadable source entries must fail the push"),
-        Err(err) => err,
-    };
-    assert!(
-        format!("{err:#}").contains("skipped due to permission or access errors"),
-        "error must name the skip, got: {err:#}"
-    );
+    let summary = result.expect("the push completes").summary;
+    assert_eq!(summary.files_failed, 1, "{summary:?}");
+    assert_eq!(summary.failures[0].relative_path, "locked");
     assert!(
         ctx.module_dir.join("readable.txt").exists(),
-        "readable subset still lands (send-what's-readable, then error)"
+        "readable subset still lands"
     );
 }
 

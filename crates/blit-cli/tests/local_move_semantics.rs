@@ -482,9 +482,13 @@ fn local_move_refuses_when_source_scan_incomplete() {
     }
     let _guard = PermGuard(blocked.clone());
 
+    // unreadable-dir-exit-0: the directory is a failure of the run now,
+    // and a failure is retried after `--retry-wait`; this test is about
+    // the refusal, not the wait.
     let mut cmd = cli_command();
     cmd.arg("move")
         .arg("--yes")
+        .args(["--retries", "0"])
         .arg(format!("{}/", src.display()))
         .arg(format!("{}/", dst.display()));
     let output = run_with_timeout(cmd, Duration::from_secs(30));
@@ -601,6 +605,7 @@ fn local_move_json_no_premature_success_output_on_refusal() {
     cmd.arg("move")
         .arg("--yes")
         .arg("--json")
+        .args(["--retries", "0"])
         .arg(format!("{}/", src.display()))
         .arg(format!("{}/", dst.display()));
     let output = run_with_timeout(cmd, Duration::from_secs(30));

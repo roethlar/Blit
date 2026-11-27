@@ -281,10 +281,12 @@ async fn incremental_run_total_bytes_excludes_skipped_files() -> Result<()> {
 /// Port of `mirror_refuses_when_source_scan_incomplete` (R46-F2): an
 /// unreadable source subdir makes the scan incomplete; deleting at the
 /// destination could remove files the source still has, so the session
-/// refuses the mirror outright.
+/// deletes nothing. unreadable-dir-exit-0 (D-2026-07-09-1): and lands the
+/// rest, with the directory one failure of the run, as `copy` does — it
+/// refused the whole mirror before any transfer.
 #[cfg(unix)]
 #[tokio::test]
-async fn mirror_refuses_when_source_scan_incomplete() -> Result<()> {
+async fn mirror_over_an_incomplete_scan_deletes_nothing_and_lands_the_rest() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempdir()?;
@@ -296,6 +298,11 @@ async fn mirror_refuses_when_source_scan_incomplete() -> Result<()> {
     fs::create_dir_all(&dest)?;
     fs::write(dest.join("extraneous.txt"), b"would be deleted")?;
     fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o000))?;
+    if fs::read_dir(src.join("locked")).is_ok() {
+        fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o755))?;
+        eprintln!("skipping: running privileged, mode 000 does not block reads");
+        return Ok(());
+    }
 
     let result = run_local_session(
         &src,
@@ -308,15 +315,15 @@ async fn mirror_refuses_when_source_scan_incomplete() -> Result<()> {
     .await;
     fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o755))?;
 
-    let err = result.expect_err("mirror over an incomplete scan must refuse");
-    assert!(
-        format!("{err:#}").contains("scan did not complete"),
-        "unexpected error: {err:#}"
-    );
+    let summary = result?;
     assert!(
         dest.join("extraneous.txt").exists(),
-        "a refused mirror must not have deleted anything"
+        "a mirror over an incomplete scan must not delete anything"
     );
+    assert_eq!(fs::read(dest.join("a.txt"))?, b"readable");
+    assert_eq!(summary.deleted_files + summary.deleted_dirs, 0);
+    assert_eq!(summary.files_failed, 1);
+    assert_eq!(summary.failures[0].relative_path, "locked");
     Ok(())
 }
 
@@ -978,7 +985,8 @@ async fn resume_fresh_destination_full_copies() -> Result<()> {
 
 /// An unreadable source SUBDIRECTORY on a plain copy: the readable
 /// remainder lands, the scan incompleteness is carried in
-/// `unreadable_paths` (the move gate's signal), and the copy succeeds.
+/// `unreadable_paths` (the move gate's signal), and the copy completes
+/// with the directory as its one failure.
 #[cfg(unix)]
 #[tokio::test]
 async fn unreadable_subdir_plain_copy_continues_and_records() -> Result<()> {
@@ -1001,6 +1009,10 @@ async fn unreadable_subdir_plain_copy_continues_and_records() -> Result<()> {
         !summary.unreadable_paths.is_empty(),
         "the unreadable subdir must be recorded"
     );
+    // unreadable-dir-exit-0: and it is a failure of the run, by its name —
+    // the copy was a success without what it held.
+    assert_eq!(summary.files_failed, 1);
+    assert_eq!(summary.failures[0].relative_path, "locked");
     Ok(())
 }
 

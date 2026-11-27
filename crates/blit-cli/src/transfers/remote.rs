@@ -512,11 +512,13 @@ async fn run_remote_push_transfer_inner(
         mirror_kind,
         force_grpc: args.force_grpc,
         trace_data_plane: args.trace_data_plane,
-        // Mirror needs a complete source scan (R59 #1 F1). Move-push
-        // keeps otp-10a's posture instead: the readable subset lands,
-        // the unreadable accumulator fails the call, and the deferred
-        // print + source-delete gate never fire.
-        require_complete_scan: mirror_mode,
+        // unreadable-dir-exit-0: no route requires a complete scan of a
+        // push. A mirror whose source was not read whole deletes nothing
+        // (the destination's own rule, as on every route) and lands the
+        // rest; a move lands the readable subset and its source-delete
+        // gate refuses on what the summary names as failed. The push mirror
+        // was refused outright here, before any transfer.
+        require_complete_scan: false,
         // local-move-loses-uncarried: and a move removes what it sent, by
         // the account this end keeps of it.
         source_removed_after: move_verb,

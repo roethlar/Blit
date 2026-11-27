@@ -666,6 +666,12 @@ holding one entry.
 
 ### Fixes
 
+- **A source directory that cannot be read is no longer skipped in silence.**
+  `copy` used to warn, copy the rest and exit 0. The directory is now a
+  failure of the run, named with the files that did not land, exit 2, on
+  every route. `mirror`, which refused such a run outright, now copies
+  what it could read, deletes nothing, and exits 2. A retry pass takes the
+  directory whole once it can be read.
 - **A transfer whose other end has wedged fails instead of hanging.** When a
   data connection was given up at the stall limit, the run went on waiting
   on its control stream — for ever, if the other end was stuck. A failed

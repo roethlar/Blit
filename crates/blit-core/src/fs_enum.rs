@@ -1139,7 +1139,9 @@ impl FileFilter {
         // files_from is exclusive: only listed paths pass. Other rules
         // are bypassed because the user explicitly enumerated targets.
         if let Some(ref allowed) = self.files_from {
-            return rel_path.map(|p| allowed.contains(p)).unwrap_or(false);
+            return rel_path.is_some_and(|p| {
+                allowed.contains(p) || (self.files_from_exact && listed_above(allowed, p))
+            });
         }
 
         // cr-ecm2-2: the name's own bytes, never a lossy copy of them.
@@ -1231,6 +1233,17 @@ impl FileFilter {
             &match_bytes(rel_path.as_os_str()),
         )
     }
+}
+
+/// unreadable-dir-exit-0: a list of exact paths — a retry's — names a
+/// directory that failed (one the scan could not read), and the directory
+/// is tried again whole: whatever lies below a listed path passes. The
+/// empty path is the list's mark for the source itself (cr-ecm7-1) and
+/// lists nothing below it.
+fn listed_above(allowed: &HashSet<PathBuf>, rel: &Path) -> bool {
+    rel.ancestors()
+        .skip(1)
+        .any(|above| !above.as_os_str().is_empty() && allowed.contains(above))
 }
 
 impl Default for FileFilter {
@@ -1411,6 +1424,30 @@ mod tests {
     /// alone — how every session source (`FilteredSource`) asks.
     fn allows(filter: &FileFilter, rel: &str) -> bool {
         filter.allows_entry(Some(Path::new(rel)), Path::new(rel), 1, None)
+    }
+
+    /// unreadable-dir-exit-0: a retry's list of exact paths takes a listed
+    /// directory whole — what lies below a listed path passes. A list of
+    /// names typed by a person does not, and the empty path, the mark for
+    /// the source itself, lists nothing below it.
+    #[test]
+    fn an_exact_list_takes_what_lies_below_a_listed_path() {
+        let listed = |exact: bool, paths: &[&str]| FileFilter {
+            files_from: Some(paths.iter().map(PathBuf::from).collect()),
+            files_from_exact: exact,
+            ..FileFilter::default()
+        };
+        let retry = listed(true, &["locked", "a/file"]);
+        assert!(allows(&retry, "locked/b"));
+        assert!(allows(&retry, "locked/deeper/d"));
+        assert!(allows(&retry, "a/file"));
+        assert!(!allows(&retry, "a/other"));
+        assert!(
+            !allows(&retry, "lockedx/b"),
+            "a name that begins as one listed"
+        );
+        assert!(!allows(&listed(false, &["locked"]), "locked/b"));
+        assert!(!allows(&listed(true, &[""]), "anything"));
     }
 
     /// `.java/fonts/x`, `a/.java/y`, `a/b/.java/deep/z`, plus files that

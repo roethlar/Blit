@@ -3165,11 +3165,14 @@ async fn initiator_source_totals_reconcile_against_the_destination_summary() {
 }
 
 #[tokio::test]
-async fn mirror_refused_when_source_scan_incomplete() {
+async fn mirror_over_an_incomplete_scan_deletes_nothing() {
     // otp-6b: mirroring on an incomplete source scan could delete files the
     // source still has (they were merely unreadable mid-scan). The
-    // destination must refuse at ManifestComplete{scan_complete=false} and
-    // delete nothing. Scripted source peer so we control the flag.
+    // destination deletes nothing after ManifestComplete{scan_complete=false}.
+    // unreadable-dir-exit-0 (D-2026-07-09-1): and completes, the entry the
+    // source could not read one failure of the run — it refused the whole
+    // session here, before any transfer. Scripted source peer so we
+    // control the flag.
     let tmp = tempfile::tempdir().unwrap();
     let dst_root = tmp.path().join("dst");
     std::fs::create_dir_all(&dst_root).unwrap();
@@ -3201,43 +3204,41 @@ async fn mirror_refused_when_source_scan_incomplete() {
     peer.send(wire(Frame::Open(open))).await.unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
 
-    // A manifest entry, then declare the scan INCOMPLETE.
-    peer.send(wire(Frame::ManifestEntry(FileHeader {
-        relative_path: "present.txt".into(),
-        size: 1,
-        mtime_seconds: 1_600_000_000,
-        permissions: 0o644,
-        checksum: vec![],
-        windows_metadata: None,
-        raw_relative_path: None,
-    })))
-    .await
-    .unwrap();
+    // An empty manifest — every destination file would be extraneous —
+    // and the scan INCOMPLETE, the directory it could not read named.
     peer.send(wire(Frame::ManifestComplete(ManifestComplete {
         scan_complete: false,
+        scan_failures: vec![blit_core::generated::FileFailure {
+            relative_path: "locked".into(),
+            reason: "source: cannot read this directory".into(),
+            ..Default::default()
+        }],
         ..Default::default()
     })))
     .await
     .unwrap();
-
-    let refusal = loop {
-        match recv_or_panic(&mut peer).await {
-            Frame::Error(e) => break e,
-            Frame::NeedBatch(_) | Frame::NeedComplete(_) => continue,
-            other => panic!("expected SessionError, got {other:?}"),
-        }
+    assert!(matches!(
+        recv_or_panic(&mut peer).await,
+        Frame::NeedComplete(_)
+    ));
+    peer.send(wire(Frame::SourceDone(SourceDone {})))
+        .await
+        .unwrap();
+    let summary = match recv_or_panic(&mut peer).await {
+        Frame::Summary(summary) => summary,
+        other => panic!("expected the summary, got {other:?}"),
     };
-    assert_eq!(refusal.code, session_error::Code::Internal as i32);
-    assert!(
-        refusal.message.contains("scan"),
-        "refusal must cite the incomplete scan, got: {}",
-        refusal.message
-    );
-    let dest_err = dest.await.unwrap().unwrap_err();
-    assert_eq!(fault_of(&dest_err).code, session_error::Code::Internal);
+    assert_eq!(summary.entries_deleted, 0);
+    assert_eq!(summary.files_failed, 1);
+    assert_eq!(summary.failed_paths, ["locked"]);
+    tokio::time::timeout(SUITE_TIMEOUT, dest)
+        .await
+        .expect("the destination ends")
+        .unwrap()
+        .expect("a mirror over an incomplete scan completes");
     assert!(
         dst_root.join("victim.txt").exists(),
-        "nothing may be deleted on a refused mirror"
+        "nothing may be deleted after an incomplete scan"
     );
 }
 
