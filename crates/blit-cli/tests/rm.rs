@@ -1116,6 +1116,10 @@ fn left_in_t(root: &Path) -> Vec<String> {
 /// 3. A link named WITHOUT one is removed itself, never followed.
 /// 4. A link met inside a tree being removed goes as the link, and what it
 ///    points to stays.
+/// 5. The links followed on the way and at the last name are counted as
+///    one path's (cr-r47-2): 41, one past what the system follows, is `Not
+///    a directory` for `link/` and nothing goes; on the way to a name,
+///    `Too many levels of symbolic links`.
 #[cfg(target_os = "linux")]
 #[test]
 fn rm_follows_links_as_the_system_rm_does() {
@@ -1180,6 +1184,19 @@ fn rm_follows_links_as_the_system_rm_does() {
         }
         symlink("blind-full", t.join("to-blind-full")).unwrap();
         symlink("blind-empty", t.join("to-blind-empty")).unwrap();
+        // cr-r47-2, the reviewer's tree: links on the way to a directory,
+        // `w1` to `w25`, and links at the last name, `far/l1` to
+        // `far/l16`.
+        write(root, "t/far/target/kept.txt");
+        write(root, "t/far/target/sub/deep.txt");
+        symlink("far", t.join("w1")).unwrap();
+        for i in 2..=25 {
+            symlink(format!("w{}", i - 1), t.join(format!("w{i}"))).unwrap();
+        }
+        symlink("target", t.join("far/l1")).unwrap();
+        for i in 2..=16 {
+            symlink(format!("l{}", i - 1), t.join(format!("far/l{i}"))).unwrap();
+        }
     };
     let mut cases: Vec<(&[&str], &[&str])> = vec![
         // 1. A link in the middle of the path.
@@ -1209,6 +1226,16 @@ fn rm_follows_links_as_the_system_rm_does() {
         // 4. A link met inside a tree being removed.
         (&["-r"], &["t/target"]),
         (&["-r"], &["t/real"]),
+        // 5. cr-r47-2: one count of links for the whole operand — 25 on
+        //    the way and 16 at the last name are one more than the system
+        //    follows; 24 and 16, the most it follows.
+        (&["-r"], &["t/w25/l16/"]),
+        (&["-r", "-f"], &["t/w25/l16/"]),
+        (&[], &["t/w25/l16/"]),
+        (&["-r"], &["t/w24/l16/"]),
+        (&["-r", "-f"], &["t/w24/l16/"]),
+        (&["-f"], &["t/w25/l16/kept.txt"]),
+        (&[], &["t/w25/l16"]),
     ];
     if is_root {
         eprintln!("running as root: a directory that cannot be written stops nothing; that case is skipped");

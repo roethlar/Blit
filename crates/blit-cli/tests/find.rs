@@ -1422,6 +1422,9 @@ fn unlock_all(dir: &Path) {
 ///    leads back to the directory holding it empties that.
 /// 3. Typed WITHOUT one, the link is removed itself.
 /// 4. A link met below the start goes as the link and is never entered.
+/// 5. The links of one start's path are counted as one path's (cr-r47-2):
+///    one past what the system follows is `Too many levels of symbolic
+///    links`, and nothing goes.
 #[cfg(target_os = "linux")]
 #[test]
 fn find_delete_follows_links_as_the_system_find_does() {
@@ -1474,6 +1477,19 @@ fn find_delete_follows_links_as_the_system_find_does() {
         fs::write(t.join("blind/f"), b"x").unwrap();
         fs::set_permissions(t.join("blind"), fs::Permissions::from_mode(0o300)).unwrap();
         symlink("blind", t.join("to-blind")).unwrap();
+        // cr-r47-2's tree: links on the way to a directory, `w1` to
+        // `w25`, and links at the last name, `far/l1` to `far/l16`.
+        fs::create_dir_all(t.join("far/target/sub")).unwrap();
+        fs::write(t.join("far/target/kept.txt"), b"x").unwrap();
+        fs::write(t.join("far/target/sub/deep.txt"), b"x").unwrap();
+        symlink("far", t.join("w1")).unwrap();
+        for i in 2..=25 {
+            symlink(format!("w{}", i - 1), t.join(format!("w{i}"))).unwrap();
+        }
+        symlink("target", t.join("far/l1")).unwrap();
+        for i in 2..=16 {
+            symlink(format!("l{}", i - 1), t.join(format!("far/l{i}"))).unwrap();
+        }
     };
     let mut cases: Vec<(&str, &[&str])> = vec![
         // 1. A link in the middle of the start's path.
@@ -1506,6 +1522,13 @@ fn find_delete_follows_links_as_the_system_find_does() {
         ("t/target", &[]),
         ("t/real", &[]),
         ("t", &["-type", "l"]),
+        // 5. cr-r47-2: the links of one start's path are one count — 25
+        //    on the way and 16 at the last name are one more than the
+        //    system follows; 24 and 16, the most it follows.
+        ("t/w25/l16/", &[]),
+        ("t/w24/l16/", &[]),
+        ("t/w25/l16", &[]),
+        ("t/w25/l16/kept.txt", &[]),
     ];
     if is_root {
         eprintln!("running as root: a directory that cannot be written stops nothing; that case is skipped");

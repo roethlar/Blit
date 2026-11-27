@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- `blit rm` followed a path with more symbolic links in it than the system
+  allows, when the last of them was typed with a `/` after it, and removed
+  what it led to; the system's `rm` refuses that path. The links of one
+  path are now counted once.
 - `blit rm` and `blit find -delete` could be led out of a module whose own
   directory, or one above it, was exchanged for a symbolic link after the
   daemon started. The module's directory is now opened one name at a time,

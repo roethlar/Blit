@@ -763,7 +763,7 @@ pub fn leads_out_of_the_root(error: &std::io::Error) -> bool {
 /// name that met it. Unix.
 #[cfg(unix)]
 pub fn directory_beneath(canonical_root: &Path, below: &Path) -> std::io::Result<PathBuf> {
-    anchored::reach(canonical_root, below).map(|reached| canonical_root.join(reached.names))
+    anchored::reach(canonical_root, below).map(|reached| canonical_root.join(reached.names()))
 }
 
 /// The words for an operand that is the module's root itself — the one
@@ -892,8 +892,8 @@ fn remove_operand(
         };
         let opened = anchored::reach(root, below).and_then(|reached| {
             // Held as it was reached, and opened again, to be listed.
-            let version = reached.directory.version()?;
-            Ok((version, reached.directory.open_child(c".")?))
+            let version = reached.directory().version()?;
+            Ok((version, reached.directory().open_child(c".")?))
         });
         match opened {
             Ok((version, dir)) => {
@@ -972,14 +972,15 @@ fn remove_operand(
         removal.fail(PathBuf::new(), leaves_the_root());
         return Ok(());
     };
-    let (above, above_names) = match anchored::reach(root, below) {
-        Ok(reached) => (reached.directory, reached.names),
+    let reached_above = match anchored::reach(root, below) {
+        Ok(reached) => reached,
         Err(error) if absent(&error) => return Ok(()),
         Err(error) => {
             removal.fail(PathBuf::new(), error);
             return Ok(());
         }
     };
+    let above = reached_above.directory();
     let is_dir = match above.is_directory(&name) {
         Ok(is_dir) => is_dir,
         Err(error) if absent(&error) => return Ok(()),
@@ -993,7 +994,7 @@ fn remove_operand(
     let mut led_to = None;
     if !is_dir {
         if !as_directory {
-            match remove_asking(keep, &mut own, &above, &name, Path::new("")) {
+            match remove_asking(keep, &mut own, above, &name, Path::new("")) {
                 Ok(()) => removal.removed += 1,
                 Err(error) => removal.fail(PathBuf::new(), error),
             }
@@ -1016,9 +1017,11 @@ fn remove_operand(
             return Ok(());
         }
         // Typed as a directory, and no directory stands there. A link is
-        // followed, beneath the root, to what it leads to.
+        // followed, beneath the root, to what it leads to — by the walk
+        // that came here, carried on: one count of links for the whole
+        // operand (cr-r47-2).
         let is_link = above.met(&name).is_ok_and(|met| met.kind == MetKind::Link);
-        let followed = is_link.then(|| anchored::reach(root, &above_names.join(own_name)));
+        let followed = is_link.then(|| reached_above.beyond(own_name));
         match followed {
             // A link to the root is the root: refused as the root is,
             // whatever the options, and nothing in it touched (AC-3) —
@@ -1030,7 +1033,7 @@ fn remove_operand(
                 );
                 return Ok(());
             }
-            Some(Ok(reached)) if options.recursive => led_to = Some(reached.directory),
+            Some(Ok(reached)) if options.recursive => led_to = Some(reached.into_directory()),
             // A directory to `rm` without `-r`, with `-f` too.
             Some(Ok(_)) => {
                 removal.fail(PathBuf::new(), is_a_directory());
@@ -1088,7 +1091,7 @@ fn remove_operand(
         // directory the same way, and with `-f` says nothing of the
         // system's `Not a directory` for it (GNU coreutils 9.12).
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            match directory_stays(keep, &above, &name, Path::new("")) {
+            match directory_stays(keep, above, &name, Path::new("")) {
                 Some(stays) => removal.fail(PathBuf::new(), stays),
                 None => match above.remove(&name, true) {
                     Ok(()) => removal.removed += 1,
@@ -1105,7 +1108,7 @@ fn remove_operand(
     }
     empty_frames(
         frames,
-        Some(&above as &dyn anchored::ByName),
+        Some(above as &dyn anchored::ByName),
         through_a_link,
         keep,
         &mut own,
@@ -1650,7 +1653,8 @@ thread_local! {
 /// (cr-uv1-2). Unix only.
 #[cfg(unix)]
 mod anchored {
-    use std::ffi::{CStr, CString};
+    use std::collections::VecDeque;
+    use std::ffi::{CStr, CString, OsStr, OsString};
     use std::io;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
@@ -2036,7 +2040,7 @@ mod anchored {
     /// refuses it (`ELOOP`): Linux's 40; elsewhere — macOS and the BSDs,
     /// `MAXSYMLINKS` — 32. The count a copy's resolution keeps too
     /// (`copy::file_copy::resume::MAX_FOLLOWED_LINKS`).
-    const MOST_LINKS: usize = if cfg!(target_os = "linux") { 40 } else { 32 };
+    pub(super) const MOST_LINKS: usize = if cfg!(target_os = "linux") { 40 } else { 32 };
 
     /// D-2026-11-27-5: the directory `below` names in `root` — a path
     /// with no link in it — with EVERY LINK ON THE WAY FOLLOWED, as the
@@ -2075,9 +2079,7 @@ mod anchored {
     /// for the whole walk: every step back up and every return to it at an
     /// absolute link begins from it, never from its path again. The root's
     /// path made a link while the walk runs leads nowhere new.
-    pub(super) fn reach(root: &Path, below: &Path) -> io::Result<Reached> {
-        use std::collections::VecDeque;
-        use std::ffi::OsString;
+    pub(super) fn reach<'a>(root: &'a Path, below: &Path) -> io::Result<Reached<'a>> {
         let mut rest: VecDeque<OsString> = VecDeque::new();
         for component in below.components() {
             match component {
@@ -2089,42 +2091,65 @@ mod anchored {
         }
         let root_held = Passage::open_root(root)?;
         let root_identity = root_held.identity()?;
-        let mut walk = Reach {
+        Reach {
             root,
             here: root_held.try_clone()?,
             root_held,
+            root_identity,
             names: Vec::new(),
             ids: Vec::new(),
             outside: None,
             links: 0,
-        };
-        while let Some(name) = rest.pop_front() {
-            if cfg!(test) {
-                let at: std::path::PathBuf = walk.names.iter().collect();
-                super::between("reaching", &at.join(&name));
-            }
-            walk.step(name, &mut rest)?;
         }
-        if walk.outside.is_some() {
-            return Err(super::leaves_the_root());
-        }
-        let is_the_root = walk.here.identity()? == root_identity;
-        Ok(Reached {
-            directory: walk.here,
-            names: walk.names.into_iter().collect(),
-            is_the_root,
-        })
+        .walk(rest)
     }
 
-    /// Where [`reach`] led.
-    pub(super) struct Reached {
-        /// The directory, held to be searched.
-        pub(super) directory: Passage,
-        /// Its names below the root: a path with no link in it.
-        pub(super) names: std::path::PathBuf,
+    /// Where [`reach`] led: the walk, stood there.
+    pub(super) struct Reached<'a> {
+        walk: Reach<'a>,
         /// It IS the root — told by which directory it is, the one the
         /// walk began in, not by its names (D-2026-11-27-5, AC-3).
         pub(super) is_the_root: bool,
+    }
+
+    impl<'a> Reached<'a> {
+        /// The directory, held to be searched.
+        pub(super) fn directory(&self) -> &Passage {
+            &self.walk.here
+        }
+
+        /// The directory, kept.
+        pub(super) fn into_directory(self) -> Passage {
+            self.walk.here
+        }
+
+        /// Its names below the root: a path with no link in it.
+        pub(super) fn names(&self) -> std::path::PathBuf {
+            self.walk.names.iter().collect()
+        }
+
+        /// cr-r47-2: the walk carried on from here through `name` — the
+        /// operand's own last name, a link typed with a separator after it
+        /// — as ONE resolution with the way that led here: every link
+        /// followed on the way counts toward the most the system follows,
+        /// as it counts when it resolves the whole path at once. The name
+        /// was followed by a walk of its own from the root, with a count of
+        /// its own: 25 links on the way and 16 at the name, which the
+        /// system refuses as too many, were followed, and what the last led
+        /// to was removed. This walk is left where it stands.
+        pub(super) fn beyond(&self, name: &OsStr) -> io::Result<Reached<'a>> {
+            Reach {
+                root: self.walk.root,
+                root_held: self.walk.root_held.try_clone()?,
+                root_identity: self.walk.root_identity,
+                here: self.walk.here.try_clone()?,
+                names: self.walk.names.clone(),
+                ids: self.walk.ids.clone(),
+                outside: None,
+                links: self.walk.links,
+            }
+            .walk(VecDeque::from([name.to_os_string()]))
+        }
     }
 
     /// A walk [`reach`] makes.
@@ -2134,6 +2159,8 @@ mod anchored {
         /// where every step back up, and every return at an absolute link,
         /// begins.
         root_held: Passage,
+        /// Which directory the root is.
+        root_identity: (u64, u64),
         /// The directory it stands in, held; `root` while it is outside.
         here: Passage,
         /// The names of the directories it came down below `root`.
@@ -2147,14 +2174,30 @@ mod anchored {
         links: usize,
     }
 
-    impl Reach<'_> {
+    impl<'a> Reach<'a> {
+        /// Every name of `rest` walked in turn — and the names each link
+        /// puts in its place — to where they lead.
+        fn walk(mut self, mut rest: VecDeque<OsString>) -> io::Result<Reached<'a>> {
+            while let Some(name) = rest.pop_front() {
+                if cfg!(test) {
+                    let at: std::path::PathBuf = self.names.iter().collect();
+                    super::between("reaching", &at.join(&name));
+                }
+                self.step(name, &mut rest)?;
+            }
+            if self.outside.is_some() {
+                return Err(super::leaves_the_root());
+            }
+            let is_the_root = self.here.identity()? == self.root_identity;
+            Ok(Reached {
+                walk: self,
+                is_the_root,
+            })
+        }
+
         /// One name of the path, the names a link puts in place of
         /// itself going to the front of `rest`.
-        fn step(
-            &mut self,
-            name: std::ffi::OsString,
-            rest: &mut std::collections::VecDeque<std::ffi::OsString>,
-        ) -> io::Result<()> {
+        fn step(&mut self, name: OsString, rest: &mut VecDeque<OsString>) -> io::Result<()> {
             if name.is_empty() || name == "." {
                 return Ok(());
             }
@@ -2531,6 +2574,67 @@ mod rm_tests {
             crate::disk_usage::os_reason(&removal.failures[0].error),
             "Not a directory"
         );
+    }
+
+    /// cr-r47-2: the links followed on the way to an operand and those
+    /// followed at its last name, typed `link/`, are ONE count, as the
+    /// system counts them for one path: one more than it follows — 25 on
+    /// the way and 16 at the name, on Linux — is `Not a directory`, as
+    /// `rm` says, `-f` saying nothing, and NOTHING is removed; the most it
+    /// follows — 24 and 16 — is followed, and what it leads to emptied. The
+    /// last name was followed with a count of its own, and the 41 links
+    /// emptied the directory. The system command is the reference
+    /// (`rm_follows_links_as_the_system_rm_does`).
+    #[cfg(unix)]
+    #[test]
+    fn the_links_of_one_operand_are_counted_once() {
+        let way = anchored::MOST_LINKS - 15;
+        let build = || {
+            let (tmp, root) = tree();
+            fs::create_dir_all(root.join("far/target/sub")).unwrap();
+            fs::write(root.join("far/target/kept.txt"), b"x").unwrap();
+            fs::write(root.join("far/target/sub/deep.txt"), b"x").unwrap();
+            std::os::unix::fs::symlink("far", root.join("w1")).unwrap();
+            for i in 2..=way {
+                std::os::unix::fs::symlink(format!("w{}", i - 1), root.join(format!("w{i}")))
+                    .unwrap();
+            }
+            std::os::unix::fs::symlink("target", root.join("far/l1")).unwrap();
+            for i in 2..=16 {
+                std::os::unix::fs::symlink(format!("l{}", i - 1), root.join(format!("far/l{i}")))
+                    .unwrap();
+            }
+            (tmp, root)
+        };
+        let past = format!("w{way}/l16");
+        for force in [false, true] {
+            let (_tmp, root) = build();
+            let removal = typed(&root, &past, true, true, force);
+            let what = format!("{past}/ -r, -f {force}");
+            let expected: Vec<_> = (!force)
+                .then_some((String::new(), std::io::ErrorKind::NotADirectory))
+                .into_iter()
+                .collect();
+            assert_eq!(reasons(&removal), expected, "{what}");
+            assert_eq!(removal.removed, 0, "{what}");
+            assert!(
+                root.join("far/target/kept.txt").exists()
+                    && root.join("far/target/sub/deep.txt").exists(),
+                "{what}: nothing it leads to is touched"
+            );
+        }
+        let (_tmp, root) = build();
+        let most = format!("w{}/l16", way - 1);
+        let removal = typed(&root, &most, true, true, true);
+        assert!(
+            removal.failures.is_empty(),
+            "{most}/: {:?}",
+            removal.failures
+        );
+        // `kept.txt`, `sub/deep.txt` and `sub`.
+        assert_eq!(removal.removed, 3, "{most}/");
+        assert_eq!(fs::read_dir(root.join("far/target")).unwrap().count(), 0);
+        assert!(root.join("far/l16").is_symlink());
     }
 
     /// D-2026-11-27-5: what `rm -r link/` meets inside the directory the
