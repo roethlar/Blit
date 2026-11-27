@@ -1,7 +1,7 @@
 # stall-wake-gaps: two ways a run can still hang after a data connection is given up
 
 **Severity**: MEDIUM — a hang, each needing the other end to wedge at a particular moment.
-**Status**: Admitted — open (read, not measured)
+**Status**: Closed into `cr-r49-3` (2026-11-27): the reviewer of `combined-r49` measured both ways and rated them High; that record is the one that is fixed and reviewed.
 **Branch**: — (default-branch mode; fixes land on master)
 **Commit**: —
 **Reviewer**: none — read by the agent that fixed cr-r46-3 (`.review/findings/cr-r46-3.md`, Known gaps), 2026-11-27; for the next openreview once fixed.
