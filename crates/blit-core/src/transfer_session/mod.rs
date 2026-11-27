@@ -1292,9 +1292,12 @@ async fn responder_finish(
     let resolved_root = match resolve_open {
         Some(resolve) => match resolve(&open).await {
             Ok(resolved) => {
-                // A read-only module is fatal only for a
+                // A read-only module is fatal here only for a
                 // DESTINATION (it would write); a SOURCE
-                // responder (otp-5, daemon-send) reads happily.
+                // responder (otp-5, daemon-send) reads happily —
+                // save for a move's, whose source would be removed:
+                // the daemon's resolver refuses that one itself
+                // (cr-r50-3).
                 if local_role == TransferRole::Destination && resolved.read_only {
                     return Err(notify_and_wrap(
                         transport,

@@ -747,6 +747,74 @@ fn a_move_of_a_module_that_is_one_file_is_refused_before_copying() {
     );
 }
 
+/// cr-r50-3: a move from a module that is read-only is refused when its
+/// session opens, before anything is copied: a move removes its source,
+/// and nothing may be removed from such a module. The reviewer's case, a
+/// pull: the move copied the file over the one at the destination, and
+/// then exited 1 when the daemon refused to remove the source. To this
+/// machine and between two daemons. A copy from it is not refused.
+#[test]
+fn a_move_from_a_read_only_module_is_refused_before_copying() {
+    let ctx = TestContext::builder().read_only(true).build();
+    let second = ctx.spawn_second_daemon(
+        "second",
+        &common::DaemonOptions {
+            delegation: true,
+            ..Default::default()
+        },
+    );
+    let host = format!("127.0.0.1:{}:/test", ctx.daemon_port);
+    let src = ctx.module_dir.join("src");
+    fs::create_dir_all(&src).expect("source");
+    fs::write(src.join("f.txt"), "the source's").expect("file");
+    let local = ctx.workspace.join("pulled");
+    for (to, lands) in [
+        (format!("{}/", local.display()), local.clone()),
+        (
+            format!("127.0.0.1:{}:/test/landing/", second.port),
+            second.module_dir.join("landing"),
+        ),
+    ] {
+        // What stands at the destination already, under the same name.
+        fs::create_dir_all(&lands).expect("destination");
+        fs::write(lands.join("f.txt"), "the destination's").expect("file");
+        let (code, said) = blit(&ctx, &["move", "-y", &format!("{host}/src/"), &to]);
+        let what = format!("move -> {to}\nexit {code:?}\n{said}");
+        assert_eq!(code, Some(1), "refused\n{what}");
+        assert!(
+            said.contains(
+                "module 'test' is read-only, and a move removes its source once it is copied: \
+                 nothing was copied"
+            ),
+            "in words that say why\n{what}"
+        );
+        assert_eq!(
+            fs::read_to_string(lands.join("f.txt")).expect("kept"),
+            "the destination's",
+            "nothing was copied\n{what}"
+        );
+        assert_eq!(
+            fs::read_to_string(src.join("f.txt")).expect("kept"),
+            "the source's",
+            "{what}"
+        );
+    }
+    let copied = ctx.workspace.join("copied");
+    let (code, said) = blit(
+        &ctx,
+        &[
+            "copy",
+            &format!("{host}/src/"),
+            &format!("{}/", copied.display()),
+        ],
+    );
+    assert_eq!(code, Some(0), "a copy reads it\n{said}");
+    assert_eq!(
+        fs::read_to_string(copied.join("f.txt")).expect("copied"),
+        "the source's"
+    );
+}
+
 /// cr-r46-1: what a move says of a directory it leaves because nothing
 /// was carried into it (`blit_core::moved::NOT_CARRIED_DIRECTORY_STAYS`).
 const NOT_CARRIED: &str =

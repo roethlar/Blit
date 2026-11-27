@@ -103,7 +103,8 @@ keep = 50                 # job logs kept (the newest)
 Each `[[module]]` serves one directory. Names must be unique and not
 empty. A module's path must exist when the daemon starts, or the daemon
 does not start. `read_only = true` refuses every write, `rm` and
-`find -delete` in the module. A client can never remove a module itself,
+`find -delete` in the module, and a `move` from it — before anything is
+copied, since a move removes its source. A client can never remove a module itself,
 and nothing it writes can reach outside the module's directory: a
 symbolic link that points out of it is refused. A module's directory is
 resolved when the daemon starts; if it, or a directory above it, is later

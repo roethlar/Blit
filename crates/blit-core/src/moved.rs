@@ -1069,6 +1069,18 @@ pub fn a_link_as_the_source(typed: &str) -> String {
     )
 }
 
+/// cr-r50-3: why a daemon refuses a move from one of its modules that is
+/// read-only, when the move's session opens and before anything is
+/// copied: a move removes its source once it is copied, and nothing may be
+/// removed from such a module. It was copied — over what stood at the
+/// destination — and the removal then refused, exit 1.
+pub fn a_move_from_a_read_only_module(module: &str) -> String {
+    format!(
+        "module '{module}' is read-only, and a move removes its source once it is copied: \
+         nothing was copied. Copy it instead, or move it from a module that is not read-only"
+    )
+}
+
 /// cr-r46-6: why a move refuses a source on this machine whose last name
 /// is `..`, or that is a root (`/`, a drive): a removal takes an entry by
 /// its own name, and these have none. It was copied, and then refused.

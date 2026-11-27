@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- A `move` from a read-only module copied everything, writing over what the
+  destination held, and then failed to remove its source. It is now refused
+  before anything is copied.
 - A `move` checked that its source was still the directory it had read only
   after it had gone through what was in it, and a module's root replaced by
   a link that led nowhere was reported as moved. The source is now shown to

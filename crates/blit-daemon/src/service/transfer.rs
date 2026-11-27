@@ -404,8 +404,10 @@ async fn refuse_source_not_as_typed(
 /// module's read-only flag. Mirrors the push Header sequence
 /// (`resolve_module` → path validation → F2 canonical containment via
 /// `resolve_contained_path`), refusing with a `SessionError` instead of
-/// a `tonic::Status`. The closure is `Fn` (callable once per session)
-/// and clones its captured handles per call so it stays `Send + Sync`.
+/// a `tonic::Status`. A session that reads a move's source from a
+/// read-only module is refused here (cr-r50-3). The closure is `Fn`
+/// (callable once per session) and clones its captured handles per call
+/// so it stays `Send + Sync`.
 pub(crate) fn make_open_resolver(
     modules: Arc<Mutex<HashMap<String, ModuleConfig>>>,
     default_root: Option<RootExport>,
@@ -424,6 +426,18 @@ pub(crate) fn make_open_resolver(
             let config = resolve_module(&modules, default_root.as_ref(), &module_name)
                 .await
                 .map_err(status_to_fault)?;
+            // cr-r50-3: a move removes its source once it is copied, and
+            // nothing is removed from a read-only module — this daemon's
+            // own root exported read-only (`root_read_only`) among them,
+            // which resolves as such a module: the move is refused here,
+            // before anything is copied. It was copied, over what stood at
+            // the destination, and the removal was then refused.
+            if read_from && removed_after && config.read_only {
+                return Err(SessionFault::refusal(
+                    Code::ReadOnly,
+                    blit_core::moved::a_move_from_a_read_only_module(&config.name),
+                ));
+            }
             // Empty path targets the module root; a non-empty path is
             // validated and contained against the module's canonical
             // root (F2 symlink-escape protection — the same chokepoint
