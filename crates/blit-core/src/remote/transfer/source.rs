@@ -64,7 +64,15 @@ pub struct SourceScan {
     /// to record it ([`TransferSource::scan_seeing`]); complete once
     /// [`Self::finish`] returns.
     sightings: Option<Arc<crate::moved::Sightings>>,
+    /// cr-r49-4: each entry a retry's list reads again that THIS scan's walk
+    /// looked at, by its own bytes ([`Self::reread_seen`]); complete once
+    /// [`Self::finish`] returns.
+    reread_seen: Option<RereadSeen>,
 }
+
+/// cr-r49-4: what a walk records of the entries a retry's list reads
+/// again — each it looked at, by its own bytes.
+pub type RereadSeen = Arc<Mutex<std::collections::HashSet<Vec<u8>>>>;
 
 impl SourceScan {
     pub fn new(primary: tokio::task::JoinHandle<Result<u64>>) -> Self {
@@ -75,7 +83,28 @@ impl SourceScan {
             }],
             pruned: None,
             sightings: None,
+            reread_seen: None,
         }
+    }
+
+    /// cr-r49-4: this scan's walk records the entries a retry's list reads
+    /// again that it looked at, into `seen`. Public, as
+    /// [`Self::seeing`] is, for a source outside this crate that walks a
+    /// disk of its own.
+    pub fn reading_again(mut self, seen: RereadSeen) -> Self {
+        self.reread_seen = Some(seen);
+        self
+    }
+
+    /// cr-r49-4: the entries a retry's list reads again that this scan's
+    /// walk looked at, each by its own bytes — a directory come to, whose
+    /// listing was read whole unless the scan reported it unreadable, a file
+    /// whose look was taken. `None` from a source whose walk does not say
+    /// it. Complete after [`Self::finish`].
+    pub fn reread_seen(&self) -> Option<std::collections::HashSet<Vec<u8>>> {
+        self.reread_seen
+            .as_ref()
+            .map(|seen| seen.lock().map(|seen| seen.clone()).unwrap_or_default())
     }
 
     /// cr-uv6-4: this scan carries what its walk records, for its caller
@@ -499,6 +528,7 @@ impl TransferSource for FsTransferSource {
         filter: Option<FileFilter>,
         unreadable_paths: Arc<Mutex<Vec<crate::remote::transfer::source::Unreadable>>>,
     ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
+        let seen = RereadSeen::default();
         let (headers, task) = spawn_manifest_task_with(
             self.root.clone(),
             filter.unwrap_or_default(),
@@ -509,8 +539,9 @@ impl TransferSource for FsTransferSource {
             open_for_scan,
             self.excluded_subtree.clone(),
             None,
+            Some(Arc::clone(&seen)),
         );
-        (headers, SourceScan::new(task))
+        (headers, SourceScan::new(task).reading_again(seen))
     }
 
     fn scan_without_windows_metadata(
@@ -518,6 +549,7 @@ impl TransferSource for FsTransferSource {
         filter: Option<FileFilter>,
         unreadable_paths: Arc<Mutex<Vec<crate::remote::transfer::source::Unreadable>>>,
     ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
+        let seen = RereadSeen::default();
         let (headers, task) = spawn_manifest_task_with(
             self.root.clone(),
             filter.unwrap_or_default(),
@@ -528,8 +560,9 @@ impl TransferSource for FsTransferSource {
             open_for_scan,
             self.excluded_subtree.clone(),
             None,
+            Some(Arc::clone(&seen)),
         );
-        (headers, SourceScan::new(task))
+        (headers, SourceScan::new(task).reading_again(seen))
     }
 
     async fn prepare_payload(&self, payload: TransferPayload) -> Result<PreparedPayload> {
@@ -573,6 +606,7 @@ impl TransferSource for FsTransferSource {
     ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
         // cr-uv6-4: this scan's own record, and nobody else's.
         let sightings = Arc::new(crate::moved::Sightings::default());
+        let seen = RereadSeen::default();
         let (headers, task) = spawn_manifest_task_with(
             self.root.clone(),
             filter.unwrap_or_default(),
@@ -583,8 +617,12 @@ impl TransferSource for FsTransferSource {
             open_for_scan,
             self.excluded_subtree.clone(),
             Some(Arc::clone(&sightings)),
+            Some(Arc::clone(&seen)),
         );
-        (headers, SourceScan::new(task).seeing(sightings))
+        (
+            headers,
+            SourceScan::new(task).seeing(sightings).reading_again(seen),
+        )
     }
 }
 
@@ -743,6 +781,7 @@ fn spawn_manifest_task(
         open_for_scan,
         None,
         None,
+        None,
     )
 }
 
@@ -798,6 +837,7 @@ fn spawn_manifest_task_with(
     scan_open: fn(&Path) -> std::io::Result<()>,
     excluded_subtree: Option<PathBuf>,
     sightings: Option<Arc<crate::moved::Sightings>>,
+    reread_seen: Option<RereadSeen>,
 ) -> (
     mpsc::Receiver<FileHeader>,
     tokio::task::JoinHandle<Result<u64>>,
@@ -1007,6 +1047,17 @@ fn spawn_manifest_task_with(
             sightings.publish_directories(std::mem::take(&mut seen_directories));
         }
         let scan_outcome = scan_outcome?;
+        // cr-r49-4: the entries a retry's list reads again that the walk
+        // came to, each by its own bytes.
+        if let Some(seen) = &reread_seen {
+            if let Ok(mut seen) = seen.lock() {
+                seen.extend(scan_outcome.reread_seen.iter().map(|rel| {
+                    crate::raw_name::raw_relative_bytes(rel).unwrap_or_else(|| {
+                        crate::path_posix::relative_path_to_posix(rel).into_bytes()
+                    })
+                }));
+            }
+        }
         // unreadable-dir-exit-0: each walk error by the entry it is about —
         // its path below the source and, where that is not text, its exact
         // bytes. It was recorded by the path as the walk was given it
@@ -1848,6 +1899,7 @@ mod scan_open_tests {
             EnumerationHeartbeat::new(None, false),
             LocalPhaseProbe::disabled(),
             scan_open,
+            None,
             None,
             None,
         );

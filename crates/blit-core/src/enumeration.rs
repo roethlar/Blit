@@ -48,6 +48,13 @@ pub struct SuppressedScanError {
 #[derive(Debug, Default, Clone)]
 pub struct EnumerationOutcome {
     pub suppressed_errors: Vec<SuppressedScanError>,
+    /// cr-r49-4: each entry a retry's list reads again
+    /// (`FileFilter::files_from_unread`) that this walk looked at — a
+    /// directory it came to, a file whose look it took — whether or not the
+    /// rules then took it. A directory's own listing was read whole unless
+    /// one of `suppressed_errors` names it; what lies below it is accounted
+    /// for by its own entries. Empty on any other walk.
+    pub reread_seen: Vec<PathBuf>,
 }
 
 /// cr-g3fix6-2: the entries a source walk pruned because an exclude named
@@ -338,7 +345,13 @@ impl FileEnumerator {
                 }
             }
 
+            // cr-r49-4: an entry the list reads again, come to — said by the
+            // walk, whatever it holds or the rules then make of it.
+            let reread = filter.rereads() && filter.files_from_unread.contains(&rel);
             if entry.file_type().is_dir() {
+                if reread {
+                    outcome.reread_seen.push(rel.clone());
+                }
                 // audit-19: a pruned directory is skipped before walkdir
                 // reads it, so nothing beneath it is ever opened.
                 if !filter.allows_dir(&rel, path) {
@@ -361,6 +374,9 @@ impl FileEnumerator {
                 let metadata = entry
                     .metadata()
                     .with_context(|| format!("stat file {}", path.display()))?;
+                if reread {
+                    outcome.reread_seen.push(rel.clone());
+                }
                 let size = metadata.len();
                 let mtime = metadata.modified().ok();
 

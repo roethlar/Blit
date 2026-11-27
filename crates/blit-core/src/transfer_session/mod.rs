@@ -1734,9 +1734,24 @@ fn record_scan_failures(
 /// for by what of it the manifest holds. And each entry the walk could not
 /// read below such an entry is a failure of its own.
 ///
-/// `root` is the source the scan walked, where a requested path that is a
-/// directory with nothing on the manifest is looked at (it may hold
-/// nothing); `None` takes every such path for missing.
+/// cr-r49-4: `read` is the walk's own account of the entries the retry
+/// reads again ([`SourceScan::reread_seen`]): each one it came to — a
+/// directory whose listing it read unless `unreadable` names it there, a
+/// file it looked at. Such an entry is accounted for, whatever it holds —
+/// nothing, an empty directory, only what the run's rules leave out — and
+/// what below it could not be read is that entry's failure alone, not its
+/// parent's too. It was judged by what the manifest held below it, and by
+/// a second look at the disk for one that held nothing: a directory freed
+/// during the wait that held only an empty directory was called missing,
+/// and one whose one child still could not be read failed twice. `None`
+/// (a source whose walk says nothing of it) falls back to what the
+/// manifest holds. An error the walk could place nowhere
+/// ([`UnreadableKind::Unplaced`]) is counted on every scan, a retry's too:
+/// it was dropped there, and a retry whose walk met one ended with no
+/// failure.
+///
+/// [`SourceScan::reread_seen`]: crate::remote::transfer::source::SourceScan::reread_seen
+/// [`UnreadableKind::Unplaced`]: crate::remote::transfer::source::UnreadableKind::Unplaced
 ///
 /// cr-r49-1: each failure says whether it is an entry the scan could not
 /// read (`FileFailure.unread`) — a directory it could not list — so that
@@ -1774,7 +1789,7 @@ fn requested_but_unscanned(
     scanned: &HashSet<Vec<u8>>,
     sole_name: Option<&str>,
     unreadable: &[crate::remote::transfer::source::Unreadable],
-    root: Option<&Path>,
+    read: Option<&HashSet<Vec<u8>>>,
 ) -> (Vec<crate::generated::FileFailure>, u64) {
     use crate::remote::transfer::source::UnreadableKind;
     let mut report = ScanFailureReport::default();
@@ -1837,7 +1852,7 @@ fn requested_but_unscanned(
         })
         .filter(|own| !own.is_empty())
         .collect();
-    for (rel, raw_relative_path, native, unread) in requested {
+    for (rel, raw_relative_path, _, unread) in requested {
         let own: Vec<u8> = if raw_relative_path.is_empty() {
             rel.as_bytes().to_vec()
         } else {
@@ -1858,26 +1873,22 @@ fn requested_but_unscanned(
                     && entry.name().is_some_and(|dir| lies_below(&own, dir))
             })
         };
-        let reason = match (at, native) {
-            (Some(entry), _) => format!("source: unreadable at retry: {}", entry.reason),
-            (None, _)
-                if unread
-                    && !own.is_empty()
-                    && scanned.iter().any(|name| lies_below(name, &own)) =>
-            {
-                // A directory read again: what of it the run's rules take
-                // is on the manifest.
+        let reason = match at {
+            Some(entry) => format!("source: unreadable at retry: {}", entry.reason),
+            // cr-r49-4: read again, by the walk's own account of it.
+            None if unread && !own.is_empty() && read.is_some_and(|read| read.contains(&own)) => {
                 continue;
             }
-            (None, Some(native))
-                if unread
-                    && !own.is_empty()
-                    && root.is_some_and(|root| holds_nothing(&root.join(native))) =>
+            // A source whose walk says nothing of it: what of it the run's
+            // rules take is on the manifest.
+            None if unread
+                && !own.is_empty()
+                && read.is_none()
+                && scanned.iter().any(|name| lies_below(name, &own)) =>
             {
-                // A directory read again that holds nothing.
                 continue;
             }
-            (None, _) => match above() {
+            None => match above() {
                 Some(dir) => format!("source: unreadable at retry: {}: {}", dir.path, dir.reason),
                 None => "source: missing at retry (not found by the retry scan)".to_string(),
             },
@@ -1904,18 +1915,17 @@ fn requested_but_unscanned(
             entry.kind == UnreadableKind::Subtree,
         );
     }
+    // cr-r49-4: and what the walk could place nowhere, counted.
+    report.dropped += unreadable
+        .iter()
+        .filter(|entry| entry.name().is_none())
+        .count() as u64;
     (report.out, report.dropped)
 }
 
 /// `name` lies strictly below `dir` — by their bytes, `/` between names.
 fn lies_below(name: &[u8], dir: &[u8]) -> bool {
     name.len() > dir.len() && name.starts_with(dir) && name[dir.len()] == b'/'
-}
-
-/// `path` is a directory, not reached through a link, that holds nothing.
-fn holds_nothing(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok_and(|found| found.is_dir())
-        && std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 /// The scan failures one `ManifestComplete` carries, bounded by the same
@@ -2733,6 +2743,8 @@ async fn source_send_half(
         // retry pass can never quietly drop a file it was asked to
         // re-land. Unscoped scans report nothing here.
         let sole_name = sole_name_of(scan_source.root(), scan_source.files_from_exact());
+        // cr-r49-4: what the walk said of the entries a retry reads again.
+        let reread_seen = scan.reread_seen();
         let (scan_failures, scan_failures_dropped) = requested_but_unscanned(
             scan_source.files_from_scope().as_ref(),
             &scan_source.files_from_unread(),
@@ -2740,7 +2752,7 @@ async fn source_send_half(
             &names_found,
             sole_name.as_deref(),
             &unreadable.lock().expect("unreadable list lock poisoned"),
-            Some(scan_source.root()),
+            reread_seen.as_ref(),
         );
         // cr-g3fix6-2: what the walk pruned, complete now that it finished,
         // reaches the destination before the manifest's end — only a
@@ -8765,22 +8777,78 @@ mod tests {
             .map(|failure| (failure.relative_path.as_str(), failure.unread))
             .collect();
         assert_eq!(named, [("locked", false), ("x/y", false)]);
-        // Nothing of it on the manifest: missing — unless it is there, read
-        // whole, and holds nothing.
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("locked")).unwrap();
+        // Nothing of it on the manifest: missing — unless the walk says it
+        // came to it (cr-r49-4).
         let scope: HashSet<PathBuf> = [PathBuf::from("locked")].into();
         let empty = HashSet::new();
-        let missing =
-            |root| requested_but_unscanned(Some(&scope), &reread, &[], &empty, None, &[], root).0;
+        let missing = |read: Option<&HashSet<Vec<u8>>>| {
+            requested_but_unscanned(Some(&scope), &reread, &[], &empty, None, &[], read).0
+        };
         assert_eq!(missing(None).len(), 1);
-        assert!(missing(Some(dir.path())).is_empty());
-        std::fs::write(dir.path().join("locked/arrived"), b"").unwrap();
+        assert!(missing(Some(&[b"locked".to_vec()].into())).is_empty());
         assert_eq!(
-            missing(Some(dir.path())).len(),
+            missing(Some(&HashSet::new())).len(),
             1,
-            "it holds what was not sent"
+            "the walk did not come to it"
         );
+    }
+
+    /// cr-r49-4: a directory a retry reads again is judged by the walk's
+    /// own account of it, and an error the walk could place nowhere counts.
+    /// The reviewer's three cases: one that holds only an empty directory
+    /// is read, not missing; one whose one child still cannot be read is
+    /// read, and the child is the one failure; a retry with one file found
+    /// and a listing error that names no entry fails once. They gave
+    /// missing; two failures; none.
+    #[test]
+    fn a_retry_judges_a_directory_by_what_its_walk_read() {
+        use crate::remote::transfer::source::UnreadableKind::*;
+        let scope: HashSet<PathBuf> = [PathBuf::from("locked")].into();
+        let reread = scope.clone();
+        let read: HashSet<Vec<u8>> = [b"locked".to_vec()].into();
+        let nothing = HashSet::new();
+        let named = |unreadable: &[crate::remote::transfer::source::Unreadable]| {
+            let (failures, dropped) = requested_but_unscanned(
+                Some(&scope),
+                &reread,
+                &[],
+                &nothing,
+                None,
+                unreadable,
+                Some(&read),
+            );
+            let names: Vec<String> = failures
+                .into_iter()
+                .map(|failure| failure.relative_path)
+                .collect();
+            (names, dropped)
+        };
+        // Only an empty directory below it: nothing on the manifest.
+        assert_eq!(named(&[]), (Vec::<String>::new(), 0));
+        // One child still unreadable: that child alone.
+        assert_eq!(
+            named(&[unread("locked/inner", None, Subtree)]),
+            (vec!["locked/inner".to_string()], 0)
+        );
+        // Itself still unreadable: itself alone.
+        assert_eq!(
+            named(&[unread("locked", None, Subtree)]),
+            (vec!["locked".to_string()], 0)
+        );
+        // A file found, and an error that names no entry: counted.
+        let file_scope: HashSet<PathBuf> = [PathBuf::from("found")].into();
+        let found: HashSet<Vec<u8>> = [b"found".to_vec()].into();
+        let (failures, dropped) = requested_but_unscanned(
+            Some(&file_scope),
+            &none_reread(),
+            &[],
+            &found,
+            None,
+            &[unread("src/<a listing>", None, Unplaced)],
+            Some(&HashSet::new()),
+        );
+        assert!(failures.is_empty(), "{failures:?}");
+        assert_eq!(dropped, 1, "the error no entry is named for is counted");
     }
 
     /// cr-ecm35-8: a requested path the scan could not read is reported with

@@ -32,7 +32,8 @@ struct Unlock(Vec<PathBuf>);
 
 impl Drop for Unlock {
     fn drop(&mut self) {
-        for dir in &self.0 {
+        // The last locked first: one locked inside another is reached then.
+        for dir in self.0.iter().rev() {
             let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o755));
         }
     }
@@ -308,13 +309,14 @@ fn freed_during_the_wait(
     dst_named: &str,
     counters: &Path,
 ) -> Output {
-    freed_during_the_wait_with(verb, dir, &[], src_named, dst_named, counters)
+    freed_during_the_wait_with(verb, &[dir], &[], src_named, dst_named, counters)
 }
 
-/// [`freed_during_the_wait`], the run given `rules` besides.
+/// [`freed_during_the_wait`], the run given `rules` besides, `dirs` all
+/// freed.
 fn freed_during_the_wait_with(
     verb: &[&str],
-    dir: &Path,
+    dirs: &[&Path],
     rules: &[&str],
     src_named: &str,
     dst_named: &str,
@@ -338,7 +340,9 @@ fn freed_during_the_wait_with(
         );
         std::thread::sleep(Duration::from_millis(25));
     }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    for dir in dirs {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     child.wait_with_output().expect("wait for blit")
 }
 
@@ -477,7 +481,7 @@ fn a_directory_freed_during_the_wait_is_read_by_the_runs_own_rules() {
         let counters = routes.ctx.workspace.join(format!("{route}-rules-counters"));
         let output = freed_during_the_wait_with(
             &["copy", "--json"],
-            &src.join("locked"),
+            &[&src.join("locked")],
             &["--exclude", "*.secret", "--max-size", "10"],
             &src_named,
             &dst_named,
@@ -544,5 +548,81 @@ fn a_listed_directory_is_retried_as_the_first_pass_read_it() {
             said(&output)
         );
         assert!(!dst.join("other").exists(), "{route}");
+    }
+}
+
+/// cr-r49-4: a directory freed during the wait that holds nothing the run
+/// takes — only an empty directory, or only what the run's exclude leaves
+/// out — is read, and the run ends well, on every route. The retry judged
+/// it by what it found on the manifest below it, called it missing, and
+/// exited 2.
+#[test]
+fn a_freed_directory_holding_nothing_the_run_takes_is_read() {
+    let routes = Routes::new();
+    for route in ROUTES {
+        let (src, src_named, dst, dst_named) = routes.ends(route, "holds-nothing");
+        fs::create_dir_all(src.join("only-empty/empty")).unwrap();
+        fs::create_dir_all(src.join("only-excluded")).unwrap();
+        fs::write(src.join("only-excluded/x.secret"), b"out").unwrap();
+        fs::write(src.join("top"), b"top").unwrap();
+        let dirs = [src.join("only-empty"), src.join("only-excluded")];
+        let Some(_unlock) = lock(&dirs) else {
+            return;
+        };
+        let counters = routes
+            .ctx
+            .workspace
+            .join(format!("{route}-nothing-counters"));
+        let output = freed_during_the_wait_with(
+            &["copy", "--json"],
+            &[&dirs[0], &dirs[1]],
+            &["--exclude", "*.secret"],
+            &src_named,
+            &dst_named,
+            &counters,
+        );
+        assert_eq!(output.status.code(), Some(0), "{route}: {}", said(&output));
+        assert_eq!(json_of(&output)["files_failed"], 0, "{route}");
+        assert_eq!(fs::read(dst.join("top")).unwrap(), b"top", "{route}");
+        assert!(!dst.join("only-excluded/x.secret").exists(), "{route}");
+    }
+}
+
+/// cr-r49-4: a directory freed during the wait whose one child still
+/// cannot be read is read; the child is the run's one failure, named, on
+/// every route. Both were counted, the directory as missing.
+#[test]
+fn a_freed_directory_with_a_child_still_locked_fails_the_child_alone() {
+    let routes = Routes::new();
+    for route in ROUTES {
+        let (src, src_named, _dst, dst_named) = routes.ends(route, "child-locked");
+        fs::create_dir_all(src.join("locked/inner")).unwrap();
+        fs::write(src.join("top"), b"top").unwrap();
+        let (inner, locked) = (src.join("locked/inner"), src.join("locked"));
+        let Some(_unlock) = lock(&[inner, locked.clone()]) else {
+            return;
+        };
+        let counters = routes.ctx.workspace.join(format!("{route}-child-counters"));
+        let output = freed_during_the_wait_with(
+            &["copy", "--json"],
+            &[&locked],
+            &[],
+            &src_named,
+            &dst_named,
+            &counters,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(EXIT_PARTIAL_FAILURE),
+            "{route}: {}",
+            said(&output)
+        );
+        let summary = json_of(&output);
+        assert_eq!(summary["files_failed"], 1, "{route}: {summary}");
+        assert_eq!(
+            failed_paths(&summary),
+            ["locked/inner"],
+            "{route}: {summary}"
+        );
     }
 }
