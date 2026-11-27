@@ -643,6 +643,50 @@ pub fn remove_what_may_go(
         options,
         called_off,
         keep,
+        false,
+        &mut report,
+    )?;
+    if report.unheard {
+        return Err(DeletionError::Cancelled {
+            operation: RM_OPERATION,
+        });
+    }
+    Ok(report.removed)
+}
+
+/// cr-r46-6: [`remove_what_may_go`] of what is IN the directory `target`,
+/// the directory itself left where it is — a move's removal of a source
+/// that is no entry it can take by its own name: `.`, the current
+/// directory, on this machine, and a module's root on a daemon. Every
+/// entry below it is asked about as `keep` answers, as below any operand;
+/// `target` itself is not, and stays. A `target` that is not there is
+/// nothing to remove; one that is no directory is that failure.
+///
+/// A move of `.` copied what was in it and then refused `.`; a move of a
+/// module's root copied the module and then refused its root.
+pub fn empty_what_may_go(
+    target: &Path,
+    canonical_root: Option<&Path>,
+    called_off: Option<&dyn Fn() -> bool>,
+    keep: Keep<'_>,
+    failed: &mut dyn FnMut(RemovalFailure) -> Result<(), Stopped>,
+) -> Result<u64, DeletionError> {
+    let mut report = Report {
+        removed: 0,
+        failed,
+        unheard: false,
+    };
+    remove_operand(
+        target,
+        true,
+        canonical_root,
+        RmOptions {
+            recursive: true,
+            force: true,
+        },
+        called_off,
+        Some(keep),
+        true,
         &mut report,
     )?;
     if report.unheard {
@@ -733,6 +777,7 @@ fn is_a_directory() -> std::io::Error {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 fn remove_operand(
     target: &Path,
     as_directory: bool,
@@ -740,6 +785,7 @@ fn remove_operand(
     options: RmOptions,
     called_off: Option<&dyn Fn() -> bool>,
     keep: Option<Keep<'_>>,
+    leave: bool,
     removal: &mut Report<'_>,
 ) -> Result<(), DeletionError> {
     use anchored::ByName as _;
@@ -761,6 +807,55 @@ fn remove_operand(
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             )
     };
+
+    let mut frames: Vec<Frame> = Vec::new();
+    // cr-r46-6: the operand emptied and left (`empty_what_may_go`): the
+    // directory it names, reached as one typed `dir/` is — every link on
+    // the way followed, beneath the root — opened, listed and emptied,
+    // and never itself removed. Nothing is above it to remove it from.
+    if leave {
+        let root = canonical_root.unwrap_or(Path::new("/"));
+        let target = match std::path::absolute(target) {
+            Ok(absolute) => absolute,
+            Err(error) => {
+                removal.fail(PathBuf::new(), error);
+                return Ok(());
+            }
+        };
+        let Ok(below) = target.strip_prefix(root) else {
+            removal.fail(PathBuf::new(), leaves_the_root());
+            return Ok(());
+        };
+        let opened = anchored::reach(root, below).and_then(|reached| {
+            // Held as it was reached, and opened again, to be listed.
+            reached.directory.open_child(c".")
+        });
+        match opened {
+            Ok(dir) => frames.push(Frame {
+                relative_path: PathBuf::new(),
+                name: c".".to_owned(),
+                dir,
+                kept: false,
+            }),
+            // Not there: nothing to remove. Anything else — no directory
+            // there, one that cannot be read — is said.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                removal.fail(PathBuf::new(), error);
+                return Ok(());
+            }
+        }
+        return empty_frames(
+            frames,
+            None,
+            false,
+            keep,
+            &mut own,
+            &absent,
+            &called_off,
+            removal,
+        );
+    }
     let (Some(own_name), Some(name)) = (
         target.file_name(),
         target
@@ -878,17 +973,6 @@ fn remove_operand(
     }
     let through_a_link = led_to.is_some();
 
-    /// One directory being emptied.
-    struct Frame {
-        relative_path: PathBuf,
-        /// Its name in the directory above it.
-        name: std::ffi::CString,
-        /// The directory itself, held: listed and emptied through this.
-        dir: anchored::Dir,
-        /// Something below could not be removed, so this cannot be either.
-        kept: bool,
-    }
-    let mut frames: Vec<Frame> = Vec::new();
     let opened = match &led_to {
         // The directory the link leads to, held as it was reached: opened
         // again, to be listed, by itself.
@@ -923,6 +1007,49 @@ fn remove_operand(
             return Ok(());
         }
     }
+    empty_frames(
+        frames,
+        Some(&above as &dyn anchored::ByName),
+        through_a_link,
+        keep,
+        &mut own,
+        &absent,
+        &called_off,
+        removal,
+    )
+}
+
+/// One directory a removal is emptying (`remove_operand`).
+#[cfg(unix)]
+struct Frame {
+    relative_path: PathBuf,
+    /// Its name in the directory above it.
+    name: std::ffi::CString,
+    /// The directory itself, held: listed and emptied through this.
+    dir: anchored::Dir,
+    /// Something below could not be removed, so this cannot be either.
+    kept: bool,
+}
+
+/// Empty the directories `frames` holds — the operand's, first — each
+/// entry asked of `keep` as [`remove_operand`] says, and remove each
+/// directory once it is empty, by its name in the one above it: the
+/// operand's own in `above`. With no `above` (cr-r46-6,
+/// [`empty_what_may_go`]) the operand is emptied and left.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn empty_frames(
+    mut frames: Vec<Frame>,
+    above: Option<&dyn anchored::ByName>,
+    through_a_link: bool,
+    keep: Option<Keep<'_>>,
+    own: &mut OwnChanges,
+    absent: &dyn Fn(&std::io::Error) -> bool,
+    called_off: &dyn Fn() -> bool,
+    removal: &mut Report<'_>,
+) -> Result<(), DeletionError> {
+    use anchored::ByName as _;
+    use std::os::unix::ffi::OsStrExt as _;
     while let Some(frame) = frames.last_mut() {
         if removal.unheard || called_off() {
             return Err(DeletionError::Cancelled {
@@ -944,10 +1071,12 @@ fn remove_operand(
                 // its walk read. The operand typed `link/` is the link's
                 // name, which `rm` tries as a directory too: the system
                 // says what it is (`Not a directory`), and `-f` passes
-                // over that.
-                let within: &dyn anchored::ByName = match frames.last() {
-                    Some(frame) => &frame.dir,
-                    None => &above,
+                // over that. cr-r46-6: an operand to be emptied and left
+                // has nothing above it here, and stays.
+                let within: &dyn anchored::ByName = match (frames.last(), above) {
+                    (Some(frame), _) => &frame.dir,
+                    (None, Some(above)) => above,
+                    (None, None) => continue,
                 };
                 let removed = match directory_stays(keep, within, &name, &relative_path) {
                     Some(stays) => Err(stays),
@@ -1033,7 +1162,7 @@ fn remove_operand(
                 continue;
             }
         }
-        match remove_asking(keep, &mut own, &frame.dir, &name, &relative_path) {
+        match remove_asking(keep, own, &frame.dir, &name, &relative_path) {
             Ok(()) => {
                 removal.removed += 1;
                 between("removed", &relative_path);
@@ -1169,6 +1298,7 @@ fn left_by_an_unlink_alone(was: &crate::moved::Version, left: &crate::moved::Ver
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
 fn remove_operand(
     target: &Path,
     as_directory: bool,
@@ -1176,6 +1306,7 @@ fn remove_operand(
     options: RmOptions,
     called_off: Option<&dyn Fn() -> bool>,
     keep: Option<Keep<'_>>,
+    leave: bool,
     removal: &mut Report<'_>,
 ) -> Result<(), DeletionError> {
     if called_off.is_some_and(|called_off| called_off()) {
@@ -1201,6 +1332,11 @@ fn remove_operand(
             return Ok(());
         }
     };
+    // cr-r46-6: an operand to be emptied and left must be a directory.
+    if leave && !metadata.is_dir() {
+        removal.fail(PathBuf::new(), not_a_directory());
+        return Ok(());
+    }
     if !metadata.is_dir() {
         if as_directory {
             // Typed as a directory, and no directory stands there
@@ -1230,7 +1366,7 @@ fn remove_operand(
         return Ok(());
     }
     if let Some(keep) = keep {
-        return remove_tree_asking(target, keep, called_off, removal);
+        return remove_tree_asking(target, keep, called_off, leave, removal);
     }
     // A recursive removal clears read-only attributes through the tree
     // first, as the purge it replaces did.
@@ -1283,11 +1419,15 @@ fn met_by_path(metadata: &std::fs::Metadata) -> Met {
 /// handle. Entries are reached by their paths; what lets one go is that an
 /// account holds this path at this size and time, and a path led
 /// elsewhere finds no such file.
+///
+/// With `leave` (cr-r46-6, [`empty_what_may_go`]) `target` itself is
+/// emptied and left: it is not asked about, and not removed.
 #[cfg(not(unix))]
 fn remove_tree_asking(
     target: &Path,
     keep: Keep<'_>,
     called_off: Option<&dyn Fn() -> bool>,
+    leave: bool,
     removal: &mut Report<'_>,
 ) -> Result<(), DeletionError> {
     // The directories that hold something that stayed: they stay too,
@@ -1328,7 +1468,7 @@ fn remove_tree_asking(
             .unwrap_or(Path::new(""))
             .to_path_buf();
         if entry.file_type().is_dir() {
-            if holding.contains(path) {
+            if holding.contains(path) || (leave && entry.depth() == 0) {
                 continue;
             }
             // local-move-loses-uncarried: a directory is asked about too,

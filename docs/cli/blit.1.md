@@ -107,9 +107,10 @@ counts: the daemon is not asked whether a directory is there. On Windows
 `\` and `\.` count as a slash.
 
 `move` removes what it carried from SOURCE as typed — the directory itself
-included once it is empty, also when SOURCE ends in `/`. A SOURCE that is a
-symbolic link typed with a `/` after it is refused before anything is
-copied.
+included, also when SOURCE ends in `/`. A SOURCE that is itself a symbolic
+link, with or without a `/` after it, is refused before anything is
+copied, and so are `..` and a filesystem's root. `.` — and a module's own
+root, `HOST:/module/` — moves what is in it and leaves the directory.
 
 A source and destination that are the same path are refused, and so is a
 destination that holds the source. `copy` and `mirror` into a directory

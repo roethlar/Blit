@@ -33,6 +33,14 @@ fn run_move(extra: &[&str], source: &str, destination: &str) -> Output {
     run_with_timeout(cmd, Duration::from_secs(60))
 }
 
+/// [`run_move`], run in `dir`: a source typed relative to it.
+fn run_move_in(dir: &Path, source: &str, destination: &str) -> Output {
+    let mut cmd = cli_command();
+    cmd.current_dir(dir).arg("move").arg("--yes");
+    cmd.arg(source).arg(destination);
+    run_with_timeout(cmd, Duration::from_secs(60))
+}
+
 /// Its exit status and everything it said, for an assertion's message.
 fn said(output: &Output) -> String {
     format!(
@@ -318,7 +326,8 @@ fn a_local_move_dry_run_removes_nothing() {
 /// keeps regular files only — and the removal took it all the same
 /// (`remove_file` of what `is_file` said, through the link, was a file).
 /// Now it stays with the file it points to, as from a daemon, and the
-/// move says so and does not end well.
+/// move says so and does not end well — refused before anything is
+/// copied (cr-r46-6), as every source that is a link is.
 #[test]
 fn a_local_move_of_one_file_takes_that_file_and_nothing_else() {
     let tmp = tempdir().expect("tempdir");
@@ -352,7 +361,7 @@ fn a_local_move_of_one_file_takes_that_file_and_nothing_else() {
     assert_eq!(output.status.code(), Some(1), "{what}");
     assert!(
         String::from_utf8_lossy(&output.stderr).contains(&format!(
-            "cannot remove '{}': it is a symbolic link, which a move does not carry",
+            "source '{}' is a symbolic link, which a move does not carry",
             link.display()
         )),
         "{what}"
@@ -404,6 +413,116 @@ fn a_local_move_through_a_link_typed_as_a_directory_is_refused_before_copying() 
             && fs::symlink_metadata(&link).is_ok_and(|entry| entry.file_type().is_symlink()),
         "the source stays whole\n{what}"
     );
+}
+
+/// cr-r46-6: what a move cannot remove is refused before anything is
+/// copied. The reviewer's `move -y ./alias ./dst/` — the source a link to
+/// a directory, no `/` after it — copied what the link points to and then
+/// refused to remove the link; a link to a file copied nothing and was
+/// refused after the transfer. Now a source that is itself a link is
+/// refused first, by every spelling this system's separators allow (with
+/// `\` on Windows too), and so is `..`, which no removal takes by its
+/// name: nothing is copied, and the source stands as it was.
+///
+/// Ungated: the link fixtures are made where this system lets them be.
+#[test]
+fn a_local_move_of_a_source_it_cannot_remove_is_refused_before_copying() {
+    let tmp = tempdir().expect("tempdir");
+    let real = tmp.path().join("real");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("inner.txt"), b"inner").unwrap();
+    fs::write(tmp.path().join("file.txt"), b"a file").unwrap();
+    let elsewhere = tempdir().expect("tempdir");
+    let dst = elsewhere.path().join("dst");
+    let to = format!("{}/", dst.display());
+    let refused = |typed: &str, output: &Output, why: &str| {
+        let what = format!("move {typed}\n{}", said(output));
+        assert_ne!(output.status.code(), Some(0), "{what}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(&format!("source '{typed}' {why}")),
+            "{what}"
+        );
+        assert!(!dst.exists(), "nothing was copied\n{what}");
+        assert_eq!(
+            fs::read(real.join("inner.txt")).unwrap(),
+            b"inner",
+            "{what}"
+        );
+    };
+
+    if symlink("real", &tmp.path().join("alias"), true) {
+        let absolute = tmp.path().join("alias").display().to_string();
+        let mut typed = vec![absolute.clone(), "./alias".to_string()];
+        let mut as_a_directory = vec![
+            format!("{absolute}/"),
+            "./alias/".to_string(),
+            "./alias/.".to_string(),
+        ];
+        if cfg!(windows) {
+            typed.push(".\\alias".to_string());
+            as_a_directory.extend([".\\alias\\".to_string(), ".\\alias\\.".to_string()]);
+        }
+        for typed in &typed {
+            let output = run_move_in(tmp.path(), typed, &to);
+            refused(
+                typed,
+                &output,
+                "is a symbolic link, which a move does not carry",
+            );
+        }
+        for typed in &as_a_directory {
+            let output = run_move_in(tmp.path(), typed, &to);
+            refused(typed, &output, "is a symbolic link to a directory");
+        }
+        assert!(fs::symlink_metadata(tmp.path().join("alias"))
+            .is_ok_and(|entry| entry.file_type().is_symlink()));
+    }
+    if symlink("file.txt", &tmp.path().join("flink"), false) {
+        let output = run_move_in(tmp.path(), "./flink", &to);
+        refused(
+            "./flink",
+            &output,
+            "is a symbolic link, which a move does not carry",
+        );
+        assert_eq!(fs::read(tmp.path().join("file.txt")).unwrap(), b"a file");
+    }
+
+    // `..`: no removal takes it by its name.
+    let below = tmp.path().join("below");
+    fs::create_dir_all(&below).unwrap();
+    let output = run_move_in(&below, "..", &to);
+    refused("..", &output, "cannot be removed once it is copied");
+    assert_eq!(fs::read(tmp.path().join("file.txt")).unwrap(), b"a file");
+}
+
+/// cr-r46-6: `.` moves what is in the current directory, and leaves the
+/// directory itself. `move -y . ../dst/` copied the file and then refused
+/// `.`, the file left at both ends.
+#[test]
+fn a_local_move_of_dot_moves_what_is_in_it_and_leaves_it() {
+    let mut forms = vec![".", "./"];
+    if cfg!(windows) {
+        forms.push(".\\");
+    }
+    for typed in forms {
+        let tmp = tempdir().expect("tempdir");
+        let here = tmp.path().join("here");
+        fs::create_dir_all(here.join("sub")).unwrap();
+        fs::write(here.join("a.txt"), b"alpha").unwrap();
+        fs::write(here.join("sub/b.txt"), b"bravo").unwrap();
+        let output = run_move_in(&here, typed, "../dst/");
+        let what = format!("move {typed}\n{}", said(&output));
+        assert_eq!(output.status.code(), Some(0), "{what}");
+        let dst = tmp.path().join("dst");
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"alpha", "{what}");
+        assert_eq!(fs::read(dst.join("sub/b.txt")).unwrap(), b"bravo", "{what}");
+        assert!(here.is_dir(), "the directory itself stays\n{what}");
+        assert_eq!(
+            fs::read_dir(&here).unwrap().count(),
+            0,
+            "and what was in it went\n{what}"
+        );
+    }
 }
 
 /// What is neither a file, a directory nor a link — a FIFO here — is not

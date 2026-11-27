@@ -666,6 +666,11 @@ holding one entry.
 
 ### Fixes
 
+- A `move` refuses, before it copies anything, a source it could never
+  remove: one that is itself a symbolic link (it used to copy what the link
+  pointed to and then fail), `..`, a filesystem's root. `blit move . DEST`
+  and a move of a module's root move what is in them and leave the
+  directory.
 - **A `move` no longer removes an empty directory it did not carry.** No
   transfer carries a directory by itself, and a move used to remove one
   that was empty at its source: it was at neither end afterwards, exit 0.

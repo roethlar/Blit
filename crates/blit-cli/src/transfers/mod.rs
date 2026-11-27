@@ -1110,8 +1110,11 @@ async fn run_move_inner(
             }
             // cr-uv2-1, as a move from a daemon refuses it: `link/` is the
             // directory to the transfer and a link to the removal, which
-            // never goes through one.
-            blit_core::moved::refuse_local_link_typed_as_a_directory(&src_path)?;
+            // never goes through one. cr-r46-6: and so is every source the
+            // removal cannot take — a link however typed, `..`, a root —
+            // refused before anything is copied. `.` is moved by what is
+            // in it.
+            blit_core::moved::refuse_a_local_source_a_move_cannot_remove(&src_path)?;
             // R46-F1 (data-loss): pass `mirror=false` here. `move`
             // means "copy + delete source," NOT "purge unrelated
             // destination entries."
@@ -1349,9 +1352,9 @@ async fn run_move_inner(
             if !src_path.exists() {
                 bail!("source path does not exist: {}", src_path.display());
             }
-            // cr-uv2-1, as on every route: `link/` is not a source a move
-            // can remove.
-            blit_core::moved::refuse_local_link_typed_as_a_directory(&src_path)?;
+            // cr-uv2-1, cr-r46-6, as on every route: a source the removal
+            // cannot take is refused before anything is copied.
+            blit_core::moved::refuse_a_local_source_a_move_cannot_remove(&src_path)?;
             // Push uses local-source scanning on the CLI side,
             // which routes through spawn_manifest_task's unreadable
             // accumulator and surfaces failures pre-transfer.

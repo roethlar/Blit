@@ -209,10 +209,25 @@ enum Readable {
 ///
 /// `raw` holds, at an operand's place, its exact bytes when it is not
 /// valid UTF-8 (cr-uv1-4); it is empty, or as long as `paths`.
+#[cfg(test)]
 #[allow(clippy::result_large_err)]
 pub(crate) fn read_operands(
     paths: Vec<String>,
     raw: Vec<Vec<u8>>,
+) -> Result<Vec<RmOperand>, Status> {
+    read_operands_of(paths, raw, false)
+}
+
+/// [`read_operands`], for a removal that is a MOVE's when `moving`
+/// (cr-r46-6): the module's root is then an operand — the module itself,
+/// `.` — whose contents go and which stays ([`remove_each`]). A move of a
+/// module's root moves what is in it; it copied the module and then
+/// refused its root.
+#[allow(clippy::result_large_err)]
+pub(crate) fn read_operands_of(
+    paths: Vec<String>,
+    raw: Vec<Vec<u8>>,
+    moving: bool,
 ) -> Result<Vec<RmOperand>, Status> {
     use blit_core::admin::operand;
     if !raw.is_empty() && raw.len() != paths.len() {
@@ -228,6 +243,12 @@ pub(crate) fn read_operands(
         .map(|(at, text)| {
             let typed = typed_bytes(text, raw.get(at).map(Vec::as_slice));
             if operand::is_the_root(typed) {
+                if moving {
+                    return Ok(TypedOperand {
+                        rel: PathBuf::from("."),
+                        as_directory: true,
+                    });
+                }
                 return Err(THE_MODULE_ROOT.to_string());
             }
             if operand::names_dot(typed) {
@@ -356,31 +377,54 @@ fn remove_each(
             blit_core::moved::why_it_stays(here.as_ref()?, relative_path, met)
         };
         let keep: Option<blit_core::deletion::Keep<'_>> = here.is_some().then_some(&unsent);
-        let removed = blit_core::deletion::remove_what_may_go(
-            &place,
-            rel.as_directory,
-            Some(canonical_root),
-            options,
-            Some(called_off),
-            keep,
-            &mut |failure| {
-                // The root reached through a link is refused as the root
-                // typed is: the same failure, in the same words.
-                let reason = if blit_core::deletion::is_the_root_itself(&failure.error) {
-                    THE_MODULE_ROOT.to_string()
-                } else {
-                    os_reason(&failure.error)
-                };
-                failed(RmFailure {
-                    operand: operand as u32,
-                    relative_path: wire_path(&failure.relative_path),
-                    raw_relative_path: blit_core::raw_name::raw_relative_bytes(
-                        &failure.relative_path,
+        let mut failure_of = |failure: blit_core::deletion::RemovalFailure| {
+            // The root reached through a link is refused as the root
+            // typed is: the same failure, in the same words.
+            let reason = if blit_core::deletion::is_the_root_itself(&failure.error) {
+                THE_MODULE_ROOT.to_string()
+            } else {
+                os_reason(&failure.error)
+            };
+            failed(RmFailure {
+                operand: operand as u32,
+                relative_path: wire_path(&failure.relative_path),
+                raw_relative_path: blit_core::raw_name::raw_relative_bytes(&failure.relative_path),
+                reason,
+            })
+        };
+        let removed = match keep {
+            // cr-r46-6: a move's removal of the module's root — the only
+            // operand a move's reading of operands lets be `.`: what is in
+            // it goes, and the root stays (`read_operands_of`).
+            Some(keep) if rel.rel == Path::new(".") => blit_core::deletion::empty_what_may_go(
+                module_path,
+                Some(canonical_root),
+                Some(called_off),
+                keep,
+                &mut failure_of,
+            ),
+            // The module's root is removed by nothing else.
+            None if rel.rel == Path::new(".") => {
+                failure_of(blit_core::deletion::RemovalFailure {
+                    relative_path: PathBuf::new(),
+                    error: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        THE_MODULE_ROOT,
                     ),
-                    reason,
                 })
-            },
-        );
+                .map_err(|Stopped| closed())?;
+                continue;
+            }
+            _ => blit_core::deletion::remove_what_may_go(
+                &place,
+                rel.as_directory,
+                Some(canonical_root),
+                options,
+                Some(called_off),
+                keep,
+                &mut failure_of,
+            ),
+        };
         match removed {
             Ok(removed) => entries_removed += removed,
             // The asker has gone: nobody to tell, and nothing more is

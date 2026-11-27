@@ -236,6 +236,9 @@ pub async fn delete_remote_path(
 /// every directory that held only those or nothing went with the files
 /// that were copied, and the move ended well.
 ///
+/// cr-r46-6: a source that is the current directory (`.`) is emptied of
+/// what may go, and stays itself.
+///
 /// The removal is the system's work, done here and now: call it off the
 /// runtime's own threads.
 pub fn delete_local_path(source: &Path, sent_tickets: &[Vec<u8>]) -> Result<u64> {
@@ -263,31 +266,39 @@ pub fn delete_local_path(source: &Path, sent_tickets: &[Vec<u8>]) -> Result<u64>
             crate::moved::NOT_THE_PATH_THAT_WAS_SENT
         );
     }
-    let typed = crate::admin::operand::word_bytes(source.as_os_str())?;
     let keep = |relative_path: &Path, met: &crate::deletion::Met| {
         crate::moved::why_it_stays(&here, relative_path, met)
     };
     let mut left = LeftBehind::default();
-    let removed = crate::deletion::remove_what_may_go(
-        source,
-        crate::admin::operand::names_a_directory(typed),
-        None,
-        RmOptions {
-            recursive: true,
-            force: true,
-        },
-        None,
-        Some(&keep),
-        &mut |failure| {
-            let entry = if failure.relative_path.as_os_str().is_empty() {
-                source.display().to_string()
-            } else {
-                source.join(&failure.relative_path).display().to_string()
-            };
-            left.add(entry, crate::disk_usage::os_reason(&failure.error));
-            Ok(())
-        },
-    );
+    let mut failed = |failure: crate::deletion::RemovalFailure| {
+        let entry = if failure.relative_path.as_os_str().is_empty() {
+            source.display().to_string()
+        } else {
+            source.join(&failure.relative_path).display().to_string()
+        };
+        left.add(entry, crate::disk_usage::os_reason(&failure.error));
+        Ok(())
+    };
+    let removed = if crate::moved::is_the_current_directory(source) {
+        // cr-r46-6: `.` — what is in it goes, and it stays. It was copied,
+        // and then refused: `.` names no entry a removal can take.
+        crate::deletion::empty_what_may_go(source, None, None, &keep, &mut failed)
+    } else {
+        crate::deletion::remove_what_may_go(
+            source,
+            // cr-r46-6: typed as a directory by the system's own
+            // separators — on Windows `\` and `\.` too.
+            crate::path_posix::typed_as_directory(source),
+            None,
+            RmOptions {
+                recursive: true,
+                force: true,
+            },
+            None,
+            Some(&keep),
+            &mut failed,
+        )
+    };
     if !left.is_empty() {
         return Err(left.refusal(removed.map_err(|error| error.to_string())));
     }

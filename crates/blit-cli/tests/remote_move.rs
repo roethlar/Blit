@@ -443,26 +443,41 @@ fn a_move_through_a_link_typed_as_a_directory_is_refused_before_copying() {
 
     let local = ctx.workspace.join("moved");
     let there = ctx.module_dir.join("landing");
-    for (to, lands) in [
-        (format!("{}/", local.display()), &local),
-        (format!("{host}/landing/"), &there),
+    fs::write(ctx.module_dir.join("file.txt"), "a file").expect("file");
+    std::os::unix::fs::symlink("file.txt", ctx.module_dir.join("flink")).expect("link");
+    // cr-r46-6: and the link typed without the `/` — to a directory, and
+    // to a file. A move of `link` copied what it points to and then
+    // refused to remove the link; it is refused first, as `link/` is.
+    for (typed, why) in [
+        ("link/", "is a symbolic link to a directory"),
+        ("link", "is a symbolic link, which a move does not carry"),
+        ("flink", "is a symbolic link, which a move does not carry"),
     ] {
-        let (code, said) = blit(&ctx, &["move", "-y", &format!("{host}/link/"), &to]);
-        let what = format!("move link/ -> {to}\nexit {code:?}\n{said}");
-        assert_ne!(code, Some(0), "refused\n{what}");
-        assert!(
-            said.contains("source 'link/' is a symbolic link to a directory"),
-            "and says why\n{what}"
-        );
-        assert!(
-            !lands.join("inner.txt").exists(),
-            "nothing was copied\n{what}"
-        );
-        assert!(
-            real.join("inner.txt").exists() && ctx.module_dir.join("link").is_symlink(),
-            "the source stays whole\n{what}"
-        );
+        for (to, lands) in [
+            (format!("{}/", local.display()), &local),
+            (format!("{host}/landing/"), &there),
+        ] {
+            let (code, said) = blit(&ctx, &["move", "-y", &format!("{host}/{typed}"), &to]);
+            let what = format!("move {typed} -> {to}\nexit {code:?}\n{said}");
+            assert_ne!(code, Some(0), "refused\n{what}");
+            assert!(
+                said.contains(&format!("source '{typed}' {why}")),
+                "and says why\n{what}"
+            );
+            assert!(
+                fs::read_dir(lands).map_or(true, |mut entries| entries.next().is_none()),
+                "nothing was copied\n{what}"
+            );
+            assert!(
+                real.join("inner.txt").exists()
+                    && ctx.module_dir.join("link").is_symlink()
+                    && ctx.module_dir.join("flink").is_symlink(),
+                "the source stays whole\n{what}"
+            );
+        }
     }
+    fs::remove_file(ctx.module_dir.join("flink")).expect("for what follows");
+    fs::remove_file(ctx.module_dir.join("file.txt")).expect("for what follows");
 
     let copied = ctx.workspace.join("copied");
     let (code, said) = blit(
@@ -584,6 +599,151 @@ fn a_move_removes_what_it_sent_and_leaves_what_it_did_not() {
             && whole.join("sub/deeper/last.txt").exists()
             && !incoming.exists(),
         "{said}"
+    );
+}
+
+/// cr-r46-6: a move of what can never be removed — the current directory
+/// here, a module's root there — moves what is in it, and leaves it. On a
+/// push, `move -y . HOST:/m/pushed/` copied what was in `.` and then
+/// refused `.`; from a daemon, `move HOST:/m/` and `HOST:/m/.` copied the
+/// module and then refused its root, to this machine and between two
+/// daemons. Every file landed, each was then at both ends, exit 1.
+///
+/// And a source on this machine that is a link is refused before
+/// anything is pushed.
+#[test]
+fn a_move_of_what_is_never_removed_moves_what_is_in_it() {
+    let ctx = TestContext::new();
+    let second = ctx.spawn_second_daemon(
+        "second",
+        &common::DaemonOptions {
+            delegation: true,
+            ..Default::default()
+        },
+    );
+    let host = format!("127.0.0.1:{}:/test", ctx.daemon_port);
+    let tree = |at: &std::path::Path| {
+        fs::create_dir_all(at.join("sub")).expect("tree");
+        fs::write(at.join("a.txt"), "alpha").expect("file");
+        fs::write(at.join("sub/b.txt"), "bravo").expect("file");
+    };
+    let emptied = |at: &std::path::Path, what: &str| {
+        assert!(at.is_dir(), "it stays\n{what}");
+        assert_eq!(
+            fs::read_dir(at).unwrap().count(),
+            0,
+            "and what was in it went\n{what}"
+        );
+    };
+    let landed = |at: &std::path::Path, what: &str| {
+        assert_eq!(
+            fs::read_to_string(at.join("a.txt")).unwrap(),
+            "alpha",
+            "{what}"
+        );
+        assert_eq!(
+            fs::read_to_string(at.join("sub/b.txt")).unwrap(),
+            "bravo",
+            "{what}"
+        );
+    };
+
+    // A push of `.`.
+    let here = ctx.workspace.join("here");
+    tree(&here);
+    let mut cmd = Command::new(&ctx.cli_bin);
+    cmd.current_dir(&here)
+        .arg("--config-dir")
+        .arg(&ctx.config_dir)
+        .args(["move", "-y", ".", &format!("{host}/pushed/")]);
+    let output = run_with_timeout(cmd, Duration::from_secs(60));
+    let what = format!(
+        "push .\nexit {:?}\n{}{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(output.status.code(), Some(0), "{what}");
+    landed(&ctx.module_dir.join("pushed"), &what);
+    emptied(&here, &what);
+    fs::remove_dir_all(ctx.module_dir.join("pushed")).expect("for the next");
+
+    // The module's root, to this machine and to another daemon.
+    let local = ctx.workspace.join("pulled");
+    for (typed, to, lands) in [
+        (
+            format!("{host}/"),
+            format!("{}/", local.display()),
+            local.clone(),
+        ),
+        (
+            format!("{host}/."),
+            format!("{}/", local.display()),
+            local.clone(),
+        ),
+        (
+            format!("{host}/"),
+            format!("127.0.0.1:{}:/test/landing/", second.port),
+            second.module_dir.join("landing"),
+        ),
+    ] {
+        tree(&ctx.module_dir);
+        let (code, said) = blit(&ctx, &["move", "-y", &typed, &to]);
+        let what = format!("move {typed} -> {to}\nexit {code:?}\n{said}");
+        assert_eq!(code, Some(0), "{what}");
+        landed(&lands, &what);
+        emptied(&ctx.module_dir, &what);
+        fs::remove_dir_all(&lands).expect("for the next");
+    }
+
+    // A source on this machine that is a link: refused before anything
+    // is pushed.
+    let real = ctx.workspace.join("real");
+    tree(&real);
+    let alias = ctx.workspace.join("alias");
+    if symlink("real", &alias, true) {
+        let typed = alias.display().to_string();
+        let (code, said) = blit(&ctx, &["move", "-y", &typed, &format!("{host}/pushed/")]);
+        let what = format!("push {typed}\nexit {code:?}\n{said}");
+        assert_ne!(code, Some(0), "{what}");
+        assert!(
+            said.contains(&format!(
+                "source '{typed}' is a symbolic link, which a move does not carry"
+            )),
+            "{what}"
+        );
+        assert!(!ctx.module_dir.join("pushed").exists(), "{what}");
+        landed(&real, &what);
+    }
+}
+
+/// cr-r46-6: a module that is one file (cr-uv5-5) has nothing in it to
+/// move, and its root is never removed: a move of it is refused before
+/// anything is copied. It copied the file and then refused the module's
+/// root — the file at both ends, exit 1.
+#[cfg(unix)]
+#[test]
+fn a_move_of_a_module_that_is_one_file_is_refused_before_copying() {
+    let ctx = TestContext::new();
+    fs::write(ctx.workspace.join("module_one"), b"the whole module\n").unwrap();
+    let one = ctx.spawn_second_daemon("one", &common::DaemonOptions::default());
+    let local = ctx.workspace.join("pulled");
+    let typed = format!("127.0.0.1:{}:/test/", one.port);
+    let (code, said) = blit(
+        &ctx,
+        &["move", "-y", &typed, &format!("{}/", local.display())],
+    );
+    let what = format!("move {typed}\nexit {code:?}\n{said}");
+    assert_ne!(code, Some(0), "{what}");
+    assert!(said.contains("is a module that is one file"), "{what}");
+    assert!(
+        fs::read_dir(&local).map_or(true, |mut entries| entries.next().is_none()),
+        "nothing was copied\n{what}"
+    );
+    assert_eq!(
+        fs::read(ctx.workspace.join("module_one")).unwrap(),
+        b"the whole module\n",
+        "{what}"
     );
 }
 

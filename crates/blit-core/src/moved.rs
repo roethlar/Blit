@@ -991,24 +991,72 @@ pub fn why_it_stays(
 pub fn a_link_typed_as_a_directory(typed: &str) -> String {
     format!(
         "source '{typed}' is a symbolic link to a directory: a move removes its source, and \
-         nothing is removed through a link. Name the directory itself, or the link without the \
-         '/' after it"
+         nothing is removed through a link. Name the directory itself"
     )
 }
 
-/// [`a_link_typed_as_a_directory`], asked of a source on this machine:
-/// `Err` when `source` is typed as a directory and stands as a link to
-/// one. Asked by the entry itself — the name with nothing after it, so
-/// that the system does not resolve the link for the look.
-pub fn refuse_local_link_typed_as_a_directory(source: &Path) -> eyre::Result<()> {
-    let typed = crate::admin::operand::word_bytes(source.as_os_str())?;
-    if !crate::admin::operand::names_a_directory(typed) {
+/// cr-r46-6: why a move refuses its source, before anything is copied,
+/// when the source is itself a symbolic link, typed without a `/` after
+/// it. No transfer carries a link yet, and the removal never goes through
+/// one: to a directory, what it points to was copied and the link then
+/// refused; to a file, nothing was copied and the link refused.
+pub fn a_link_as_the_source(typed: &str) -> String {
+    format!(
+        "source '{typed}' is a symbolic link, which a move does not carry: a move removes its \
+         source, and nothing is removed through a link. Name what it points to"
+    )
+}
+
+/// cr-r46-6: why a move refuses a source on this machine whose last name
+/// is `..`, or that is a root (`/`, a drive): a removal takes an entry by
+/// its own name, and these have none. It was copied, and then refused.
+pub fn no_name_a_move_removes(typed: &str) -> String {
+    format!(
+        "source '{typed}' cannot be removed once it is copied: it is '..' or a root, which a move \
+         does not remove. Name the directory itself"
+    )
+}
+
+/// cr-r46-6: the path is written as the current directory — `.`, `./`,
+/// `./.`, and on Windows `.\` — and nothing else. A move of it moves what
+/// is IN it and leaves the directory itself ([`crate::admin::rm::delete_local_path`]).
+pub fn is_the_current_directory(path: &Path) -> bool {
+    let mut parts = path.components().peekable();
+    parts.peek().is_some() && parts.all(|part| part == std::path::Component::CurDir)
+}
+
+/// cr-uv2-1, cr-r46-6: what a move refuses of a source on this machine
+/// before anything is copied — what its removal could not take, so that
+/// everything would be copied and the source then refused:
+///
+/// - a source that is itself a symbolic link, by any spelling the system's
+///   separators allow: `link`, `link/` and `link/.`, and on Windows `link\`
+///   and `link\.` too ([`crate::path_posix::typed_as_directory`]) —
+///   [`a_link_typed_as_a_directory`] when it was typed as a directory and
+///   leads to one, [`a_link_as_the_source`] otherwise;
+/// - a source whose last name is `..`, or that is a root
+///   ([`no_name_a_move_removes`]).
+///
+/// The current directory (`.`, [`is_the_current_directory`]) is not
+/// refused: its contents are moved, and it stays. Asked by the entry
+/// itself — the name with nothing after it, so that the system does not
+/// resolve the link for the look.
+pub fn refuse_a_local_source_a_move_cannot_remove(source: &Path) -> eyre::Result<()> {
+    let typed = source.to_string_lossy();
+    if is_the_current_directory(source) {
         return Ok(());
     }
+    if source.file_name().is_none() {
+        eyre::bail!(no_name_a_move_removes(&typed));
+    }
     let itself: PathBuf = source.components().collect();
-    let is_a_link = std::fs::symlink_metadata(&itself).is_ok_and(|entry| entry.is_symlink());
-    if is_a_link && std::fs::metadata(source).is_ok_and(|found| found.is_dir()) {
-        eyre::bail!(a_link_typed_as_a_directory(&source.to_string_lossy()));
+    if std::fs::symlink_metadata(&itself).is_ok_and(|entry| entry.is_symlink()) {
+        if crate::path_posix::typed_as_directory(source)
+            && std::fs::metadata(source).is_ok_and(|found| found.is_dir())
+        {
+            eyre::bail!(a_link_typed_as_a_directory(&typed));
+        }
+        eyre::bail!(a_link_as_the_source(&typed));
     }
     Ok(())
 }

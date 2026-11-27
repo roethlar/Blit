@@ -336,6 +336,13 @@ fn status_to_fault(status: Status) -> SessionFault {
 ///
 /// A source that is not there is not this function's: the scan says so,
 /// as it does for any path.
+///
+/// cr-r46-6: and a source to be removed that is itself a link, typed
+/// without the `/` — `alias` — is refused before anything is copied too:
+/// no transfer carries a link, and the removal never goes through one, so
+/// what it pointed to was copied and the link then refused. So is a
+/// module's root that is one file: a move of a module's root moves what is
+/// in it, and a file has nothing in it.
 async fn refuse_source_not_as_typed(
     wire_path: &str,
     root: &std::path::Path,
@@ -343,10 +350,35 @@ async fn refuse_source_not_as_typed(
 ) -> Result<(), SessionFault> {
     use blit_core::admin::operand;
     let typed = wire_path.as_bytes();
+    let is_a_link = || async {
+        tokio::fs::symlink_metadata(root)
+            .await
+            .is_ok_and(|entry| entry.file_type().is_symlink())
+    };
     // cr-uv3-5: the module's root too, when a `.` was typed after it —
     // it arrives as `./`, and as the empty path when nothing was said. A
     // module can itself be one file.
     if !operand::names_a_directory(typed) {
+        if removed_after && is_a_link().await {
+            return Err(SessionFault::refusal(
+                Code::ProtocolViolation,
+                blit_core::moved::a_link_as_the_source(wire_path),
+            ));
+        }
+        if removed_after
+            && operand::is_the_root(typed)
+            && tokio::fs::metadata(root)
+                .await
+                .is_ok_and(|found| !found.is_dir())
+        {
+            return Err(SessionFault::refusal(
+                Code::ProtocolViolation,
+                format!(
+                    "source '{wire_path}' is a module that is one file: a move of a module \
+                     moves what is in it, and leaves the module itself"
+                ),
+            ));
+        }
         return Ok(());
     }
     let Ok(found) = tokio::fs::metadata(root).await else {
@@ -358,10 +390,7 @@ async fn refuse_source_not_as_typed(
             format!("source '{wire_path}': Not a directory"),
         ));
     }
-    let is_a_link = tokio::fs::symlink_metadata(root)
-        .await
-        .is_ok_and(|entry| entry.file_type().is_symlink());
-    if removed_after && is_a_link {
+    if removed_after && is_a_link().await {
         return Err(SessionFault::refusal(
             Code::ProtocolViolation,
             blit_core::moved::a_link_typed_as_a_directory(wire_path),

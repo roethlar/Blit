@@ -1,5 +1,5 @@
 use super::admin::{
-    filesystem_space_for_path, list_completions, read_operands, read_start,
+    filesystem_space_for_path, list_completions, read_operands_of, read_start,
     split_completion_prefix, stream_disk_usage, stream_find, stream_removal, typed_bytes,
 };
 use super::util::{internal_err, resolve_contained_path, resolve_module};
@@ -168,7 +168,9 @@ impl BlitService {
                 module.name
             )));
         }
-        let operands = read_operands(req.paths, req.raw_paths)?;
+        // cr-r46-6: a move's removal — one that names the sessions that
+        // copied — may name the module's root: what is in it goes.
+        let operands = read_operands_of(req.paths, req.raw_paths, !req.sent_tickets.is_empty())?;
         let options = blit_core::deletion::RmOptions {
             recursive: req.recursive,
             force: req.force,
