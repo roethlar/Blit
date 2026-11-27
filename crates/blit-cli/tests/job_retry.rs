@@ -49,24 +49,31 @@ fn blit_with_no_room_past(ctx: &TestContext, kib: u32, args: &[&str]) -> Output 
     run_with_timeout(cmd, Duration::from_secs(60))
 }
 
-/// ci-macos-clone-no-room: whether a run made under
-/// [`blit_with_no_room_past`] met no limit at all — it exited 0 and `landed`
-/// holds every byte of `whole`. On macOS a copy within one APFS volume is a
-/// clone: no byte is written, so a limit on a file's size fails nothing, and
-/// the guards that need a write to fail have nothing to check there. Nothing
-/// else passes for it — a run that exits 0 without the whole file reported
-/// success for a copy that did not land — and anywhere but macOS it is the
-/// limit that failed, which the guards say.
+/// cr-jlr1-5: `files`, each `(path, bytes)` under `dir` in the daemon's
+/// module, served for a run that must fail to write for want of room; the
+/// endpoint that names `dir` there. Pulled from the daemon, the bytes reach
+/// this machine over the wire and are written here, by the command
+/// [`blit_with_no_room_past`] limits: no clone can carry them, whatever the
+/// filesystem, so the write meets the limit everywhere. Copied within one
+/// volume a file can be a clone (APFS `clonefile`), which writes no byte for
+/// a limit on a file's size to fail: the guards stood down on macOS
+/// (ci-macos-clone-no-room) and asserted nothing of the retry there.
+///
+/// Such a run is pulled with [`IN_STREAM`]: the failure is then the one
+/// file's, as on a local copy. (Over the TCP data plane, a whole-file
+/// record whose write fails ends the session instead — a fault of its own,
+/// not these guards' subject.)
 #[cfg(unix)]
-fn met_no_limit(ran: &Output, landed: &Path, whole: &[u8]) -> bool {
-    let unlimited =
-        ran.status.code() == Some(0) && fs::read(landed).is_ok_and(|bytes| bytes == whole);
-    assert!(
-        !unlimited || cfg!(target_os = "macos"),
-        "the limit on a file's size did not hold here: {}",
-        text(&ran.stderr)
-    );
-    unlimited
+const IN_STREAM: &str = "--force-grpc";
+
+#[cfg(unix)]
+fn served(ctx: &TestContext, dir: &str, files: &[(&str, &[u8])]) -> String {
+    for (path, bytes) in files {
+        let at = ctx.module_dir.join(dir).join(path);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, bytes).unwrap();
+    }
+    format!("127.0.0.1:{}:/test/{dir}", ctx.daemon_port)
 }
 
 /// Two source files; one cannot land because a folder occupies its
@@ -796,35 +803,39 @@ fn a_retry_of_a_child_does_not_take_a_file_of_its_name_for_it() {
 /// place could carry. The failed write now removes what it made. With
 /// nothing there the retry copies the file; with a file there, whoever
 /// put it and whatever time it bears, the retry keeps it.
+///
+/// cr-jlr1-5: the source is the daemon's ([`served`]), so the write fails
+/// for want of room on every system, and the retry is asserted on every
+/// one: a local copy of it was a clone on APFS, and the guard stood down.
 #[cfg(unix)]
 #[test]
 fn an_ignore_existing_run_leaves_no_partial_for_a_retry_to_write_over() {
     for put in ["nothing", "a file", "a file with a time of 1985"] {
         let ctx = TestContext::new();
-        let src = ctx.workspace.join("big.bin");
         let dst = ctx.workspace.join("dst");
         let whole = vec![b'w'; 128 * 1024];
-        fs::write(&src, &whole).unwrap();
+        let src = format!("{}/big.bin", served(&ctx, "in", &[("big.bin", &whole)]));
         let first = blit_with_no_room_past(
             &ctx,
             64,
             &[
                 "copy",
+                IN_STREAM,
                 "--resume",
                 "--ignore-existing",
                 "--retries",
                 "0",
-                &src.display().to_string(),
+                &src,
                 &arg(&dst),
             ],
         );
         let said = format!("{}{}", text(&first.stdout), text(&first.stderr));
         let left = dst.join("big.bin");
-        if met_no_limit(&first, &left, &whole) {
-            eprintln!("the copy here is a clone, which no size limit fails: nothing to check");
-            return;
-        }
-        assert_eq!(first.status.code(), Some(EXIT_PARTIAL_FAILURE), "{said}");
+        assert_eq!(
+            first.status.code(),
+            Some(EXIT_PARTIAL_FAILURE),
+            "{put}: {said}"
+        );
         assert!(
             fs::symlink_metadata(&left).is_err(),
             "{put}: the failed write removed what it had made\n{said}"
@@ -998,27 +1009,31 @@ fn a_size_only_retry_does_not_call_a_file_of_the_right_length_copied() {
 /// place it had failed at untouched. The run's record keeps what it
 /// decided. And the other way about: a run that wrote under `backup/src/`
 /// is retried there though `backup` has gone since.
+///
+/// cr-jlr1-5: with `backup` not there yet, nothing can stand in the way of
+/// a file, so the file fails for want of room — its source the daemon's
+/// ([`served`]), so the write fails on every system and the retry is
+/// asserted on every one: a local copy of it was a clone on APFS, and the
+/// guard stood down.
 #[test]
 fn a_retry_writes_where_the_run_it_retries_wrote() {
     for there_at_first in [false, true] {
         let ctx = TestContext::new();
         let src = ctx.workspace.join("src");
         let backup = ctx.workspace.join("backup");
-        fs::create_dir_all(&src).unwrap();
-        fs::write(src.join("landed.txt"), b"alpha").unwrap();
-        fs::write(src.join("blocked.txt"), b"lands on retry").unwrap();
         // Where the run will write: a folder in the way of one file.
         let root = if there_at_first {
             backup.join("src")
         } else {
             backup.clone()
         };
-        if there_at_first {
-            fs::create_dir_all(root.join("blocked.txt")).unwrap();
-        }
         // No `/` after either: the second is a name, not "into here".
-        let typed = [src.display().to_string(), backup.display().to_string()];
         let first = if there_at_first {
+            fs::create_dir_all(&src).unwrap();
+            fs::write(src.join("landed.txt"), b"alpha").unwrap();
+            fs::write(src.join("blocked.txt"), b"lands on retry").unwrap();
+            fs::create_dir_all(root.join("blocked.txt")).unwrap();
+            let typed = [src.display().to_string(), backup.display().to_string()];
             blit(&ctx, &["copy", "--retries", "0", &typed[0], &typed[1]])
         } else {
             // Nothing can stand in a folder that is not there yet: the
@@ -1027,18 +1042,23 @@ fn a_retry_writes_where_the_run_it_retries_wrote() {
             continue;
             #[cfg(unix)]
             {
-                fs::write(src.join("blocked.txt"), vec![b'w'; 128 * 1024]).unwrap();
-                blit_with_no_room_past(&ctx, 64, &["copy", "--retries", "0", &typed[0], &typed[1]])
+                let blocked = vec![b'w'; 128 * 1024];
+                let typed = [
+                    served(
+                        &ctx,
+                        "src",
+                        &[("landed.txt", b"alpha"), ("blocked.txt", &blocked)],
+                    ),
+                    backup.display().to_string(),
+                ];
+                blit_with_no_room_past(
+                    &ctx,
+                    64,
+                    &["copy", IN_STREAM, "--retries", "0", &typed[0], &typed[1]],
+                )
             }
         };
         let said = format!("{}{}", text(&first.stdout), text(&first.stderr));
-        #[cfg(unix)]
-        if !there_at_first
-            && met_no_limit(&first, &root.join("blocked.txt"), &vec![b'w'; 128 * 1024])
-        {
-            eprintln!("the copy here is a clone, which no size limit fails: nothing to check");
-            continue;
-        }
         assert_eq!(
             first.status.code(),
             Some(EXIT_PARTIAL_FAILURE),
