@@ -1,140 +1,202 @@
-# BLIT(1) blit Manual
+# BLIT(1) blit 1.0.0 Manual
 % Blit v2 Team
-% 2026-11-21
+% 2026-11-27
 
 ## NAME
-blit – local and hybrid-transport file transfer CLI
+blit – copy, mirror and move files between local paths and blit daemons
 
 ## SYNOPSIS
-`blit copy [OPTIONS] <SOURCE> <DESTINATION>`
-`blit mirror [OPTIONS] [--yes] <SOURCE> <DESTINATION>`
-`blit move [OPTIONS] [--yes] <SOURCE> <DESTINATION>`
-`blit scan [--wait <SECONDS>] [--json]`
-`blit list <REMOTE> [--json]`
-`blit list-modules <REMOTE> [--json]`
-`blit ls [-a] [-l] [-h] [--json] <TARGET>`
-`blit du [-a] [-s] [-d <N>] [-h] [--json] <REMOTE>`
-`blit df [-h] [-k] [--json] <REMOTE>`
-`blit rm [-r] [-f] [-y] [--json] <REMOTE>...`
-`blit find [--json] [-y] <REMOTE> [-name <PATTERN>] [-iname <PATTERN>] [-type f|d|l] [-maxdepth <N>] [-size [+|-]<N>[c|k|M|G]] [-mtime [+|-]<N>] [-delete]`
-`blit completions shell <SHELL>`
-`blit completions remote <REMOTE> [--prefix <STR>] [--files] [--dirs]`
-`blit profile [--limit <N>] [--json]`
-`blit diagnostics perf [--limit <N>] [--enable|--disable] [--clear]`
-`blit diagnostics dump [--json] <SOURCE> <DESTINATION>`
+```
+blit copy   [OPTIONS] SOURCE DESTINATION
+blit mirror [OPTIONS] SOURCE DESTINATION
+blit move   [OPTIONS] SOURCE DESTINATION
+blit check  [OPTIONS] SOURCE DESTINATION
+blit scan [--wait SECONDS] [--json]
+blit list-modules [--json] HOST
+blit ls [-a] [-l] [-h] [--json] TARGET
+blit du [-a] [-s] [-d N] [-h] [--json] TARGET
+blit df [-h] [-k] [--json] TARGET
+blit rm [-r] [-f] [-y] [--json] TARGET...
+blit find [--json] [-y] TARGET [EXPRESSION...]
+blit completions shell SHELL
+blit completions remote [--files] [--dirs] [--prefix PREFIX] TARGET
+blit profile [--limit N] [--json]
+blit diagnostics perf [--limit N] [--enable | --disable] [--clear] [--json]
+blit diagnostics dump [--json] SOURCE DESTINATION
+blit jobs list [--recent-limit N] [--json] [HOST]
+blit jobs log [--json] [--role ROLE] HOST JOB_ID
+blit jobs log [--json] JOB | FILE
+blit jobs watch [--timeout-secs N] [--json] HOST TRANSFER_ID
+blit jobs cancel [--json] HOST TRANSFER_ID
+blit jobs save JOB_ID NAME
+blit jobs export JOB | NAME FILE
+blit jobs run NAME | FILE
+blit jobs retry JOB | FILE
+blit jobs delete NAME
+blit help [COMMAND...]
+blit --version
+```
 
 ## DESCRIPTION
-`blit` drives the v2 streaming transfer engine. It supports local transfers and
-remote operations via a hybrid TCP/gRPC transport.
+`blit` copies files. A source or a destination is a path on this machine or
+a path on a machine that runs `blit-daemon(1)`. Both may be on daemons: then
+the destination daemon fetches the files from the source daemon itself.
 
-### Transfer Commands
-- `copy` copies a `<SOURCE>` (file or directory) to `<DESTINATION>` without deleting extraneous files.
-- `mirror` performs the same copy but removes files that are only present at the destination.
-- `move` mirrors the source into the destination and then removes the original tree.
+- `copy` sends the files of SOURCE to DESTINATION. It deletes nothing.
+- `mirror` does what `copy` does, then deletes what the destination holds
+  and the source does not. See FILTERS for what is in reach of the deletion.
+- `move` does what `copy` does, then removes SOURCE.
+- `check` compares two trees on this machine and changes nothing.
+- `scan`, `list-modules`, `ls`, `du`, `df`, `rm` and `find` work on daemons
+  and the files they hold.
+- `jobs` lists, shows, keeps and runs again the transfers made here and on
+  daemons. See JOBS.
+- `completions`, `profile` and `diagnostics` are tools around the rest.
 
-Both file and directory sources are supported. For files, the destination
-resolution rules (below) determine whether the file is renamed, placed into
-a directory, or treated as an exact target path.
+Run `blit COMMAND --help` for a command's options; `-h` prints a shorter
+form. `blit help COMMAND` is the same as `blit COMMAND --help`.
 
-### Destination Semantics (rsync-style)
+## LOCATIONS
+SOURCE and DESTINATION of `copy`, `mirror` and `move` take these forms:
 
-`copy`, `mirror`, and `move` resolve the destination using rsync's
-trailing-slash convention, applied identically regardless of which side is
-local or remote:
+| Form | Meaning |
+|---|---|
+| `./name`, `/abs/path`, `../up`, `~/x`, `dir/file` | A path on this machine. |
+| `C:\path`, `C:/path`, `\\server\share` | A path on this machine (Windows). |
+| `HOST:/MODULE/PATH` | PATH inside the module MODULE of the daemon on HOST. |
+| `HOST:/MODULE/` | The top of that module. |
+| `HOST://PATH` | PATH inside the daemon's default root. |
+| `HOST:PORT:/MODULE/PATH`, `HOST:PORT://PATH` | The same, on another port than 9031. |
+| `[IPV6]:/MODULE/PATH`, `[IPV6]:PORT:/MODULE/PATH` | An IPv6 address is written in brackets. |
+
+The rules behind the table:
+
+- A word that begins with `.`, `/`, `\` or `~`, or holds a `/` but no `:/`,
+  is a local path.
+- A bare word with no `/` at all (`backup`) is a HOST, not a local path.
+  `blit copy src dst` is refused for that reason; write `./src` and `./dst`.
+  The refusal says so when a file or folder of that name is here.
+- `HOST:/MODULE` without the `/` after the module is refused: write
+  `HOST:/MODULE/`.
+- A bare HOST, or `HOST:`, names no module and is refused as a source or a
+  destination.
+- A remote path uses `/`. `HOST:\module\path` is refused.
+- `HOST:PORT//path` (two slashes, no colon) is a local path. `blit` warns
+  that it looks like a daemon address; `HOST:PORT://path` is the root form.
+- `~` is not expanded by `blit`; the shell expands it.
+
+### The trailing slash
+`copy`, `mirror` and `move` decide where the source goes by a slash at the
+end of each argument, on every pair of local and remote ends:
 
 | Invocation | Result |
 |---|---|
-| `blit copy SRC DEST/` or `blit copy SRC DEST` when `DEST` is an existing dir | `DEST/<basename(SRC)>/...` (nest) |
-| `blit copy SRC/ DEST` or `blit copy SRC/. DEST` | `DEST/...` (merge contents) |
-| `blit copy SRC DEST` when `DEST` does not exist | `DEST/...` (DEST becomes copy of SRC) |
-| `blit copy file.txt DEST/` | `DEST/file.txt` |
-| `blit copy file.txt renamed.txt` (renamed.txt does not exist) | `renamed.txt` (rename) |
+| `blit copy ./src/ ./dst` | the contents of `src` go into `dst` |
+| `blit copy ./src/. ./dst` | the same |
+| `blit copy ./src ./dst/` | `dst/src/...` |
+| `blit copy ./src ./dst`, `dst` an existing directory | `dst/src/...` |
+| `blit copy ./src ./dst`, no `dst` | `dst` becomes the copy of `src` |
+| `blit copy ./file.txt ./dst/` | `dst/file.txt` |
+| `blit copy ./file.txt ./new.txt`, no `new.txt` | `new.txt` |
 
-The rule: a trailing slash (or `/.`) on the **source** means "copy the
-contents of this directory". Without a trailing slash, whether the source's
-basename is appended depends on the destination — if the destination has a
-trailing slash or is an existing directory, the source is nested under it;
-otherwise the destination path is used as the exact target.
+A `/` (or `/.`, or the source `.` alone) at the end of SOURCE means its
+contents. Without one, the source's name is added to DESTINATION when
+DESTINATION ends in `/` or is an existing local directory; otherwise
+DESTINATION is the exact target. For a remote DESTINATION only the slash
+counts: the daemon is not asked whether a directory is there. On Windows
+`\` and `\.` count as a slash.
 
-On Windows, trailing `\` and `\.` are also recognized. For remote
-destinations, only the trailing slash is consulted (no directory probe).
+`move` removes SOURCE as typed, the directory itself included, also when it
+ends in `/`.
 
+A source and destination that are the same path are refused, and so is a
+destination that holds the source. `copy` and `mirror` into a directory
+below the source are allowed and leave that directory out of the source;
+`move` into one is refused.
 
-Any `<SOURCE>` or `<DESTINATION>` may be a local path or a remote endpoint:
-- `server:/module/path` (explicit module export)
-- `server://path` (default root export, if configured)
-- `server` (implies default root)
+## COMMANDS
 
-**Note:** Remote paths must use forward slashes (`/`), not backslashes (`\`), regardless of platform.
-Incorrect: `server:\module\path` — Correct: `server:/module/path`
+### copy, mirror, move
+```
+blit copy   [OPTIONS] SOURCE DESTINATION
+blit mirror [OPTIONS] SOURCE DESTINATION
+blit move   [OPTIONS] SOURCE DESTINATION
+```
 
-Remote-to-remote transfers are supported (e.g., `blit copy server1:/mod/A server2:/mod/B`).
-The CLI asks the destination daemon to pull directly from the source daemon,
-so payload bytes flow source→destination and never cross the CLI host. The
-destination daemon must opt in with `[delegation] allow_delegated_pull =
-true`; if its gate rejects the request, the CLI fails with the daemon's
-reason — there is no fallback route. If the destination cannot reach the
-source but this host can reach both, run two commands: pull to a local
-path, then push it.
+SOURCE is a file or a directory. The options are listed under TRANSFER
+OPTIONS. What is sent is decided as HOW A FILE IS JUDGED UP TO DATE says,
+limited by FILTERS; WHAT A TRANSFER CARRIES says what arrives.
 
-### Admin Commands
-- `scan` discovers blit daemons on the local network via mDNS.
-- `list` smart-dispatches by target shape: a bare host (`server`,
-  `server:9031`) routes to `list-modules`; a target with a module
-  or path (`server:/module/`) routes to `ls`.
-- `list-modules` lists modules exported by a daemon.
-- `ls`, `du`, `df`, `rm` and `find` do on a daemon what the Unix
-  commands of those names do on a local disk. See UTILITY COMMANDS.
-- `completions shell <SHELL>` writes a clap-generated shell-completion
-  script to stdout (bash/zsh/fish/powershell/elvish). Source it from
-  your shell's rc file or completion directory.
-- `completions remote <REMOTE>` returns daemon-side path completions
-  via the `CompletePath` RPC. Used internally by the generated shell
-  scripts for `server:/module/<TAB>`-style completion; usable
-  directly for scripting too.
-- `profile` prints local performance history records and the
-  predictor's coefficients per transfer mode (`--json` for
-  scripting). Reads `perf_local.jsonl` and the predictor state
-  file; no network access.
-- `jobs list [<host>]` lists the jobs run on this machine, newest first,
-  with how each ended — a `--detach` job's outcome is fetched from its
-  daemon; with a host, that daemon's active and recent transfers.
-- `jobs log [<host>] <job-id>` shows a job's log: every file copied,
-  sent, deleted and failed, with phase times. Without a host it reads
-  this machine's log of the job; `jobs log <file>` reads a log file.
-  `--json` prints the raw events; `--role` picks one of a daemon's logs.
-- `jobs save <job-id> <name>` keeps a job run here as a saved job;
-  `jobs export <job-id|name> <file>` writes a run (with how it went) or a
-  saved job to a file; `jobs run <name|file>` runs a saved job or a job
-  file again, only on the machine it was made on (a job file is given as
-  a path, `./job.json`; a bare word is a saved job's name); `jobs delete <name>`
-  deletes a saved job. `jobs retry <job-id|file>` sends again only the
-  files a job run here failed to send, with its own options, as a new
-  run (a move's retry runs the move again, so its source goes only once
-  everything has landed). `copy`, `mirror` and `move` take `--save <name>`
-  (keep this command as a saved job) and `--export <file>` (write its job
-  and how the run went).
-- `jobs watch <host> <job-id>` follows a daemon's job to its end;
-  `jobs cancel <host> <job-id>` stops it.
+`mirror` asks before it deletes, unless `-y` or `--dry-run` is given. See
+EXIT STATUS for how the question is answered.
 
-## UTILITY COMMANDS
+`move` asks before it starts, unless `-y` is given. It sends every file
+whatever the destination holds; with `--checksum` it leaves out the files
+whose contents are already there. It removes the source only when every
+file landed; otherwise it keeps the source and fails. The source is removed
+whole: empty directories and symbolic links in it, which a transfer does
+not carry, are lost.
+
+`move` refuses `--dry-run`, `--detach`, `--null`, `--ignore-existing`,
+`--force`, `--ignore-times`, `--size-only`, `--ignore-case`, `--match-case`
+and every filter option, naming the option. `--delete-scope` has no effect
+on `copy` or `move`.
+
+### check
+`blit check [OPTIONS] SOURCE DESTINATION`
+
+Compares two directory trees on this machine; a daemon path is not taken.
+Nothing is changed and nothing is sent. It looks at regular files only:
+symbolic links, special files and empty directories are passed over, so two
+trees that differ only in those are reported the same. A file at a path
+where the other side has a directory is reported as a difference.
+
+A file matches when its size is the same and its modification times are no
+more than 2 seconds apart. This is not the rule `copy` uses: a same-size
+destination file newer than the source is left alone by `copy` and
+reported by `check` as `mtime differs`.
+
+- `-c`, `--checksum` — compare the contents of same-size files by BLAKE3
+  hash instead of their times.
+- `--one-way` — report only what the destination lacks or holds
+  differently, not what it holds and the source does not.
+- `--json` — print one JSON document: `matching`, `differing`,
+  `missing_on_src`, `missing_on_dest`, `errors`.
+- The filter options of FILTERS, with the same meaning as for `copy`.
+
+### scan
+`blit scan [--wait SECONDS] [--json]`
+
+Lists the daemons that announce themselves on the local network by mDNS.
+
+- `--wait SECONDS` — how long to listen (default 2).
+- `--json` — print a JSON array.
+
+### list-modules
+`blit list-modules [--json] HOST`
+
+Lists the modules of the daemon on HOST (`server` or `server:port`): each
+module's name, `rw` or `ro`, and its path on the daemon. `--json` prints a
+JSON array. `blit ls HOST` prints the same.
+
+### ls, du, df, rm, find
 `ls`, `du`, `df`, `rm` and `find` do on a daemon what the Unix commands of
 those names do on a local disk. The daemon does the work, on its own disk,
 in one request, so a tree on a network share is listed, measured, searched
 or removed without a network filesystem's cost for every file.
 
 Each takes the options listed under it and means by them what its namesake
-means; what it prints and its exit status are its namesake's. Any other
-option, test or operator is refused by name before anything is asked of
-the daemon. The reference is GNU coreutils and findutils under `C.UTF-8`,
-on every platform; where a command differs from its namesake, its section
-says so.
+means; what it prints is its namesake's. Any other option, test or
+operator is refused by name before anything is asked of the daemon. The
+reference is GNU coreutils and findutils under `C.UTF-8`, on every
+platform; where a command differs from its namesake, its section says so.
 
 For all five:
 
 - The path is `HOST:/MODULE/PATH`, or `HOST://PATH` for a daemon's default
   root. It is read as typed: a `/` after it names the directory — what a
   symbolic link there points to — as it does to the Unix commands.
+- Only `ls` takes a path on this machine; the other four refuse one.
 - A symbolic link met below the path is an entry of its own and is never
   followed.
 - A name that is not valid UTF-8 is printed, matched and removed as the
@@ -148,8 +210,8 @@ For all five:
 - `-h` is the namesake's `-h` where it has one (`ls`, `du`, `df`). Help is
   `--help`.
 
-### ls
-`blit ls [-a] [-l] [-h] [--json] <TARGET>`
+#### ls
+`blit ls [-a] [-l] [-h] [--json] TARGET`
 
 Names, one per line and nothing else, sorted as `ls` sorts them (`A`, `a`,
 `b`); names that begin with `.` are hidden. A path that is no directory is
@@ -166,38 +228,33 @@ either way.
   zone) and its name — a link with ` -> ` and where it points.
 - `-h`, `--human-readable` — with `-l`, sizes in powers of 1024.
 
-Exit status: 0; 1 when an entry could not be read; 2 when the path itself
-could not be listed.
-
 Unlike `ls`: one path to a command; one name to a line always, with no
 columns and no quoting on a terminal; `-l` has no permission, link-count,
 owner or group columns — a listing does not carry them; a module's `..` is
 the module; a path that is a symbolic link out of its module is refused.
-`TARGET` may be a path on this machine, written as a path (`./dir`); a
-bare word is a host, whose modules are listed (`blit list` is the same
-command).
+TARGET may be a path on this machine, written as a path (`./dir`); a bare
+word is a host, whose modules are listed. `blit list` is another name for
+`blit ls`.
 
-### du
-`blit du [-a] [-s] [-d <N>] [-h] [--json] <REMOTE>`
+#### du
+`blit du [-a] [-s] [-d N] [-h] [--json] TARGET`
 
 One line for each directory, an entry after everything below it and the
 path given last: `SIZE<TAB>PATH`, each path beginning with the path as
 typed, sizes in 1K blocks of allocated space. A file with several hard
-links is counted once.
+links is counted once. A file given as the path prints its own line.
 
 - `-a`, `--all` — a line for every file as well.
 - `-s`, `--summarize` — the total for the path given, alone.
-- `-d <N>`, `--max-depth=<N>` — lines only for entries at most N levels
+- `-d N`, `--max-depth N` — lines only for entries at most N levels
   below the path given; the totals count everything.
 - `-h`, `--human-readable` — sizes in powers of 1024 (`4.0K`, `12M`).
 
-Exit status: 0; 1 when something could not be read.
-
 Unlike `du`: one path to a command; a daemon on Windows counts a file's
-length, where Unix counts the blocks allocated to it.
+length rounded up to 1K, where Unix counts the blocks allocated to it.
 
-### df
-`blit df [-h] [-k] [--json] <REMOTE>`
+#### df
+`blit df [-h] [-k] [--json] TARGET`
 
 The filesystem that holds the path, as `df -k` prints it: the header
 `Filesystem 1K-blocks Used Available Use%`, then one line with the path
@@ -210,14 +267,14 @@ reports that mount.
 Unlike `df`: one path to a command; the first column is the path asked
 about, not a device's name, and there is no `Mounted on` column.
 
-### rm
-`blit rm [-r] [-f] [-y] [--json] <REMOTE>...`
+#### rm
+`blit rm [-r] [-f] [-y] [--json] TARGET...`
 
 Removes each path, one request to each daemon named. Nothing is printed
 when everything went; each entry that could not be removed is reported as
-`rm` reports it, the other paths are still processed, and the exit status
-is 0 only when every path is gone. A symbolic link is removed as the link.
-A wildcard in a path is not expanded: it is a name.
+`rm` reports it, and the other paths are still processed. A symbolic link
+is removed as the link. A wildcard in a path is not expanded: it is a
+name.
 
 - `-r`, `-R`, `--recursive` — remove directories and what is in them. A
   directory without it is refused (`Is a directory`).
@@ -225,153 +282,624 @@ A wildcard in a path is not expanded: it is a name.
 - `-y`, `--yes` — do not ask.
 
 Unlike `rm`: **it asks once, before anything is removed**, as `mirror` and
-`move` do, naming the paths; `-y` or `-f` skips the question. Answering no
-removes nothing and exits 0; when no answer can be read (a script that
-passed neither option) nothing is removed and the exit status is 1. A
-module itself, and anything in a read-only module, is refused. A path that
-is a symbolic link typed with a `/` after it (`link/`) is not removed
-through: `rm` empties the directory the link points to, `blit rm` says
+`move` do, naming the paths; `-y` or `-f` skips the question. A module
+itself, and anything in a read-only module, is refused. A path that is a
+symbolic link typed with a `/` after it (`link/`) is not removed through:
+`rm` empties the directory the link points to, `blit rm` says
 `Not a directory` and removes nothing.
 
-### find
-`blit find [--json] [-y] <REMOTE> [-name <PATTERN>] [-iname <PATTERN>] [-type f|d|l] [-maxdepth <N>] [-size [+|-]<N>[c|k|M|G]] [-mtime [+|-]<N>] [-delete]`
+#### find
+`blit find [--json] [-y] TARGET [EXPRESSION...]`
 
 One path to a line, each beginning with the path as typed, for every
 entry all the tests given hold for — the path itself included, a
 directory before what is in it.
 
-- `-name <PATTERN>` — the entry's own name fits the pattern: `*`, `?`,
+- `-name PATTERN` — the entry's own name fits the pattern: `*`, `?`,
   `[...]` (ranges, `!` or `^` to negate, `[:alpha:]`-style classes) and
   `\` for the next character as itself. A leading `.` is matched like any
   character. Quote the pattern from the shell.
-- `-iname <PATTERN>` — the same, ignoring case as `find` does.
+- `-iname PATTERN` — the same, ignoring case as `find` does.
 - `-type f|d|l` — a regular file, a directory, a symbolic link.
-- `-maxdepth <N>` — enter nothing more than N levels below the path.
-- `-size [+|-]<N>[c|k|M|G]` — the entry's size, in units rounded UP,
+- `-maxdepth N` — enter nothing more than N levels below the path.
+- `-size [+|-]N[c|k|M|G]` — the entry's size, in units rounded UP,
   against N: 512-byte blocks with no letter, bytes with `c`, then kibi-,
   mebi- and gibibytes. `+N` is more than N, `-N` less.
-- `-mtime [+|-]<N>` — whole 24-hour periods since the entry was last
+- `-mtime [+|-]N` — whole 24-hour periods since the entry was last
   written, any part of one dropped, by the daemon's clock.
 - `-delete` — REMOVE every entry the tests hold for, and print nothing
   but what could not be removed: what is in a directory before the
   directory, a directory only when that leaves it empty (`cannot delete
-  ‘PATH’: Directory not empty`, exit status 1), going on past what will
-  not go. It must be the last word: in `find` a test written after it
-  does not limit it, so anything after it is refused. The same expression
-  without `-delete` lists what it would try to remove.
+  ‘PATH’: Directory not empty`), going on past what will not go. It must
+  be the last word: in `find` a test written after it does not limit it,
+  so anything after it is refused. The same expression without `-delete`
+  lists what it would try to remove.
 - `-y`, `--yes` — do not ask before `-delete`.
-
-Exit status: 0; 1 when something could not be read or removed.
 
 Unlike `find`: one path to a command; no operators (`-o`, `!`,
 parentheses) and no other test or action — every test given must hold.
-`-delete` **asks once before anything is removed**, with the same rule as
-`rm` for no answer; it is refused in a read-only module and never removes
-a module itself; and it removes nothing by a path that goes through a
-symbolic link — `find link/ -delete` empties the directory the link
-points to, and `find alias/entry -delete` removes through `alias`, where
-`blit find` says so and removes nothing. Such a path is still listed.
-Stopping the command stops the removal on the daemon; what had gone by
-then is gone.
+`-delete` **asks once before anything is removed**; it is refused in a
+read-only module and never removes a module itself; and it removes nothing
+by a path that goes through a symbolic link — `find link/ -delete` empties
+the directory the link points to, and `find alias/entry -delete` removes
+through `alias`, where `blit find` says so and removes nothing. Such a path
+is still listed. Stopping the command stops the removal on the daemon; what
+had gone by then is gone.
 
-## OPTIONS
-### Transfer Options
-- `--dry-run`  
-  Enumerate and plan the transfer without modifying the destination.
+### completions
+`blit completions shell SHELL`
 
-- `--checksum`  
-  Force checksum validation for changed files (metadata comparison is the default).
+Writes a shell-completion script to standard output. SHELL is `bash`,
+`elvish`, `fish`, `powershell` or `zsh`. For example:
 
-- `--resume`  
-  Use block-level comparison to continue eligible partial files. This applies
-  to local, push, pull, and remote-to-remote transfers.
+```
+blit completions shell bash > ~/.local/share/bash-completion/completions/blit
+blit completions shell zsh  > "${fpath[1]}/_blit"
+blit completions shell fish > ~/.config/fish/completions/blit.fish
+```
 
-- `--retry <N>`
-  Retry up to `N` times after a transient failure. Each attempt re-runs
-  destination comparison, so normal comparison skips files now complete;
-  flags that force copying still apply. With `--resume`, eligible partial
-  files continue at block granularity. The default is 0 (no retries).
+`blit completions remote [--files] [--dirs] [--prefix PREFIX] TARGET`
 
-- `--wait <SECONDS>`
-  Wait this many seconds between retries (default: 5).
+Prints the entries of the daemon directory TARGET (`server:/module/` or a
+directory below it), one per line, directories with a `/` after them. The
+generated scripts use it to complete `server:/module/<TAB>`.
 
-- `--verbose`  
-  Emit detailed transfer diagnostics.
+- `--files` — only files.
+- `--dirs` — only directories.
+- `--prefix PREFIX` — only entries whose names begin with PREFIX. TARGET
+  itself must name a directory.
 
-- `--progress`  
-  Show an interactive ASCII spinner while the transfer runs.
+### profile
+`blit profile [--limit N] [--json]`
 
-- `--force-grpc`
-  Bypass the TCP data plane negotiation and stream payloads over gRPC.
+Prints the performance history kept on this machine (`perf_local.jsonl`):
+whether it is being recorded, and the runs per route. It reads no network.
 
-- `--yes`, `-y` (mirror, move)
-  Skip the confirmation prompt for destructive operations. By default, `mirror`
-  prompts before deleting extraneous files at the destination, and `move` prompts
-  before deleting the source after transfer.
+- `--limit N` — the most recent N records (default 50).
+- `--json` — print one JSON document.
 
-### Admin Options
-- `--wait <SECONDS>` (scan)  
-  Duration to wait for mDNS responses (default: 2).
+### diagnostics
+`blit diagnostics perf [--limit N] [--enable | --disable] [--clear] [--json]`
 
-- The options of `ls`, `du`, `df`, `rm` and `find` are listed with each
-  command under UTILITY COMMANDS.
+Shows the performance history and turns its recording on or off.
+
+- `--limit N` — the most recent N records (default 50; 0 for all).
+- `--enable`, `--disable` — record, or stop recording, from now on. The
+  choice is kept in `settings.json`.
+- `--clear` — remove the history file.
+- `--json` — print one JSON document.
+
+`blit diagnostics dump [--json] SOURCE DESTINATION`
+
+Prints what `blit` sees for a SOURCE and DESTINATION written as for `copy`,
+and transfers nothing: how each is read (local path, or host, port, module
+and path), whether a local one exists, its filesystem and free space, where
+the trailing-slash rule puts the source, and whether two local paths are on
+one device. Attach it to a bug report. `--json` prints it as JSON.
+
+### jobs
+The `jobs` commands are described under JOBS.
+
+### help
+`blit help [COMMAND...]` prints the help of `blit`, or of a command:
+`blit help jobs log`.
+
+## TRANSFER OPTIONS
+The options of `copy`, `mirror` and `move`. Options another section
+describes are named here and described there.
+
+- `--dry-run` — compare and report what would be copied and deleted, and
+  change nothing. Between two local paths only; refused with a daemon at
+  either end. `mirror` asks nothing under it.
+- `-v`, `--verbose` — say more: the run ID first (see JOBS), then
+  planning detail.
+- `-p`, `--progress` — show progress while the transfer runs. It is on by
+  itself when standard output is a terminal and `--json` is not given.
+- `-y`, `--yes` — do not ask before deleting (`mirror`) or before moving
+  (`move`).
+- `--json` — print the summary on standard output as one JSON object. With
+  `-p`, progress goes to standard error as JSON lines.
+- `--detach` — hand a transfer between two daemons to the destination
+  daemon and return once it has started. It prints the daemon's transfer ID
+  and the `blit jobs cancel` and `blit jobs list` commands for it; the
+  daemon finishes the job without `blit`. Refused when either end is local,
+  and by `move`. Retry passes do not apply to a detached job; `blit` says
+  so unless `--retries 0` is given.
+
+Comparison — see HOW A FILE IS JUDGED UP TO DATE:
+`-c`, `--checksum`; `--size-only`; `--ignore-times`; `--ignore-existing`;
+`--force`.
+
+- `--delete-scope SCOPE` — what `mirror` may delete: `subset` (the
+  default) or `all`. See FILTERS.
+
+Reliability — see HOW A FILE IS JUDGED UP TO DATE: `--resume`;
+`-R`, `--retries N`; `-W`, `--retry-wait SECONDS`; `--retry N`;
+`--wait SECS`.
+
+- `--drop-windows-metadata` — discard Windows file attributes and named
+  data streams. Without it, `blit` refuses to copy them to a destination
+  that cannot keep them. With it, `blit` warns that they are lost.
+
+Filtering — see FILTERS: `--exclude PATTERN`, `--include PATTERN`,
+`--match-case`, `--ignore-case`, `--exclude-from FILE`,
+`--include-from FILE`, `--files-from FILE`, `--min-size SIZE`,
+`--max-size SIZE`, `--min-age DURATION`, `--max-age DURATION`.
+
+Jobs — see JOBS: `--save NAME`, `--export FILE`.
+
+Performance and debugging:
+
+- `--force-grpc` — send file data over the daemon's control connection
+  instead of a separate TCP data connection. The summary then says
+  `[gRPC fallback]`.
+- `--null` — read and prepare everything, and write nothing: a benchmark of
+  the reading side. `copy` between two local paths only; `mirror`, `move`
+  and any daemon end refuse it.
+
+## FILTERS
+`copy`, `mirror` and `check` take these options. `move` refuses every one
+of them, because its source removal would remove the files a filter left
+behind. `--exclude`, `--include`, `--exclude-from` and `--include-from` may
+be given more than once; the others once.
+
+- `--exclude PATTERN` — leave out what PATTERN names.
+- `--include PATTERN` — take only files that PATTERN names.
+- `--exclude-from FILE`, `--include-from FILE` — read patterns from FILE.
+- `--ignore-case` — read every pattern of the run ignoring capital
+  letters.
+- `--match-case` — read every pattern exactly as typed. This is the
+  default; saying it only silences the note below. The two cannot be given
+  together.
+- `--files-from FILE` — take only the files FILE lists.
+- `--min-size SIZE`, `--max-size SIZE` — take only files of at least, at
+  most, SIZE.
+- `--min-age DURATION`, `--max-age DURATION` — take only files last
+  modified at least, at most, DURATION ago.
+
+### The order
+When `--files-from` is given, it alone decides: `--include`, `--exclude`,
+the sizes and the ages are not applied. Otherwise a file is taken when it
+fits an `--include` (if any is given), fits no `--exclude`, and its size
+and age are within the limits. A directory an `--exclude` names is not
+read at all. `--include`, sizes and ages apply to files; every directory
+not excluded is walked.
+
+### Patterns
+A pattern is a glob. It is matched against an entry's name and against its
+path below the source, written with `/` between the names on every system.
+
+- `*` matches any run of characters, `/` included: `a/*.txt` names
+  `a/x.txt` and also `a/b/x.txt`.
+- `**` matches any number of directories.
+- `?` matches one byte. `[abc]`, `[a-z]`, `[!abc]` and `[^abc]` match one
+  byte from, or not from, the class. A letter beyond ASCII is more than one
+  byte: `?.txt` does not name `é.txt`, and a class holding such a letter is
+  refused, with the spelling to use instead (`{a,é}.txt` for `[aé].txt`).
+- `{a,b}` matches either alternative.
+- `\` makes the next character plain: `st\*r.txt` names `st*r.txt`; so does
+  `st[*]r.txt`. On Windows `\` separates names instead.
+- A pattern matches exactly as typed: `*cache` names `cache` and not
+  `Cache`, on every system. `--ignore-case` changes that for every pattern
+  of the run. When a pattern holds a letter and neither case option is
+  given, `blit` prints one line saying so — `patterns match exactly as
+  typed; capital letters matter (--ignore-case ignores them)` — on `copy`
+  as a note, on `mirror` in its question when it asks one; `-y` silences
+  it too.
+- A pattern that is not a valid glob is refused before anything is done.
+
+`blit` patterns are not rsync filter rules: there is no `+`/`-` prefix, and
+a leading `/` is an absolute path (below), not the top of the source.
+
+### --exclude
+- A pattern without `/` names every entry of that name, at any depth. A
+  directory it names is left out with everything in it: `--exclude cache`
+  leaves out `cache/` and `a/cache/`.
+- A pattern with a `/` is a path below the source: `--exclude a/cache`
+  leaves out `a/cache` and what is in it, not `cache`.
+- `./` at the start anchors a pattern to the top of the source:
+  `--exclude ./cache` leaves out `cache` and not `a/cache`.
+- A `/` at the end changes nothing: `cache/` is `cache`.
+- An absolute path inside a local source is read as the path below the
+  source. An absolute path outside it, or any absolute path when the source
+  is on a daemon, matches nothing: `blit` says so and goes on.
+
+### --include
+When any `--include` is given, a file is taken only when its name or its
+path below the source fits one of them; `--include '*.log'` takes every
+`.log` file at any depth. `--exclude` still applies to what an include
+takes.
+
+### Pattern files
+`--exclude-from FILE` and `--include-from FILE` add the patterns of FILE to
+those typed. A pattern file is UTF-8 text with one pattern per line.
+Spaces at the start and end of a line are dropped; blank lines and lines
+that begin with `#` are skipped. Write `[ ]` for a space wanted at an edge.
+A line that reads as an rsync rule (`- name`, `+ name`, `!`) is refused,
+with the spelling that names an entry really called that. A file that
+cannot be read stops the command.
+
+### --files-from
+FILE lists files by their paths below the source, one per line. Spaces at
+the start and end of a line are dropped; blank lines and lines that begin
+with `#` are skipped. Names are matched exactly; `--ignore-case` does not
+apply to them.
+
+- Only files are taken. A directory in the list takes nothing: list the
+  files in it.
+- A line that begins with `./`, `../` or `/` names nothing.
+- Each listed name the source does not have as a file — missing, a
+  directory, or a line of the kind above — is reported as a file that did
+  not land. The run then ends with exit status 2, after the retry passes
+  (`--retries`, waiting `--retry-wait`, 30 seconds by default).
+- An empty list sends nothing.
+- The list is read once, when the command starts. A saved job keeps the
+  list's lines, not the file.
+
+### Sizes and ages
+SIZE is a number of bytes, with an optional fraction and suffix: `K`, `M`,
+`G`, `T` for powers of 1000, `Ki`, `Mi`, `Gi`, `Ti` for powers of 1024
+(`100K` is 100000 bytes, `3Ki` is 3072). The suffix is upper case: `3k` is
+refused. Both limits include their own value.
+
+DURATION is a number followed by `s`, `m`, `h`, `d` or `w` (seconds,
+minutes, hours, days, weeks), or several of them together (`1h30m`); a
+bare number is seconds. Zero is refused. Ages are counted from the moment
+the command starts. A file whose time lies in the future passes both age
+limits.
+
+### What mirror deletes
+`--delete-scope subset` (the default) applies the run's filter to the
+destination too. A destination entry is deleted only when the filter would
+take it and the source does not have it. So, under subset, an entry an
+`--exclude` names, a file no `--include` fits, and a file outside the size
+or age limits (judged by the destination file's own size and time) are
+kept.
+
+`--delete-scope all` deletes every destination entry that the filtered
+source does not hold, including the ones the filter left out. When a
+filter is given, `mirror`'s question says so.
+
+With `--files-from`, only listed names are in reach under subset. A listed
+name the source lacks is reported as not landed, and is not deleted under
+either scope — so under subset nothing at all is deleted.
+
+A destination directory the source does not have is deleted with
+everything in it, unless something in it is kept. Empty destination
+directories the source does not have are deleted.
+
+`mirror` deletes nothing when the source could not be read completely (a
+directory it was refused): it fails instead.
+
+## HOW A FILE IS JUDGED UP TO DATE
+A source file is sent when the destination has no file of its name. When
+it has one, the default is:
+
+1. The sizes differ: the file is sent.
+2. The sizes are the same and the source was modified later, counting
+   whole seconds: the file is sent.
+3. Otherwise the file is not sent, and neither file is read.
+
+So a same-size file that is newer at the destination is left alone, and so
+is one changed within the same second, whatever their contents. Use
+`--checksum` when that matters.
+
+- `-c`, `--checksum` — for files of the same size, compare their contents
+  (BLAKE3 hashes) and send those that differ, whatever their times. A file
+  whose contents already match is not sent, and its time is not changed. A
+  daemon started with `--no-server-checksums` refuses it.
+- `--size-only` — send a file only when the sizes differ.
+- `--ignore-times` — send every file.
+- `--force` — send every file. It has the effect of `--ignore-times`.
+- `--ignore-existing` — never send a file the destination already has, in
+  any state; send only new files.
+
+`--checksum` and `--size-only` cannot be given together, nor
+`--ignore-times` with either of them, nor `--ignore-existing` with
+`--force`. Of the other combinations, the first of `--ignore-times`,
+`--force`, `--size-only`, `--checksum` decides; `--ignore-existing` comes
+before all of them.
+
+`move` sends every file; with `--checksum` it leaves out files whose
+contents match.
+
+### Partial files and retries
+- `--resume` — when a file is sent and a copy of it is at the destination,
+  compare the two in 1 MiB blocks by hash and write only the blocks that
+  differ. A write that fails leaves its incomplete copy in place for the
+  next `--resume` run. It works between local paths, to and from a daemon,
+  and between daemons.
+- `-R`, `--retries N` — after the main pass, send again the files that
+  failed — locked, gone, changed while read, refused at the destination —
+  pass after pass, until a pass has no failure or N passes have run
+  (default 1; 0 for none). A retry pass deletes nothing. The files still
+  failing are listed at the end.
+- `-W`, `--retry-wait SECONDS` — wait before each retry pass (default 30).
+  Ctrl-C during the passes or the waits ends the command at once; see EXIT
+  STATUS.
+- `--retry N` — run the whole transfer again, up to N times, after a
+  network failure such as a dropped connection or a stall (default 0).
+  Each run compares again, so files already complete are not sent again;
+  with `--resume`, partial files continue. A daemon that cannot be reached
+  when the command starts is not retried: the command fails at once.
+- `--wait SECS` — wait between those runs (default 5).
+
+## WHAT A TRANSFER CARRIES
+Between two local paths, to a daemon and from one:
+
+- A regular file arrives with its contents, its modification time and its
+  permission bits. Between two local paths the time is exact; through a
+  daemon it is kept to whole seconds.
+- Directories are made as files need them. A directory's own permissions
+  and times are not carried.
+- An empty directory is not carried.
+- A symbolic link is not carried: neither the link nor what it points to,
+  for a link to a file or to a directory. Nothing is said about it.
+- `move` removes its whole source, and so loses the empty directories and
+  symbolic links it did not carry.
+
+At the destination:
+
+- A file name that is a hard link to another file is written through: the
+  other name shows the new contents too.
+- A symbolic link at the destination that points to a place inside the
+  destination is written through: the place it points to gets the file,
+  and the link stays.
+- A symbolic link at the destination that points outside the destination
+  stops the transfer with an error before anything is written; nothing
+  else is copied either. The DESTINATION argument itself may be a link to
+  a directory.
+- A write that fails removes the file it was writing; no half-written file
+  is left (except under `--resume`, above). Under `--ignore-existing` a
+  write that fails removes the partial file it made. Without
+  `--ignore-existing`, when the write was replacing an older file of that
+  name, the older file is gone too.
+- A destination that runs out of space stops the whole transfer, rather
+  than failing that one file.
+
+At the source:
+
+- A file that cannot be read is reported as a file that did not land.
+- A directory that cannot be read is skipped with a warning, and what is in
+  it is not sent; `copy` still ends with exit status 0. `mirror` refuses to
+  delete anything after such a scan, and `move` keeps its source.
+
+## JOBS
+Every `copy`, `mirror` and `move` is a run, and every run is a job of this
+machine. A run has a **run ID** of 32 hexadecimal digits; `-v` prints it
+first, and `blit jobs list` lists it. For each run `blit` keeps, in the
+configuration directory, what was run, how it went, and its **log**: every
+file copied, deleted and failed, with the times of each phase. The newest
+50 are kept; `[jobs] keep = N` in `config.toml` keeps N.
+
+A **saved job** is a command kept under a name, to run again: `--save
+NAME` on the command, or `blit jobs save JOB_ID NAME` for a run already
+made. A name is made of letters, digits, `-`, `_` and `.`. Saving under a
+name that is taken replaces that job. A command refused for what it says
+(a bad pattern, a refused option) is not saved. A job keeps its paths
+absolute, the patterns its pattern files held, and the lines of its
+`--files-from` list, so it runs the same from any directory and after the
+files are gone. A job runs only on the machine it was made on.
+
+A **job file** is a job written to a file you name, in JSON, with how its
+run went when it is a run: `--export FILE` on the command, or `blit jobs
+export JOB|NAME FILE`.
+
+On a daemon, each transfer it takes part in has a **transfer ID**
+(`t1795796713279-3`). `--detach` prints it; `blit jobs list HOST` lists
+them. A daemon keeps its own logs, one for each part it played: the
+`initiator`, the `source` or the `destination`.
+
+`jobs` takes a job as a bare word (a run ID or a saved job's name) or as a
+file, given as a path that holds a `/` (`./job.json`): `blit jobs run
+job.json` looks for a saved job called `job.json`.
+
+### jobs list
+`blit jobs list [--recent-limit N] [--json] [HOST]`
+
+Without HOST: the runs made here, newest first, each with how it ended,
+then the saved jobs. A `--detach` run's outcome is asked of its daemon.
+With HOST: the daemon's release, uptime, whether it accepts delegated
+transfers, its modules, its active transfers and its recent ones.
+
+- `--recent-limit N` — at most N transfers. 0, the default, means the
+  daemon's default (50), or every run kept here.
+- `--json` — print one JSON document.
+
+### jobs log
+```
+blit jobs log [--json] JOB | FILE
+blit jobs log [--json] [--role ROLE] HOST JOB_ID
+```
+
+Prints a job's log: from this machine for a run ID, from a log file given
+as a path (`./run.jsonl.gz`), or from the daemon on HOST for its transfer
+ID.
+
+- `--json` — print the log's JSON lines as stored.
+- `--role ROLE` — `initiator`, `source` or `destination`: only the log the
+  daemon kept in that part, when it played more than one.
+
+### jobs watch
+`blit jobs watch [--timeout-secs N] [--json] HOST TRANSFER_ID`
+
+Follows a daemon's transfer until it ends, then prints how it ended and
+names the files that failed.
+
+- `--timeout-secs N` — give up after N seconds (default 0: wait as long as
+  it takes).
+- `--json` — print JSON lines: one for each update and a last one for the
+  outcome.
+
+### jobs cancel
+`blit jobs cancel [--json] HOST TRANSFER_ID`
+
+Stops an active transfer on a daemon. `--json` prints the outcome as JSON.
+
+### jobs save, export, run, delete
+`blit jobs save JOB_ID NAME` keeps a run made here as the saved job NAME.
+
+`blit jobs export JOB | NAME FILE` writes a run made here, with how it went,
+or a saved job, to FILE.
+
+`blit jobs run NAME | FILE` runs a saved job or a job file again, as a new
+run.
+
+`blit jobs delete NAME` deletes a saved job.
+
+### jobs retry
+`blit jobs retry JOB | FILE`
+
+Sends again only the files a run made here failed to send, as a new run
+with that run's options. It writes where the run wrote. The retry of a
+`mirror` sends those files and deletes nothing. The retry of a `move` is
+the move again: it sends what has not landed and removes the source only
+once everything has. A run that failed no files is said so, and nothing is
+done. A job file must hold a run (one written by `--export` or by `blit
+jobs export JOB_ID`).
+
+## EXIT STATUS
+Every command:
+
+- `0` — it did what was asked.
+- `1` — it failed; the message says why. Nothing was done, or the work
+  stopped where the message says.
+- `2` — the command line could not be read: an unknown option, a missing
+  argument, a value that is not allowed, two options that cannot go
+  together. Nothing was done. (Some commands also use 2 for their own
+  meaning, below.)
+
+The question asked by `mirror`, `move`, `rm` and `find -delete`: `y` or
+`yes`, in any case, goes ahead. Anything else typed is no: the command
+prints `Aborted.`, does nothing and exits 0. When no answer can be read
+(standard input is closed, as under a scheduler or in a script without the
+option), the command does nothing, names the option that skips the
+question, and exits 1.
+
+`copy`, `mirror` (and `jobs run`, `jobs retry`, which end as the command
+they run):
+
+- `0` — every file landed, or nothing needed sending.
+- `1` — the transfer did not run, or stopped: a refused option or
+  location, a daemon that could not be reached or refused, a destination
+  link that points outside it, a full destination, no answer to the
+  question.
+- `2` — the transfer ran to its end, and the files it lists did not land.
+- `130` — Ctrl-C during the retry passes or their waits. The files listed
+  did not land.
+
+`move`: `0` when every file landed and the source is removed; `1`
+otherwise, and then the source is kept whenever a file did not land; `130`
+as above.
+
+`check`: `0` the trees match; `1` differences were found, or a path does
+not exist; `2` a file could not be compared.
+
+`ls`: `0`; `1` an entry could not be read; `2` the path itself could not be
+listed. `du`, `df`, `rm`: `0`; `1` something could not be read, or a path
+was not removed. `rm` exits 0 only when every path is gone. `find`: `0`;
+`1` something could not be read or removed; `141` the reader of its output
+went away.
+
+`jobs watch`: `0` the transfer ended with every file landed; `1` it failed,
+or files did not land; `2` the daemon does not have that transfer; `3` the
+time given by `--timeout-secs` ran out, or the daemon stopped answering
+while the transfer was still active.
+
+`jobs cancel`: `0` the transfer was stopped; `1` no active transfer has
+that ID; `2` the daemon cannot cancel it.
+
+## GLOBAL OPTIONS
+These are taken by every command.
+
+- `--config-dir PATH` — use PATH as the configuration directory for this
+  command. See FILES.
+- `-h`, `--help` — print help: `-h` a summary, `--help` all of it. `ls`,
+  `du` and `df` use `-h` for sizes; their help is `--help`.
+- `-V`, `--version` — print `blit` and its version, `1.0.0+` followed by
+  the commit it was built from.
 
 ## DIAGNOSTICS
-`blit diagnostics perf` inspects and manages the local performance history.
+`blit diagnostics` and `blit profile` are under COMMANDS.
 
-- `--limit <N>` shows the most recent `N` entries (0 = all).
-- `--enable` / `--disable` toggle capture.
-- `--clear` removes the stored history file.
-
-`blit diagnostics dump <SOURCE> <DESTINATION>` prints a pasteable snapshot of
-what blit sees for an invocation — parsed endpoints, rsync destination
-resolution, filesystem caps, free/total disk space, and (for local pairs)
-whether source and destination are on the same device. No transfer is
-performed. Intended for bug reports: `blit diagnostics dump SRC DST --json
-> bug.log` captures everything a maintainer needs to reproduce the setup.
-
-- `--json` emits machine-readable JSON instead of the human-readable default.
-
-## CONFIGURATION DIRECTORY
-- `--config-dir <PATH>` overrides the default configuration directory.
+- `--diagnostics-counter-file PATH` — write internal byte-path counters to
+  PATH, one `<event> <value>` line each. For the test suite and
+  benchmarks; not for everyday use. It is shown by `--help`, not by `-h`.
 
 ## FILES
 The configuration directory is `~/Library/Application Support/com.Blit.Blit`
 on macOS, `${XDG_CONFIG_HOME:-$HOME/.config}/blit` on Linux, and
 `%LOCALAPPDATA%\Blit` on Windows (files in the old roaming
-`%APPDATA%\Blit\Blit\config` are moved there once).
+`%APPDATA%\Blit\Blit\config` are moved there once). `--config-dir`
+replaces it for one command.
 
-- `perf_local.jsonl` – local performance history.
-- `settings.json` – persisted CLI settings.
-- `config.toml` – `[jobs] keep = N` keeps the newest N job logs (default 50).
-- `jobs/logs/` – this machine's job logs, one compressed JSON-lines file
-  per run; every copy, mirror and move writes one.
-- `jobs/saved/` – saved jobs, `<name>.json`, kept until deleted.
-- `jobs/runs/` – this machine's jobs: for each run, what was run
-  (`<id>.spec.json`) and how it went (`<id>.run.json`); `[jobs] keep`
-  applies here too.
+- `config.toml` — settings you write: `[jobs] keep = N` keeps the newest N
+  runs and logs (default 50).
+- `settings.json` — whether performance history is recorded, as set by
+  `blit diagnostics perf --enable` or `--disable`.
+- `perf_local.jsonl` — the performance history.
+- `machine-id` — this machine's identity, which a job is bound to.
+- `jobs/runs/` — each run: what was run (`ID.spec.json`) and how it went
+  (`ID.run.json`).
+- `jobs/logs/` — each run's log, one compressed JSON-lines file per run and
+  attempt.
+- `jobs/saved/` — saved jobs, `NAME.json`, kept until deleted.
 
 ## SECURITY
-Remote transfers do not include built-in TLS encryption. Data is transmitted in
-plaintext over the TCP data plane and gRPC control plane. Operators are expected
-to secure remote transfers through one of the following methods:
+Transfers are not encrypted, and daemons ask for no credentials. Anyone who
+can reach a daemon can read every module and write to every module that is
+not read-only. See `blit-daemon(1)`, SECURITY, before you run one on a
+network you do not control.
 
-- **Trusted private network**: Run blit daemons only on isolated, trusted networks
-  where traffic cannot be intercepted.
+## EXAMPLES
+Copy the contents of `photos` into `backup/photos`:
 
-- **SSH tunnel**: Forward the daemon port through SSH:
-  ```
-  ssh -L 9031:localhost:9031 remote-host
-  blit mirror /local/path localhost:/module/path
-  ```
+    blit copy ./photos/ ./backup/photos/
 
-- **VPN**: Connect clients and servers via an encrypted VPN tunnel.
+The same with the folder itself: this makes `backup/photos`:
 
-- **Reverse proxy with TLS**: Place the daemon behind a TLS-terminating reverse
-  proxy (e.g., nginx, Caddy) for encrypted connections.
+    blit copy ./photos ./backup/
 
-The daemon binds to `0.0.0.0` by default. In untrusted environments, use
-`--bind 127.0.0.1` and access via SSH tunnel or VPN.
+Make `backup/photos` the same as `photos`, without asking, leaving `.tmp`
+files alone at both ends:
+
+    blit mirror -y --exclude '*.tmp' ./photos/ ./backup/photos/
+
+Send every file whose contents differ, whatever its time:
+
+    blit copy --checksum ./photos/ ./backup/photos/
+
+Send only the files `list.txt` names:
+
+    blit copy --files-from list.txt ./photos/ ./picked/
+
+Compare the two trees afterwards:
+
+    blit check ./photos/ ./backup/photos/
+
+Keep a command as the job `photos`, and run it again later:
+
+    blit copy --save photos ./photos/ ./backup/photos/
+    blit jobs run photos
+
+List the runs made here, read one's log, and send again what it failed to
+send:
+
+    blit jobs list
+    blit jobs log 12b7ae91a57e206ea99677c1df3a0cca
+    blit jobs retry 12b7ae91a57e206ea99677c1df3a0cca
+
+Move a folder's contents, without asking:
+
+    blit move -y ./picked/ ./moved/
+
+Copy to the module `backup` of the daemon on `nas`, list the result, and
+have the daemon on `nas2` fetch it from `nas` directly (`nas2` must allow
+delegated transfers):
+
+    blit copy ./photos/ nas:/backup/photos/
+    blit ls -l nas:/backup/photos/
+    blit copy nas:/backup/photos/ nas2:/archive/photos/
 
 ## SEE ALSO
 `blit-daemon(1)`
