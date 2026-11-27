@@ -1362,7 +1362,7 @@ async fn many_tiny_files_transfer_with_live_workers_when_source_initiates() {
 
     // SOURCE initiator over the TCP data plane: the control lane rides the
     // in-process transport; the data-plane sockets ride loopback TCP (the
-    // responder binds 0.0.0.0:0 and the source dials 127.0.0.1).
+    // responder binds 127.0.0.1:0 and the source dials 127.0.0.1).
     let open = SessionOpen {
         initiator_role: TransferRole::Source as i32,
         compare_mode: ComparisonMode::SizeMtime as i32,
@@ -2390,7 +2390,7 @@ async fn pull_data_plane_lands_bytes() {
     // *initiator* (dials + receives) and the SOURCE is the *responder*
     // (binds + accepts + sends). Control frames ride the in-process
     // transport; the data-plane socket rides loopback TCP (the SOURCE
-    // responder binds 0.0.0.0:0, the DESTINATION initiator dials
+    // responder binds 127.0.0.1:0, the DESTINATION initiator dials
     // 127.0.0.1). The deterministic ldt-2 role guard separately pins the
     // receiver-bounded epoch-0 floor.
     let tmp = tempfile::tempdir().unwrap();

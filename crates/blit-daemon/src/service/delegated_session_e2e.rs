@@ -14,6 +14,7 @@
 //! guarding the outer contract.
 
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
 use blit_core::generated::blit_client::BlitClient;
@@ -24,7 +25,7 @@ use blit_core::generated::{
 };
 use tokio::sync::oneshot;
 
-use super::transfer_session_e2e::{assert_trees_identical, write_tree, FileSpec};
+use super::transfer_session_e2e::{assert_trees_identical, non_loopback_v4, write_tree, FileSpec};
 use crate::delegation_gate::DelegationConfig;
 use crate::metrics::TransferMetrics;
 use crate::runtime::ModuleConfig;
@@ -47,6 +48,12 @@ struct Daemon {
 
 impl Daemon {
     async fn start(module: &str, delegation_enabled: bool) -> Self {
+        Self::start_bound(module, delegation_enabled, Ipv4Addr::LOCALHOST.into()).await
+    }
+
+    /// data-plane-binds-all-addresses: a daemon whose client listener is
+    /// bound to `bind`, what `--bind` names.
+    async fn start_bound(module: &str, delegation_enabled: bool, bind: IpAddr) -> Self {
         let dir = tempfile::tempdir().expect("module dir");
         let canonical = dir.path().canonicalize().expect("canonical root");
         let mut modules = HashMap::new();
@@ -85,9 +92,9 @@ impl Daemon {
             crate::job_logs::JobLogs::open(job_state.path(), blit_core::job_log::DEFAULT_KEEP)
                 .expect("job logs"),
         ));
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        let listener = tokio::net::TcpListener::bind((bind, 0))
             .await
-            .expect("bind loopback listener");
+            .unwrap_or_else(|err| panic!("bind daemon listener on {bind}: {err}"));
         let port = listener.local_addr().expect("listener addr").port();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server = tokio::spawn(async move {
@@ -221,6 +228,18 @@ async fn run_delegated_as(
     spec: TransferOperationSpec,
     run: blit_core::job_log::RunTag,
 ) -> Vec<DelegatedPullProgress> {
+    run_delegated_from(dst_port, "127.0.0.1", src_port, dst_module, spec, run).await
+}
+
+/// [`run_delegated_as`] naming the source daemon as `src_host`.
+async fn run_delegated_from(
+    dst_port: u16,
+    src_host: &str,
+    src_port: u16,
+    dst_module: &str,
+    spec: TransferOperationSpec,
+    run: blit_core::job_log::RunTag,
+) -> Vec<DelegatedPullProgress> {
     let mut client = BlitClient::connect(format!("http://127.0.0.1:{dst_port}"))
         .await
         .expect("connect dst daemon");
@@ -229,7 +248,7 @@ async fn run_delegated_as(
             dst_module: dst_module.into(),
             dst_destination_path: String::new(),
             src: Some(RemoteSourceLocator {
-                host: "127.0.0.1".into(),
+                host: src_host.into(),
                 port: src_port as u32,
             }),
             spec: Some(spec),
@@ -802,4 +821,57 @@ async fn both_daemons_log_a_delegated_job_under_one_run_id() {
 
     src.stop().await;
     dst.stop().await;
+}
+
+/// data-plane-binds-all-addresses, delegated: the source daemon serves the
+/// delegated session's data plane where the destination daemon's control
+/// connection reached it, and the destination daemon dials that same
+/// address — so the transfer rides the data plane whether the source daemon
+/// is bound to the loopback, to one address of this machine, or to every
+/// address reached on any of them. Cases this machine cannot stand up are
+/// skipped, loudly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegated_transfer_rides_the_data_plane_whatever_the_source_is_bound_to() {
+    let v4_loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let every_v4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    // (what the source daemon binds, the address the destination is told)
+    let mut cases = vec![(v4_loopback, v4_loopback), (every_v4, v4_loopback)];
+    match non_loopback_v4() {
+        Some(lan) => {
+            cases.push((lan, lan));
+            cases.push((every_v4, lan));
+        }
+        None => eprintln!("SKIPPED (non-loopback cases): no non-loopback IPv4 address here"),
+    }
+    // No IPv6 source here: the destination daemon cannot reach one at all
+    // today — it brackets the validated IPv6 literal into the endpoint's
+    // host, and the control URI brackets it again (`http://[[::1]]:…`), so
+    // the delegation fails at ConnectSource before any data plane exists.
+    for (bind, reach) in cases {
+        let case = format!("source daemon bound to {bind}, reached on {reach}");
+        let src = Daemon::start_bound("srcmod", false, bind).await;
+        let dst = Daemon::start("dstmod", true).await;
+        write_tree(&src.root, SRC_TREE);
+
+        let events = run_delegated_from(
+            dst.port,
+            &reach.to_string(),
+            src.port,
+            "dstmod",
+            spec("srcmod"),
+            Default::default(),
+        )
+        .await;
+        assert_no_error(&events);
+        let summary = summary_of(&events);
+        assert_eq!(summary.files_transferred, SRC_TREE.len() as u64, "{case}");
+        assert!(
+            !summary.tcp_fallback_used,
+            "{case}: the delegated transfer rides the data plane"
+        );
+        assert_trees_identical(&src.root, &dst.root);
+
+        src.stop().await;
+        dst.stop().await;
+    }
 }

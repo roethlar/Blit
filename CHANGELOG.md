@@ -666,6 +666,14 @@ holding one entry.
 
 ### Fixes
 
+- **A transfer's data port follows `--bind`.** It used to listen on every
+  address of the machine (`0.0.0.0`) whatever the daemon was bound to; it
+  now listens only on the address the transfer's client reached. A daemon
+  bound to an IPv6 address, which could carry no transfer over its data
+  port, now does. **A daemon on the loopback that is reached through a
+  forwarder on the same machine must be started with
+  `--force-grpc-data`** (or its clients given `--force-grpc`): the data
+  port is no longer reachable on the forwarder's address.
 - **A daemon no longer starts on a configuration it does not understand.**
   A key or table it does not know used to be dropped in silence: a module
   written with `readonly = true` — the key is `read_only` — started

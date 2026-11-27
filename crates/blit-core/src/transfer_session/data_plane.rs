@@ -27,6 +27,7 @@
 //! connection initiator dials and the responder accepts). Workload shape
 //! selects payload strategy, never a worker target.
 
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -137,18 +138,58 @@ pub(super) struct ResponderDataPlane {
     port: u16,
 }
 
-/// Bind a data-plane listener and mint credentials for the grant. Any
-/// failure (bind, addr, RNG) logs and returns `None` — the caller then
-/// issues a grant-less `SessionAccept` and the session falls back to the
-/// in-stream carrier (contract §Transport selection: a responder that
-/// cannot bind grants no data plane).
+/// The address a session's data-plane listener binds, given the local
+/// address its control connection arrived on: that same IP, on a port
+/// the system picks — so the data plane is reachable exactly where the
+/// session already is, and never on an address the operator did not let
+/// the daemon serve on. The initiator dials the host it reached the
+/// control plane on plus the granted port, which lands here.
+///
+/// An IPv4 client reaching a dual-stack (`[::]`) control listener
+/// arrives on an IPv4-mapped address (`::ffff:a.b.c.d`); the listener
+/// binds the plain IPv4 address, which the client — dialing the same
+/// IPv4 host — reaches, and which binds whatever the platform's
+/// `IPV6_V6ONLY` default. An IPv6 address keeps its scope (a link-local
+/// address cannot be bound without it).
+///
+/// `None` for the unspecified address: a responder never opens its data
+/// plane on every address. An accepted connection's local address is
+/// never unspecified, so only a caller passing one reaches this.
+pub(super) fn data_plane_bind_addr(control_local: SocketAddr) -> Option<SocketAddr> {
+    let bind = match control_local {
+        SocketAddr::V4(v4) => SocketAddr::V4(SocketAddrV4::new(*v4.ip(), 0)),
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::V4(SocketAddrV4::new(v4, 0)),
+            None => SocketAddr::V6(SocketAddrV6::new(*v6.ip(), 0, v6.flowinfo(), v6.scope_id())),
+        },
+    };
+    (!bind.ip().is_unspecified()).then_some(bind)
+}
+
+/// Bind a data-plane listener on the address the session's control
+/// connection arrived on ([`data_plane_bind_addr`]) and mint credentials
+/// for the grant. Any failure (an unspecified address, bind, addr, RNG)
+/// logs and returns `None` — the caller then issues a grant-less
+/// `SessionAccept` and the session falls back to the in-stream carrier
+/// (contract §Transport selection: a responder that cannot bind grants no
+/// data plane).
 pub(super) async fn prepare_responder_data_plane(
+    control_local: SocketAddr,
     receiver_capacity: Option<&CapacityProfile>,
 ) -> Option<ResponderDataPlane> {
-    let listener = match TcpListener::bind(("0.0.0.0", 0)).await {
+    let Some(bind) = data_plane_bind_addr(control_local) else {
+        log::warn!(
+            "session data plane not opened on the unspecified address {control_local}, \
+             using in-stream carrier"
+        );
+        return None;
+    };
+    let listener = match TcpListener::bind(bind).await {
         Ok(listener) => listener,
         Err(err) => {
-            log::warn!("session data-plane bind failed, using in-stream carrier: {err:#}");
+            log::warn!(
+                "session data-plane bind on {bind} failed, using in-stream carrier: {err:#}"
+            );
             return None;
         }
     };
@@ -219,6 +260,12 @@ struct ResizeArm {
 impl ResponderDataPlane {
     pub(super) fn session_token(&self) -> &[u8] {
         &self.session_token
+    }
+
+    /// Where the listener is bound — what a guard asserts directly.
+    #[cfg(test)]
+    pub(super) fn local_addr(&self) -> SocketAddr {
+        self.listener.local_addr().expect("bound listener address")
     }
 
     /// The `DataPlaneGrant` this responder advertises in `SessionAccept`.
@@ -2501,7 +2548,7 @@ mod tests {
     /// consulting manifest shape and carries two independent credentials.
     #[tokio::test]
     async fn responder_grant_uses_receiver_bounded_floor_with_16_byte_tokens() {
-        let rdp = prepare_responder_data_plane(None)
+        let rdp = prepare_responder_data_plane(loopback_v4(), None)
             .await
             .expect("bind loopback data plane");
         let grant = rdp.grant();
@@ -2517,6 +2564,128 @@ mod tests {
             "session token and epoch-0 sub-token are independent credentials"
         );
         assert_ne!(grant.tcp_port, 0, "a real ephemeral port is granted");
+    }
+
+    /// A control connection's local address on the IPv4 loopback, at the
+    /// daemon's default port (the port must not carry over).
+    fn loopback_v4() -> SocketAddr {
+        SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 9031))
+    }
+
+    /// An address of this machine that is not a loopback, or `None` when it
+    /// has none with a route out: the address the system would send from
+    /// toward TEST-NET-1. A UDP connect sends nothing.
+    fn non_loopback_local_ip() -> Option<std::net::IpAddr> {
+        let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        socket
+            .connect((std::net::Ipv4Addr::new(192, 0, 2, 1), 9))
+            .ok()?;
+        let ip = socket.local_addr().ok()?.ip();
+        (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+    }
+
+    /// data-plane-binds-all-addresses: a session's data-plane listener is
+    /// bound to the address its control connection arrived on — the
+    /// loopback for a session that arrived on the loopback — on a port of
+    /// its own, never to every address. Asserted on the bound listener
+    /// itself, for the IPv4 loopback, the IPv6 loopback and an address of
+    /// this machine that is neither (each skipped, loudly, where the
+    /// machine has no such address).
+    #[tokio::test]
+    async fn a_session_data_plane_listens_only_where_its_control_connection_arrived() {
+        let mut arrivals = vec![loopback_v4()];
+        if std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok() {
+            arrivals.push(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 9031)));
+        } else {
+            eprintln!("SKIPPED (IPv6 case only): this machine cannot bind ::1");
+        }
+        match non_loopback_local_ip() {
+            Some(ip) => arrivals.push(SocketAddr::new(ip, 9031)),
+            None => eprintln!(
+                "SKIPPED (non-loopback case only): this machine has no non-loopback \
+                 address with a route out"
+            ),
+        }
+        for control_local in arrivals {
+            let rdp = prepare_responder_data_plane(control_local, None)
+                .await
+                .unwrap_or_else(|| panic!("data plane binds on {control_local}"));
+            let bound = rdp.local_addr();
+            assert_eq!(
+                bound.ip(),
+                control_local.ip(),
+                "the data plane listens where its session arrived ({control_local}), \
+                 not on {bound}"
+            );
+            assert_ne!(bound.port(), control_local.port(), "a port of its own");
+            assert_eq!(u32::from(bound.port()), rdp.grant().tcp_port);
+        }
+    }
+
+    /// What the listener binds, from the control connection's local
+    /// address: the same IP on port 0. An IPv4 client of a dual-stack
+    /// listener arrives on an IPv4-mapped address and gets the plain IPv4
+    /// address; an IPv6 address keeps its scope; the unspecified address
+    /// in either family is never bound.
+    #[test]
+    fn data_plane_bind_addr_keeps_the_arrival_ip_and_never_every_address() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let lan = Ipv4Addr::new(192, 168, 1, 5);
+        assert_eq!(
+            data_plane_bind_addr(SocketAddr::from((lan, 9031))),
+            Some(SocketAddr::from((lan, 0)))
+        );
+        assert_eq!(
+            data_plane_bind_addr(SocketAddr::from((lan.to_ipv6_mapped(), 9031))),
+            Some(SocketAddr::from((lan, 0))),
+            "an IPv4-mapped arrival binds the plain IPv4 address"
+        );
+        let link_local = SocketAddrV6::new("fe80::1".parse().unwrap(), 9031, 0, 3);
+        assert_eq!(
+            data_plane_bind_addr(SocketAddr::V6(link_local)),
+            Some(SocketAddr::V6(SocketAddrV6::new(*link_local.ip(), 0, 0, 3))),
+            "an IPv6 arrival keeps its scope"
+        );
+        for every in [
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED, 9031)),
+            SocketAddr::from((Ipv6Addr::UNSPECIFIED, 9031)),
+            SocketAddr::from((Ipv4Addr::UNSPECIFIED.to_ipv6_mapped(), 9031)),
+        ] {
+            assert_eq!(data_plane_bind_addr(every), None, "{every}");
+        }
+    }
+
+    /// A data plane that cannot bind where its session arrived is not
+    /// opened anywhere else: prepare yields nothing, so the responder
+    /// grants no data plane and the session rides the in-stream carrier
+    /// (the session-level half is in `transfer_session::tests`). The
+    /// unspecified address is refused before any bind.
+    #[tokio::test]
+    async fn a_data_plane_that_cannot_bind_where_its_session_arrived_is_not_opened() {
+        // TEST-NET-1 (RFC 5737): no machine owns it, so it will not bind.
+        let unowned = std::net::Ipv4Addr::new(192, 0, 2, 1);
+        if std::net::TcpListener::bind((unowned, 0)).is_ok() {
+            eprintln!(
+                "SKIPPED (bind-failure case only): this machine binds {unowned}, so it \
+                 cannot stand for an address that will not bind"
+            );
+        } else {
+            assert!(
+                prepare_responder_data_plane(SocketAddr::from((unowned, 9031)), None)
+                    .await
+                    .is_none(),
+                "an address that will not bind opens no data plane"
+            );
+        }
+        assert!(
+            prepare_responder_data_plane(
+                SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 9031)),
+                None
+            )
+            .await
+            .is_none(),
+            "the unspecified address opens no data plane"
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

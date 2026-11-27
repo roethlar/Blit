@@ -33,6 +33,7 @@
 //! blit-daemon.
 
 use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -86,6 +87,29 @@ impl Daemon {
     }
 
     async fn start_with(read_only: bool, server_checksums_enabled: bool) -> Self {
+        Self::start_listening(
+            read_only,
+            server_checksums_enabled,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            "127.0.0.1",
+        )
+        .await
+    }
+
+    /// data-plane-binds-all-addresses: a writable daemon whose client
+    /// listener is bound to `bind` — what `--bind` names — and whose client
+    /// reaches it as `reach`: an address `bind` covers, or a name that
+    /// resolves to one.
+    async fn start_bound(bind: IpAddr, reach: &str) -> Self {
+        Self::start_listening(false, true, bind, reach).await
+    }
+
+    async fn start_listening(
+        read_only: bool,
+        server_checksums_enabled: bool,
+        bind: IpAddr,
+        reach: &str,
+    ) -> Self {
         let dest = tempfile::tempdir().expect("dest dir");
         let canonical = dest.path().canonicalize().expect("canonical dest");
         let mut modules = HashMap::new();
@@ -118,9 +142,9 @@ impl Daemon {
                 .expect("job logs"),
         ));
         let active_jobs = service.active_jobs.clone();
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        let listener = tokio::net::TcpListener::bind((bind, 0))
             .await
-            .expect("bind loopback listener");
+            .unwrap_or_else(|err| panic!("bind daemon listener on {bind}: {err}"));
         let port = listener.local_addr().expect("listener addr").port();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server = tokio::spawn(async move {
@@ -136,7 +160,8 @@ impl Daemon {
                 .expect("in-process daemon serves");
         });
         let endpoint = RemoteEndpoint {
-            host: "127.0.0.1".into(),
+            // Stored bracket-less, as the endpoint parser stores it.
+            host: reach.into(),
             port,
             path: RemotePath::Module {
                 module: "test".into(),
@@ -2558,4 +2583,277 @@ async fn a_served_job_logs_under_the_initiators_run_id() {
     assert_eq!(*counted.lock().unwrap(), 1);
 
     daemon.stop().await;
+}
+
+// ---------------------------------------------------------------------------
+// data-plane-binds-all-addresses: a session's data plane listens where its
+// control connection arrived, and nowhere else
+// ---------------------------------------------------------------------------
+
+/// An IPv4 address of this machine that is not a loopback: the one the
+/// system would send from toward TEST-NET-1 (RFC 5737). `None` on a machine
+/// with no such address and route. A UDP connect sends nothing.
+pub(crate) fn non_loopback_v4() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// An IPv6 address of this machine that is neither a loopback nor
+/// link-local: the one the system would send from toward the documentation
+/// prefix (RFC 3849). `None` without one.
+pub(crate) fn non_loopback_v6() -> Option<IpAddr> {
+    let socket = std::net::UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+    socket
+        .connect(("2001:db8::1".parse::<Ipv6Addr>().ok()?, 9))
+        .ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    let link_local = matches!(ip, IpAddr::V6(v6) if v6.segments()[0] & 0xffc0 == 0xfe80);
+    (!ip.is_loopback() && !ip.is_unspecified() && !link_local).then_some(ip)
+}
+
+/// Whether this machine can listen on the IPv6 loopback.
+pub(crate) fn has_v6_loopback() -> bool {
+    std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).is_ok()
+}
+
+/// A session opened on a daemon by hand, held open after the responder's
+/// `SessionAccept`: the responder keeps its data-plane listener bound while
+/// it waits for the sockets it granted. Dropping it hangs the session up.
+struct HeldSession {
+    data_port: u16,
+    _client: blit_core::generated::blit_client::BlitClient<tonic::transport::Channel>,
+    _tx: tokio::sync::mpsc::Sender<blit_core::generated::TransferFrame>,
+    _inbound: tonic::Streaming<blit_core::generated::TransferFrame>,
+}
+
+/// Open a session on `daemon` as `initiator_role` with the frames a client
+/// sends, and read the data-plane port the daemon grants.
+async fn hold_session_open(
+    daemon: &Daemon,
+    initiator_role: blit_core::generated::TransferRole,
+) -> HeldSession {
+    use blit_core::generated::transfer_frame::Frame;
+    use blit_core::generated::{SessionHello, SessionOpen, TransferFrame};
+
+    let mut client =
+        blit_core::generated::blit_client::BlitClient::connect(daemon.endpoint.control_plane_uri())
+            .await
+            .expect("connect the daemon's control port");
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    for frame in [
+        Frame::Hello(SessionHello {
+            build_id: blit_core::transfer_session::session_build_id().into(),
+            contract_version: blit_core::transfer_session::CONTRACT_VERSION,
+        }),
+        Frame::Open(SessionOpen {
+            initiator_role: initiator_role as i32,
+            module: "test".into(),
+            compare_mode: ComparisonMode::SizeMtime as i32,
+            ..Default::default()
+        }),
+    ] {
+        tx.send(TransferFrame { frame: Some(frame) })
+            .await
+            .expect("queue an opening frame");
+    }
+    let mut inbound = client
+        .transfer(tokio_stream::wrappers::ReceiverStream::new(rx))
+        .await
+        .expect("the daemon opens the session")
+        .into_inner();
+    loop {
+        let frame = inbound
+            .message()
+            .await
+            .expect("the session answers")
+            .expect("the session stays open until it accepts");
+        match frame.frame {
+            Some(Frame::Hello(_)) => continue,
+            Some(Frame::Accept(accept)) => {
+                let grant = accept
+                    .data_plane
+                    .expect("the daemon grants a TCP data plane");
+                return HeldSession {
+                    data_port: u16::try_from(grant.tcp_port).expect("a TCP port"),
+                    _client: client,
+                    _tx: tx,
+                    _inbound: inbound,
+                };
+            }
+            other => panic!("expected the daemon's SessionAccept, got {other:?}"),
+        }
+    }
+}
+
+/// A connection to `ip:port` must not be accepted: refused (nothing
+/// listens there) or never answered.
+async fn assert_not_accepted(ip: IpAddr, port: u16, case: &str) {
+    let attempt = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::net::TcpStream::connect((ip, port)),
+    )
+    .await;
+    match attempt {
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
+        Ok(Err(err)) => panic!("{case}: connecting {ip}:{port} failed otherwise: {err}"),
+        Ok(Ok(_)) => panic!(
+            "{case}: the session's data plane accepted a connection on {ip}:{port}, \
+             an address its control connection did not arrive on"
+        ),
+        Err(_) => {} // never answered: not accepted either
+    }
+}
+
+/// data-plane-binds-all-addresses (the guard, end to end): with the daemon
+/// bound to the loopback, a session's data-plane port refuses connections on
+/// this machine's other addresses while the session runs, and accepts them
+/// on the loopback; with the daemon bound to every address, the data plane
+/// opens on the one address its client arrived on, and on no other. Both
+/// socket layouts: a push (the daemon accepts and receives) and a pull (the
+/// daemon accepts and sends).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_data_plane_listens_only_where_its_control_connection_arrived() {
+    use blit_core::generated::TransferRole;
+
+    let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let every = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let Some(lan) = non_loopback_v4() else {
+        eprintln!(
+            "SKIPPED (the whole guard): this machine has no non-loopback IPv4 address \
+             with a route out, so no address other than the loopback can be tried"
+        );
+        return;
+    };
+    // (what the daemon binds, where its client reaches it, an address of this
+    // machine the session did not arrive on)
+    let mut cases = vec![
+        (loopback, loopback, lan),
+        (every, loopback, lan),
+        (every, lan, loopback),
+    ];
+    if has_v6_loopback() {
+        let v6_loopback = IpAddr::V6(Ipv6Addr::LOCALHOST);
+        cases.push((v6_loopback, v6_loopback, loopback));
+        cases.push((v6_loopback, v6_loopback, lan));
+    } else {
+        eprintln!("SKIPPED (IPv6 loopback cases only): this machine cannot listen on ::1");
+    }
+    for (bind, reach, elsewhere) in cases {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let case =
+                format!("daemon bound to {bind}, reached on {reach}, {initiator_role:?} initiator");
+            let daemon = Daemon::start_bound(bind, &reach.to_string()).await;
+            let held = hold_session_open(&daemon, initiator_role).await;
+            assert_not_accepted(elsewhere, held.data_port, &case).await;
+            tokio::net::TcpStream::connect((reach, held.data_port))
+                .await
+                .unwrap_or_else(|err| {
+                    panic!("{case}: the data plane must accept where the session arrived: {err}")
+                });
+            drop(held);
+            daemon.stop().await;
+        }
+    }
+}
+
+/// The bind cases a daemon can be given, each reached the ways its clients
+/// reach it: a push and a pull both land over the TCP data plane. The
+/// loopback (IPv4, IPv6, and the name `localhost`, which resolves to both),
+/// one specific non-loopback address of this machine's several, every
+/// address (`0.0.0.0`), and every address of both families (`[::]`,
+/// dual-stack where the platform makes it so — an IPv4 client of it arrives
+/// on an IPv4-mapped address). Cases this machine cannot stand up are
+/// skipped, loudly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sessions_ride_the_data_plane_whatever_the_daemon_is_bound_to() {
+    let v4_loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let v6_loopback = IpAddr::V6(Ipv6Addr::LOCALHOST);
+    let every_v4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let every_v6 = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    let mut cases: Vec<(IpAddr, String)> = vec![
+        (v4_loopback, "127.0.0.1".into()),
+        (v4_loopback, "localhost".into()),
+        (every_v4, "127.0.0.1".into()),
+        (every_v4, "localhost".into()),
+    ];
+    match non_loopback_v4() {
+        Some(lan) => {
+            cases.push((lan, lan.to_string()));
+            cases.push((every_v4, lan.to_string()));
+            cases.push((every_v6, lan.to_string()));
+        }
+        None => eprintln!("SKIPPED (non-loopback IPv4 cases): no such address here"),
+    }
+    if has_v6_loopback() {
+        cases.push((v6_loopback, "::1".into()));
+        cases.push((v6_loopback, "localhost".into()));
+        cases.push((every_v6, "::1".into()));
+        cases.push((every_v6, "127.0.0.1".into()));
+        cases.push((every_v6, "localhost".into()));
+    } else {
+        eprintln!("SKIPPED (IPv6 loopback cases): this machine cannot listen on ::1");
+    }
+    match non_loopback_v6() {
+        Some(lan6) => {
+            cases.push((lan6, lan6.to_string()));
+            cases.push((every_v6, lan6.to_string()));
+        }
+        None => eprintln!("SKIPPED (non-loopback IPv6 cases): no such address here"),
+    }
+    for (bind, reach) in cases {
+        let case = format!("daemon bound to {bind}, reached as {reach}");
+        let daemon = Daemon::start_bound(bind, &reach).await;
+        // `[::]` reached over IPv4 needs a dual-stack listener; a platform
+        // whose IPv6 listeners are IPv6-only never lets that client in.
+        if bind == every_v6 && !reach.contains(':') && reach != "localhost" {
+            let v4: IpAddr = reach.parse().expect("an IPv4 literal");
+            if tokio::net::TcpStream::connect((v4, daemon.endpoint.port))
+                .await
+                .is_err()
+            {
+                eprintln!("SKIPPED ({case}): IPv6 listeners here are IPv6-only");
+                daemon.stop().await;
+                continue;
+            }
+        }
+
+        let src = tempfile::tempdir().unwrap();
+        write_tree(src.path(), &small_tree());
+        let source = Arc::new(FsTransferSource::new(src.path().to_path_buf()));
+        let pushed = run_push_session(&daemon.endpoint, source, PushSessionOptions::default())
+            .await
+            .unwrap_or_else(|err| panic!("{case}: push fails: {err:#}"));
+        assert!(
+            !pushed.in_stream_carrier_used,
+            "{case}: the push rides the data plane"
+        );
+        assert_eq!(
+            pushed.files_transferred,
+            small_tree().len() as u64,
+            "{case}"
+        );
+        assert_trees_identical(src.path(), &daemon.dest_root);
+
+        let dest = tempfile::tempdir().unwrap();
+        let pulled = run_pull_session(
+            &daemon.endpoint,
+            dest.path().to_path_buf(),
+            PullSessionOptions::default(),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{case}: pull fails: {err:#}"));
+        assert!(
+            !pulled.summary.in_stream_carrier_used,
+            "{case}: the pull rides the data plane"
+        );
+        assert_eq!(
+            pulled.summary.files_transferred,
+            small_tree().len() as u64,
+            "{case}"
+        );
+        assert_trees_identical(&daemon.dest_root, dest.path());
+        daemon.stop().await;
+    }
 }

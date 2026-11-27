@@ -979,8 +979,9 @@ impl Drop for AbortFlagOnDrop {
 }
 
 /// Operator policy a serving responder applies to every session it
-/// accepts (otp-10a F3 / otp-10b-1). Defaults are the permissive
-/// non-daemon posture; the daemon fills it from its runtime config.
+/// accepts (otp-10a F3 / otp-10b-1), plus where the session it is
+/// serving arrived. The daemon fills it per session from its runtime
+/// config and the session's control connection.
 #[derive(Clone, Copy, Default)]
 pub struct ResponderPolicy {
     /// `--force-grpc-data`: never grant a TCP data plane — every
@@ -991,6 +992,16 @@ pub struct ResponderPolicy {
     /// opens with `CHECKSUM_DISABLED` instead of hashing (or silently
     /// degrading the compare).
     pub refuse_checksum_compare: bool,
+    /// The local address of the connection this session's control
+    /// stream arrived on (the daemon passes tonic's
+    /// `Request::local_addr()`). The session's data-plane listener binds
+    /// that same IP on a port the system picks — so a daemon bound to
+    /// one address serves the data plane on that address only, and a
+    /// daemon bound to every address serves it on the one its client
+    /// reached — never on every address. `None` (no address known: a
+    /// transport that is not TCP) grants no data plane; the session
+    /// rides the in-stream carrier.
+    pub data_plane_addr: Option<std::net::SocketAddr>,
 }
 
 /// Outcome of the HELLO + OPEN phases.
@@ -1218,6 +1229,10 @@ async fn responder_finish(
     // otp-5b). The bound listener travels in `Negotiated.responder_data_plane`
     // and is consumed by whichever role's driver runs.
     //
+    // The listener binds the address this session's control connection
+    // arrived on (`ResponderPolicy::data_plane_addr`), never every
+    // address; with no such address the session rides the in-stream
+    // carrier.
     //
     // otp-7b: resume sessions ride the data plane too — block records
     // travel as binary BLOCK/BLOCK_COMPLETE records on the sockets (the
@@ -1230,8 +1245,14 @@ async fn responder_finish(
     };
     let responder_data_plane = if open.in_stream_bytes || policy.force_in_stream {
         None
+    } else if let Some(control_local) = policy.data_plane_addr {
+        data_plane::prepare_responder_data_plane(control_local, receiver_capacity).await
     } else {
-        data_plane::prepare_responder_data_plane(receiver_capacity).await
+        log::warn!(
+            "session control connection has no local address to open a data plane on, \
+             using in-stream carrier"
+        );
+        None
     };
     let accept = SessionAccept {
         // The byte RECEIVER advertises capacity at session
@@ -1306,14 +1327,24 @@ async fn establish(
                 }
             };
             // Direct-responder establish (the in-process role suite):
-            // no daemon config in scope — permissive policy.
+            // no daemon config in scope — permissive policy. Both ends
+            // run in this process and no control connection exists, so
+            // the data plane opens on the loopback only, never on every
+            // address. (A local session never reaches the bind: it asks
+            // for the in-stream carrier.)
             responder_finish(
                 transport,
                 open,
                 local_role,
                 validate_open,
                 resolve_open,
-                &ResponderPolicy::default(),
+                &ResponderPolicy {
+                    data_plane_addr: Some(std::net::SocketAddr::from((
+                        std::net::Ipv4Addr::LOCALHOST,
+                        0,
+                    ))),
+                    ..ResponderPolicy::default()
+                },
                 local_receiver_capacity,
             )
             .await
@@ -11387,6 +11418,151 @@ mod tests {
                 );
             }
             assert_destination_receive_tasks_stopped(&events);
+        }
+    }
+
+    /// One served session over the in-process transport: `run_responder`
+    /// under `policy` against an initiator of `initiator_role`, which dials
+    /// the loopback when granted a data plane. Data direction is fixed,
+    /// `src_root` → `dst_root`. Returns the session's summary, which both
+    /// ends must agree on.
+    async fn run_served_session(
+        initiator_role: TransferRole,
+        policy: ResponderPolicy,
+        src_root: &Path,
+        dst_root: &Path,
+    ) -> TransferSummary {
+        let open = SessionOpen {
+            initiator_role: initiator_role as i32,
+            compare_mode: ComparisonMode::SizeMtime as i32,
+            ..Default::default()
+        };
+        let (initiator_transport, responder_transport) = transport::in_process_pair();
+        let source: Arc<dyn TransferSource> =
+            Arc::new(FsTransferSource::new(src_root.to_path_buf()));
+        let responder = run_responder(
+            HelloConfig::default(),
+            responder_transport,
+            SourceResponderTarget::Fixed(Arc::clone(&source)),
+            DestinationTarget::Fixed(dst_root.to_path_buf()),
+            ResponderInstruments::default(),
+            policy,
+        );
+        let session = async {
+            match initiator_role {
+                TransferRole::Source => {
+                    let cfg = SourceSessionConfig {
+                        hello: HelloConfig::default(),
+                        endpoint: SessionEndpoint::initiator(open),
+                        plan_options: PlanOptions::default(),
+                        data_plane_host: Some("127.0.0.1".into()),
+                        instruments: Default::default(),
+                    };
+                    let (initiator, responder) =
+                        tokio::join!(run_source(cfg, initiator_transport, source), responder);
+                    let summary = initiator.expect("source initiator succeeds");
+                    match responder.expect("destination responder succeeds") {
+                        ResponderOutcome::Destination(outcome) => {
+                            assert_eq!(outcome.summary, summary)
+                        }
+                        ResponderOutcome::Source(_) => panic!("the responder must receive"),
+                    }
+                    summary
+                }
+                TransferRole::Destination => {
+                    let cfg = DestinationSessionConfig {
+                        hello: HelloConfig::default(),
+                        endpoint: SessionEndpoint::initiator(open),
+                        data_plane_host: Some("127.0.0.1".into()),
+                        receiver_capacity: None,
+                        instruments: Default::default(),
+                        local_apply: None,
+                    };
+                    let (initiator, responder) = tokio::join!(
+                        run_destination(
+                            cfg,
+                            initiator_transport,
+                            DestinationTarget::Fixed(dst_root.to_path_buf())
+                        ),
+                        responder
+                    );
+                    let outcome = initiator.expect("destination initiator succeeds");
+                    match responder.expect("source responder succeeds") {
+                        ResponderOutcome::Source(summary) => assert_eq!(summary, outcome.summary),
+                        ResponderOutcome::Destination(_) => panic!("the responder must send"),
+                    }
+                    outcome.summary
+                }
+                TransferRole::Unspecified => unreachable!("fixture picks a role"),
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(60), session)
+            .await
+            .expect("served session timed out")
+    }
+
+    /// data-plane-binds-all-addresses: a responder whose data plane cannot
+    /// open where its session arrived — that address will not bind, or no
+    /// address is known — grants none, and the session completes over the
+    /// in-stream carrier, in both layouts. The loopback case is the control:
+    /// the same session with an address that binds rides the data plane.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_responder_that_cannot_open_its_data_plane_carries_the_session_in_stream() {
+        use std::net::{Ipv4Addr, SocketAddr};
+        // TEST-NET-1 (RFC 5737): no machine owns it, so it will not bind.
+        let unowned = Ipv4Addr::new(192, 0, 2, 1);
+        let unbindable = std::net::TcpListener::bind((unowned, 0)).is_err();
+        if !unbindable {
+            eprintln!(
+                "SKIPPED (bind-failure case only): this machine binds {unowned}, \
+                 so it cannot stand for an address that will not bind"
+            );
+        }
+        let cases = [
+            (
+                "loopback (control)",
+                Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+                false,
+            ),
+            (
+                "an address that will not bind",
+                Some(SocketAddr::from((unowned, 9031))),
+                true,
+            ),
+            ("no address", None, true),
+        ];
+        for (label, data_plane_addr, expect_in_stream) in cases {
+            if label.starts_with("an address") && !unbindable {
+                continue;
+            }
+            for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+                let src = tempfile::tempdir().unwrap();
+                let dst = tempfile::tempdir().unwrap();
+                std::fs::write(src.path().join("a.txt"), b"alpha").unwrap();
+                std::fs::create_dir_all(src.path().join("sub")).unwrap();
+                std::fs::write(src.path().join("sub/b.txt"), b"beta beta").unwrap();
+                let policy = ResponderPolicy {
+                    data_plane_addr,
+                    ..ResponderPolicy::default()
+                };
+                let summary =
+                    run_served_session(initiator_role, policy, src.path(), dst.path()).await;
+                assert_eq!(
+                    summary.in_stream_carrier_used, expect_in_stream,
+                    "{label}, initiator {initiator_role:?}: carrier"
+                );
+                assert_eq!(summary.files_transferred, 2, "{label}, {initiator_role:?}");
+                assert_eq!(
+                    std::fs::read(dst.path().join("a.txt")).unwrap(),
+                    b"alpha",
+                    "{label}, {initiator_role:?}"
+                );
+                assert_eq!(
+                    std::fs::read(dst.path().join("sub/b.txt")).unwrap(),
+                    b"beta beta",
+                    "{label}, {initiator_role:?}"
+                );
+            }
         }
     }
 }

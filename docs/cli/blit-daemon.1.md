@@ -22,8 +22,8 @@ configuration file; a client writes `HOST:/MODULE/PATH`. The daemon may also
 serve one **default root**, which a client writes `HOST://PATH`.
 
 The daemon listens for clients on one TCP port, 9031 unless told
-otherwise. For each transfer that writes on this machine it also opens a
-data port of its own, chosen by the system; see SECURITY. It announces
+otherwise. For each transfer it also opens a data port of its own, chosen by the
+system, on the address that transfer's client reached; see SECURITY. It announces
 itself on the local network by mDNS unless told not to, so `blit scan`
 finds it.
 
@@ -169,11 +169,13 @@ on. It exits 2 when its command line cannot be read.
 - There are no credentials. Anyone who can reach the daemon's port can
   list every module and its path, read every file served, and write to and
   remove from every module that is not read-only.
-- `--bind 127.0.0.1` limits who can reach the client port. It does not
-  limit the data port: each transfer's data port listens on every address
-  of the machine (`0.0.0.0`), on a port the system picks, while that
-  transfer runs. A data connection is accepted only with a random token
-  the daemon gives that transfer's client.
+- `--bind 127.0.0.1` limits who can reach the client port, and the data
+  port with it: each transfer's data port listens only on the address of
+  this machine that the transfer's client reached, on a port the system
+  picks, while that transfer runs. A data connection is accepted only with
+  a random token the daemon gives that transfer's client. A daemon reached
+  through a forwarder on its own machine needs `--force-grpc-data`: its
+  data port is where the forwarder reached it, not where the client did.
 - Delegation lets a client make this daemon connect to another machine;
   keep it off unless you need it, and list the sources you trust.
 - Run daemons only on networks you trust, or behind a VPN or firewall
