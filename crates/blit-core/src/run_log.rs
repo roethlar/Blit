@@ -272,36 +272,73 @@ struct State {
     own_id: String,
     /// The run the log is kept under, once started.
     run_id: String,
+    /// cr-jlr1-3: the run whose log is open — or, before the first start and
+    /// from a close to the next start, the run to start next: everything
+    /// handed to the log belongs to it. Replaced whole when its log closes,
+    /// so nothing of one run reaches the next. One state for the writer's
+    /// whole life, an older run's lane wrote into the next run's log, a
+    /// close of one run cut the next run's relay, and a run started again
+    /// inherited the run before's failed files.
+    run: RunState,
+    /// cr-jlr1-3: which run `run` is, counted up at each close. A lane
+    /// delivers only to the run it was opened for, and a close waits on,
+    /// cuts and ends only the run it was asked to close
+    /// (log-close-of-another-run counted starts for the close alone).
+    number: u64,
+    /// cr-ecm43-3: the writer is taken: no lane is accepted after it, whose
+    /// events no close would wait for. Cleared when the log starts again.
+    closed: bool,
+    /// The closed log's non-UTF-8 names, kept for the run's record (review
+    /// cr-jl3a-3).
+    closed_raw_names: HashMap<String, String>,
+}
+
+/// cr-jlr1-3: one run's part of a [`RunLog`]: its open log, and everything
+/// handed over for it.
+#[derive(Default)]
+struct RunState {
     active: Option<ActiveLog>,
     /// Diagnostics to record at close.
     notes: Vec<String>,
     totals: Option<RunTotals>,
     /// The run's own failure message, kept over a caller's marker.
     error: Option<String>,
-    /// The task draining the newest audit lane into the log, and the lane's
-    /// planned totals.
+    /// The task draining the run's newest audit lane into its log, and the
+    /// lane's planned totals.
     /// cr-ecm42-3: whether it, and every relay before it, drained.
     /// cr-ecm43-3: watched, never taken — every close waits on its own
     /// watch of it — and counted (`lanes`), so a close knows whether a lane
     /// was accepted while it waited. Taken by the close that waited for it,
     /// a second close at once found none and said every event had reached
     /// the log; and a close cancelled put its relay back over a newer one.
+    /// log-restart-after-cut: the run's own, so the next run's first lane
+    /// starts a chain of its own.
     relay: Option<Relay>,
     lanes: u64,
-    /// log-close-of-another-run: which log is open — counted up each time
-    /// one starts — so a close ends only the log it was asked to end.
-    started: u64,
-    /// log-events-before-start: an event was handed over with no log open to
-    /// take it, and none closed before it: the next log to close lacks it.
+    /// log-events-before-start: an event was handed over for this run before
+    /// its log was open to take it: its log, when it closes, lacks it.
     unlogged: bool,
-    /// cr-ecm43-3: the writer is taken: no lane is accepted after it, whose
-    /// events no close would wait for.
-    closed: bool,
     planned: Option<Arc<PlannedTotals>>,
     disposition: Disposition,
-    /// The closed log's non-UTF-8 names, kept for the run's record (review
-    /// cr-jl3a-3).
-    closed_raw_names: HashMap<String, String>,
+}
+
+impl State {
+    /// cr-jlr1-3: the open log an event handed over now goes to — for a
+    /// lane's, that of the run the lane was opened for (`of`); for one
+    /// handed over directly, the run's whose log is open. `None` where there
+    /// is none to take it: an event for a run whose log has closed is that
+    /// log's, as it always was (its close waited for it, or said it was
+    /// cut); and one for a run whose log has not started yet is lost to it,
+    /// which its close says (log-events-before-start).
+    fn open_log(&mut self, of: Option<u64>) -> Option<&mut ActiveLog> {
+        if of.is_some_and(|run| run != self.number) {
+            return None;
+        }
+        if self.run.active.is_none() && !self.closed {
+            self.run.unlogged = true;
+        }
+        self.run.active.as_mut()
+    }
 }
 
 /// What became of what a run moved (review cr-jl2-1): written, or —
@@ -368,17 +405,9 @@ impl RunLog {
                 place,
                 own_id: own_id.to_string(),
                 run_id: own_id.to_string(),
-                active: None,
-                notes: Vec::new(),
-                totals: None,
-                error: None,
-                relay: None,
-                lanes: 0,
-                started: 0,
-                unlogged: false,
+                run: RunState::default(),
+                number: 0,
                 closed: false,
-                planned: None,
-                disposition: Disposition::Written,
                 closed_raw_names: HashMap::new(),
             })),
         }
@@ -425,7 +454,7 @@ impl RunLog {
         resolve: Option<impl FnOnce() -> Option<LogPlace> + Send + 'static>,
     ) {
         let mut state = self.state();
-        if state.active.is_some() {
+        if state.run.active.is_some() {
             return;
         }
         let (run_id, attempt) = match tag {
@@ -463,8 +492,7 @@ impl RunLog {
             state: PhaseState::Start,
         });
         state.closed = false;
-        state.started += 1;
-        state.active = Some(ActiveLog {
+        state.run.active = Some(ActiveLog {
             writer,
             sender,
             finished,
@@ -482,7 +510,7 @@ impl RunLog {
     /// UTF-8 name.
     pub fn raw_name(&self, path: &str) -> Option<String> {
         let state = self.state();
-        match &state.active {
+        match &state.run.active {
             Some(active) => active.raw_names.get(path).cloned(),
             None => state.closed_raw_names.get(path).cloned(),
         }
@@ -491,7 +519,7 @@ impl RunLog {
     /// What became of what the run moves: a dry run or a null-sink run
     /// writes nothing, and its log says so (review cr-jl2-1).
     pub fn set_disposition(&self, disposition: Disposition) {
-        self.state().disposition = disposition;
+        self.state().run.disposition = disposition;
     }
 
     /// The run ID the log is kept under (the own ID until a run is adopted
@@ -523,15 +551,17 @@ impl RunLog {
 
     fn lane(&self, end: Option<End>) -> Option<AuditSender> {
         let mut state = self.state();
-        if state.closed || (state.place.is_none() && state.active.is_none()) {
+        if state.closed || (state.place.is_none() && state.run.active.is_none()) {
             return None;
         }
         let (sender, receiver) = audit_lane(AUDIT_LANE_DEPTH);
         let planned = receiver.planned();
         let log = self.clone();
-        let earlier = state.relay.as_ref().map(|relay| relay.drained.clone());
+        // cr-jlr1-3: the lane is this run's, and delivers to no other.
+        let run = state.number;
+        let earlier = state.run.relay.as_ref().map(|relay| relay.drained.clone());
         let (drained, watched) = tokio::sync::watch::channel(None);
-        state.planned = Some(planned);
+        state.run.planned = Some(planned);
         let task = tokio::spawn(async move {
             // One lane at a time, in order: an earlier pass's events land
             // before this one's. cr-ecm42-3: and whether that one drained
@@ -546,16 +576,17 @@ impl RunLog {
             // named by the bytes of its own pass, never another's.
             let mut names: HashMap<String, String> = HashMap::new();
             while let Some(event) = receiver.recv().await {
-                log.observe_from(&event, end, Some(&mut names)).await;
+                log.observe_from(&event, end, Some(&mut names), Some(run))
+                    .await;
             }
             // Cut or stopped before here, it says nothing: not drained.
             let _ = drained.send(Some(earlier_drained));
         });
-        state.relay = Some(Relay {
+        state.run.relay = Some(Relay {
             drained: watched,
             task: task.abort_handle(),
         });
-        state.lanes += 1;
+        state.run.lanes += 1;
         Some(sender)
     }
 
@@ -563,7 +594,7 @@ impl RunLog {
     /// sending end, sent — failed or deleted, and the phase changes. The
     /// event is from the end the log's role names.
     pub async fn observe(&self, event: &ProgressEvent) {
-        self.observe_from(event, None, None).await;
+        self.observe_from(event, None, None, None).await;
     }
 
     /// [`observe`](Self::observe) for an event from `end` of the transfer
@@ -573,11 +604,15 @@ impl RunLog {
     /// pass's — name its files; without a lane, the log's own (one
     /// session's). Named by every pass's, a text-named file's failure was
     /// logged as an earlier pass's byte-named sibling of its spelling.
+    ///
+    /// cr-jlr1-3: `run`, the run the lane `event` came by was opened for; the
+    /// event goes to that run's log, or to none.
     async fn observe_from(
         &self,
         event: &ProgressEvent,
         end: Option<End>,
         mut names: Option<&mut HashMap<String, String>>,
+        run: Option<u64>,
     ) {
         if let (ProgressEvent::RawName { path, raw }, Some(names)) = (event, names.as_deref_mut()) {
             names
@@ -587,20 +622,19 @@ impl RunLog {
         let (sender, bodies) = {
             let mut state = self.state();
             let (planned_files, planned_bytes) = state
+                .run
                 .planned
                 .as_ref()
                 .map_or((0, 0), |planned| planned.get());
-            let disposition = state.disposition;
-            let Some(active) = state.active.as_mut() else {
-                // log-events-before-start: an event for a log not yet
-                // started is lost to it, and the log says so at its close.
-                // Dropped in silence, a lane opened before the start took
-                // 1,025 failures, the log recorded none, and its summary
-                // said every event had reached it. (After a close, an event
-                // is the closed log's, as it always was.)
-                if !state.closed {
-                    state.unlogged = true;
-                }
+            let disposition = state.run.disposition;
+            // log-events-before-start: an event for a log not yet started is
+            // lost to it, and the log says so at its close. Dropped in
+            // silence, a lane opened before the start took 1,025 failures,
+            // the log recorded none, and its summary said every event had
+            // reached it. (After a close, an event is the closed log's, as it
+            // always was.) cr-jlr1-3: and a lane's event goes to its own
+            // run's log, or none.
+            let Some(active) = state.open_log(run) else {
                 return;
             };
             let raw = |path: &str| match names.as_deref() {
@@ -686,7 +720,7 @@ impl RunLog {
     pub async fn record(&self, body: EventBody) {
         let sender = {
             let state = self.state();
-            let Some(active) = state.active.as_ref() else {
+            let Some(active) = state.run.active.as_ref() else {
                 return;
             };
             active.sender.clone()
@@ -696,17 +730,18 @@ impl RunLog {
 
     /// A diagnostic line for the log, recorded at close.
     pub fn note(&self, line: String) {
-        self.state().notes.push(line);
+        self.state().run.notes.push(line);
     }
 
     /// The run's summary, when the part that has it is not the closer.
     pub fn note_totals(&self, totals: RunTotals) {
-        self.state().totals = Some(totals);
+        self.state().run.totals = Some(totals);
     }
 
     /// How many files failed on their own, by the noted summary.
     pub fn noted_files_failed(&self) -> u64 {
         self.state()
+            .run
             .totals
             .as_ref()
             .map_or(0, |totals| totals.files_failed)
@@ -714,7 +749,7 @@ impl RunLog {
 
     /// The run's own failure message, kept over the closer's.
     pub fn note_error(&self, message: String) {
-        self.state().error = Some(message);
+        self.state().run.error = Some(message);
     }
 
     /// Close the log (see the module docs):
@@ -754,17 +789,31 @@ impl RunLog {
         // once it has the writer, no lane is accepted.
         let deadline = tokio::time::Instant::now() + RELAY_DRAIN_LIMIT;
         let mut relay_cut = false;
-        // log-close-of-another-run: the log this close was asked to end.
-        let asked_of = self.state().started;
-        let (mut active, notes, totals, error, run_id, planned, disposition, unlogged) = loop {
+        // log-close-of-another-run, cr-jlr1-3: the run this close was asked
+        // to close — one whose log is open; a log never started has nothing
+        // to close.
+        let asked_of = {
+            let state = self.state();
+            state.run.active.as_ref()?;
+            state.number
+        };
+        let (mut active, run, run_id) = loop {
+            // cr-jlr1-3: this run's relay, and no other's, is waited on and
+            // cut: once another close has ended this run, this one ends
+            // nothing. Waiting on what it found when it woke, a close left
+            // waiting cut the live lane of the run started since.
             let (waiting, lanes) = {
                 let state = self.state();
+                if state.number != asked_of {
+                    return None;
+                }
                 (
                     state
+                        .run
                         .relay
                         .as_ref()
                         .map(|relay| (relay.drained.clone(), relay.task.clone())),
-                    state.lanes,
+                    state.run.lanes,
                 )
             };
             if let Some((drained, task)) = waiting {
@@ -778,39 +827,40 @@ impl RunLog {
                 }
             }
             let mut state = self.state();
-            if state.lanes != lanes {
-                continue;
-            }
-            // log-close-of-another-run: another close ended that log while
-            // this one waited, and a log has started since: it is not this
-            // close's to end. Taken, a close left waiting ended the next
-            // run's log with the outcome of the run before it, and that
-            // run's own close found none.
-            if state.started != asked_of {
+            // log-close-of-another-run: another close ended this run's log
+            // while this one waited: what is open now is not this close's to
+            // end. Taken, a close left waiting ended the next run's log with
+            // the outcome of the run before it, and that run's own close
+            // found none.
+            if state.number != asked_of {
                 return None;
             }
-            let active = state.active.take()?;
+            if state.run.lanes != lanes {
+                continue;
+            }
+            let active = state.run.active.take()?;
+            // cr-jlr1-3: the run's state goes with its log — its notes,
+            // totals, failure, relays and plan — and the next run begins
+            // with a state of its own. log-restart-after-cut: left in place,
+            // a log started again chained its first lane's relay after this
+            // one's, and was called incomplete with every event of its own.
+            let run = std::mem::take(&mut state.run);
+            state.number += 1;
             state.closed = true;
-            // log-restart-after-cut: the relays belong to the log now closed.
-            // Left in place, a log started again chained its first lane's
-            // relay after this one's — and where this one had been cut, the
-            // new log was called incomplete with every event of its own in it.
-            state.relay = None;
             state.closed_raw_names = active.raw_names.clone();
-            break (
-                active,
-                std::mem::take(&mut state.notes),
-                totals.or_else(|| state.totals.take()),
-                state.error.take(),
-                state.run_id.clone(),
-                state
-                    .planned
-                    .as_ref()
-                    .map_or((0, 0), |planned| planned.get()),
-                state.disposition,
-                std::mem::take(&mut state.unlogged),
-            );
+            break (active, run, state.run_id.clone());
         };
+        let RunState {
+            notes,
+            totals: noted,
+            error,
+            planned,
+            disposition,
+            unlogged,
+            ..
+        } = run;
+        let totals = totals.or(noted);
+        let planned = planned.as_ref().map_or((0, 0), |planned| planned.get());
         // The open phase ends first: what the summary adds below was learned
         // at the end, while every failure seen live sits inside the phase.
         let mut bodies = vec![EventBody::Phase {
@@ -2069,6 +2119,201 @@ mod tests {
             })
             .count();
         assert_eq!(failed, 1, "its own event");
+    }
+
+    /// The files a finished log names failed, in order.
+    fn failures_in(path: &std::path::Path) -> Vec<String> {
+        crate::job_log::open_log(path)
+            .unwrap()
+            .filter_map(|line| match line {
+                Ok(crate::job_log::LogLine::Event(event)) => match event.body {
+                    EventBody::FileFailed { path, .. } => Some(path),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn bodies_in(path: &std::path::Path) -> Vec<EventBody> {
+        crate::job_log::open_log(path)
+            .unwrap()
+            .filter_map(|line| match line {
+                Ok(crate::job_log::LogLine::Event(event)) => Some(event.body),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn here(dir: &std::path::Path) -> Option<LogPlace> {
+        Some(LogPlace {
+            dir: dir.to_path_buf(),
+            participant: "m1".into(),
+            keep: DEFAULT_KEEP,
+            finished: None,
+        })
+    }
+
+    fn next_run(run_id: &str) -> Option<RunTag> {
+        Some(RunTag {
+            run_id: run_id.into(),
+            attempt: 1,
+        })
+    }
+
+    /// cr-jlr1-3: a lane delivers to the run that opened it and to no other.
+    /// The reviewer's: two lanes, the older held through the close's limit;
+    /// the close cut the newer relay, the older ran on, and once the log was
+    /// started again for the next run, the older lane's failure was written
+    /// into that run's log — whose summary said every event had reached it.
+    #[tokio::test(start_paused = true)]
+    async fn a_lane_delivers_only_to_the_run_that_opened_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RunLog::new(here(dir.path()), "d123456789abcdef0123456789abcdef");
+        log.start(Role::Destination, RunInfo::default(), None);
+        let older = crate::remote::transfer::RemoteTransferProgress::audit_only(
+            log.audit_lane().expect("a lane"),
+        );
+        drop(log.audit_lane().expect("a second lane"));
+        let first = log
+            .close(Outcome::Failed, None, Some(RunTotals::default()))
+            .await
+            .expect("the first run's log");
+        assert!(!first.complete, "cut at the limit: {first:?}");
+        log.start(
+            Role::Destination,
+            RunInfo::default(),
+            next_run("d223456789abcdef0123456789abcdef"),
+        );
+        older
+            .report_file_failed("old.txt".into(), "denied".into())
+            .await;
+        drop(older);
+        // Under the paused clock, every task runs until it waits: the older
+        // relay hands on what it was given before this returns.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let second = log
+            .close(Outcome::Ok, None, Some(RunTotals::default()))
+            .await
+            .expect("the second run's log");
+        let path = second.path.clone().expect("a log");
+        assert!(
+            failures_in(&path).is_empty(),
+            "no other run's failure: {:?}",
+            failures_in(&path)
+        );
+        assert!(second.complete, "{second:?}");
+        assert!(summary_in(&path).all_events_logged);
+    }
+
+    /// cr-jlr1-3: a close waits on, and cuts, only its own run's relay. The
+    /// reviewer's: a close of the first run left waiting while another
+    /// ended that run; the log started again for the next run, with a live
+    /// lane; the first close, woken, waited on that lane's relay until its
+    /// own limit and cut it — the next run's log lost its failure, and was
+    /// called incomplete.
+    #[tokio::test(start_paused = true)]
+    async fn a_close_waits_on_and_cuts_only_its_own_runs_relay() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RunLog::new(here(dir.path()), "e123456789abcdef0123456789abcdef");
+        log.start(Role::Destination, RunInfo::default(), None);
+        let held = log.audit_lane().expect("a lane");
+        let mut pending = Box::pin(log.close(
+            Outcome::Failed,
+            Some("the first run's".into()),
+            Some(RunTotals::default()),
+        ));
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("the close waits for the lane"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(held);
+        let first = log
+            .close(Outcome::Failed, None, Some(RunTotals::default()))
+            .await
+            .expect("the first run's log");
+        assert!(first.complete, "{first:?}");
+        log.start(
+            Role::Destination,
+            RunInfo::default(),
+            next_run("e223456789abcdef0123456789abcdef"),
+        );
+        let live = crate::remote::transfer::RemoteTransferProgress::audit_only(
+            log.audit_lane().expect("a lane"),
+        );
+        assert!(
+            pending.await.is_none(),
+            "the close left waiting ends nothing"
+        );
+        live.report_file_failed("live.txt".into(), "denied".into())
+            .await;
+        drop(live);
+        let second = log
+            .close(Outcome::Failed, None, Some(RunTotals::default()))
+            .await
+            .expect("the second run's log");
+        assert!(second.complete, "its relay drained: {second:?}");
+        let path = second.path.expect("a log");
+        assert_eq!(failures_in(&path), ["live.txt"]);
+        assert!(summary_in(&path).all_events_logged);
+    }
+
+    /// cr-jlr1-3: a log started again begins with a state of its own — no
+    /// failed-file list, no planned totals, no disposition of the run before
+    /// it. The reviewer's: the first run's noted totals, superseded at its
+    /// close by the totals the close was given, stayed, and the next run,
+    /// closed with none, named the first run's failed file as its own.
+    #[tokio::test]
+    async fn a_log_started_again_begins_with_a_state_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RunLog::new(here(dir.path()), "f123456789abcdef0123456789abcdef");
+        log.set_disposition(Disposition::DryRun);
+        log.start(Role::Destination, RunInfo::default(), None);
+        let lane = crate::remote::transfer::RemoteTransferProgress::audit_only(
+            log.audit_lane().expect("a lane"),
+        );
+        lane.report_manifest_batch(7, 70);
+        drop(lane);
+        log.note_totals(RunTotals {
+            files_failed: 1,
+            failed_paths: vec!["stale.txt".into()],
+            ..RunTotals::default()
+        });
+        let first = log
+            .close(Outcome::Ok, None, Some(RunTotals::default()))
+            .await
+            .expect("the first run's log");
+        let path = first.path.expect("a log");
+        assert!(failures_in(&path).is_empty(), "the close's own totals");
+        log.start(
+            Role::Destination,
+            RunInfo::default(),
+            next_run("f223456789abcdef0123456789abcdef"),
+        );
+        assert_eq!(log.noted_files_failed(), 0, "no totals of the run before");
+        let second = log
+            .close(Outcome::Ok, None, None)
+            .await
+            .expect("the second run's log");
+        let path = second.path.expect("a log");
+        assert!(
+            failures_in(&path).is_empty(),
+            "no failed file of the run before: {:?}",
+            failures_in(&path)
+        );
+        for body in bodies_in(&path) {
+            match body {
+                EventBody::Summary(summary) => panic!("the run before's summary: {summary:?}"),
+                EventBody::Diagnostic { message } if message.starts_with("planned:") => {
+                    panic!("the run before's plan: {message}")
+                }
+                EventBody::RunEnd { detail, .. } => {
+                    assert_eq!(detail, None, "the run before's disposition")
+                }
+                _ => {}
+            }
+        }
     }
 
     /// log-named-text: a failure the account names by its text alone is a
