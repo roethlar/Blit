@@ -692,8 +692,10 @@ At the source:
 - A directory that cannot be read is a failure of the run: it is named
   with the files that did not land, what is in it is not sent, and the
   exit status is 2. Everything else is copied. `mirror` deletes nothing
-  after such a scan, and `move` keeps its source. A retry pass tries the
-  directory again, and takes all of it once it can be read.
+  after such a scan. A retry pass tries the directory again, and takes all
+  of it once it can be read; `move` keeps its whole source while any of it
+  is still unread when the retries are done. A `move` from a daemon copies
+  nothing over such a scan: it is refused, and keeps its source.
 
 ## JOBS
 Every `copy`, `mirror` and `move` is a run, and every run is a job of this

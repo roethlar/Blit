@@ -1181,44 +1181,20 @@ async fn run_move_inner(
                 }
             }
 
-            // R47-F4 (data-loss): refuse to delete the source if
-            // the scan was incomplete. The R46-F2 mirror gate only
-            // fires when `mirror=true`, but move uses mirror=false,
-            // so unreadable source files would be silently skipped
-            // during the copy and then permanently removed from
-            // the source by what was a `remove_dir_all` below. (The
-            // removal takes only what was sent now; the refusal stands,
-            // as on every route.)
-            if !summary.unreadable_paths.is_empty() {
-                let preview = summary
-                    .unreadable_paths
-                    .iter()
-                    .take(5)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join("; ");
-                bail!(
-                    "refusing to remove source {}: scan was \
-                     incomplete ({} unreadable entr{}); the first \
-                     {} reported: {}. Files we couldn't read were \
-                     skipped during the copy — deleting the source \
-                     now would lose them. Resolve the scan errors \
-                     (typically permissions) and re-run.",
-                    src_path.display(),
-                    summary.unreadable_paths.len(),
-                    if summary.unreadable_paths.len() == 1 {
-                        "y"
-                    } else {
-                        "ies"
-                    },
-                    summary.unreadable_paths.len().min(5),
-                    preview
-                );
-            }
-
-            // pfc-5 / Q1(b): the destination-side half of the same rule —
-            // a file the destination could not write is still only at the
-            // source.
+            // pfc-5 / Q1(b), cr-r50-6: the source stays while anything is
+            // STILL failed once the retries are done — a file the
+            // destination could not write, and an entry the source could
+            // not read (a directory, a file gone, a time that could not be
+            // read), each a failure of the run (unreadable-dir-exit-0,
+            // TRANSFER_RULINGS T1) — the one gate a push reads, by the same
+            // facts. A scan not read whole keeps its source by it: what no
+            // pass read is still failed, by its name or counted as not
+            // retried. (R47-F4: what was not read is never removed.)
+            //
+            // The first pass's list of what it could not read was a gate of
+            // its own, read past the retries: an entry a retry landed kept
+            // the source, exit 1, and one whose time could not be read was
+            // called "scan was incomplete".
             refuse_source_delete_on_failures(
                 &src_path.display().to_string(),
                 summary.files_failed,

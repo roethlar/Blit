@@ -298,12 +298,19 @@ fn counter_seen(counters: &Path, event: &str) -> bool {
         .any(|line| line.split_once(' ').is_some_and(|(name, _)| name == event))
 }
 
-/// Start `blit copy --retries 1` from `src_named`, wait until its retry
-/// pass is about to run, unlock the directory, and return how it ended.
-fn freed_during_the_wait(dir: &Path, src_named: &str, dst_named: &str, counters: &Path) -> Output {
+/// Start `blit VERB --retries 1` (`verb`, with its own options) from
+/// `src_named`, wait until its retry pass is about to run, unlock the
+/// directory, and return how it ended.
+fn freed_during_the_wait(
+    verb: &[&str],
+    dir: &Path,
+    src_named: &str,
+    dst_named: &str,
+    counters: &Path,
+) -> Output {
     let mut cmd: Command = cli_command();
     cmd.arg("--diagnostics-counter-file").arg(counters);
-    cmd.args(["copy", "--json", "--retries", "1", "--retry-wait", "4"]);
+    cmd.args(verb).args(["--retries", "1", "--retry-wait", "4"]);
     cmd.arg(src_named).arg(dst_named);
     let child = cmd
         .stdout(Stdio::piped())
@@ -335,7 +342,13 @@ fn a_directory_freed_during_the_wait_lands_whole_on_the_retry() {
             return;
         };
         let counters = routes.ctx.workspace.join(format!("{route}-counters"));
-        let output = freed_during_the_wait(&src.join("locked"), &src_named, &dst_named, &counters);
+        let output = freed_during_the_wait(
+            &["copy", "--json"],
+            &src.join("locked"),
+            &src_named,
+            &dst_named,
+            &counters,
+        );
         assert_eq!(output.status.code(), Some(0), "{route}: {}", said(&output));
         assert_eq!(json_of(&output)["files_failed"], 0, "{route}");
         assert_eq!(fs::read(dst.join("locked/b")).unwrap(), b"b", "{route}");
@@ -343,6 +356,50 @@ fn a_directory_freed_during_the_wait_lands_whole_on_the_retry() {
             fs::read(dst.join("locked/deeper/d")).unwrap(),
             b"d",
             "{route}"
+        );
+    }
+}
+
+/// cr-r50-6: a move whose retry reads what its first pass could not, and
+/// lands it, moves it all and ends well — on this machine as on a push, by
+/// what is still failed once the retries are done and what its sessions
+/// confirmed. A local move kept its whole source and exited 1 over its
+/// first pass's list of what it could not read ("scan was incomplete"), the
+/// retry's landing notwithstanding; a push moved it all.
+#[test]
+fn a_move_whose_retry_reads_what_its_first_pass_could_not_moves_it_all() {
+    let routes = Routes::new();
+    for route in ["local", "push"] {
+        let (src, src_named, dst, dst_named) = routes.ends(route, "move-retry");
+        let Some(_unlock) = tree_with_a_locked_directory(&src) else {
+            return;
+        };
+        let counters = routes.ctx.workspace.join(format!("{route}-move-counters"));
+        let output = freed_during_the_wait(
+            &["move", "--yes"],
+            &src.join("locked"),
+            &src_named,
+            &dst_named,
+            &counters,
+        );
+        assert_eq!(output.status.code(), Some(0), "{route}: {}", said(&output));
+        for (name, body) in [
+            ("ok/a", &b"a"[..]),
+            ("top", b"top"),
+            ("locked/b", b"b"),
+            ("locked/deeper/d", b"d"),
+        ] {
+            assert_eq!(
+                fs::read(dst.join(name)).unwrap(),
+                body,
+                "{route}: {name}\n{}",
+                said(&output)
+            );
+        }
+        assert!(
+            !src.exists(),
+            "{route}: the source went whole\n{}",
+            said(&output)
         );
     }
 }
@@ -369,6 +426,7 @@ fn a_directory_named_by_bytes_is_retried_by_its_bytes() {
     };
     let counters = work.path().join("counters");
     let output = freed_during_the_wait(
+        &["copy", "--json"],
         &locked,
         &format!("{}/", src.display()),
         &format!("{}/", dst.display()),

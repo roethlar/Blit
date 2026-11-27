@@ -61,9 +61,12 @@ const REFUSAL_NAMED_FAILURES: usize = 3;
 /// the interlock is gone, a route that skips this call deletes the
 /// source of a file that never landed.
 ///
-/// Complements — never replaces — the R47-F4 scan gate beside it: that
-/// one covers SOURCE-side read failures, this one the destination's
-/// write failures.
+/// And it is the whole gate, on every route: what the SOURCE could not
+/// read is a failure of the run too (unreadable-dir-exit-0, TRANSFER_RULINGS
+/// T1), in the same count as what the destination could not write — a
+/// scan not read whole closes it by what no pass read. A route asks it
+/// with the count left once its retries are done (cr-r50-6: the local
+/// route asked a scan gate of its own beside it, of its first pass).
 pub fn refuse_source_delete_on_failures(
     source: &str,
     files_failed: u64,

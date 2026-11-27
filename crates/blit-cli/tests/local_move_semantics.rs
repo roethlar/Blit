@@ -737,11 +737,16 @@ fn local_move_refuses_when_source_scan_incomplete() {
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // cr-r50-6: refused by what did not land, each named with why — the
+    // one gate every route reads, once its retries are done. It was a gate
+    // of its own, "scan was incomplete", whatever the entry was.
     assert!(
-        stderr.contains("refusing to remove source") || stderr.contains("scan was"),
-        "expected R47-F4 scan-incomplete refusal, got stderr: {}",
+        stderr.contains("refusing to remove source")
+            && stderr.contains("blocked: source: cannot read this directory"),
+        "expected the refusal to name what could not be read, and why, got stderr: {}",
         stderr
     );
+    assert!(!stderr.contains("scan was incomplete"), "{stderr}");
 
     // The unreadable subdir's contents must still be on disk —
     // either as the unreadable file inside src/blocked (if perms

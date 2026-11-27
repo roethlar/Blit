@@ -378,10 +378,12 @@ pub struct LocalMirrorSummary {
     pub large_bytes: u64,
     /// Classifier for the CLI summary line.
     pub outcome: TransferOutcome,
-    /// R47-F4: source-side paths that couldn't be scanned or read.
-    /// Destructive follow-ups in the caller — most importantly
-    /// `blit move`'s source-side delete — MUST inspect this and
-    /// refuse when non-empty.
+    /// R47-F4: source-side entries the scan could not read, for people
+    /// (`path (reason)`); nothing decides on them. Each is also a failure
+    /// of the run, in `files_failed` and `failures` (unreadable-dir-exit-0,
+    /// TRANSFER_RULINGS T1), which is what `blit move`'s source-side
+    /// delete refuses on — once its retries are done (cr-r50-6): this
+    /// list is of this one pass.
     pub unreadable_paths: Vec<String>,
     /// Destination-side per-file failures the session contained instead
     /// of aborting (pfc-4, D-2026-07-30-1). Exact count, including any

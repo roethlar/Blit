@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- A local `move` kept its source, exit 1, over a directory or a file that
+  its own retry pass had then read and delivered. It now goes by what is
+  still undelivered when the retries are done, as a move to a daemon does,
+  and names each such entry with the reason.
 - A `move` from a read-only module copied everything, writing over what the
   destination held, and then failed to remove its source. It is now refused
   before anything is copied.
