@@ -237,6 +237,9 @@ message DataPlaneResizeAck {
 message FileHeader {
   string relative_path = 1;
   uint64 size = 2;
+  // Signed whole seconds since 1970: the second the time falls in, before
+  // 1970 as after (contract 35 — half a second before 1970 is -1). A file
+  // whose time cannot be read is that entry's failure and has no header.
   int64 mtime_seconds = 3;
   uint32 permissions = 4;
   bytes checksum = 5;  // Blake3 hash (32 bytes), empty if not computed
@@ -943,7 +946,9 @@ enum ComparisonMode {
 
   // Treat as SIZE_MTIME (the historical default).
   COMPARISON_MODE_UNSPECIFIED = 0;
-  // Match if size and mtime (within tolerance) agree.
+  // Match if size and mtime agree: the mtime in whole seconds, compared
+  // exactly (contract 35, TRANSFER_RULINGS T1) — a destination of another
+  // second, newer or older, does not match.
   COMPARISON_MODE_SIZE_MTIME = 1;
   // Match only on Blake3 hash equality. Slower; bytes-accurate.
   COMPARISON_MODE_CHECKSUM = 2;

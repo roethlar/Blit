@@ -666,6 +666,25 @@ holding one entry.
 
 ### Fixes
 
+- **Behaviour change from 0.1.x: a destination file of the source's size
+  and another time is copied — newer as well as older.** The default used
+  to send a same-size file only when the source was the newer, so a
+  destination file changed later, to the same size, was reported up to
+  date with other contents. A file is now up to date only when its size
+  and its modification time, in whole seconds, are the source's. The rule
+  is one for every route and for `blit check`, which used to allow two
+  seconds. `--size-only`, `--checksum`, `--ignore-times`, `--force` and
+  `--ignore-existing` are unchanged. On a destination that keeps coarser
+  times than the source (FAT), use `--size-only`. Both ends of a remote
+  transfer must be of this build (protocol 35).
+- A local copy of a large file whose source was one or two seconds newer
+  than the destination left the old contents and stamped them with the
+  source's time, so they looked up to date from then on. The one rule
+  above replaces the two that disagreed.
+- Times before 1970 are carried and stamped as they are; a file whose
+  modification time cannot be read is reported as failed instead of being
+  treated as dated 1970.
+- A run in which a file failed no longer ends with "Up to date".
 - A `move` whose source was replaced by something else before the removal
   says so and exits 1; it used to report the move as done.
 - A `move` refuses, before it copies anything, a source it could never
@@ -763,7 +782,7 @@ holding one entry.
   removed (a failure before the target existed leaves the previous version
   untouched) and an interrupted resume keeps its partial marked. Retry
   passes therefore compare like the main pass: a file that became current
-  during the wait is not re-sent, a newer destination file is kept, and
+  during the wait is not re-sent, and
   `--ignore-existing` is honored except for this run's own incomplete copy.
 - `--exclude` silently matched nothing for the forms people type: an
   absolute path (`--exclude /home/me/.java`) was never compared as one,

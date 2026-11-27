@@ -2753,6 +2753,90 @@ async fn contract_version_mismatch_is_refused() {
     );
 }
 
+/// TRANSFER_RULINGS T1: what the default comparison means changed at
+/// contract 35 — a destination of the source's size and another time,
+/// newer too, is copied, and every second is stamped, those at and before
+/// 1970 too. A peer of contract 34 compares by the old rule, and would keep
+/// the newer file below and call it up to date. At either end it is
+/// refused at HELLO, and nothing at the destination is touched.
+#[tokio::test]
+async fn a_peer_of_the_comparison_before_contract_35_is_refused() {
+    // Read at run time: the number is what a peer is told at HELLO.
+    let contract = std::hint::black_box(CONTRACT_VERSION);
+    assert!(
+        contract >= 35,
+        "a newer destination of the source's size is copied since contract 35, not {contract}"
+    );
+    for older in [TransferRole::Source, TransferRole::Destination] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_root = tmp.path().join("src");
+        let dst_root = tmp.path().join("dst");
+        write_tree(&src_root, &[("a.txt", b"source".to_vec(), 1_600_000_000)]);
+        write_tree(&dst_root, &[("a.txt", b"theirs".to_vec(), 1_600_000_100)]);
+        let version_of = |end: TransferRole| if end == older { 34 } else { contract };
+        let source_cfg = SourceSessionConfig {
+            instruments: Default::default(),
+            hello: HelloConfig {
+                build_id: HelloConfig::default().build_id,
+                contract_version: version_of(TransferRole::Source),
+            },
+            endpoint: SessionEndpoint::initiator(basic_open(TransferRole::Source)),
+            plan_options: PlanOptions::default(),
+            data_plane_host: None,
+        };
+        let dest_cfg = DestinationSessionConfig {
+            hello: HelloConfig {
+                build_id: HelloConfig::default().build_id,
+                contract_version: version_of(TransferRole::Destination),
+            },
+            endpoint: SessionEndpoint::Responder,
+            data_plane_host: None,
+            receiver_capacity: None,
+            instruments: Default::default(),
+            local_apply: None,
+        };
+        let (a, b) = in_process_pair();
+        let source = Arc::new(FsTransferSource::new(src_root.clone()));
+        let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
+            tokio::join!(
+                run_source(source_cfg, a, source),
+                run_destination(dest_cfg, b, DestinationTarget::Fixed(dst_root.clone())),
+            )
+        })
+        .await
+        .unwrap();
+        for (end, err) in [
+            ("source", source_result.unwrap_err()),
+            ("destination", dest_result.err().unwrap()),
+        ] {
+            let fault = fault_of(&err);
+            assert_eq!(
+                fault.code,
+                session_error::Code::BuildMismatch,
+                "{end} refuses a peer of contract 34 (older end {older:?})"
+            );
+            assert!(
+                fault.message.contains("v34"),
+                "{end} names the older contract: {}",
+                fault.message
+            );
+        }
+        assert_eq!(
+            std::fs::read(dst_root.join("a.txt")).unwrap(),
+            b"theirs",
+            "nothing is written on a refused handshake"
+        );
+        assert_eq!(
+            filetime::FileTime::from_last_modification_time(
+                &std::fs::metadata(dst_root.join("a.txt")).unwrap()
+            )
+            .unix_seconds(),
+            1_600_000_100,
+            "nor stamped"
+        );
+    }
+}
+
 #[tokio::test]
 async fn mirror_enabled_without_scope_is_refused() {
     // otp-6b: a mirror-enabled open with no concrete scope (kind defaults to

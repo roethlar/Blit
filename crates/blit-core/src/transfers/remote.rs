@@ -112,8 +112,8 @@ pub struct PushExecution {
     /// How the DESTINATION decides which files it needs. Copy/mirror
     /// verbs map their compare flags through the one
     /// `transfers::compare` mapping (otp-10b-2 — identical for push
-    /// and pull; the SizeMtime default's same-size dest-newer skip is
-    /// the standing owner question in STATE). Move verbs MUST pass
+    /// and pull; the SizeMtime default is up to date only at the
+    /// source's size and second, TRANSFER_RULINGS T1). Move verbs MUST pass
     /// `move_comparison_mode`'s result (review otp-10a F1): move
     /// deletes the source on success, so every skip must be provably
     /// safe — `IgnoreTimes`, or `Checksum` (content-proven equal).

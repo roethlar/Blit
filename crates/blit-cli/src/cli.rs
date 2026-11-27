@@ -462,7 +462,7 @@ pub struct TransferArgs {
     /// Skip files that already exist on the destination (regardless of differences)
     #[arg(long, conflicts_with = "force", help_heading = "Comparison")]
     pub ignore_existing: bool,
-    /// Force exact mirror even if destination files are newer (dangerous)
+    /// Transfer every file, whatever the destination already holds
     #[arg(long, help_heading = "Comparison")]
     pub force: bool,
     /// Mirror deletion scope: `subset` (default) deletes only files in the

@@ -1,21 +1,28 @@
-//! Unified manifest comparison for incremental transfers.
+//! THE comparison of a source file with the destination's file of the same
+//! name (TRANSFER_RULINGS T1, D-2026-11-27-4).
 //!
-//! This module provides manifest comparison logic used by both push and pull
-//! operations to determine which files need to be transferred.
+//! Every place that asks whether a destination file is up to date asks
+//! [`compare_file`]: the session's destination diff on every route (local,
+//! push, pull, daemon to daemon — through [`header_transfer_status`]), the
+//! local sink's second look before it writes (`copy::compare`), the core's
+//! public `MirrorPlanner`, and `blit check`. Each gathers the two files'
+//! [`FileFacts`] its own way; none decides on its own.
 
 use crate::generated::{ComparisonMode, FileHeader};
 
 /// How to compare files between source and target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompareMode {
-    /// Default: Compare size and mtime, skip if target is newer (safe).
+    /// Default: up to date when the size and the time — whole seconds,
+    /// compared exactly — are the source's; otherwise copied, a
+    /// destination that is older or newer alike.
     #[default]
     Default,
     /// Compare only by size, ignore modification time.
     SizeOnly,
     /// Transfer all files unconditionally.
     IgnoreTimes,
-    /// Force transfer even if target is newer (dangerous for mirror).
+    /// Transfer every file, whatever the target holds.
     Force,
     /// Checksum mode: Transfer if checksums differ (slower but more accurate).
     /// For remote transfers, server computes checksums on demand.
@@ -40,9 +47,10 @@ impl From<ComparisonMode> for CompareMode {
 /// Status of a file after manifest comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileStatus {
-    /// File exists on both sides with matching size and mtime.
+    /// The destination's file is up to date by the mode in force — under
+    /// the default, its size and its time are the source's.
     Unchanged,
-    /// File exists on both sides but size or mtime differs.
+    /// The destination's file is to be written over by the source's.
     Modified,
     /// File exists on source but not on target.
     New,
@@ -63,98 +71,125 @@ pub struct CompareOptions {
     pub ignore_existing: bool,
 }
 
-/// Status of one source header against the target's view of the same
-/// path — `Some((size, mtime_seconds, checksum))` when the target has
-/// the path, `None` when it doesn't. The single owner of the
-/// mode-aware header-vs-target decision: the unified
-/// `transfer_session` destination diff (which stats its own
-/// filesystem per entry instead of materializing a full target
-/// manifest) calls it for every manifest entry.
-pub fn header_transfer_status(
-    src: &FileHeader,
-    target: Option<(u64, i64, &[u8])>,
-    options: &CompareOptions,
-) -> FileStatus {
-    match target {
-        None => FileStatus::New,
-        Some((target_size, target_mtime, target_checksum)) => {
-            // File exists on target
-            if options.ignore_existing {
-                // Skip all existing files regardless of differences
-                FileStatus::SkippedExisting
-            } else {
-                compare_file(
-                    src,
-                    target_size,
-                    target_mtime,
-                    target_checksum,
-                    options.mode,
-                )
-            }
+/// What [`compare_file`] knows of one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileFacts<'a> {
+    /// Its length in bytes.
+    pub size: u64,
+    /// Its time, as the one conversion gives it
+    /// ([`crate::wire_metadata::unix_seconds`]: signed whole seconds, the
+    /// second the time falls in); `None` when it could not be read.
+    pub mtime_seconds: Option<i64>,
+    /// Its Blake3 hash where one was computed; empty otherwise.
+    pub checksum: &'a [u8],
+}
+
+impl<'a> FileFacts<'a> {
+    /// The facts a manifest header carries. A header's time was read, or
+    /// the entry would not be on the manifest (an unreadable time is that
+    /// entry's failure at the scan).
+    pub fn of_header(header: &'a FileHeader) -> Self {
+        Self {
+            size: header.size,
+            mtime_seconds: Some(header.mtime_seconds),
+            checksum: &header.checksum,
+        }
+    }
+
+    /// The facts a look at a file gives — its length and its time — with
+    /// no hash.
+    pub fn of_metadata(metadata: &std::fs::Metadata) -> FileFacts<'static> {
+        FileFacts {
+            size: metadata.len(),
+            mtime_seconds: crate::wire_metadata::mtime_seconds(metadata),
+            checksum: &[],
+        }
+    }
+
+    /// The same facts, with `checksum` as the file's hash.
+    pub fn with_checksum(self, checksum: &[u8]) -> FileFacts<'_> {
+        FileFacts {
+            size: self.size,
+            mtime_seconds: self.mtime_seconds,
+            checksum,
         }
     }
 }
 
-/// Compare a single file using the specified comparison mode.
-fn compare_file(
+/// Whether [`compare_file`] would read a hash of these two files under
+/// `mode` — so a caller hashes them only then: `--checksum`, and files of
+/// one size (a size that differs is already a difference).
+pub fn needs_checksums(source_size: u64, target_size: u64, mode: CompareMode) -> bool {
+    mode == CompareMode::Checksum && source_size == target_size
+}
+
+/// Status of one source header against the target's view of the same
+/// path — its [`FileFacts`] when the target has the path, `None` when it
+/// doesn't. The unified `transfer_session` destination diff (which stats
+/// its own filesystem per entry instead of materializing a full target
+/// manifest) calls it for every manifest entry, on every route; the
+/// verdict itself is [`compare_file`]'s.
+pub fn header_transfer_status(
     src: &FileHeader,
-    target_size: u64,
-    target_mtime: i64,
-    target_checksum: &[u8],
+    target: Option<FileFacts<'_>>,
+    options: &CompareOptions,
+) -> FileStatus {
+    match target {
+        None => FileStatus::New,
+        // `--ignore-existing`: whatever stands there is kept, whatever
+        // its size or time.
+        Some(_) if options.ignore_existing => FileStatus::SkippedExisting,
+        Some(target) => compare_file(&FileFacts::of_header(src), &target, options.mode),
+    }
+}
+
+/// THE comparison: is the destination's file of `target`'s facts up to date
+/// with the source's of `source`'s, under `mode`? (TRANSFER_RULINGS T1,
+/// D-2026-11-27-4: the source is the truth.) `ignore_existing` is the
+/// caller's, before it asks.
+///
+/// - Default: [`FileStatus::Unchanged`] exactly when the two sizes are
+///   equal AND the two times are known and the same whole second — compared
+///   exactly, with no allowance for a filesystem that keeps coarser times
+///   (FAT keeps even seconds: its rounded files are copied again on each
+///   run, and `--size-only` is the option for such a destination). Every
+///   other pair is [`FileStatus::Modified`]: a destination that is OLDER or
+///   NEWER alike, one second apart either way, and a time that could not
+///   be read on either side.
+/// - `SizeOnly`: Unchanged when the sizes are equal; times are not read.
+/// - `Checksum`: Unchanged when the sizes are equal and both hashes are
+///   present and equal; a missing hash transfers. Times are not read.
+/// - `IgnoreTimes`, `Force`: always Modified.
+///
+/// Never [`FileStatus::New`] or [`FileStatus::SkippedExisting`]: those are
+/// about whether a target exists, which the caller knows.
+pub fn compare_file(
+    source: &FileFacts<'_>,
+    target: &FileFacts<'_>,
     mode: CompareMode,
 ) -> FileStatus {
-    match mode {
-        CompareMode::IgnoreTimes => {
-            // Transfer all files unconditionally
-            FileStatus::Modified
-        }
-        CompareMode::Force => {
-            // R58-F9: Force means "transfer regardless of target
-            // state" per the proto contract (crates/blit-core/proto/blit.proto:443)
-            // and the diff_planner's always-copy behavior. The
-            // size/mtime comparison previously here disagreed with
-            // both — if the user said --force, the manifest layer
-            // should NOT second-guess them. Always Modified.
-            let _ = (target_size, target_mtime, target_checksum);
-            FileStatus::Modified
-        }
-        CompareMode::SizeOnly => {
-            // Compare only by size, ignore mtime
-            if src.size != target_size {
-                FileStatus::Modified
-            } else {
-                FileStatus::Unchanged
-            }
-        }
+    let same = match mode {
+        // R58-F9: Force means "transfer regardless of target state" per
+        // the proto contract — the comparison never second-guesses it.
+        CompareMode::IgnoreTimes | CompareMode::Force => false,
+        CompareMode::SizeOnly => source.size == target.size,
         CompareMode::Default => {
-            // Compare size and mtime, skip if target is newer (safe default)
-            if src.size != target_size {
-                FileStatus::Modified
-            } else if src.mtime_seconds > target_mtime {
-                // Source is newer - transfer
-                FileStatus::Modified
-            } else {
-                // Target is same age or newer - skip (safe)
-                FileStatus::Unchanged
-            }
+            source.size == target.size
+                && source.mtime_seconds.is_some()
+                && source.mtime_seconds == target.mtime_seconds
         }
+        // Checksums not available (a daemon run without server checksums)
+        // cannot show the bytes are the same: transferred.
         CompareMode::Checksum => {
-            // Checksum mode: Compare using checksums if available
-            if src.size != target_size {
-                FileStatus::Modified
-            } else if !src.checksum.is_empty() && !target_checksum.is_empty() {
-                // Both have checksums - compare them
-                if src.checksum == target_checksum {
-                    FileStatus::Unchanged
-                } else {
-                    FileStatus::Modified
-                }
-            } else {
-                // Checksums not available - must transfer for verification
-                // (This happens when server checksums are disabled)
-                FileStatus::Modified
-            }
+            source.size == target.size
+                && !source.checksum.is_empty()
+                && source.checksum == target.checksum
         }
+    };
+    if same {
+        FileStatus::Unchanged
+    } else {
+        FileStatus::Modified
     }
 }
 
@@ -186,11 +221,7 @@ mod tests {
     }
 
     fn status(src: &FileHeader, target: Option<&FileHeader>, opts: &CompareOptions) -> FileStatus {
-        header_transfer_status(
-            src,
-            target.map(|t| (t.size, t.mtime_seconds, t.checksum.as_slice())),
-            opts,
-        )
+        header_transfer_status(src, target.map(FileFacts::of_header), opts)
     }
 
     fn mode_opts(mode: CompareMode) -> CompareOptions {
@@ -239,16 +270,120 @@ mod tests {
         );
     }
 
-    /// The data-safe default (otp-4a owner ack): same size, NEWER
-    /// destination — skip, never clobber.
+    /// TRANSFER_RULINGS T1 (D-2026-11-27-4, superseding otp-4a's "skip if
+    /// the target is newer"): same size, NEWER destination — copied, the
+    /// source is the truth.
     #[test]
-    fn newer_target_is_unchanged_safe_default() {
+    fn a_newer_target_of_the_same_size_is_copied() {
         let src = header("a.txt", 100, 1000);
         let dst = header("a.txt", 100, 2000);
         assert_eq!(
             status(&src, Some(&dst), &CompareOptions::default()),
-            FileStatus::Unchanged
+            FileStatus::Modified
         );
+    }
+
+    /// TRANSFER_RULINGS T1 — THE rule, as a rule, in the one place it is
+    /// tested as one: under the default a destination file is up to date
+    /// exactly when its size and its time, in whole seconds compared
+    /// exactly, are the source's. Older or newer, one second either way,
+    /// at 1970, before it, or unread: copied. Every other place that
+    /// compares is held to giving `compare_file`'s answer, not this table.
+    #[test]
+    fn the_default_is_up_to_date_only_at_the_same_size_and_second() {
+        let facts = |size: u64, seconds: Option<i64>| FileFacts {
+            size,
+            mtime_seconds: seconds,
+            checksum: &[],
+        };
+        let year = 365 * 86_400;
+        // (source, destination, up to date)
+        let pairs: &[((u64, Option<i64>), (u64, Option<i64>), bool)] = &[
+            ((5, Some(1_700_000_000)), (5, Some(1_700_000_000)), true),
+            ((5, Some(1_700_000_000)), (5, Some(1_700_000_001)), false),
+            ((5, Some(1_700_000_001)), (5, Some(1_700_000_000)), false),
+            ((5, Some(1_700_000_000)), (5, Some(1_700_003_600)), false),
+            ((5, Some(1_700_003_600)), (5, Some(1_700_000_000)), false),
+            // FAT keeps even seconds: 21 read back as 20 is not 21.
+            ((5, Some(21)), (5, Some(20)), false),
+            ((5, Some(21)), (5, Some(22)), false),
+            ((5, Some(1_700_000_000)), (6, Some(1_700_000_000)), false),
+            ((6, Some(1_700_000_000)), (5, Some(1_700_000_000)), false),
+            // 1970 itself, the second before it, a year before it.
+            ((5, Some(0)), (5, Some(0)), true),
+            ((5, Some(-1)), (5, Some(-1)), true),
+            ((5, Some(-year)), (5, Some(-year)), true),
+            ((5, Some(0)), (5, Some(-1)), false),
+            ((5, Some(-1)), (5, Some(0)), false),
+            ((5, Some(-year)), (5, Some(-year + 1)), false),
+            ((5, Some(-year)), (5, Some(-year - 1)), false),
+            // A time that could not be read is no time — never 1970.
+            ((5, Some(0)), (5, None), false),
+            ((5, None), (5, Some(0)), false),
+            ((5, None), (5, None), false),
+            ((0, Some(7)), (0, Some(7)), true),
+            ((0, Some(7)), (0, Some(8)), false),
+        ];
+        for &((src_size, src_time), (dst_size, dst_time), up_to_date) in pairs {
+            let verdict = compare_file(
+                &facts(src_size, src_time),
+                &facts(dst_size, dst_time),
+                CompareMode::Default,
+            );
+            assert_eq!(
+                verdict,
+                if up_to_date {
+                    FileStatus::Unchanged
+                } else {
+                    FileStatus::Modified
+                },
+                "source ({src_size}, {src_time:?}) against destination ({dst_size}, {dst_time:?})"
+            );
+        }
+    }
+
+    /// The other modes are what they were: `--size-only` reads no time,
+    /// `--checksum` reads the hashes, `--ignore-times` and `--force` copy.
+    #[test]
+    fn the_other_modes_read_no_time() {
+        let a = FileFacts {
+            size: 5,
+            mtime_seconds: Some(1_000),
+            checksum: &[1, 2],
+        };
+        let newer = FileFacts {
+            mtime_seconds: Some(2_000),
+            ..a
+        };
+        let unread = FileFacts {
+            mtime_seconds: None,
+            ..a
+        };
+        for target in [newer, unread] {
+            assert_eq!(
+                compare_file(&a, &target, CompareMode::SizeOnly),
+                FileStatus::Unchanged
+            );
+            assert_eq!(
+                compare_file(&a, &target, CompareMode::Checksum),
+                FileStatus::Unchanged
+            );
+            assert_eq!(
+                compare_file(&a, &target, CompareMode::IgnoreTimes),
+                FileStatus::Modified
+            );
+            assert_eq!(
+                compare_file(&a, &target, CompareMode::Force),
+                FileStatus::Modified
+            );
+        }
+        assert_eq!(
+            compare_file(&a, &a, CompareMode::IgnoreTimes),
+            FileStatus::Modified
+        );
+        assert!(needs_checksums(5, 5, CompareMode::Checksum));
+        assert!(!needs_checksums(5, 6, CompareMode::Checksum));
+        assert!(!needs_checksums(5, 5, CompareMode::Default));
     }
 
     /// R58-F9: Force means "transfer regardless of target state" — the

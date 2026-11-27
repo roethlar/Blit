@@ -12,9 +12,10 @@
 //!   the old-driver reference arms died at otp-10c-2);
 //! - responder refusals (read-only module, unknown module) arrive as
 //!   `SessionError` frames, surfaced to the client as faults;
-//! - the unified SizeMtime semantic: a same-size destination file that
-//!   is NEWER than the source is SKIPPED (the data-safe, pull-style
-//!   converged behavior — see the finding doc's compare decision).
+//! - the unified SizeMtime semantic (TRANSFER_RULINGS T1, D-2026-11-27-4,
+//!   superseding the finding doc's skip of a newer destination): a
+//!   destination file of the source's size is up to date only at the
+//!   source's second; one NEWER than the source is copied like an older.
 //!
 //! otp-5a/5b add the pull-equivalent (roles flipped): the client initiates
 //! as DESTINATION and the daemon streams its module tree as the SOURCE
@@ -1107,31 +1108,32 @@ async fn a_hand_built_open_that_mirrors_a_list_is_refused_at_open() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn same_size_newer_destination_is_skipped_not_clobbered() {
-    // The unified SizeMtime decision (finding doc compare section): the
-    // sole push/pull divergence is same-size + dest-NEWER. The session
-    // adopts the data-safe, converge-up behavior — SKIP, never clobber
-    // a newer destination file with older source content. (--force
-    // overrides; not exercised here.)
+async fn a_same_size_destination_of_another_time_is_copied_newer_or_older() {
+    // TRANSFER_RULINGS T1 (D-2026-11-27-4, superseding the finding doc's
+    // "skip a newer destination"): the source is the truth. A destination
+    // file of the source's size is up to date only at the source's second;
+    // newer or older, it is copied, and ends with the source's bytes and
+    // time. One at the source's second is left as it is.
     let daemon = Daemon::start(false).await;
 
-    // Seed the destination with a NEWER, same-size, different-content
-    // file plus a file that genuinely needs updating.
     write_tree(
         &daemon.dest_root,
         &[
-            ("keep.txt", b"NEWER-destination", 1_600_100_000),
+            ("newer.txt", b"NEWER-destination", 1_600_100_000),
             ("stale.txt", b"old-destination--", 1_600_000_000),
+            ("same.txt", b"same-second-dest-", 1_600_000_000),
         ],
     );
     let src = tempfile::tempdir().unwrap();
     write_tree(
         src.path(),
         &[
-            // same size (17) as dest keep.txt, but OLDER → must be skipped.
-            ("keep.txt", b"older-source-here", 1_600_000_000),
-            // same size (17) as dest stale.txt, but NEWER → must transfer.
+            // same size (17) as the destination's, OLDER: copied.
+            ("newer.txt", b"older-source-here", 1_600_000_000),
+            // same size (17), NEWER: copied.
             ("stale.txt", b"new-source-here--", 1_600_200_000),
+            // same size (17), the same second: up to date, untouched.
+            ("same.txt", b"same-second-src--", 1_600_000_000),
         ],
     );
 
@@ -1143,21 +1145,24 @@ async fn same_size_newer_destination_is_skipped_not_clobbered() {
     .await
     .expect("session push succeeds");
 
-    // Only stale.txt transfers; keep.txt (newer on dest) is left intact.
     assert_eq!(
-        summary.files_transferred, 1,
-        "only the stale file transfers"
+        summary.files_transferred, 2,
+        "the newer and the older destination are copied; the same second is not"
     );
-    assert_eq!(
-        std::fs::read(daemon.dest_root.join("keep.txt")).unwrap(),
-        b"NEWER-destination",
-        "a newer same-size destination file must NOT be clobbered"
-    );
-    assert_eq!(
-        std::fs::read(daemon.dest_root.join("stale.txt")).unwrap(),
-        b"new-source-here--",
-        "a stale destination file must be updated"
-    );
+    for (name, bytes, second) in [
+        ("newer.txt", &b"older-source-here"[..], 1_600_000_000),
+        ("stale.txt", &b"new-source-here--"[..], 1_600_200_000),
+        ("same.txt", &b"same-second-dest-"[..], 1_600_000_000),
+    ] {
+        let path = daemon.dest_root.join(name);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes, "{name}: bytes");
+        assert_eq!(
+            filetime::FileTime::from_last_modification_time(&std::fs::metadata(&path).unwrap())
+                .unix_seconds(),
+            second,
+            "{name}: time"
+        );
+    }
     daemon.stop().await;
 }
 

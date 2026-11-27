@@ -4373,8 +4373,10 @@ fn copy_and_stamp_opened(
         crate::windows_metadata::replace_streams(dst, header.windows_metadata.as_ref())?;
 
     if config.preserve_times {
-        let fallback =
-            (header.mtime_seconds > 0).then(|| FileTime::from_unix_time(header.mtime_seconds, 0));
+        // The source's own time, to the fraction of a second it holds; the
+        // header's whole second where that cannot be read — any second,
+        // at and before 1970 too (TRANSFER_RULINGS T1).
+        let fallback = Some(header_file_time(header.mtime_seconds));
         let ft = src_meta
             .modified()
             .map(FileTime::from_system_time)
@@ -4452,8 +4454,11 @@ fn stamp_streamed_metadata_via_handle(
     let windows_bytes =
         crate::windows_metadata::replace_streams(dst, header.windows_metadata.as_ref())?;
 
-    if config.preserve_times && header.mtime_seconds > 0 {
-        let ft = FileTime::from_unix_time(header.mtime_seconds, 0);
+    // TRANSFER_RULINGS T1: every time is stamped, the ones at and before
+    // 1970 too — only positive seconds were, and a file of such a time
+    // kept the time it was written, to be copied again by every run.
+    if config.preserve_times {
+        let ft = header_file_time(header.mtime_seconds);
         // Best-effort: cross-fs, root-owned, or ACL-protected
         // destinations can refuse mtime updates. Surface via
         // `log::warn!` so the failure is visible without making
@@ -4478,6 +4483,13 @@ fn stamp_streamed_metadata_via_handle(
     let _ = header.permissions;
     crate::windows_metadata::apply_attributes(dst, header.windows_metadata.as_ref())?;
     Ok(windows_bytes)
+}
+
+/// The time a header's whole second stamps on a file: the start of that
+/// second, before 1970 as after (TRANSFER_RULINGS T1) — the one conversion
+/// read back, so the file stamped is compared as the source's second.
+fn header_file_time(mtime_seconds: i64) -> FileTime {
+    FileTime::from_unix_time(mtime_seconds, 0)
 }
 
 /// Read the local source timestamp at apply time so local copies retain the
@@ -4946,8 +4958,9 @@ fn stamp_resumed_metadata_via_handle(
 ) -> Result<u64> {
     run_metadata_tail_fault_hook(dst)?;
     let windows_bytes = crate::windows_metadata::replace_streams(dst, windows_metadata)?;
-    if mtime_seconds > 0 {
-        let ft = FileTime::from_unix_time(mtime_seconds, 0);
+    // TRANSFER_RULINGS T1: any second, at and before 1970 too.
+    {
+        let ft = header_file_time(mtime_seconds);
         // Best-effort, same as the streamed path: cross-fs, root-owned or
         // ACL-protected destinations can refuse the update.
         if let Err(e) = filetime::set_file_handle_times(file, None, Some(ft)) {

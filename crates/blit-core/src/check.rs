@@ -21,11 +21,11 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use crate::checksum::{hash_file, ChecksumType};
 use crate::enumeration::{EntryKind, EnumeratedEntry, FileEnumerator};
 use crate::fs_enum::FileFilter;
+use crate::manifest::{compare_file, needs_checksums, CompareMode, FileFacts, FileStatus};
 use eyre::{Context, Result};
 use serde::Serialize;
 
@@ -139,31 +139,57 @@ pub fn compare_trees(
                     continue;
                 }
 
-                if use_checksum {
-                    match compare_hashes(&src_entry.absolute_path, &dst_entry.absolute_path) {
-                        Ok(true) => result.matching += 1,
-                        Ok(false) => result.differing.push(DiffEntry {
-                            path: rel.to_string_lossy().into_owned(),
-                            reason: "hash mismatch".into(),
-                            src_size,
-                            dst_size,
-                        }),
-                        Err(e) => result
-                            .errors
-                            .push((rel.to_string_lossy().into_owned(), format!("{e:#}"))),
-                    }
+                // TRANSFER_RULINGS T1: the verdict is the one comparison's
+                // — `check` agrees with what `copy` would do, a file of the
+                // source's size one second apart differing.
+                let source = FileFacts::of_metadata(&src_entry.metadata);
+                let target = FileFacts::of_metadata(&dst_entry.metadata);
+                let (mode, reason) = if use_checksum {
+                    (CompareMode::Checksum, "hash mismatch")
                 } else {
-                    let src_mtime = mtime_secs(&src_entry.metadata);
-                    let dst_mtime = mtime_secs(&dst_entry.metadata);
-                    match (src_mtime, dst_mtime) {
-                        (Some(s), Some(d)) if s.abs_diff(d) <= 2 => result.matching += 1,
-                        _ => result.differing.push(DiffEntry {
-                            path: rel.to_string_lossy().into_owned(),
-                            reason: "mtime differs".into(),
-                            src_size,
-                            dst_size,
-                        }),
+                    (CompareMode::Default, "mtime differs")
+                };
+                let hashes = if needs_checksums(source.size, target.size, mode) {
+                    compare_hashes(&src_entry.absolute_path, &dst_entry.absolute_path)
+                } else {
+                    Ok((Vec::new(), Vec::new()))
+                };
+                let (src_hash, dst_hash) = match hashes {
+                    Ok(hashes) => hashes,
+                    Err(e) => {
+                        result
+                            .errors
+                            .push((rel.to_string_lossy().into_owned(), format!("{e:#}")));
+                        continue;
                     }
+                };
+                // A time that cannot be read is no time: the comparison
+                // cannot be made, and is said to be so — never "the same
+                // as 1970".
+                if mode == CompareMode::Default {
+                    let unread = [(&source, "source"), (&target, "destination")]
+                        .into_iter()
+                        .find(|(facts, _)| facts.mtime_seconds.is_none());
+                    if let Some((_, side)) = unread {
+                        result.errors.push((
+                            rel.to_string_lossy().into_owned(),
+                            format!("cannot read the {side}'s modification time"),
+                        ));
+                        continue;
+                    }
+                }
+                match compare_file(
+                    &source.with_checksum(&src_hash),
+                    &target.with_checksum(&dst_hash),
+                    mode,
+                ) {
+                    FileStatus::Unchanged => result.matching += 1,
+                    _ => result.differing.push(DiffEntry {
+                        path: rel.to_string_lossy().into_owned(),
+                        reason: reason.into(),
+                        src_size,
+                        dst_size,
+                    }),
                 }
             }
         }
@@ -185,20 +211,12 @@ pub fn compare_trees(
     Ok(result)
 }
 
-fn mtime_secs(metadata: &std::fs::Metadata) -> Option<u64> {
-    metadata
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-}
-
-fn compare_hashes(src: &Path, dst: &Path) -> Result<bool> {
+fn compare_hashes(src: &Path, dst: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     let s = hash_file(src, ChecksumType::Blake3)
         .with_context(|| format!("hashing {}", src.display()))?;
     let d = hash_file(dst, ChecksumType::Blake3)
         .with_context(|| format!("hashing {}", dst.display()))?;
-    Ok(s == d)
+    Ok((s, d))
 }
 
 #[cfg(unix)]
@@ -350,6 +368,54 @@ mod equivalence_tests {
 mod tests {
     use super::*;
     use std::fs;
+
+    /// TRANSFER_RULINGS T1: `check` says what the one comparison says —
+    /// what `copy` would do — for two files of one size at times on both
+    /// sides of 1970 and to the fraction: one second apart, either way,
+    /// is differing (it allowed two seconds). Asked of `compare_file`
+    /// itself, not of a table of its own.
+    #[test]
+    fn check_gives_the_one_comparisons_answer() {
+        let year = 365 * 86_400;
+        let pairs: &[((i64, u32), (i64, u32))] = &[
+            ((1_700_000_000, 0), (1_700_000_000, 0)),
+            ((1_700_000_000, 100_000_000), (1_700_000_000, 800_000_000)),
+            ((1_700_000_000, 0), (1_700_000_001, 0)),
+            ((1_700_000_001, 0), (1_700_000_000, 0)),
+            ((1_700_000_000, 0), (1_700_000_002, 0)),
+            ((0, 0), (0, 0)),
+            ((-1, 500_000_000), (0, 0)),
+            ((-year, 0), (-year, 0)),
+            ((-year, 0), (-year - 1, 0)),
+        ];
+        let mut answers = std::collections::HashSet::new();
+        for &((src_s, src_ns), (dst_s, dst_ns)) in pairs {
+            let tmp = tempfile::tempdir().unwrap();
+            let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+            fs::create_dir_all(&src).unwrap();
+            fs::create_dir_all(&dst).unwrap();
+            fs::write(src.join("f.txt"), b"same size").unwrap();
+            fs::write(dst.join("f.txt"), b"SAME SIZE").unwrap();
+            let at = |s, ns| filetime::FileTime::from_unix_time(s, ns);
+            filetime::set_file_mtime(src.join("f.txt"), at(src_s, src_ns)).unwrap();
+            filetime::set_file_mtime(dst.join("f.txt"), at(dst_s, dst_ns)).unwrap();
+            let copies = compare_file(
+                &FileFacts::of_metadata(&fs::metadata(src.join("f.txt")).unwrap()),
+                &FileFacts::of_metadata(&fs::metadata(dst.join("f.txt")).unwrap()),
+                CompareMode::Default,
+            ) != FileStatus::Unchanged;
+            answers.insert(copies);
+            let result = compare_trees(&src, &dst, false, false, FileFilter::default()).unwrap();
+            assert_eq!(
+                (result.matching, result.differing.len(), result.errors.len()),
+                if copies { (0, 1, 0) } else { (1, 0, 0) },
+                "{:?} against {:?}: {result:?}",
+                (src_s, src_ns),
+                (dst_s, dst_ns)
+            );
+        }
+        assert_eq!(answers.len(), 2, "the pairs hold both answers");
+    }
 
     /// cr-ecm10-4: two single files are one entry, known by the SOURCE's
     /// name. With that name in a list, or in a pattern, a destination of

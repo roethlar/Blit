@@ -1045,9 +1045,12 @@ pub async fn run_local_session(
         && !options.checksum
         && matches!(options.compare_mode, LocalCompareMode::SizeMtime);
     let copied_files = outcome.summary.files_transferred as usize;
+    // TRANSFER_RULINGS T1: "up to date" says every file is of the source's
+    // size and second — never of a run in which a file failed, which is
+    // not (a run whose only change failed printed "Up to date").
     let outcome_class = if fast_path_shape && scanned_files == 0 {
         TransferOutcome::SourceEmpty
-    } else if fast_path_shape && copied_files == 0 {
+    } else if fast_path_shape && copied_files == 0 && outcome.summary.files_failed == 0 {
         TransferOutcome::UpToDate
     } else {
         TransferOutcome::Transferred
@@ -3365,5 +3368,83 @@ mod tests {
             watcher.await.expect("watcher"),
             "a destination write must land before enumeration completes"
         );
+    }
+
+    /// TRANSFER_RULINGS T1 (AC-1): a source file whose time cannot be read
+    /// fails as that entry — it was carried as 0, which is 1970 and the
+    /// same as a destination of that second. Its neighbour lands; the run
+    /// counts the one failure and names it; a mirror leaves the failed
+    /// entry's destination alone and still removes what is extraneous (the
+    /// scan accounted for every entry, so it is complete).
+    #[tokio::test]
+    async fn a_source_file_whose_time_cannot_be_read_fails_as_that_entry() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+        std::fs::create_dir_all(&src_root).expect("mkdir src");
+        std::fs::create_dir_all(&dst_root).expect("mkdir dst");
+        std::fs::write(src_root.join("good.txt"), b"good").expect("write");
+        std::fs::write(src_root.join("untimed.txt"), b"source").expect("write");
+        std::fs::write(dst_root.join("untimed.txt"), b"theirs").expect("write");
+        std::fs::write(dst_root.join("extra.txt"), b"extraneous").expect("write");
+        // The destination's copy at 1970 itself, the second a zero passes for.
+        filetime::set_file_mtime(
+            dst_root.join("untimed.txt"),
+            filetime::FileTime::from_unix_time(0, 0),
+        )
+        .expect("set mtime");
+        let _unread =
+            crate::remote::transfer::source::time_unreadable_at(src_root.join("untimed.txt"));
+
+        let summary = run_local_session(
+            &src_root,
+            &dst_root,
+            LocalMirrorOptions {
+                mirror: true,
+                perf_history: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the run completes; the entry fails alone");
+
+        assert_eq!(summary.files_failed, 1, "{summary:?}");
+        assert_eq!(summary.failures.len(), 1, "{summary:?}");
+        assert_eq!(summary.failures[0].relative_path, "untimed.txt");
+        assert!(
+            summary.failures[0]
+                .reason
+                .contains(crate::remote::transfer::source::TIME_UNREADABLE_REASON),
+            "{:?}",
+            summary.failures[0]
+        );
+        assert_eq!(
+            std::fs::read(dst_root.join("good.txt")).expect("read"),
+            b"good"
+        );
+        assert_eq!(
+            std::fs::read(dst_root.join("untimed.txt")).expect("read"),
+            b"theirs",
+            "the failed entry's destination is left alone"
+        );
+        assert!(
+            !dst_root.join("extra.txt").exists(),
+            "the scan is complete: the mirror removes what is extraneous"
+        );
+
+        // Again, with nothing else to copy: the failure is all there is,
+        // and a run with a failure is not "up to date".
+        let again = run_local_session(
+            &src_root,
+            &dst_root,
+            LocalMirrorOptions {
+                perf_history: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the second run completes");
+        assert_eq!((again.copied_files, again.files_failed), (0, 1));
+        assert_ne!(again.outcome, TransferOutcome::UpToDate, "{again:?}");
     }
 }

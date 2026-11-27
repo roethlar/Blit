@@ -117,7 +117,18 @@ use crate::generated::{
 ///     CLI, would remove every empty directory of the source; the request
 ///     names the version of the rule it expects, and each refuses the
 ///     other's number.
-pub const SUPPORTED_SPEC_VERSION: u32 = 14;
+///   - 15: no new field — what the default `compare_mode` means changed
+///     (TRANSFER_RULINGS T1, D-2026-11-27-4): on the daemon-to-daemon
+///     route too, a destination file is up to date only at the source's
+///     size and second, and one of another time — newer as well — is
+///     copied; every second, those at and before 1970 too, is stamped on
+///     what arrives. A version-14 daemon, asked by a newer CLI, would keep
+///     a newer destination and report it up to date; the request names the
+///     version of the rule it expects, and each refuses the other's number.
+///     The same number marks the move's rule as cr-r46-1 and cr-r46-7 left
+///     it (a directory removed only where the destination has it; a source
+///     put in place of the one read refused).
+pub const SUPPORTED_SPEC_VERSION: u32 = 15;
 
 /// Normalized, internal-friendly view of a transfer operation. Folds
 /// proto-`Unspecified` into concrete defaults, converts `FilterSpec`
@@ -444,7 +455,7 @@ pub struct DelegatedSpecOptions {
     pub ignore_times: bool,
     /// Skip files that already exist on target.
     pub ignore_existing: bool,
-    /// Overwrite even if target is newer (dangerous).
+    /// Transfer every file, whatever the target holds.
     pub force: bool,
     /// Force checksum comparison (slower but more accurate).
     pub checksum: bool,
@@ -1224,6 +1235,32 @@ mod tests {
             "a move's removal takes only a directory its walk read since version 14, not {version}"
         );
         for other in [13, version + 1] {
+            let mut spec = empty_spec();
+            spec.spec_version = other;
+            let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();
+            let said = error.to_string();
+            assert!(
+                said.contains(&format!("spec_version {other}"))
+                    && said.contains(&format!("expected {version}")),
+                "{said}"
+            );
+        }
+    }
+
+    /// TRANSFER_RULINGS T1: the default comparison of version 15 copies a
+    /// destination of the source's size and another time, newer too. A
+    /// daemon of version 14, which would keep a newer destination and call
+    /// it up to date, is not asked by this build, and does not answer it:
+    /// each refuses the other's number, naming both.
+    #[test]
+    fn a_daemon_of_the_comparison_before_15_is_not_asked() {
+        // Read at run time: the number is what a daemon is told.
+        let version = std::hint::black_box(SUPPORTED_SPEC_VERSION);
+        assert!(
+            version >= 15,
+            "a newer destination of the source's size is copied since version 15, not {version}"
+        );
+        for other in [14, version + 1] {
             let mut spec = empty_spec();
             spec.spec_version = other;
             let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();

@@ -329,29 +329,30 @@ fn push_reports_an_unreadable_directory_as_a_failure() {
 }
 
 /// review otp-10a F1: a move-shaped push (`ComparisonMode::IgnoreTimes`)
-/// must transfer a same-size file even when the destination copy is
-/// NEWER — move deletes the source afterwards, so a compare-mode skip
-/// of content that silently differs would destroy the only copy of the
-/// source bytes. The copy-shaped default (SizeMtime) skips this cell by
-/// design (the standing owner question); move must not.
+/// must transfer a same-size file whatever its time — move deletes the
+/// source afterwards, so a compare-mode skip of content that silently
+/// differs would destroy the only copy of the source bytes.
+/// TRANSFER_RULINGS T1: the copy-shaped default copies a NEWER destination
+/// now too; the cell it calls up to date, and move must not, is the
+/// source's size and second with other bytes.
 #[test]
-fn move_shaped_push_transfers_same_size_newer_destination() {
+fn move_shaped_push_transfers_what_the_default_calls_up_to_date() {
     let ctx = TestContext::new();
     let src = ctx.workspace.join("src");
     fs::create_dir_all(&src).expect("src dir");
     fs::write(src.join("data.bin"), b"source-bytes").expect("write source");
 
-    // Same size, different content, NEWER mtime at the destination.
+    // Same size, different content, the source's very second.
     fs::write(ctx.module_dir.join("data.bin"), b"dest---bytes").expect("seed dest");
-    let newer = filetime::FileTime::from_unix_time(
+    let second = filetime::FileTime::from_unix_time(
         filetime::FileTime::from_last_modification_time(
             &fs::metadata(src.join("data.bin")).expect("meta"),
         )
-        .unix_seconds()
-            + 60,
+        .unix_seconds(),
         0,
     );
-    filetime::set_file_mtime(ctx.module_dir.join("data.bin"), newer).expect("bump dest mtime");
+    filetime::set_file_mtime(src.join("data.bin"), second).expect("source on a whole second");
+    filetime::set_file_mtime(ctx.module_dir.join("data.bin"), second).expect("set dest mtime");
 
     runtime().block_on(async {
         let execution = PushExecution {

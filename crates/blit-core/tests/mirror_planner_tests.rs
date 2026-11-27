@@ -6,8 +6,6 @@ use eyre::Result;
 use filetime::{set_file_mtime, FileTime};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::thread;
-use std::time::Duration;
 use std::time::UNIX_EPOCH;
 
 #[test]
@@ -23,8 +21,12 @@ fn planner_skips_identical_files() -> Result<()> {
     let dest_file = dest_root.join("file.txt");
     fs::write(&dest_file, b"hello")?;
 
-    // Ensure timestamps allow skip (dest newer or equal).
-    thread::sleep(Duration::from_millis(10));
+    // TRANSFER_RULINGS T1: identical is the same size and the same second
+    // — a destination written later, in another second, is copied.
+    set_file_mtime(
+        &dest_file,
+        FileTime::from_last_modification_time(&fs::metadata(&src_file)?),
+    )?;
 
     let entry = FileEntry {
         path: src_file.clone(),
@@ -587,5 +589,107 @@ fn planner_mirror_parity_across_modes() -> Result<()> {
         .collect();
     assert_eq!(local_del_dirs, remote_del_dirs, "deletion dir sets differ");
 
+    Ok(())
+}
+
+/// TRANSFER_RULINGS T1: the public planner's three comparisons ARE the one
+/// comparison — asked of real files at times on both sides of 1970 and to
+/// the fraction of a second, each must give `manifest::compare_file`'s own
+/// answer for the same two files. (The rule's table is tested with
+/// `compare_file`, not here.)
+#[test]
+fn the_planners_comparisons_are_the_one_comparison() -> Result<()> {
+    use blit_core::manifest::{compare_file, CompareMode, FileFacts, FileStatus};
+    use blit_core::wire_metadata::mtime_seconds;
+
+    let temp = tempfile::tempdir()?;
+    let src_root = temp.path().join("src");
+    let dest_root = temp.path().join("dest");
+    fs::create_dir_all(&src_root)?;
+    fs::create_dir_all(&dest_root)?;
+    let year = 365 * 86_400;
+    // (source, destination), each (seconds, nanoseconds).
+    let times: &[((i64, u32), (i64, u32))] = &[
+        ((1_700_000_000, 0), (1_700_000_000, 0)),
+        ((1_700_000_000, 250_000_000), (1_700_000_000, 900_000_000)),
+        ((1_700_000_000, 0), (1_700_000_001, 0)),
+        ((1_700_000_001, 0), (1_700_000_000, 0)),
+        ((1_700_000_000, 0), (1_700_000_002, 0)),
+        ((1_700_000_000, 0), (1_700_003_600, 0)),
+        ((0, 0), (0, 0)),
+        ((-1, 500_000_000), (0, 0)),
+        ((-1, 500_000_000), (-1, 0)),
+        ((-year, 0), (-year, 0)),
+        ((-year, 0), (-year + 1, 0)),
+    ];
+    for (n, &((src_s, src_ns), (dst_s, dst_ns))) in times.iter().enumerate() {
+        let name = format!("f{n}.txt");
+        fs::write(src_root.join(&name), b"same size")?;
+        fs::write(dest_root.join(&name), b"SAME SIZE")?;
+        set_file_mtime(
+            src_root.join(&name),
+            FileTime::from_unix_time(src_s, src_ns),
+        )?;
+        set_file_mtime(
+            dest_root.join(&name),
+            FileTime::from_unix_time(dst_s, dst_ns),
+        )?;
+    }
+    let enumerator = FileEnumerator::new(fs_enum::FileFilter::default());
+    let sources = enumerator.enumerate_local(&src_root)?;
+    let mut answers = HashSet::new();
+    for (n, _) in times.iter().enumerate() {
+        let name = format!("f{n}.txt");
+        let (src_file, dest_file) = (src_root.join(&name), dest_root.join(&name));
+        let (src_meta, dst_meta) = (fs::metadata(&src_file)?, fs::metadata(&dest_file)?);
+        let copies = compare_file(
+            &FileFacts::of_metadata(&src_meta),
+            &FileFacts::of_metadata(&dst_meta),
+            CompareMode::Default,
+        ) != FileStatus::Unchanged;
+        answers.insert(copies);
+
+        let planner = MirrorPlanner::new(false);
+        let job = CopyJob {
+            entry: FileEntry {
+                path: src_file.clone(),
+                size: src_meta.len(),
+                is_directory: false,
+            },
+        };
+        assert_eq!(
+            planner.should_copy_entry(&job, &src_root, &dest_root),
+            copies,
+            "should_copy_entry, {name}: {:?}",
+            times[n]
+        );
+        let entry = sources
+            .iter()
+            .find(|entry| entry.relative_path == std::path::Path::new(&name))
+            .expect("the source entry");
+        let destination_state = RemoteEntryState {
+            size: dst_meta.len(),
+            mtime: mtime_seconds(&dst_meta).expect("a time"),
+            hash: None,
+        };
+        assert_eq!(
+            planner.should_copy_remote_entry(entry, Some(&destination_state)),
+            copies,
+            "should_copy_remote_entry, {name}: {:?}",
+            times[n]
+        );
+        let source_state = RemoteEntryState {
+            size: src_meta.len(),
+            mtime: mtime_seconds(&src_meta).expect("a time"),
+            hash: None,
+        };
+        assert_eq!(
+            planner.should_fetch_remote_file(&dest_file, &source_state),
+            copies,
+            "should_fetch_remote_file, {name}: {:?}",
+            times[n]
+        );
+    }
+    assert_eq!(answers.len(), 2, "the pairs hold both answers");
     Ok(())
 }

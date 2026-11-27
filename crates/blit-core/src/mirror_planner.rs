@@ -1,12 +1,12 @@
 use eyre::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
 
 use crate::checksum::{self, ChecksumType};
 use crate::copy::file_needs_copy_with_checksum_type;
 use crate::enumeration::{EntryKind, EnumeratedEntry, FileEnumerator};
 use crate::fs_enum::{CopyJob, FileEntry, FileFilter};
+use crate::manifest::{compare_file, needs_checksums, CompareMode, FileFacts, FileStatus};
 
 /// Planner responsible for deciding whether files should be transferred and for
 /// computing mirror deletion plans.
@@ -20,6 +20,8 @@ pub struct MirrorPlanner {
 #[derive(Clone, Debug)]
 pub struct RemoteEntryState {
     pub size: u64,
+    /// Signed whole seconds since 1970, the second the time falls in
+    /// (`wire_metadata::unix_seconds`), as a manifest header carries it.
     pub mtime: i64,
     pub hash: Option<Vec<u8>>,
 }
@@ -382,6 +384,19 @@ impl MirrorPlanner {
         Ok(plan)
     }
 
+    /// The comparison this planner makes: `--checksum`'s, or the default.
+    fn compare_mode(&self) -> CompareMode {
+        match self.checksum {
+            Some(ChecksumType::Blake3) => CompareMode::Checksum,
+            _ => CompareMode::Default,
+        }
+    }
+
+    /// Whether a local source entry is to be pushed over the remote file
+    /// described by `remote_state` — the one comparison's answer
+    /// ([`compare_file`], TRANSFER_RULINGS T1), the local hash read only
+    /// when it would be read. A local hash that cannot be computed shows
+    /// nothing equal: copied.
     pub fn should_copy_remote_entry(
         &self,
         entry: &EnumeratedEntry,
@@ -394,75 +409,59 @@ impl MirrorPlanner {
                 let Some(remote) = remote_state else {
                     return true;
                 };
-
-                if remote.size != *size {
-                    return true;
-                }
-
-                if let Some(ChecksumType::Blake3) = self.checksum {
-                    match (
-                        remote.hash.as_ref(),
-                        checksum::hash_file(&entry.absolute_path, ChecksumType::Blake3).ok(),
-                    ) {
-                        (Some(remote_hash), Some(local_hash)) => {
-                            remote_hash.as_slice() != local_hash.as_slice()
-                        }
-                        _ => true,
-                    }
+                let source = FileFacts {
+                    size: *size,
+                    ..FileFacts::of_metadata(&entry.metadata)
+                };
+                let mode = self.compare_mode();
+                let local_hash = if needs_checksums(source.size, remote.size, mode) {
+                    checksum::hash_file(&entry.absolute_path, ChecksumType::Blake3)
+                        .unwrap_or_default()
                 } else {
-                    match entry.metadata.modified() {
-                        Ok(modified) => match modified.duration_since(UNIX_EPOCH) {
-                            Ok(duration) => {
-                                let local_secs = duration.as_secs() as i64;
-                                let diff = local_secs - remote.mtime;
-                                !(-2..=2).contains(&diff)
-                            }
-                            Err(_) => true,
-                        },
-                        Err(_) => true,
-                    }
-                }
+                    Vec::new()
+                };
+                compare_file(&source.with_checksum(&local_hash), &remote.facts(), mode)
+                    != FileStatus::Unchanged
             }
         }
     }
 
+    /// Whether the remote file described by `remote_state` is to be pulled
+    /// over what stands at `dest_path` — the one comparison's answer, as
+    /// [`Self::should_copy_remote_entry`].
     pub fn should_fetch_remote_file(
         &self,
         dest_path: &Path,
         remote_state: &RemoteEntryState,
     ) -> bool {
-        if !dest_path.exists() {
+        // Nothing there, or no file there: fetched (cr-ecm12-3's rule).
+        let Some(metadata) = dest_path.metadata().ok().filter(std::fs::Metadata::is_file) else {
             return true;
-        }
-
-        let metadata = match dest_path.metadata() {
-            Ok(md) => md,
-            Err(_) => return true,
         };
-
-        if metadata.len() != remote_state.size {
-            return true;
-        }
-
-        if let Some(ChecksumType::Blake3) = self.checksum {
-            match (
-                remote_state.hash.as_ref(),
-                checksum::hash_file(dest_path, ChecksumType::Blake3).ok(),
-            ) {
-                (Some(remote_hash), Some(local_hash)) => {
-                    remote_hash.as_slice() != local_hash.as_slice()
-                }
-                _ => true,
-            }
+        let target = FileFacts::of_metadata(&metadata);
+        let mode = self.compare_mode();
+        let local_hash = if needs_checksums(remote_state.size, target.size, mode) {
+            checksum::hash_file(dest_path, ChecksumType::Blake3).unwrap_or_default()
         } else {
-            let local_secs = metadata
-                .modified()
-                .ok()
-                .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let diff = local_secs - remote_state.mtime;
-            !(-2..=2).contains(&diff)
+            Vec::new()
+        };
+        compare_file(
+            &remote_state.facts(),
+            &target.with_checksum(&local_hash),
+            mode,
+        ) != FileStatus::Unchanged
+    }
+}
+
+impl RemoteEntryState {
+    /// What the comparison knows of the remote file: its size, its time
+    /// (signed whole seconds, as the wire carries it) and its hash, where
+    /// the daemon sent one.
+    fn facts(&self) -> FileFacts<'_> {
+        FileFacts {
+            size: self.size,
+            mtime_seconds: Some(self.mtime),
+            checksum: self.hash.as_deref().unwrap_or_default(),
         }
     }
 }

@@ -890,6 +890,22 @@ fn spawn_manifest_task_with(
                     }
                 }
 
+                // TRANSFER_RULINGS T1: the time by the one conversion. One
+                // that cannot be read is no time, never 1970: the entry is
+                // failed as itself (reported with the run's failures, its
+                // destination left alone), and goes on no manifest and in
+                // no move's account.
+                let Some(mtime) = scanned_mtime_seconds(&absolute, &entry.metadata) else {
+                    record_unreadable_entry(
+                        &unreadable,
+                        &rel,
+                        raw_relative_path,
+                        UnreadableKind::TimeUnread,
+                        TIME_UNREADABLE_REASON,
+                    );
+                    return Ok(());
+                };
+
                 // cr-uv5-2: the file as THIS look found it — the look its
                 // size and time on the manifest come from, before anything
                 // of it is read. A move's account holds it so, and the
@@ -925,7 +941,6 @@ fn spawn_manifest_task_with(
                         }
                     }
                 }
-                let mtime = crate::wire_metadata::mtime_seconds(&entry.metadata).unwrap_or(0);
                 let permissions = crate::wire_metadata::permissions_mode(&entry.metadata);
                 let Some(mut header) = file_header_with_windows_metadata_policy(
                     rel,
@@ -1094,6 +1109,48 @@ fn record_unreadable_entry(
     }
 }
 
+/// The words for an entry whose time could not be read — for people; the
+/// kind is [`UnreadableKind::TimeUnread`].
+pub const TIME_UNREADABLE_REASON: &str = "cannot read its modification time";
+
+#[cfg(test)]
+static TIME_UNREADABLE_IN_TESTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The time a scan puts on a file's manifest header: the one conversion of
+/// a time (`wire_metadata::mtime_seconds`), `None` where it cannot be read.
+/// In this crate's tests a path can be made one whose time cannot be read
+/// ([`time_unreadable_at`]) — no filesystem this suite runs on has such a
+/// file.
+fn scanned_mtime_seconds(path: &Path, metadata: &std::fs::Metadata) -> Option<i64> {
+    #[cfg(test)]
+    if TIME_UNREADABLE_IN_TESTS
+        .lock()
+        .is_ok_and(|paths| paths.iter().any(|unread| unread == path))
+    {
+        return None;
+    }
+    let _ = path;
+    crate::wire_metadata::mtime_seconds(metadata)
+}
+
+/// Test seam: while the guard lives, a scan reads no time for `path`.
+#[cfg(test)]
+pub(crate) fn time_unreadable_at(path: PathBuf) -> impl Drop {
+    struct Readable(PathBuf);
+    impl Drop for Readable {
+        fn drop(&mut self) {
+            if let Ok(mut paths) = TIME_UNREADABLE_IN_TESTS.lock() {
+                paths.retain(|unread| unread != &self.0);
+            }
+        }
+    }
+    TIME_UNREADABLE_IN_TESTS
+        .lock()
+        .expect("time-unreadable paths")
+        .push(path.clone());
+    Readable(path)
+}
+
 /// What a scan could not read, as a fact (unreadable-dir-exit-0,
 /// D-2026-11-24-1) — never read from the reason, which is for people.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1111,6 +1168,12 @@ pub enum UnreadableKind {
     /// A file whose Windows metadata could not be read; it is not on the
     /// manifest.
     WindowsMetadata,
+    /// Its modification time could not be read (TRANSFER_RULINGS T1). A
+    /// time that cannot be read is no time — never 1970 — so the entry can
+    /// be neither compared nor carried: it is that entry's failure,
+    /// reported with the run's others (so a mirror leaves its destination
+    /// alone), and the scan is complete without it.
+    TimeUnread,
 }
 
 /// An entry a scan could not read: its path and why, kept apart
@@ -1540,7 +1603,6 @@ async fn filter_headers(
     filter: FileFilter,
     source_root: PathBuf,
 ) {
-    use std::time::{Duration, UNIX_EPOCH};
     while let Some(header) = rx.recv().await {
         // cr-ecm2-2: a name that is not valid UTF-8 is filtered by its own
         // bytes (the scan carries them beside the lossy text), so `?` and
@@ -1549,11 +1611,9 @@ async fn filter_headers(
             Some(raw) => crate::raw_name::path_from_raw(raw),
             None => PathBuf::from(&header.relative_path),
         };
-        let mtime = if header.mtime_seconds > 0 {
-            UNIX_EPOCH.checked_add(Duration::from_secs(header.mtime_seconds as u64))
-        } else {
-            None
-        };
+        // The header's second read back by the one conversion: a time at
+        // or before 1970 is a time too, and its age is tested like any.
+        let mtime = Some(crate::wire_metadata::system_time_of(header.mtime_seconds));
         // R59 finding #4: an empty relative_path is the wire signal
         // for "this entry IS the source root" (single-file push).
         // Use the source root itself for filter matching so basename

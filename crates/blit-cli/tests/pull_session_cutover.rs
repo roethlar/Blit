@@ -295,35 +295,38 @@ fn pull_verb_reports_w6_1_progress_events() {
 }
 
 /// review otp-10a F1, mirrored on pull (otp-10b-2): a move-shaped pull
-/// (`ComparisonMode::IgnoreTimes`) must transfer a same-size file even
-/// when the local destination copy is NEWER — move deletes the REMOTE
-/// source afterwards, so a compare-mode skip of content that silently
-/// differs would destroy the only copy. The copy-shaped default
-/// (SizeMtime) skips this cell by design (the standing owner
-/// question); move must not — the control half proves the pin is not
-/// vacuous.
+/// (`ComparisonMode::IgnoreTimes`) must transfer a same-size file whatever
+/// its time — move deletes the REMOTE source afterwards, so a compare-mode
+/// skip of content that silently differs would destroy the only copy.
+/// TRANSFER_RULINGS T1: the copy-shaped default now copies a NEWER
+/// destination too, so the cell only move transfers is a destination of
+/// the source's size AND second with other bytes — which the default
+/// calls up to date (the control half, which keeps the pin from being
+/// vacuous).
 #[test]
-fn move_shaped_pull_transfers_same_size_newer_destination() {
+fn move_shaped_pull_transfers_what_the_default_calls_up_to_date() {
     let ctx = TestContext::new();
     fs::write(ctx.module_dir.join("data.bin"), b"source-bytes").expect("write source");
+    let source_second = filetime::FileTime::from_unix_time(
+        filetime::FileTime::from_last_modification_time(
+            &fs::metadata(ctx.module_dir.join("data.bin")).expect("meta"),
+        )
+        .unix_seconds(),
+        0,
+    );
+    filetime::set_file_mtime(ctx.module_dir.join("data.bin"), source_second)
+        .expect("source on a whole second");
 
-    let seed_dest = |dest: &Path| {
+    let seed_dest = |dest: &Path, offset: i64| {
         fs::create_dir_all(dest).expect("dest dir");
-        // Same size, different content, NEWER mtime at the destination.
+        // Same size, different content, at the source's second + offset.
         fs::write(dest.join("data.bin"), b"dest---bytes").expect("seed dest");
-        let newer = filetime::FileTime::from_unix_time(
-            filetime::FileTime::from_last_modification_time(
-                &fs::metadata(ctx.module_dir.join("data.bin")).expect("meta"),
-            )
-            .unix_seconds()
-                + 60,
-            0,
-        );
-        filetime::set_file_mtime(dest.join("data.bin"), newer).expect("bump dest mtime");
+        let at = filetime::FileTime::from_unix_time(source_second.unix_seconds() + offset, 0);
+        filetime::set_file_mtime(dest.join("data.bin"), at).expect("set dest mtime");
     };
 
     let move_dest = ctx.workspace.join("move_dest");
-    seed_dest(&move_dest);
+    seed_dest(&move_dest, 0);
     runtime().block_on(async {
         let execution = PullExecution {
             compare_mode: ComparisonMode::IgnoreTimes,
@@ -340,10 +343,11 @@ fn move_shaped_pull_transfers_same_size_newer_destination() {
         "move-shaped pull must land the source bytes before the remote source is deleted"
     );
 
-    // Control: the copy-shaped default skips the same cell — proving
-    // the IgnoreTimes assertion above actually exercised the mapping.
+    // Control: the copy-shaped default calls the same cell up to date —
+    // proving the IgnoreTimes assertion above actually exercised the
+    // mapping.
     let copy_dest = ctx.workspace.join("copy_dest");
-    seed_dest(&copy_dest);
+    seed_dest(&copy_dest, 0);
     runtime().block_on(async {
         run_remote_pull(pull_execution(ctx.daemon_port, &copy_dest), None)
             .await
@@ -352,7 +356,22 @@ fn move_shaped_pull_transfers_same_size_newer_destination() {
     assert_eq!(
         fs::read(copy_dest.join("data.bin")).expect("read dest"),
         b"dest---bytes",
-        "SizeMtime keeps the newer destination (data-safe skip)"
+        "SizeMtime: the source's size and second is up to date"
+    );
+
+    // And a NEWER destination is copied by the default as by move
+    // (D-2026-11-27-4: the source is the truth).
+    let newer_dest = ctx.workspace.join("newer_dest");
+    seed_dest(&newer_dest, 60);
+    runtime().block_on(async {
+        run_remote_pull(pull_execution(ctx.daemon_port, &newer_dest), None)
+            .await
+            .expect("copy-shaped pull over a newer destination")
+    });
+    assert_eq!(
+        fs::read(newer_dest.join("data.bin")).expect("read dest"),
+        b"source-bytes",
+        "SizeMtime copies a newer destination of the source's size"
     );
 }
 

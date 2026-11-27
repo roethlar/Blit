@@ -1,8 +1,13 @@
+//! The local sink's second look at a destination before it writes, and the
+//! by-path comparisons the core's public planners use. None of them
+//! decides: each gathers the two files' facts and asks the one comparison,
+//! [`crate::manifest::compare_file`] (TRANSFER_RULINGS T1).
+
 use crate::checksum::{self, ChecksumType};
 use crate::generated::ComparisonMode;
+use crate::manifest::{compare_file, needs_checksums, CompareMode, FileFacts, FileStatus};
 use eyre::{Context, Result};
 use std::path::Path;
-use std::time::SystemTime;
 
 /// What stands at `dst`, when it is something a copy can be THE SAME AS:
 /// a regular file (or a link to one). `None` when nothing is there — and
@@ -18,67 +23,60 @@ fn comparable(dst: &Path) -> Option<std::fs::Metadata> {
         .filter(std::fs::Metadata::is_file)
 }
 
-/// Check if a file needs to be copied (for mirror mode)
-pub fn file_needs_copy(src: &Path, dst: &Path, use_checksum: bool) -> Result<bool> {
-    let src_meta = src.metadata()?;
+/// Whether the source of `src_meta` is to be written over what stands at
+/// `dst` under `mode`: the one comparison's answer
+/// ([`compare_file`]), the facts gathered here. Nothing comparable at
+/// `dst` (nothing, or no file) is copied to. `hash_source` gives the
+/// source's hash, asked for only when the comparison reads one.
+fn needs_copy(
+    src_meta: &std::fs::Metadata,
+    hash_source: impl FnOnce() -> Result<Vec<u8>>,
+    dst: &Path,
+    mode: CompareMode,
+) -> Result<bool> {
     let Some(dst_meta) = comparable(dst) else {
         return Ok(true);
     };
-
-    if src_meta.len() != dst_meta.len() {
-        return Ok(true);
-    }
-
-    if use_checksum {
-        Ok(file_needs_copy_with_checksum_type(
-            src,
-            dst,
-            Some(ChecksumType::Blake3),
-        )?)
+    let source = FileFacts::of_metadata(src_meta);
+    let target = FileFacts::of_metadata(&dst_meta);
+    let (src_hash, dst_hash) = if needs_checksums(source.size, target.size, mode) {
+        (
+            hash_source()?,
+            checksum::hash_file(dst, ChecksumType::Blake3)
+                .with_context(|| format!("hashing dest {}", dst.display()))?,
+        )
     } else {
-        let src_time = src_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let dst_time = dst_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-
-        Ok(src_time
-            .duration_since(dst_time)
-            .is_ok_and(|diff| diff.as_secs() > 2))
-    }
+        (Vec::new(), Vec::new())
+    };
+    Ok(compare_file(
+        &source.with_checksum(&src_hash),
+        &target.with_checksum(&dst_hash),
+        mode,
+    ) != FileStatus::Unchanged)
 }
 
-/// Like file_needs_copy, but with explicit checksum selection.
+/// Check if a file needs to be copied (for mirror mode): by its hash with
+/// `use_checksum`, by the default comparison otherwise.
+pub fn file_needs_copy(src: &Path, dst: &Path, use_checksum: bool) -> Result<bool> {
+    file_needs_copy_with_mode(
+        src,
+        dst,
+        if use_checksum {
+            ComparisonMode::Checksum
+        } else {
+            ComparisonMode::SizeMtime
+        },
+    )
+}
+
+/// Like file_needs_copy, but with explicit checksum selection: Blake3 is
+/// `--checksum`; anything else is the default comparison.
 pub fn file_needs_copy_with_checksum_type(
     src: &Path,
     dst: &Path,
     checksum: Option<ChecksumType>,
 ) -> Result<bool> {
-    let src_meta = src.metadata()?;
-    let Some(dst_meta) = comparable(dst) else {
-        return Ok(true);
-    };
-    if src_meta.len() != dst_meta.len() {
-        return Ok(true);
-    }
-
-    let ph_bytes = 1024 * 1024; // 1 MiB
-    let src_ph = checksum::partial_hash_first_last(src, ph_bytes)?;
-    let dst_ph = checksum::partial_hash_first_last(dst, ph_bytes)?;
-    if src_ph != dst_ph {
-        return Ok(true);
-    }
-    match checksum {
-        Some(ChecksumType::Blake3) => {
-            let a = checksum::hash_file(src, ChecksumType::Blake3)?;
-            let b = checksum::hash_file(dst, ChecksumType::Blake3)?;
-            Ok(a != b)
-        }
-        Some(_) | None => {
-            let src_time = src_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            let dst_time = dst_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            Ok(src_time
-                .duration_since(dst_time)
-                .is_ok_and(|diff| diff.as_secs() > 2))
-        }
-    }
+    file_needs_copy(src, dst, checksum == Some(ChecksumType::Blake3))
 }
 
 /// Per-mode comparison predicate. Returns `true` when the source file
@@ -89,49 +87,26 @@ pub fn file_needs_copy_with_checksum_type(
 /// sites that disagreed (single-file copy + sink both ignored
 /// `compare_mode` entirely and second-guessed the planner with the
 /// old SizeMtime-only helper, defeating `--force` / `--ignore-times`
-/// / `--size-only`).
-///
-/// Variants:
-///   - `SizeMtime` / `Unspecified`: copy when missing, when sizes
-///     differ, or when source is newer than dest by >2s. The 2s
-///     tolerance matches `file_needs_copy_with_checksum_type` and
-///     FAT/exFAT mtime granularity.
-///   - `Checksum`: copy when missing, sizes differ, or Blake3 hashes
-///     differ. mtime is not consulted.
-///   - `SizeOnly`: copy when missing or sizes differ; mtime ignored.
-///   - `IgnoreTimes` / `Force`: always copy.
+/// / `--size-only`). TRANSFER_RULINGS T1: the tree itself is
+/// [`compare_file`]'s — under the default, a file of the source's size
+/// and second is up to date, any other is copied (a destination that is
+/// newer too).
 ///
 /// `ignore_existing` is orthogonal and must be handled by the caller
 /// before invoking this function.
 pub fn file_needs_copy_with_mode(src: &Path, dst: &Path, mode: ComparisonMode) -> Result<bool> {
-    match mode {
-        ComparisonMode::IgnoreTimes | ComparisonMode::Force => Ok(true),
-        ComparisonMode::SizeOnly => {
-            let src_meta = src.metadata().context("stat source for size compare")?;
-            let Some(dst_meta) = comparable(dst) else {
-                return Ok(true);
-            };
-            Ok(src_meta.len() != dst_meta.len())
-        }
-        ComparisonMode::Checksum => {
-            let src_meta = src.metadata().context("stat source for checksum compare")?;
-            let Some(dst_meta) = comparable(dst) else {
-                return Ok(true);
-            };
-            if src_meta.len() != dst_meta.len() {
-                return Ok(true);
-            }
-            let src_hash = checksum::hash_file(src, ChecksumType::Blake3)
-                .with_context(|| format!("hashing source {}", src.display()))?;
-            let dst_hash = checksum::hash_file(dst, ChecksumType::Blake3)
-                .with_context(|| format!("hashing dest {}", dst.display()))?;
-            Ok(src_hash != dst_hash)
-        }
-        // Unspecified folds to the historical default.
-        ComparisonMode::Unspecified | ComparisonMode::SizeMtime => {
-            file_needs_copy_with_checksum_type(src, dst, None)
-        }
-    }
+    let src_meta = src
+        .metadata()
+        .with_context(|| format!("stat source {} to compare", src.display()))?;
+    needs_copy(
+        &src_meta,
+        || {
+            checksum::hash_file(src, ChecksumType::Blake3)
+                .with_context(|| format!("hashing source {}", src.display()))
+        },
+        dst,
+        mode.into(),
+    )
 }
 
 /// [`file_needs_copy_with_mode`] on an already-OPENED source handle
@@ -145,45 +120,19 @@ pub fn file_needs_copy_with_mode_opened(
     dst: &Path,
     mode: ComparisonMode,
 ) -> Result<bool> {
-    use std::io::{Read, Seek, SeekFrom};
-    match mode {
-        ComparisonMode::IgnoreTimes | ComparisonMode::Force => Ok(true),
-        ComparisonMode::SizeOnly => {
-            let Some(dst_meta) = comparable(dst) else {
-                return Ok(true);
-            };
-            Ok(src_meta.len() != dst_meta.len())
-        }
-        ComparisonMode::Checksum => {
-            let Some(dst_meta) = comparable(dst) else {
-                return Ok(true);
-            };
-            if src_meta.len() != dst_meta.len() {
-                return Ok(true);
-            }
+    use std::io::{Seek, SeekFrom};
+    needs_copy(
+        src_meta,
+        || {
             src.seek(SeekFrom::Start(0))?;
-            let src_hash = checksum::hash_reader(src, ChecksumType::Blake3)
+            let hash = checksum::hash_reader(&mut *src, ChecksumType::Blake3)
                 .context("hashing the opened source")?;
             src.seek(SeekFrom::Start(0))?;
-            let dst_hash = checksum::hash_file(dst, ChecksumType::Blake3)
-                .with_context(|| format!("hashing dest {}", dst.display()))?;
-            let _ = Read::by_ref(src);
-            Ok(src_hash != dst_hash)
-        }
-        ComparisonMode::SizeMtime | ComparisonMode::Unspecified => {
-            let Some(dst_meta) = comparable(dst) else {
-                return Ok(true);
-            };
-            if src_meta.len() != dst_meta.len() {
-                return Ok(true);
-            }
-            let src_time = src_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            let dst_time = dst_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            Ok(src_time
-                .duration_since(dst_time)
-                .is_ok_and(|diff| diff.as_secs() > 2))
-        }
-    }
+            Ok(hash)
+        },
+        dst,
+        mode.into(),
+    )
 }
 
 #[cfg(test)]

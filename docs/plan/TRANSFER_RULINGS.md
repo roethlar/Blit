@@ -89,7 +89,7 @@ Four things every transfer does are made what the owner ruled, and said where a 
 
 ## Slices
 
-1. **T1** — the one comparison, every time stamped, its guards on every route, its version, the words.
+1. **T1** — the one comparison, every time stamped, its guards on every route, its version, the words. **Landed 2026-11-27 (`tr-t1`).**
 2. **T4** — `move`'s help. **Landed 2026-11-27 (`tr-t4`).**
 3. **T2** — the destination's claims, the clash's kind on the wire, the retry rules, the guards on a folding filesystem; its version.
 4. **T3** — the clone rule; the windowed exchange, measured; its version.

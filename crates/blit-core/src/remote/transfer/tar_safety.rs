@@ -96,8 +96,9 @@ pub struct ExtractedFile {
     /// File contents from the tar entry. Length matches
     /// `FileHeader.size` exactly.
     pub contents: Vec<u8>,
-    /// mtime to apply, derived from `FileHeader.mtime_seconds`.
-    /// `None` when the header carried no mtime (`mtime_seconds == 0`).
+    /// mtime to apply, derived from `FileHeader.mtime_seconds` — every
+    /// second, 1970's and those before it too (TRANSFER_RULINGS T1).
+    /// `None` only where the sink is told not to keep times.
     pub mtime: Option<FileTime>,
     /// Unix permissions from `FileHeader.permissions`. `None` when
     /// the header carried no perms (`permissions == 0`).
@@ -209,11 +210,10 @@ pub fn safe_extract_tar_shard(
             );
         }
 
-        let mtime = if header.mtime_seconds > 0 {
-            Some(FileTime::from_unix_time(header.mtime_seconds, 0))
-        } else {
-            None
-        };
+        // TRANSFER_RULINGS T1: the header's second, whatever it is — at and
+        // before 1970 too. Only positive seconds were stamped, and a file
+        // of such a time was copied again by every run.
+        let mtime = Some(FileTime::from_unix_time(header.mtime_seconds, 0));
         let permissions = if header.permissions != 0 {
             Some(header.permissions)
         } else {
@@ -447,7 +447,9 @@ mod tests {
         assert_eq!(a.permissions, Some(0o755));
         let b = extracted.iter().find(|e| e.rel == "b.txt").unwrap();
         assert_eq!(b.contents, b"beta");
-        assert!(b.mtime.is_none());
+        // TRANSFER_RULINGS T1: a header's 0 is 1970 itself, a time like
+        // any other, and is stamped — it was taken for "no time".
+        assert_eq!(b.mtime, Some(FileTime::from_unix_time(0, 0)));
     }
 
     #[test]

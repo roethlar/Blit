@@ -159,10 +159,10 @@ symbolic links, special files and empty directories are passed over, so two
 trees that differ only in those are reported the same. A file at a path
 where the other side has a directory is reported as a difference.
 
-A file matches when its size is the same and its modification times are no
-more than 2 seconds apart. This is not the rule `copy` uses: a same-size
-destination file newer than the source is left alone by `copy` and
-reported by `check` as `mtime differs`.
+A file matches when its size is the same and its modification time is the
+same, counted in whole seconds — the rule `copy` uses (HOW A FILE IS JUDGED
+UP TO DATE). Another time, earlier or later, is reported as `mtime
+differs`; a file whose time cannot be read is reported as an error.
 
 - `-c`, `--checksum` — compare the contents of same-size files by BLAKE3
   hash instead of their times.
@@ -589,13 +589,17 @@ A source file is sent when the destination has no file of its name. When
 it has one, the default is:
 
 1. The sizes differ: the file is sent.
-2. The sizes are the same and the source was modified later, counting
-   whole seconds: the file is sent.
+2. The sizes are the same and the modification times differ, counting
+   whole seconds: the file is sent — whether the destination's is the
+   older or the newer. The source is what the destination is to hold.
 3. Otherwise the file is not sent, and neither file is read.
 
-So a same-size file that is newer at the destination is left alone, and so
-is one changed within the same second, whatever their contents. Use
-`--checksum` when that matters.
+So a file changed within the same second, to the same size, is left alone
+whatever its contents; use `--checksum` when that matters. A destination
+filesystem that keeps coarser times than the source (FAT keeps even
+seconds) has such files sent again on every run; use `--size-only` there.
+A source file whose modification time cannot be read is not sent: it is
+reported with the run's failures.
 
 - `-c`, `--checksum` — for files of the same size, compare their contents
   (BLAKE3 hashes) and send those that differ, whatever their times. A file

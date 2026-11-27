@@ -50,7 +50,7 @@ use crate::generated::{
     SessionAccept, SessionError, SessionHello, SessionOpen, SourceDone, TarShardComplete,
     TarShardHeader, TransferFrame, TransferRole, TransferSummary,
 };
-use crate::manifest::{header_transfer_status, CompareMode, CompareOptions, FileStatus};
+use crate::manifest::{header_transfer_status, CompareMode, CompareOptions, FileFacts, FileStatus};
 use crate::remote::transfer::diff_planner;
 use crate::remote::transfer::payload::{PreparedPayload, TransferPayload};
 use crate::remote::transfer::session_phase::{
@@ -257,7 +257,24 @@ use transport::{FrameRx, FrameTransport, FrameTx};
 /// daemon of contract 33 would remove nothing through `link/`, refuse
 /// `find alias/entry -delete`, and let a move remove every empty directory
 /// of its source.
-pub const CONTRACT_VERSION: u32 = 34;
+/// v35: what the default comparison means changed (TRANSFER_RULINGS T1,
+/// D-2026-11-27-4) — a destination file is up to date only when its size
+/// and its time, whole seconds compared exactly, are the source's; one of
+/// the source's size and ANOTHER time, newer as well as older, is copied.
+/// And `FileHeader.mtime_seconds` is the second the time falls in, before
+/// 1970 as after (half a second before 1970 is −1, where it was 0), and
+/// every second is stamped on what arrives, those at and before 1970 too.
+/// No message changed. A peer of contract 34 compares by the old rule — it
+/// keeps a newer destination and reports it up to date, and leaves a
+/// pre-1970 file unstamped to be copied again — so the two are refused
+/// each other before anything is written. The same raise marks two rules
+/// that landed beside it and that a peer of contract 34 does not follow:
+/// a move's removal takes a directory only where the destination has it,
+/// and refuses a source put in place of the one it read (cr-r46-1,
+/// cr-r46-7); and a scan reports every entry it could not read, not a
+/// retry's alone, so a mirror over a source that was not read whole
+/// deletes nothing (unreadable-dir-exit-0).
+pub const CONTRACT_VERSION: u32 = 35;
 
 /// cr-g3fix6-2: ceiling on one `ManifestPruned` frame's encoded paths. The
 /// pruned set scales with the excluded entries, so it rides as many frames
@@ -2650,10 +2667,14 @@ async fn source_send_half(
                 return Err(error);
             }
         };
+        // TRANSFER_RULINGS T1: an entry whose time could not be read is
+        // that entry's own failure, reported below — the scan accounted
+        // for it, and is complete without it.
         let scan_complete = unreadable
             .lock()
             .expect("unreadable list lock poisoned")
-            .is_empty();
+            .iter()
+            .all(|entry| entry.kind == crate::remote::transfer::source::UnreadableKind::TimeUnread);
         log::debug!(
             "session source manifest complete: {scanned} entries, complete={scan_complete}"
         );
@@ -6892,8 +6913,10 @@ struct AttributeRepair {
 /// session's directory-sweep cache, with the per-file stat as the
 /// AUTHORITATIVE fallback for everything the sweep cannot judge exactly
 /// (symlinks and reparse points, case-folded near-miss names, unsweepable
-/// directories). The two paths share `dir_stat::mtime_seconds`, so the
-/// only difference between them is round trips, never the verdict.
+/// directories). The two paths share `wire_metadata::mtime_seconds` — the
+/// one conversion of a time (TRANSFER_RULINGS T1), `None` where the time
+/// cannot be read — so the only difference between them is round trips,
+/// never the verdict.
 ///
 /// cr-ecm14-2: the third answer, asked for with `ask_link`, is whether
 /// the entry ITSELF is a symbolic link. The stat looks through a link, so
@@ -6906,7 +6929,7 @@ fn resolve_destination_target(
     dir_stats: &dir_stat::DirStatCache,
     repair: &AttributeRepair,
     ask_link: bool,
-) -> (Option<(u64, i64)>, Option<u32>, bool) {
+) -> (Option<(u64, Option<i64>)>, Option<u32>, bool) {
     use dir_stat::{DirStatLookup, SweptEntry};
     let looked = match (dst.parent(), dst.file_name()) {
         (Some(dir), Some(name)) => dir_stats.lookup(dir, name, &repair.phase_probe),
@@ -6919,7 +6942,7 @@ fn resolve_destination_target(
             size,
             mtime,
             attributes,
-        }) => (Some((size, mtime)), attributes, false),
+        }) => (Some((size, Some(mtime))), attributes, false),
         // Absent — or present as a directory/other, which a file write
         // must replace: both diff as "target does not have it" (matches
         // the push daemon's file_requires_upload).
@@ -6944,7 +6967,9 @@ fn resolve_destination_target(
             #[cfg(not(windows))]
             let stat_attributes: Option<u32> = None;
             let target = match stat_result {
-                Ok(meta) if meta.is_file() => Some((meta.len(), dir_stat::mtime_seconds(&meta))),
+                Ok(meta) if meta.is_file() => {
+                    Some((meta.len(), crate::wire_metadata::mtime_seconds(&meta)))
+                }
                 _ => None,
             };
             (target, stat_attributes, link)
@@ -7058,7 +7083,7 @@ fn destination_needs(
     // block hashing), so the hash never blocks the async loop; the
     // abort flag bounds it when the session dies (review F3).
     let target_hash: Vec<u8> = match target {
-        Some((size, _)) if opts.mode == CompareMode::Checksum && size == header.size => {
+        Some((size, _)) if crate::manifest::needs_checksums(header.size, size, opts.mode) => {
             match hash_file_abortable(&dst, abort) {
                 Ok(hash) => hash,
                 Err(_) if abort.load(Ordering::Acquire) => {
@@ -7069,9 +7094,16 @@ fn destination_needs(
         }
         _ => Vec::new(),
     };
+    // TRANSFER_RULINGS T1: the one comparison — up to date only at the
+    // source's size and second; a newer destination is copied like any
+    // other, and one whose time cannot be read cannot be shown up to date.
     let status = header_transfer_status(
         header,
-        target.map(|(size, mtime)| (size, mtime, target_hash.as_slice())),
+        target.map(|(size, mtime_seconds)| FileFacts {
+            size,
+            mtime_seconds,
+            checksum: target_hash.as_slice(),
+        }),
         opts,
     );
     let metadata = match status {
@@ -7107,7 +7139,7 @@ fn destination_needs(
         }
         _ => DestinationMetadataVerdict::Converged,
     };
-    let verdict = match finalize_need_verdict(status, target, metadata) {
+    let verdict = match finalize_need_verdict(status, target.map(|(size, _)| size), metadata) {
         DiffVerdict::Settled(verdict) => verdict,
         // A destination that writes nothing must not repair either; it
         // still PLANS the file, so a dry run's would-copy count is exactly
@@ -7143,14 +7175,16 @@ fn destination_needs(
 
 fn finalize_need_verdict(
     status: FileStatus,
-    target: Option<(u64, i64)>,
+    target_size: Option<u64>,
     metadata: DestinationMetadataVerdict,
 ) -> DiffVerdict {
     // Modified ⇒ a regular file exists at the dest (`target` was Some); it
     // is resume-eligible when non-empty (plan D2 — an empty partial has
     // nothing to hash, full transfer is strictly simpler and
-    // byte-equivalent).
-    let resume_eligible = target.is_some_and(|(size, _)| size > 0);
+    // byte-equivalent). TRANSFER_RULINGS T1: a file of the source's size
+    // and another second is Modified now, and so eligible too — its blocks
+    // are compared, and only those that differ travel.
+    let resume_eligible = target_size.is_some_and(|size| size > 0);
     match status {
         FileStatus::Modified => DiffVerdict::Settled(NeedVerdict::Transfer { resume_eligible }),
         FileStatus::New => DiffVerdict::Settled(NeedVerdict::Transfer {
@@ -8848,7 +8882,7 @@ mod tests {
         assert_eq!(
             finalize_need_verdict(
                 FileStatus::Unchanged,
-                Some((1, 1)),
+                Some(1),
                 DestinationMetadataVerdict::Streams
             ),
             DiffVerdict::Settled(NeedVerdict::Transfer {
@@ -8858,7 +8892,7 @@ mod tests {
         assert_eq!(
             finalize_need_verdict(
                 FileStatus::Unchanged,
-                Some((0, 1)),
+                Some(0),
                 DestinationMetadataVerdict::Streams
             ),
             DiffVerdict::Settled(NeedVerdict::Transfer {
@@ -8868,7 +8902,7 @@ mod tests {
         assert_eq!(
             finalize_need_verdict(
                 FileStatus::Unchanged,
-                Some((1, 1)),
+                Some(1),
                 DestinationMetadataVerdict::Converged
             ),
             DiffVerdict::Settled(NeedVerdict::Skip)
@@ -8876,7 +8910,7 @@ mod tests {
         assert_eq!(
             finalize_need_verdict(
                 FileStatus::SkippedExisting,
-                Some((1, 1)),
+                Some(1),
                 DestinationMetadataVerdict::Streams
             ),
             DiffVerdict::Settled(NeedVerdict::Skip)
@@ -8892,7 +8926,7 @@ mod tests {
         assert_eq!(
             finalize_need_verdict(
                 FileStatus::Unchanged,
-                Some((4096, 1)),
+                Some(4096),
                 DestinationMetadataVerdict::AttributesOnly
             ),
             DiffVerdict::RepairAttributes {
@@ -8904,7 +8938,7 @@ mod tests {
         assert_eq!(
             finalize_need_verdict(
                 FileStatus::Unchanged,
-                Some((0, 1)),
+                Some(0),
                 DestinationMetadataVerdict::AttributesOnly
             ),
             DiffVerdict::RepairAttributes {
@@ -8917,7 +8951,7 @@ mod tests {
             assert!(matches!(
                 finalize_need_verdict(
                     status,
-                    Some((4096, 1)),
+                    Some(4096),
                     DestinationMetadataVerdict::AttributesOnly
                 ),
                 DiffVerdict::Settled(NeedVerdict::Transfer { .. })

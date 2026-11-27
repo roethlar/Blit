@@ -2,7 +2,12 @@
 
 **Status**: Active (contract; the session is the ONLY remote transfer
 path since cutover, otp-10c-2)
-**Contract version**: 34 (v34 = `Rm` and `FindPaths` follow links within the
+**Contract version**: 35 (v35 = what the default comparison means: a
+destination file is up to date only at the source's size and whole second,
+and one of another time, newer as well as older, is copied; a time before
+1970 travels and is stamped as itself; and beside it a move's removal takes
+a directory only where the destination has it, and a scan reports every
+entry it could not read — no message changed; v34 = `Rm` and `FindPaths` follow links within the
 module as the local commands do, and a move removes a directory only if it
 read it — no message changed; v30 to v33 are told where the number is
 defined; v29 = a move's account holds each file as the file it

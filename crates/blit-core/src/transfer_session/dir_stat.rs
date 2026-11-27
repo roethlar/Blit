@@ -328,20 +328,6 @@ impl DirStatCache {
     }
 }
 
-/// The mtime-seconds convention shared by the sweep and the per-file stat
-/// fallback: seconds since the epoch, negated for pre-epoch times, zero
-/// when the platform cannot say. Extracted verbatim from the diff's stat
-/// path so the two resolutions cannot drift.
-pub fn mtime_seconds(meta: &std::fs::Metadata) -> i64 {
-    match meta.modified() {
-        Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
-            Ok(d) => d.as_secs() as i64,
-            Err(e) => -(e.duration().as_secs() as i64),
-        },
-        Err(_) => 0,
-    }
-}
-
 /// Case-fold for the near-miss check. `to_lowercase` is an approximation
 /// of NTFS's own upcase table; where they disagree the outcome is a
 /// FALLBACK (never a trusted absent), so exotic case pairs cost a stat,
@@ -414,6 +400,12 @@ fn judge_entry(entry: &std::fs::DirEntry) -> SweptEntry {
     let Ok(meta) = entry.metadata() else {
         return SweptEntry::NeedsStat;
     };
+    // TRANSFER_RULINGS T1: the time by the one conversion — the per-file
+    // stat's too, so the two resolutions cannot drift. One that cannot be
+    // read is no time at all; only the stat speaks to it.
+    let Some(mtime) = crate::wire_metadata::mtime_seconds(&meta) else {
+        return SweptEntry::NeedsStat;
+    };
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -427,7 +419,7 @@ fn judge_entry(entry: &std::fs::DirEntry) -> SweptEntry {
         if meta.is_file() {
             return SweptEntry::File {
                 size: meta.len(),
-                mtime: mtime_seconds(&meta),
+                mtime,
                 attributes: Some(attributes),
             };
         }
@@ -438,7 +430,7 @@ fn judge_entry(entry: &std::fs::DirEntry) -> SweptEntry {
         if meta.is_file() {
             return SweptEntry::File {
                 size: meta.len(),
-                mtime: mtime_seconds(&meta),
+                mtime,
                 attributes: None,
             };
         }
@@ -466,7 +458,10 @@ mod tests {
         match looked {
             DirStatLookup::Entry(SweptEntry::File { size, mtime, .. }) => {
                 assert_eq!(size, 5);
-                assert_eq!(mtime, mtime_seconds(&meta));
+                assert_eq!(
+                    mtime,
+                    crate::wire_metadata::mtime_seconds(&meta).expect("a time")
+                );
             }
             other => panic!("expected a swept file, got {other:?}"),
         }
@@ -769,7 +764,7 @@ mod tests {
             match std::fs::metadata(dirs[0].join("f.txt")) {
                 Ok(meta) => DirStatLookup::Entry(SweptEntry::File {
                     size: meta.len(),
-                    mtime: mtime_seconds(&meta),
+                    mtime: crate::wire_metadata::mtime_seconds(&meta).expect("a time"),
                     attributes: swept_attributes(&meta),
                 }),
                 Err(_) => panic!("fixture file vanished"),

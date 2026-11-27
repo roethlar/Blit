@@ -370,8 +370,9 @@ fn verb_compare_flags(args: &TransferArgs) -> CompareFlags {
 /// a metadata-shaped skip of a same-size file whose content differs
 /// would destroy the only copy; the mapping makes the delete safe by
 /// construction. Copy/mirror map through the shared copy mapping
-/// (SizeMtime default, whose same-size dest-newer skip is the standing
-/// owner question). win-4: this was move's alone and hard-coded the move
+/// (SizeMtime default: up to date only at the source's size and second —
+/// a newer destination is copied, TRANSFER_RULINGS T1). win-4: this was
+/// move's alone and hard-coded the move
 /// mapping; when ssc-6 routed copy/mirror here too, every copy push
 /// re-sent every file.
 pub async fn run_remote_push_transfer_deferred(
@@ -830,7 +831,9 @@ pub fn describe_push_result(summary: &blit_core::generated::TransferSummary, des
     // negotiation-phase lines (file counts scheduled, data port) died
     // with the per-direction driver. `[gRPC fallback]` keeps its exact
     // wording — it marks the session's in-stream byte carrier now.
-    if summary.files_transferred == 0 && summary.files_resumed == 0 {
+    // TRANSFER_RULINGS T1: "up to date" only where nothing was to be sent —
+    // never of a run in which a file failed.
+    if summary.files_transferred == 0 && summary.files_resumed == 0 && summary.files_failed == 0 {
         println!(
             "Remote already up to date; nothing to upload ({}).",
             destination

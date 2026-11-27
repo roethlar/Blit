@@ -625,11 +625,12 @@ fn plant(source: &Path, blocked: &Path, bytes: &[u8], newer_by: u64) {
 /// cr-win-1: a retry pass compares exactly as the main pass does. Two
 /// files fail the main pass; during the wait one destination becomes a
 /// current copy (same bytes, same mtime) and the other a NEWER same-size
-/// file. The retry re-sends neither — the newer one is kept, as the
-/// default compare keeps it on any run — and the run converges. (The
-/// 501c408d fix re-sent both and overwrote the newer file; the failed
-/// copy itself is never left looking finished — the sink's guards.)
-/// Local and push routes; the one retry loop serves both.
+/// file. The retry re-sends the newer one only — TRANSFER_RULINGS T1: a
+/// destination of the source's size and another time is copied on any
+/// run, newer too — keeps the current copy, and the run converges. (The
+/// 501c408d fix re-sent both; the failed copy itself is never left
+/// looking finished — the sink's guards.) Local and push routes; the one
+/// retry loop serves both.
 #[test]
 fn a_retry_pass_compares_like_the_main_pass() {
     fn fixture(src: &Path, dst: &Path) {
@@ -667,14 +668,15 @@ fn a_retry_pass_compares_like_the_main_pass() {
         let doc: serde_json::Value =
             serde_json::from_str(stdout.trim()).expect("one JSON document");
         assert_eq!(
-            doc["files_transferred"], 1,
-            "{route}: only the main pass's landed file — the retry re-sent nothing: {doc}"
+            doc["files_transferred"], 2,
+            "{route}: the main pass's landed file and the retry's newer one — \
+             the current copy is not re-sent: {doc}"
         );
         assert_eq!(fs::read(dst.join("current.txt")).unwrap(), b"same bytes");
         assert_eq!(
             fs::read(dst.join("newer.txt")).unwrap(),
-            b"NEWER TEXT",
-            "{route}: the newer destination file is kept"
+            b"older text",
+            "{route}: the newer destination file is copied over, the source is the truth"
         );
     }
 
@@ -892,8 +894,10 @@ fn windows_a_locked_source_file_is_retried_and_its_counterpart_kept() {
 /// rejects a file's named stream after the file's bytes landed. The stale
 /// destination stream is held open with no sharing, so the stream write
 /// fails; the bytes stay in place at the write time (same size, newer) —
-/// what the copy compare skips. Freed during the wait, the retry must
-/// re-send the file and land the stream, not skip it and exit 0.
+/// what the copy compare skipped before TRANSFER_RULINGS T1 (it copies
+/// another time now, but the failed copy must not look finished whatever
+/// the rule). Freed during the wait, the retry must re-send the file and
+/// land the stream, not skip it and exit 0.
 #[cfg(windows)]
 #[test]
 fn windows_a_rejected_named_stream_is_re_sent_on_the_retry_pass() {
