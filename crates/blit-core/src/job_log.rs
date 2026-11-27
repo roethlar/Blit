@@ -322,6 +322,16 @@ pub struct RunStart {
     #[serde(default)]
     pub build: String,
     pub run: RunInfo,
+    /// cr-jlr1-1: whether this header was rebuilt by [`recover`] from the
+    /// log's file name, the log's own first line having been lost — `false`
+    /// when the log's writer wrote it. Written always, `false` included: a
+    /// header from a blit before the field has none, and that is `None` —
+    /// not known, never taken for `false`. A rebuilt header says what the
+    /// file is called, not whose its events are, so no reader takes it for
+    /// the run's own ([`LogShape`]): taken so, another run's partial put
+    /// under a run's name gave a retry that run's failures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rebuilt_from_name: Option<bool>,
 }
 
 /// What was run, as this participant saw it.
@@ -634,6 +644,7 @@ fn write_log(
                 .unwrap_or_default(),
             build: crate::transfer_session::session_build_id().into(),
             run,
+            rebuilt_from_name: Some(false),
         })),
     );
     let (outcome, detail) = loop {
@@ -1153,7 +1164,8 @@ fn close_interrupted(partial: &Path) -> io::Result<bool> {
 }
 
 /// A `run-start` line for a log whose own was lost, from what its file name
-/// says, stamped with the partial's modified time.
+/// says, stamped with the partial's modified time — and saying so
+/// (cr-jlr1-1: [`RunStart::rebuilt_from_name`]).
 fn rebuilt_header(key: &LogKey, partial: &Path) -> io::Result<Vec<u8>> {
     let ts_ms = fs::metadata(partial)?
         .modified()?
@@ -1177,6 +1189,7 @@ fn rebuilt_header(key: &LogKey, partial: &Path) -> io::Result<Vec<u8>> {
                 verb: "unknown".into(),
                 ..RunInfo::default()
             },
+            rebuilt_from_name: Some(true),
         })),
     })?;
     line.push(b'\n');
@@ -1505,6 +1518,9 @@ fn describe(body: &EventBody) -> String {
             if !start.run.options.is_empty() {
                 text.push_str(&format!(" options: {}", start.run.options.join(" ")));
             }
+            if start.rebuilt_from_name == Some(true) {
+                text.push_str(" [rebuilt from the log's name: its own first line was lost]");
+            }
             text
         }
         EventBody::Phase { name, state } => {
@@ -1701,6 +1717,11 @@ pub enum LogLine {
 /// without a key ([`Default`]) is never whole. Not asked, one run's whole
 /// log under another's name gave a retry its files: it recopied one that
 /// had landed and left out the one that had failed.
+///
+/// cr-jlr1-1: and its `run-start` is its writer's, as the header says
+/// ([`RunStart::rebuilt_from_name`]): one recovery rebuilt from the file's
+/// name names whatever the file is called, and one that does not say — a
+/// blit's from before the field — is not known to be the writer's.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LogShape {
     expected: Option<LogKey>,
@@ -1735,13 +1756,15 @@ impl LogShape {
         self.next_seq = event.seq.saturating_add(1);
         match &event.body {
             // cr-ecm43-2: first, once, and naming the log expected.
+            // cr-jlr1-1: named by the log's writer, as the header says.
             EventBody::RunStart(start) => {
-                let named = self.expected.as_ref().is_some_and(|key| {
-                    key.run_id == start.run_id
-                        && key.participant == start.participant
-                        && key.role == start.role
-                        && key.attempt == start.attempt
-                });
+                let named = start.rebuilt_from_name == Some(false)
+                    && self.expected.as_ref().is_some_and(|key| {
+                        key.run_id == start.run_id
+                            && key.participant == start.participant
+                            && key.role == start.role
+                            && key.attempt == start.attempt
+                    });
                 if self.started || !named {
                     self.broken = true;
                 }
@@ -1969,6 +1992,7 @@ mod tests {
                 host: String::new(),
                 build: String::new(),
                 run: RunInfo::default(),
+                rebuilt_from_name: Some(false),
             }))
         };
         // The log's own start, as its writer writes it first.
@@ -2085,6 +2109,94 @@ mod tests {
     use filetime::FileTime;
     use tempfile::TempDir;
 
+    /// cr-jlr1-1: a `run-start` recovery rebuilt from a log's file name says
+    /// so, and no reader takes the log for the run's own — nor one whose
+    /// header does not say who wrote it. The reviewer's: another run's
+    /// partial, its first line gone and every other line whole, put under a
+    /// run's name; recovered, its rebuilt header named that run, the log
+    /// read as the run's own and whole, and a retry was given its failures.
+    #[test]
+    fn a_start_rebuilt_from_the_logs_name_is_not_the_runs_own() {
+        let dir = TempDir::new().unwrap();
+        let ours =
+            LogKey::new("5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a", "m1", Role::Initiator, 1).unwrap();
+        let read = |path: &Path, key: &LogKey| {
+            let mut shape = LogShape::of(key.clone());
+            let mut owned = Vec::new();
+            for line in open_log(path).unwrap() {
+                match line.unwrap() {
+                    LogLine::Event(event) => shape.take(&event),
+                    LogLine::Unreadable { .. } => shape.lost(),
+                }
+                owned.push(shape.its_own());
+            }
+            (owned, shape.whole())
+        };
+        // Another run's log, whole: everything but its first line.
+        let theirs =
+            LogKey::new("5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b5b", "m1", Role::Initiator, 1).unwrap();
+        let writer = LogWriter::start(dir.path(), theirs.clone(), info(), DEFAULT_KEEP);
+        writer.record(EventBody::FileFailed {
+            path: "landed.txt".into(),
+            reason: "denied".into(),
+            raw: None,
+            left_in_place: Some(false),
+        });
+        writer.record(EventBody::Summary(Summary {
+            files_failed: 1,
+            all_events_logged: true,
+            ..Summary::default()
+        }));
+        let report = writer.finish(Outcome::Failed, None);
+        let genuine = report.path.expect("a log");
+        let (owned, whole) = read(&genuine, &theirs);
+        assert!(
+            owned.iter().all(|own| *own) && whole,
+            "its own log is its own"
+        );
+        let mut text = String::new();
+        decode(File::open(&genuine).unwrap())
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        let headless: String = text
+            .lines()
+            .skip(1)
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let partial = dir
+            .path()
+            .join(format!("{}{PARTIAL_SUFFIX}", ours.file_stem()));
+        fs::write(&partial, headless).unwrap();
+
+        let recovery = recover(dir.path());
+        assert_eq!(recovery.finished.len(), 1, "{:?}", recovery.problems);
+        let recovered = &recovery.finished[0];
+        let start = read_start(recovered).unwrap();
+        assert_eq!(
+            (start.run_id.as_str(), start.participant.as_str()),
+            (ours.run_id(), ours.participant()),
+            "named for the log's name"
+        );
+        assert_eq!(start.rebuilt_from_name, Some(true), "and saying so");
+        let (owned, whole) = read(recovered, &ours);
+        assert!(owned.iter().all(|own| !own), "not the run's own: {owned:?}");
+        assert!(!whole, "nor whole");
+
+        // A header that does not say who wrote it — a blit's from before the
+        // field — is not known to be its writer's.
+        let mut unsaid = serde_json::to_value(start_event()).unwrap();
+        assert_eq!(unsaid["rebuilt_from_name"], serde_json::Value::Bool(false));
+        unsaid.as_object_mut().unwrap().remove("rebuilt_from_name");
+        let unsaid: Event = serde_json::from_value(unsaid).unwrap();
+        let mut shape = LogShape::of(LogKey::new("r1", "m1", Role::Destination, 1).unwrap());
+        shape.take(&unsaid);
+        assert!(!shape.its_own(), "a header that does not say");
+        let mut shape = LogShape::of(LogKey::new("r1", "m1", Role::Destination, 1).unwrap());
+        shape.take(&start_event());
+        assert!(shape.its_own(), "one its writer wrote");
+    }
+
     /// cr-ecm34-6: whether a failure left its copy is written always —
     /// `false` too — so a log says it or says nothing; an event without
     /// the field (a log from before it) reads as unknown, never `false`.
@@ -2185,6 +2297,7 @@ mod tests {
                 host: String::new(),
                 build: String::new(),
                 run: info(),
+                rebuilt_from_name: Some(false),
             })),
         )
     }

@@ -924,8 +924,9 @@ pub struct LogRead {
     /// One says events were lost (`log-incomplete`).
     pub incomplete: bool,
     /// log-not-its-own: one is not the log asked for — another run's, or one
-    /// that does not open with its `run-start` — and nothing was taken from
-    /// it.
+    /// that does not open with its `run-start`, or (cr-jlr1-1) one whose
+    /// `run-start` is not its writer's, rebuilt from the log's name — and
+    /// nothing was taken from it.
     pub not_its_own: bool,
     /// Its `run-end`: when, how, and why.
     pub ended: Option<(u64, Outcome, Option<String>)>,
@@ -1318,6 +1319,7 @@ mod tests {
             host: String::new(),
             build: String::new(),
             run: Default::default(),
+            rebuilt_from_name: Some(false),
         }))
     }
 
@@ -1721,6 +1723,99 @@ mod tests {
                 Some(&crate::admin::jobs::WatchSnapshot::NotFound),
             );
             assert!(settled.is_err(), "{what}: it settles nothing: {settled:?}");
+        }
+    }
+
+    /// cr-jlr1-1: a daemon's log whose `run-start` recovery rebuilt from the
+    /// log's name settles no detached run. Nothing is taken from it: with the
+    /// daemon no longer knowing the job there is nothing to settle by, and
+    /// with the job finished its record decides, naming none of the log's
+    /// files. Taken for the run's own, another run's log — its first line
+    /// lost, put under this run's name — ended this run as that one ended.
+    #[test]
+    fn a_log_whose_start_was_rebuilt_settles_no_detached_run() {
+        use crate::admin::jobs::WatchSnapshot;
+        use crate::generated::TransferRecord;
+        use crate::job_log::{EventBody, LogKey, LogLines, LogWriter, Role, Summary};
+        use std::io::Read as _;
+        let made = tempfile::tempdir().unwrap();
+        let theirs = LogKey::new(
+            "fedcba9876543210fedcba9876543210",
+            "m1",
+            Role::Destination,
+            1,
+        )
+        .unwrap();
+        let writer = LogWriter::start(made.path(), theirs, Default::default(), 50);
+        writer.record(EventBody::FileCopied {
+            path: "theirs.txt".into(),
+            bytes: None,
+            raw: None,
+        });
+        writer.record(EventBody::Summary(Summary {
+            files_copied: 1,
+            all_events_logged: true,
+            ..Summary::default()
+        }));
+        let genuine = writer.finish(Outcome::Ok, None).path.expect("a log");
+        let mut text = String::new();
+        crate::job_log::decode(File::open(&genuine).unwrap())
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        let kept = tempfile::tempdir().unwrap();
+        fs::write(
+            kept.path()
+                .join(format!("{}.partial.jsonl", asked().file_stem())),
+            text.lines()
+                .skip(1)
+                .map(|line| format!("{line}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        let recovery = crate::job_log::recover(kept.path());
+        assert_eq!(recovery.finished.len(), 1, "{:?}", recovery.problems);
+
+        let mut read = LogRead::default();
+        read.begin_log(Some(asked()));
+        for line in LogLines::new(
+            crate::job_log::decode(File::open(&recovery.finished[0]).unwrap()).unwrap(),
+        ) {
+            read.read_line(line.unwrap());
+        }
+        read.end_log();
+        assert!(!read.complete());
+        assert!(
+            read.not_its_own
+                && read.ended.is_none()
+                && read.summary.is_none()
+                && read.failures.is_empty(),
+            "nothing taken: {read:?}"
+        );
+        let mut waiting = RunRecord::starting(RUN, &spec());
+        waiting.state = RunState::Waiting {
+            daemon: "server:9031".into(),
+            job_id: "t1-0".into(),
+        };
+        let settled = settle(&waiting, &read, Some(&WatchSnapshot::NotFound));
+        assert!(settled.is_err(), "it settles nothing: {settled:?}");
+        let done = TransferRecord {
+            transfer_id: "t1-0".into(),
+            ok: true,
+            files: 3,
+            files_failed: 1,
+            ..TransferRecord::default()
+        };
+        match settle(&waiting, &read, Some(&WatchSnapshot::Finished(done))).unwrap() {
+            DaemonAnswer::Ended(ended) => {
+                assert_eq!(
+                    (ended.outcome, ended.files_failed, ended.failures_truncated),
+                    (Some(Outcome::Failed), 1, true),
+                    "the job's record decides"
+                );
+                assert!(ended.failures.is_empty(), "{:?}", ended.failures);
+            }
+            DaemonAnswer::Going => panic!("the job finished"),
         }
     }
 

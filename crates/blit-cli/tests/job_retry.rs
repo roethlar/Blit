@@ -312,6 +312,96 @@ fn a_run_whose_failures_are_not_all_known_is_not_retried() {
     );
 }
 
+/// cr-jlr1-1: a log whose first line was lost, its `run-start` rebuilt by
+/// recovery from the log's name, fills no gap in a run's cut failure list.
+/// The reviewer's: another run's partial log, its header gone, put under the
+/// name of a run whose saved list was cut; recovered, its rebuilt header
+/// named this run, and `jobs retry` took that run's failure for this one's —
+/// it wrote over an edited `landed.txt`, exited 0, and never sent `real.txt`,
+/// the file that had failed. Which files failed cannot be told: nothing is
+/// retried.
+#[test]
+fn a_log_whose_start_was_rebuilt_from_its_name_fills_no_gap_in_a_cut_list() {
+    use std::io::Read as _;
+    let ctx = TestContext::new();
+    let src = ctx.workspace.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("landed.txt"), b"alpha").unwrap();
+    fs::write(src.join("real.txt"), b"the file that failed").unwrap();
+    // This run: `real.txt` cannot land.
+    let dst = ctx.workspace.join("dst");
+    fs::create_dir_all(dst.join("real.txt")).unwrap();
+    let first = blit(&ctx, &["copy", "--retries", "0", &arg(&src), &arg(&dst)]);
+    assert_eq!(
+        first.status.code(),
+        Some(EXIT_PARTIAL_FAILURE),
+        "{}",
+        text(&first.stderr)
+    );
+    let job = jobs(&ctx)[0].clone();
+    let run_id = job["run_id"].as_str().unwrap().to_string();
+    let own_log = PathBuf::from(job["log"].as_str().expect("its log"));
+    // Another run: `landed.txt` cannot land.
+    let other = ctx.workspace.join("other");
+    fs::create_dir_all(other.join("landed.txt")).unwrap();
+    let second = blit(&ctx, &["copy", "--retries", "0", &arg(&src), &arg(&other)]);
+    assert_eq!(
+        second.status.code(),
+        Some(EXIT_PARTIAL_FAILURE),
+        "{}",
+        text(&second.stderr)
+    );
+    let theirs = PathBuf::from(jobs(&ctx)[0]["log"].as_str().expect("its log"));
+    assert_ne!(theirs, own_log);
+
+    // Its log without its first line, as this run's partial; this run's
+    // own log gone.
+    let mut lines = String::new();
+    blit_core::job_log::decode(fs::File::open(&theirs).unwrap())
+        .unwrap()
+        .read_to_string(&mut lines)
+        .unwrap();
+    let headless: String = lines.lines().skip(1).map(|l| format!("{l}\n")).collect();
+    let name = own_log.file_name().unwrap().to_str().unwrap();
+    let stem = name.strip_suffix(".jsonl.gz").expect("a finished log");
+    fs::remove_file(&own_log).unwrap();
+    fs::write(
+        own_log.with_file_name(format!("{stem}.partial.jsonl")),
+        headless,
+    )
+    .unwrap();
+    // This run's record, its list cut short.
+    let record_file = PathBuf::from(job["record_file"].as_str().unwrap());
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&fs::read(&record_file).unwrap()).unwrap();
+    assert_eq!(record["files_failed"], 1, "{record}");
+    record["failures"] = serde_json::json!([]);
+    record["failures_truncated"] = true.into();
+    fs::write(&record_file, serde_json::to_vec(&record).unwrap()).unwrap();
+    // Since then: `landed.txt` edited where it landed; `real.txt`'s place
+    // freed.
+    fs::write(dst.join("landed.txt"), b"edited since").unwrap();
+    fs::remove_dir_all(dst.join("real.txt")).unwrap();
+
+    // Reading the run's log here finishes what a killed command left.
+    let shown = blit(&ctx, &["jobs", "log", &run_id]);
+    assert!(shown.status.success(), "{}", text(&shown.stderr));
+    let start = blit_core::job_log::read_start(&own_log).expect("recovered");
+    assert_eq!(start.run_id, run_id, "named for the log's name");
+    assert_eq!(start.rebuilt_from_name, Some(true), "and saying so");
+
+    let retried = blit(&ctx, &["jobs", "retry", &run_id]);
+    let said = format!("{}{}", text(&retried.stdout), text(&retried.stderr));
+    assert!(!retried.status.success(), "{said}");
+    assert!(said.contains("is not whole"), "{said}");
+    assert_eq!(
+        fs::read(dst.join("landed.txt")).unwrap(),
+        b"edited since",
+        "{said}"
+    );
+    assert!(!dst.join("real.txt").exists(), "nothing retried: {said}");
+}
+
 /// cr-ecm11-1: a retry asks for what failed AS IT FAILED. A source that
 /// is one file fails under no name — it is the source itself — and its
 /// retry was given the file's name instead (cr-ecm10-3). With the file
