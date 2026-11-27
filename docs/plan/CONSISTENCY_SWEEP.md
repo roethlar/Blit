@@ -273,6 +273,18 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
 | C40 | the key `note` in `blit jobs list --json` | a run's row: the status of a `--detach` run ("still going on HOST"); a saved job's row: the user's note (`lj-notes`) — with the batch's question on one set of names |
 | F33 | a path holding a line break makes a line of its own in `blit jobs list` | `jobs-list-raw-paths`, LOW, admitted 2026-11-27 |
 
+### Met while the night's fixes were made (2026-11-27)
+
+| # | What | Becomes |
+|---|---|---|
+| F34 | a `move` from a daemon copies nothing over a directory it cannot read; a push and a local move copy the rest and try again | `pull-move-unread-dir-copies-nothing`, MEDIUM, admitted |
+| F35 | an entry the run did not select — vanished, or not to be looked at — still makes its scan incomplete | `unselected-vanished-blocks`, MEDIUM, admitted |
+| F36 | that a mirror withheld its deletions is a warning line only; the summary and `--json` have no word of it | with `move-leftover-no-report` and the batch's question on one report |
+| F37 | when a run does end on a write (out of room, `--force-grpc`) the command says "partial data at the destination is preserved; re-run…": not so for a single file, whose partial is removed | a wording (H27) |
+| F38 | `small_file_probe_is_complete_and_inert_across_roles_and_carriers` timed out once in an agent's suite at a load of about 11, and not in 47 runs after | watched for in the gates; a finding if met again |
+| C41 | a `move` kept by a failed file exits 1; a copy with failed files exits 2; since T2 a move kept by a clash exits 2 | the batch's question on exit numbers |
+| C42 | why a link out of the destination failed a file is a kind at the destination and words on the wire: a retry pass tries it again and it fails again | the batch's question on one report (a failure's kind in `--json`) |
+
 ## Still to sweep
 
 The second pass is made (Intake 3). Owed before the sweep is called made: Windows and macOS, where a host answers; progress output and the question on a real terminal; `jobs cancel` of a transfer still running; IPv6 daemons.
