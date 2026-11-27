@@ -509,6 +509,8 @@ pub async fn run_pull_session_with_client(
             // ph-1c: initiators record via their own outcome return
             // path; the terminal hook exists for raced responders.
             on_terminal_summary: None,
+            #[cfg(test)]
+            stall_limit: None,
         },
         local_apply: None,
     };

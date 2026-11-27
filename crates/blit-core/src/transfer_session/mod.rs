@@ -594,6 +594,12 @@ pub struct DestinationInstruments {
     /// daemon needs a terminal signal that survives the dispatcher's
     /// hangup race.
     pub on_terminal_summary: Option<Arc<dyn Fn(&TransferSummary) + Send + Sync>>,
+    /// The data-plane receive stall limit, shortened by in-crate guards so
+    /// they cross it without wall-clock waits (D-2026-11-27-1). The
+    /// production build has no such field and always uses
+    /// `TRANSFER_STALL_TIMEOUT`.
+    #[cfg(test)]
+    pub(crate) stall_limit: Option<std::time::Duration>,
 }
 
 /// Observability hooks for either role a serving responder may assume.
@@ -4700,6 +4706,24 @@ async fn destination_session_inner(
         }),
         small_file_probe.clone(),
     ));
+    // D-2026-11-27-1: every receive worker's stall limit counts only while
+    // bytes are owed; the ledger keeps the session's half of that account
+    // (asked for and not yet begun, or every socket's END after
+    // SourceDone) and the workers share it.
+    let receive_stall = data_plane::ReceiveStall {
+        owed: crate::remote::transfer::stall_guard::SessionOwed::new(
+            ledger
+                .lock()
+                .expect("need ledger lock poisoned")
+                .owed_bytes(),
+        ),
+        limit: TRANSFER_STALL_TIMEOUT,
+    };
+    #[cfg(test)]
+    let receive_stall = data_plane::ReceiveStall {
+        limit: instruments.stall_limit.unwrap_or(receive_stall.limit),
+        ..receive_stall
+    };
     let (mut data_plane_recv, resize_initial, resize_ceiling) =
         match negotiated.responder_data_plane {
             // DESTINATION responder (push, otp-4b): accept + receive.
@@ -4710,6 +4734,7 @@ async fn destination_session_inner(
                     progress.clone(),
                     phase_trace.clone(),
                     small_file_probe.clone(),
+                    receive_stall,
                 );
                 let ceiling = run.ceiling;
                 (
@@ -4732,6 +4757,7 @@ async fn destination_session_inner(
                         instruments.trace_data_plane,
                         phase_trace.clone(),
                         small_file_probe.clone(),
+                        receive_stall,
                     )
                     .await?;
                     // The DESTINATION initiator seeds the same logical resize
@@ -4745,7 +4771,7 @@ async fn destination_session_inner(
                         negotiated.open.receiver_capacity.as_ref(),
                     );
                     (
-                        Some(data_plane::DestRecvPlane::Initiator(run)),
+                        Some(data_plane::DestRecvPlane::Initiator(Box::new(run))),
                         initial,
                         ceiling,
                     )
@@ -5053,6 +5079,13 @@ async fn destination_session_inner(
                          complete scan (move deletes the source afterwards)",
                     )));
                 }
+                // D-2026-11-27-1: from here the source owes every need
+                // asked for in full (before it, it may still be scanning,
+                // and a mirror or complete-scan source holds every payload).
+                ledger
+                    .lock()
+                    .expect("need ledger lock poisoned")
+                    .manifest_complete();
                 let chunk = std::mem::take(&mut pending);
                 if let Some(la) = &local_apply {
                     diff_chunk_and_apply_local(
@@ -5535,6 +5568,14 @@ async fn destination_session_inner(
                 if !manifest_complete {
                     return Err(violation("SourceDone before ManifestComplete".into()));
                 }
+                // D-2026-11-27-1: the source closed every data socket
+                // before saying so, so each one owes its END from now —
+                // the join below is bounded by the stall limit, not by
+                // a peer that never ends a socket.
+                ledger
+                    .lock()
+                    .expect("need ledger lock poisoned")
+                    .source_done();
                 // Completion, both carriers: the shared `outstanding`
                 // set must be empty (every granted need claimed exactly
                 // once). In-stream claims inline above; the data-plane
@@ -6193,6 +6234,12 @@ async fn diff_chunk_and_send_needs(
                 hashes,
             })))
             .await?;
+        // D-2026-11-27-1: asked for in full only now — the source held
+        // this need while the hashes above were computed.
+        ledger
+            .lock()
+            .expect("need ledger lock poisoned")
+            .hashes_sent(&header.relative_path);
     }
     Ok(())
 }
@@ -11060,6 +11107,254 @@ mod tests {
             total_files += header.files.len();
         }
         assert_eq!(total_files, 4096, "no file lost or duplicated by the split");
+    }
+
+    // ----- D-2026-11-27-1 (`checksum-idle-stall`): the data-plane stall
+    // limit counts only while bytes are owed. Real sockets in both
+    // connection layouts; the limit is shortened (the rule is the
+    // production one) so the guards cross it in a few seconds. -----
+
+    const SHORT_STALL_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// A source whose walk pauses after `after` entries — as a long hash
+    /// of the next file would — and then finishes.
+    struct PausingScanSource {
+        inner: FsTransferSource,
+        after: u64,
+        pause: std::time::Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl TransferSource for PausingScanSource {
+        fn scan(
+            &self,
+            filter: Option<crate::fs_enum::FileFilter>,
+            unreadable_paths: Arc<StdMutex<Vec<crate::remote::transfer::source::Unreadable>>>,
+        ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
+            let (mut walked, mut walk) = self.inner.scan(filter, unreadable_paths);
+            let (tx, rx) = mpsc::channel(16);
+            let (after, pause) = (self.after, self.pause);
+            let task = tokio::spawn(async move {
+                let mut sent = 0u64;
+                while let Some(header) = walked.recv().await {
+                    if tx.send(header).await.is_err() {
+                        break;
+                    }
+                    sent += 1;
+                    if sent == after {
+                        tokio::time::sleep(pause).await;
+                    }
+                }
+                drop(walked);
+                walk.finish().await?;
+                Ok(sent)
+            });
+            (rx, SourceScan::new(task))
+        }
+
+        async fn prepare_payload(&self, payload: TransferPayload) -> Result<PreparedPayload> {
+            self.inner.prepare_payload(payload).await
+        }
+
+        async fn open_file(&self, header: &FileHeader) -> Result<OpenedSourceFile> {
+            self.inner.open_file(header).await
+        }
+
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+    }
+
+    /// Run one TCP session in `open`'s layout with the destination's
+    /// receive stall limit at [`SHORT_STALL_LIMIT`]. `hold_after_manifest`
+    /// keeps the source at work after its ManifestComplete for that long
+    /// once the destination's receive workers are up. The live dial is
+    /// kept quiet (a sample source that never yields) so no resize races
+    /// the hold.
+    async fn run_short_stall_session(
+        open: SessionOpen,
+        source: Arc<dyn TransferSource>,
+        dst_root: PathBuf,
+        hold_after_manifest: Option<std::time::Duration>,
+    ) -> (
+        Result<TransferSummary>,
+        Result<DestinationOutcome>,
+        Vec<crate::remote::transfer::session_phase::SessionPhaseEvent>,
+    ) {
+        let initiator_role = open.initiator_role();
+        let (source_endpoint, dest_endpoint, source_host, dest_host) = match initiator_role {
+            TransferRole::Source => (
+                SessionEndpoint::initiator(open),
+                SessionEndpoint::Responder,
+                Some("127.0.0.1".to_string()),
+                None,
+            ),
+            TransferRole::Destination => (
+                SessionEndpoint::Responder,
+                SessionEndpoint::initiator(open),
+                None,
+                Some("127.0.0.1".to_string()),
+            ),
+            TransferRole::Unspecified => unreachable!(),
+        };
+        let events: Arc<StdMutex<Vec<crate::remote::transfer::session_phase::SessionPhaseEvent>>> =
+            Arc::default();
+        let captured = Arc::clone(&events);
+        let phase_trace = SessionPhaseTrace::capture("owed-bytes", move |event| {
+            captured.lock().unwrap().push(event);
+        });
+        let gate = hold_after_manifest.map(|_| DialTerminalTestGate::new());
+        let (quiet_samples, sample_rx) = mpsc::unbounded_channel();
+        let source_cfg = SourceSessionConfig {
+            hello: HelloConfig::default(),
+            endpoint: source_endpoint,
+            plan_options: PlanOptions::default(),
+            data_plane_host: source_host,
+            instruments: SourceInstruments {
+                session_phase_trace: phase_trace.clone(),
+                dial_test_samples: Some(Arc::new(StdMutex::new(Some(sample_rx)))),
+                dial_terminal_test_gate: gate.clone(),
+                ..Default::default()
+            },
+        };
+        let dest_cfg = DestinationSessionConfig {
+            hello: HelloConfig::default(),
+            endpoint: dest_endpoint,
+            data_plane_host: dest_host,
+            receiver_capacity: Some(constrained_profile(17)),
+            instruments: DestinationInstruments {
+                session_phase_trace: phase_trace,
+                stall_limit: Some(SHORT_STALL_LIMIT),
+                ..Default::default()
+            },
+            local_apply: None,
+        };
+        let (source_transport, dest_transport) = transport::in_process_pair();
+        let session = tokio::spawn(async move {
+            tokio::join!(
+                run_source(source_cfg, source_transport, source),
+                run_destination(dest_cfg, dest_transport, DestinationTarget::Fixed(dst_root)),
+            )
+        });
+        if let (Some(gate), Some(hold)) = (&gate, hold_after_manifest) {
+            gate.wait_until_entered().await;
+            wait_for_captured_phase(
+                &events,
+                SessionPhaseRole::Destination,
+                "socket_trace_attached",
+            )
+            .await;
+            tokio::time::sleep(hold).await;
+            gate.release();
+        }
+        let (source_result, destination_result) =
+            tokio::time::timeout(std::time::Duration::from_secs(60), session)
+                .await
+                .expect("session timed out")
+                .expect("session task panicked");
+        drop(quiet_samples);
+        let events = events.lock().unwrap().clone();
+        (source_result, destination_result, events)
+    }
+
+    /// `checksum-idle-stall`, end to end: a `--checksum` copy of a tree
+    /// that is already in step, whose source is still at work after its
+    /// manifest (held after ManifestComplete) for three stall limits.
+    /// Nothing is owed on the data plane, so no receive worker gives its
+    /// socket up, and the session ends well when the source closes the
+    /// data plane — under either initiator.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_owing_nothing_outlasts_the_stall_limit_in_both_layouts() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let src_root = tmp.path().join("src");
+            let dst_root = tmp.path().join("dst");
+            for root in [&src_root, &dst_root] {
+                std::fs::create_dir_all(root).unwrap();
+                for index in 0..3 {
+                    let path = root.join(format!("same-{index}.bin"));
+                    std::fs::write(&path, vec![index as u8; 64 * 1024]).unwrap();
+                    filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_000, 0))
+                        .unwrap();
+                }
+            }
+            let open = SessionOpen {
+                initiator_role: initiator_role as i32,
+                compare_mode: ComparisonMode::Checksum as i32,
+                in_stream_bytes: false,
+                ..Default::default()
+            };
+            let (source_result, destination_result, events) = run_short_stall_session(
+                open,
+                Arc::new(FsTransferSource::new(src_root)),
+                dst_root,
+                Some(SHORT_STALL_LIMIT * 3),
+            )
+            .await;
+            let source_summary = source_result
+                .unwrap_or_else(|e| panic!("source failed under {initiator_role:?}: {e:#}"));
+            let destination = destination_result
+                .unwrap_or_else(|e| panic!("destination failed under {initiator_role:?}: {e:#}"));
+            assert_eq!(source_summary, destination.summary);
+            assert_eq!(source_summary.files_transferred, 0, "nothing was needed");
+            assert_eq!(source_summary.files_failed, 0);
+            assert_destination_receive_tasks_stopped(&events);
+        }
+    }
+
+    /// A mirror holds every payload until its ManifestComplete (contract
+    /// §TCP scan/transfer overlap). A first chunk of needs granted while
+    /// the source is still walking — paused for three stall limits — is
+    /// therefore not yet owed: no receive worker gives its socket up, and
+    /// every file lands once the manifest completes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn needs_held_until_manifest_complete_are_not_owed_in_both_layouts() {
+        const FILES: u64 = DEST_DIFF_CHUNK as u64 + 2;
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let src_root = tmp.path().join("src");
+            let dst_root = tmp.path().join("dst");
+            std::fs::create_dir_all(&src_root).unwrap();
+            std::fs::create_dir_all(&dst_root).unwrap();
+            for index in 0..FILES {
+                std::fs::write(
+                    src_root.join(format!("f{index:03}.txt")),
+                    format!("{index}"),
+                )
+                .unwrap();
+            }
+            let open = SessionOpen {
+                initiator_role: initiator_role as i32,
+                compare_mode: ComparisonMode::SizeMtime as i32,
+                in_stream_bytes: false,
+                mirror_enabled: true,
+                mirror_kind: MirrorMode::All as i32,
+                ..Default::default()
+            };
+            let source = Arc::new(PausingScanSource {
+                inner: FsTransferSource::new(src_root.clone()),
+                // The destination diffs (and grants) in chunks of this
+                // many entries, so the first chunk is granted mid-walk.
+                after: DEST_DIFF_CHUNK as u64,
+                pause: SHORT_STALL_LIMIT * 3,
+            });
+            let (source_result, destination_result, events) =
+                run_short_stall_session(open, source, dst_root.clone(), None).await;
+            let source_summary = source_result
+                .unwrap_or_else(|e| panic!("source failed under {initiator_role:?}: {e:#}"));
+            let destination = destination_result
+                .unwrap_or_else(|e| panic!("destination failed under {initiator_role:?}: {e:#}"));
+            assert_eq!(source_summary, destination.summary);
+            assert_eq!(source_summary.files_transferred, FILES);
+            assert_eq!(source_summary.files_failed, 0);
+            for index in 0..FILES {
+                assert_eq!(
+                    std::fs::read_to_string(dst_root.join(format!("f{index:03}.txt"))).unwrap(),
+                    format!("{index}")
+                );
+            }
+            assert_destination_receive_tasks_stopped(&events);
+        }
     }
 }
 

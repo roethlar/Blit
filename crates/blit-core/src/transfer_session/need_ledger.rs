@@ -28,10 +28,22 @@
 //! `SourceDone` is valid only when nothing is `Granted` or `Active` any
 //! more — the same completion rule the old `outstanding.is_empty()` gave,
 //! now with the resume grants inside the same count.
+//!
+//! D-2026-11-27-1: the ledger is also the session's account of whether
+//! the data plane is OWED bytes no record has begun to carry, published
+//! to every receiving socket's stall guard ([`NeedLedger::owed_bytes`]).
+//! A need is owed once it is asked for in full — an ordinary need from
+//! its grant, a resume need once its hash list has gone out — and the
+//! source's `ManifestComplete` has arrived (until then the source may
+//! still be scanning and the contract lets it hold every payload: mirror
+//! and complete-scan sessions must); it stops being owed by the session
+//! when a record announces it, and is then the announcing socket's own
+//! record in flight. From `SourceDone`, every socket owes its END.
 
 use std::collections::HashMap;
 
 use eyre::Result;
+use tokio::sync::watch;
 
 use crate::generated::FileHeader;
 
@@ -69,10 +81,14 @@ pub(super) enum RecordKind {
 
 #[derive(Clone, Debug)]
 pub(super) enum NeedState {
-    /// The need went out; nothing has been announced for it.
+    /// The need went out; nothing has been announced for it. `asked`
+    /// (D-2026-11-27-1): the destination has finished asking for it — at
+    /// the grant for an ordinary need, when its hash list goes out for a
+    /// resume need (the source holds that need until then).
     Granted {
         header: FileHeader,
         resume: bool,
+        asked: bool,
     },
     /// A record for it is open on `lane`.
     Active {
@@ -86,7 +102,7 @@ pub(super) enum NeedState {
 
 /// The ledger itself. Shared between the control loop and the data-plane
 /// receive workers behind one mutex (`SharedNeedLedger`).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct NeedLedger {
     entries: HashMap<String, NeedState>,
     /// `Granted` + `Active` — what `SourceDone` must find at zero.
@@ -94,6 +110,32 @@ pub(super) struct NeedLedger {
     /// The subset of `open` that is a resume grant (`Granted{resume}` or
     /// `Active{Resume}`), for the stronger SourceDone check.
     open_resume: usize,
+    /// D-2026-11-27-1: `Granted { asked: true }` needs — asked for in
+    /// full and announced by no record yet.
+    unannounced: usize,
+    /// The source's `ManifestComplete` has arrived.
+    manifest_complete: bool,
+    /// The source's `SourceDone` has arrived: every socket owes its END.
+    source_done: bool,
+    /// Whether the data plane is owed bytes no record has begun to carry,
+    /// as last published to the receiving sockets' stall guards.
+    owed: watch::Sender<bool>,
+    published: bool,
+}
+
+impl Default for NeedLedger {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            open: 0,
+            open_resume: 0,
+            unannounced: 0,
+            manifest_complete: false,
+            source_done: false,
+            owed: watch::channel(false).0,
+            published: false,
+        }
+    }
 }
 
 pub(super) type SharedNeedLedger = std::sync::Arc<std::sync::Mutex<NeedLedger>>;
@@ -102,7 +144,82 @@ fn violation(path: &str, message: String) -> eyre::Report {
     eyre::Report::new(SessionFault::protocol_violation(message).with_path(path))
 }
 
+/// A need the session is owed and no record has announced.
+fn unannounced(state: Option<&NeedState>) -> bool {
+    matches!(state, Some(NeedState::Granted { asked: true, .. }))
+}
+
 impl NeedLedger {
+    /// D-2026-11-27-1: the session's account of whether its data plane is
+    /// owed bytes that no record has begun to carry — true from the
+    /// source's `ManifestComplete` while a need asked for in full is
+    /// announced by no record, and from `SourceDone` on (each socket owes
+    /// its END). A record in flight is its own socket's account
+    /// (`RecordInFlight`), not this one.
+    pub(super) fn owed_bytes(&self) -> watch::Receiver<bool> {
+        self.owed.subscribe()
+    }
+
+    /// The account [`Self::owed_bytes`] publishes, computed now.
+    pub(super) fn owed(&self) -> bool {
+        self.source_done || (self.manifest_complete && self.unannounced > 0)
+    }
+
+    /// The source's `ManifestComplete` has arrived: from now on it owes
+    /// every need asked for in full.
+    pub(super) fn manifest_complete(&mut self) {
+        self.manifest_complete = true;
+        self.publish();
+    }
+
+    /// The source's `SourceDone` has arrived: it has closed every data
+    /// socket, so each one owes its END.
+    pub(super) fn source_done(&mut self) {
+        self.source_done = true;
+        self.publish();
+    }
+
+    /// A resume grant's hash list has gone out, so the destination has
+    /// finished asking for it. A no-op for anything that is not a resume
+    /// grant still waiting for its list.
+    pub(super) fn hashes_sent(&mut self, path: &str) {
+        if let Some(NeedState::Granted {
+            header,
+            resume: true,
+            asked: false,
+        }) = self.entries.get(path)
+        {
+            let state = NeedState::Granted {
+                header: header.clone(),
+                resume: true,
+                asked: true,
+            };
+            self.replace(path, state);
+        }
+    }
+
+    /// Every state change goes through here, so the account of what is
+    /// owed and unannounced follows the entries exactly.
+    fn replace(&mut self, path: &str, state: NeedState) {
+        let was = unannounced(self.entries.get(path));
+        let is = unannounced(Some(&state));
+        self.entries.insert(path.to_string(), state);
+        match (was, is) {
+            (false, true) => self.unannounced += 1,
+            (true, false) => self.unannounced = self.unannounced.saturating_sub(1),
+            _ => {}
+        }
+        self.publish();
+    }
+
+    fn publish(&mut self) {
+        let owed = self.owed();
+        if owed != self.published {
+            self.published = owed;
+            self.owed.send_replace(owed);
+        }
+    }
+
     /// Record a fresh grant. Returns `false` when the path was already
     /// granted in this session (the dedup the old insert-only `granted`
     /// set provided): a duplicate manifest path is granted at most once.
@@ -111,8 +228,14 @@ impl NeedLedger {
             return false;
         }
         let path = header.relative_path.clone();
-        self.entries
-            .insert(path, NeedState::Granted { header, resume });
+        self.replace(
+            &path,
+            NeedState::Granted {
+                header,
+                resume,
+                asked: !resume,
+            },
+        );
         self.open += 1;
         if resume {
             self.open_resume += 1;
@@ -124,7 +247,7 @@ impl NeedLedger {
     /// was granted with `resume`. `None` for anything else.
     pub(super) fn granted(&self, path: &str) -> Option<(&FileHeader, bool)> {
         match self.entries.get(path) {
-            Some(NeedState::Granted { header, resume }) => Some((header, *resume)),
+            Some(NeedState::Granted { header, resume, .. }) => Some((header, *resume)),
             _ => None,
         }
     }
@@ -134,7 +257,7 @@ impl NeedLedger {
         match self.entries.get(path) {
             Some(NeedState::Granted { resume, .. }) => {
                 let resume = *resume;
-                self.entries.insert(path.to_string(), NeedState::Failed);
+                self.replace(path, NeedState::Failed);
                 self.close(resume);
                 Ok(())
             }
@@ -157,10 +280,11 @@ impl NeedLedger {
             Some(NeedState::Granted {
                 header,
                 resume: false,
+                ..
             }) => {
                 let header = header.clone();
-                self.entries.insert(
-                    path.to_string(),
+                self.replace(
+                    path,
                     NeedState::Active {
                         header: header.clone(),
                         lane,
@@ -220,8 +344,8 @@ impl NeedLedger {
     /// destination failure, or an aborted record) fails it.
     pub(super) fn settle_file(&mut self, path: &str, lane: Lane, failed: bool) -> Result<()> {
         self.active(path, lane, RecordKind::File)?;
-        self.entries.insert(
-            path.to_string(),
+        self.replace(
+            path,
             if failed {
                 NeedState::Failed
             } else {
@@ -288,8 +412,8 @@ impl NeedLedger {
                 unreachable!("every member was verified Granted above")
             };
             let retained = retained.clone();
-            self.entries.insert(
-                path.clone(),
+            self.replace(
+                path,
                 NeedState::Active {
                     header: retained,
                     lane,
@@ -320,7 +444,7 @@ impl NeedLedger {
             } else {
                 NeedState::Completed
             };
-            self.entries.insert(path.clone(), state);
+            self.replace(path, state);
             self.close(false);
         }
         Ok(())
@@ -335,10 +459,11 @@ impl NeedLedger {
             Some(NeedState::Granted {
                 header,
                 resume: true,
+                ..
             }) => {
                 let header = header.clone();
-                self.entries.insert(
-                    path.to_string(),
+                self.replace(
+                    path,
                     NeedState::Active {
                         header: header.clone(),
                         lane,
@@ -370,6 +495,7 @@ impl NeedLedger {
             Some(NeedState::Granted {
                 header,
                 resume: true,
+                ..
             }) => Ok(header.clone()),
             Some(NeedState::Active { .. }) => self.active(path, lane, RecordKind::Resume),
             Some(NeedState::Granted { resume: false, .. }) => Err(violation(
@@ -390,8 +516,8 @@ impl NeedLedger {
     /// on this lane) as `Completed` or `Failed`.
     pub(super) fn settle_resume(&mut self, path: &str, lane: Lane, failed: bool) -> Result<()> {
         self.resume_completing(path, lane)?;
-        self.entries.insert(
-            path.to_string(),
+        self.replace(
+            path,
             if failed {
                 NeedState::Failed
             } else {
@@ -534,6 +660,77 @@ mod tests {
         assert!(ledger
             .settle_shard_members(&[header("a")], SOCK0, |_| false)
             .is_err());
+    }
+
+    /// D-2026-11-27-1: the session's account of owed bytes. Nothing is
+    /// owed before the source's ManifestComplete (it may still be
+    /// scanning, and a mirror holds every payload until then); a need
+    /// asked for in full is owed until a record announces it; a resume
+    /// grant only once its hash list has gone out; and from SourceDone
+    /// every socket owes its END. The watch the sockets read follows.
+    #[test]
+    fn owed_bytes_follow_what_is_asked_for_and_not_yet_announced() {
+        let mut ledger = NeedLedger::default();
+        let watch = ledger.owed_bytes();
+        ledger.grant(header("a"), false);
+        ledger.grant(header("r"), true);
+        assert!(!ledger.owed(), "before ManifestComplete nothing is due");
+        ledger.manifest_complete();
+        assert!(
+            ledger.owed(),
+            "a granted need is due once the manifest is complete"
+        );
+        assert!(*watch.borrow());
+        ledger.activate_file("a", SOCK0).unwrap();
+        assert!(
+            !ledger.owed(),
+            "an announced need is its socket's record in flight, and the resume \
+             grant is not asked for until its hash list goes out"
+        );
+        assert!(!*watch.borrow());
+        ledger.hashes_sent("r");
+        assert!(
+            ledger.owed(),
+            "a resume grant is due once its hash list went out"
+        );
+        ledger.activate_resume("r", SOCK1).unwrap();
+        assert!(!ledger.owed());
+        ledger.settle_file("a", SOCK0, false).unwrap();
+        ledger.settle_resume("r", SOCK1, false).unwrap();
+        assert!(!ledger.owed());
+        assert!(!*watch.borrow());
+        ledger.source_done();
+        assert!(ledger.owed(), "after SourceDone every socket owes its END");
+        assert!(*watch.borrow());
+    }
+
+    /// Every way out of `Granted` takes the need off the account: a skip,
+    /// a shard reservation, and a zero-block resume completion.
+    #[test]
+    fn every_way_out_of_granted_leaves_the_owed_account() {
+        let mut ledger = NeedLedger::default();
+        ledger.manifest_complete();
+        assert!(!ledger.owed(), "nothing granted, nothing owed");
+        ledger.grant(header("s"), false);
+        assert!(ledger.owed());
+        ledger.skip("s").unwrap();
+        assert!(!ledger.owed());
+        ledger.grant(header("m1"), false);
+        ledger.grant(header("m2"), false);
+        assert!(ledger.owed());
+        ledger
+            .reserve_shard_members(&[header("m1"), header("m2")], SOCK0)
+            .unwrap();
+        assert!(!ledger.owed());
+        ledger.grant(header("z"), true);
+        assert!(!ledger.owed(), "its hash list has not gone out");
+        ledger.hashes_sent("z");
+        ledger.hashes_sent("z");
+        assert!(ledger.owed(), "a second hash-list mark counts once");
+        ledger.settle_resume("z", SOCK0, false).unwrap();
+        assert!(!ledger.owed());
+        ledger.hashes_sent("z");
+        assert!(!ledger.owed(), "a settled need is never owed again");
     }
 
     #[test]

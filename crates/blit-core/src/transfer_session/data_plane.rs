@@ -57,7 +57,7 @@ use crate::remote::transfer::socket::{
     configure_data_socket, dial_data_plane, DATA_PLANE_ACCEPT_TIMEOUT, DATA_PLANE_TOKEN_TIMEOUT,
 };
 use crate::remote::transfer::source::TransferSource;
-use crate::remote::transfer::stall_guard::{StallGuard, TRANSFER_STALL_TIMEOUT};
+use crate::remote::transfer::stall_guard::{RecordInFlight, SessionOwed, StallGuard};
 use crate::remote::transfer::{
     execute_sink_pipeline_elastic, generate_sub_token, AbortOnDrop, DataPlaneSession,
     ElasticPipelineControl, ElasticPipelineOutcome, FaultedPath, LiveProbe, MembershipOutcome,
@@ -68,6 +68,17 @@ use crate::remote::transfer::{
 use super::need_ledger::{Lane, NeedLedger, SharedNeedLedger};
 use super::{SessionFault, SourceInstruments};
 use crate::remote::transfer::sink::RecordWriter;
+
+/// D-2026-11-27-1: what every receive worker's stall guard counts
+/// against — the session's account of owed bytes, published by its need
+/// ledger — and the limit it counts to.
+#[derive(Clone)]
+pub(super) struct ReceiveStall {
+    pub(super) owed: SessionOwed,
+    /// [`TRANSFER_STALL_TIMEOUT`](crate::remote::transfer::stall_guard::TRANSFER_STALL_TIMEOUT);
+    /// in-crate tests shorten it to cross it without wall-clock waits.
+    pub(super) limit: std::time::Duration,
+}
 
 /// otp-7b: the resume half of the data-plane receive contract — present
 /// only when the session negotiated resume. The grants themselves live
@@ -232,12 +243,15 @@ impl ResponderDataPlane {
     /// `SourceDone` (drops the arm sender) and every receive worker has
     /// drained its END. Runs concurrently with the control-stream diff
     /// loop; the DESTINATION is the scorer, so it returns the totals.
+    /// `stall` is what every receive worker's stall guard counts against
+    /// (D-2026-11-27-1).
     pub(super) fn spawn(
         self,
         sink: Arc<dyn TransferSink>,
         progress: Option<RemoteTransferProgress>,
         phase_trace: Option<BoundSessionPhaseTrace>,
         small_file_probe: Option<BoundSmallFileProbe>,
+        stall: ReceiveStall,
     ) -> ResponderDataPlaneRun {
         let ceiling = self.ceiling;
         let (arm_tx, arm_rx) = mpsc::unbounded_channel::<ResizeArm>();
@@ -247,6 +261,7 @@ impl ResponderDataPlane {
             progress,
             phase_trace,
             small_file_probe,
+            stall,
             arm_rx,
             shutdown_rx,
         )));
@@ -258,12 +273,14 @@ impl ResponderDataPlane {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn accept_loop(
         self,
         sink: Arc<dyn TransferSink>,
         progress: Option<RemoteTransferProgress>,
         phase_trace: Option<BoundSessionPhaseTrace>,
         small_file_probe: Option<BoundSmallFileProbe>,
+        stall: ReceiveStall,
         arm_rx: mpsc::UnboundedReceiver<ResizeArm>,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<ReceiveTotals> {
@@ -316,6 +333,7 @@ impl ResponderDataPlane {
                 progress.clone(),
                 phase_trace.clone(),
                 small_file_probe.clone(),
+                stall.clone(),
                 0,
                 socket_id,
             );
@@ -431,6 +449,7 @@ impl ResponderDataPlane {
                         progress.clone(),
                         phase_trace.clone(),
                         small_file_probe.clone(),
+                        stall.clone(),
                         epoch,
                         0,
                     );
@@ -514,16 +533,27 @@ async fn abort_receive_workers(receives: &mut JoinSet<Result<SinkOutcome>>) {
 /// RELIABLE invariant, matching the old push receive: a peer that
 /// authenticates then stalls mid-record trips the stall timeout rather
 /// than pinning the task until TCP keepalive).
-fn spawn_receive(
+///
+/// D-2026-11-27-1: the timeout counts only while bytes are owed — while a
+/// record is in flight on this socket, or while `stall.owed` (the
+/// session's account, published by its need ledger) says the session is
+/// owed bytes no record has begun to carry. With nothing owed the worker waits for
+/// its next record or its END without a limit; it ends when the session
+/// does, which aborts every receive worker (`abort_and_join`, or the
+/// owner's drop).
+fn spawn_receive<S>(
     receives: &mut JoinSet<Result<SinkOutcome>>,
-    socket: TcpStream,
+    socket: S,
     sink: &Arc<dyn TransferSink>,
     progress: Option<RemoteTransferProgress>,
     phase_trace: Option<BoundSessionPhaseTrace>,
     small_file_probe: Option<BoundSmallFileProbe>,
+    stall: ReceiveStall,
     epoch: u32,
     socket_id: u32,
-) {
+) where
+    S: tokio::io::AsyncRead + Unpin + Send + 'static,
+{
     struct ReceiveTaskStopped {
         trace: Option<BoundSessionPhaseTrace>,
         epoch: u32,
@@ -570,13 +600,15 @@ fn spawn_receive(
     };
     receives.spawn(async move {
         let _stopped = stopped;
-        let mut guarded = StallGuard::new(socket, TRANSFER_STALL_TIMEOUT);
+        let record = RecordInFlight::new();
+        let mut guarded = StallGuard::while_owed(socket, stall.limit, record.clone(), stall.owed);
         execute_receive_pipeline_with_phase(
             &mut guarded,
             sink,
             progress.as_ref(),
             phase_trace,
             small_file_probe,
+            Some(&record),
             epoch,
             socket_id,
         )
@@ -706,6 +738,9 @@ pub(super) struct InitiatorReceivePlaneRun {
     trace: bool,
     phase_trace: Option<BoundSessionPhaseTrace>,
     small_file_probe: Option<BoundSmallFileProbe>,
+    /// What each receive worker's stall guard counts against, resize-added
+    /// ones included (D-2026-11-27-1).
+    stall: ReceiveStall,
 }
 
 /// Dial the granted epoch-0 socket(s) and spawn one receive worker per
@@ -723,6 +758,7 @@ pub(super) async fn dial_destination_data_plane(
     trace: bool,
     phase_trace: Option<BoundSessionPhaseTrace>,
     small_file_probe: Option<BoundSmallFileProbe>,
+    stall: ReceiveStall,
 ) -> Result<InitiatorReceivePlaneRun> {
     let initial = validate_epoch0_streams(grant.initial_streams, receiver_capacity)?;
     // Epoch-0 handshake: session_token ‖ epoch0_sub_token.
@@ -776,6 +812,7 @@ pub(super) async fn dial_destination_data_plane(
             progress.clone(),
             phase_trace.clone(),
             small_file_probe.clone(),
+            stall.clone(),
             0,
             socket_id as u32,
         );
@@ -790,6 +827,7 @@ pub(super) async fn dial_destination_data_plane(
         trace,
         phase_trace,
         small_file_probe,
+        stall,
     })
 }
 
@@ -844,6 +882,7 @@ impl InitiatorReceivePlaneRun {
             self.progress.clone(),
             self.phase_trace.clone(),
             self.small_file_probe.clone(),
+            self.stall.clone(),
             epoch,
             0,
         );
@@ -886,7 +925,9 @@ pub(super) enum DestRecvPlane {
     Responder(ResponderDataPlaneRun),
     /// DESTINATION initiator: dials epoch-0 sockets; ADD dials one more
     /// epoch-N socket, while REMOVE changes only logical membership.
-    Initiator(InitiatorReceivePlaneRun),
+    /// Boxed: it holds the dial state the responder's accept task keeps
+    /// on its own task, and one session holds one plane.
+    Initiator(Box<InitiatorReceivePlaneRun>),
 }
 
 impl DestRecvPlane {
@@ -2508,6 +2549,10 @@ mod tests {
             trace: false,
             phase_trace: None,
             small_file_probe: None,
+            stall: ReceiveStall {
+                owed: SessionOwed::new(NeedLedger::default().owed_bytes()),
+                limit: crate::remote::transfer::stall_guard::TRANSFER_STALL_TIMEOUT,
+            },
         };
         let error = match run.finish().await {
             Err(error) => error,
@@ -3074,5 +3119,211 @@ mod tests {
             .await
             .expect_err("a skip for an un-granted path is a violation");
         assert_eq!(ledger.lock().unwrap().open_count(), 0);
+    }
+
+    // ----- D-2026-11-27-1 (`checksum-idle-stall`): the receive workers'
+    // stall limit counts only while bytes are owed. Paused clock: the
+    // production 30 s limit is crossed without wall-clock waits. -----
+
+    use crate::remote::transfer::data_plane::{DATA_PLANE_RECORD_END, DATA_PLANE_RECORD_FILE};
+    use crate::remote::transfer::stall_guard::TRANSFER_STALL_TIMEOUT;
+    use tokio::io::AsyncWriteExt;
+
+    fn production_stall(ledger: &SharedNeedLedger) -> ReceiveStall {
+        ReceiveStall {
+            owed: SessionOwed::new(ledger.lock().unwrap().owed_bytes()),
+            limit: TRANSFER_STALL_TIMEOUT,
+        }
+    }
+
+    fn need_list_sink(ledger: &SharedNeedLedger) -> Arc<dyn TransferSink> {
+        use crate::remote::transfer::sink::NullSink;
+        Arc::new(NeedListSink::new(
+            Arc::new(NullSink::new()),
+            Arc::clone(ledger),
+            None,
+            None,
+        ))
+    }
+
+    /// One receive worker on an in-memory socket, wired as the session
+    /// wires it; the other end of the socket is returned as the source.
+    fn spawn_one_receive(
+        ledger: &SharedNeedLedger,
+    ) -> (JoinSet<Result<SinkOutcome>>, tokio::io::DuplexStream) {
+        let (socket, source) = tokio::io::duplex(1024);
+        let mut receives = JoinSet::new();
+        spawn_receive(
+            &mut receives,
+            socket,
+            &need_list_sink(ledger),
+            None,
+            None,
+            None,
+            production_stall(ledger),
+            0,
+            0,
+        );
+        (receives, source)
+    }
+
+    fn is_stall(err: &eyre::Report) -> bool {
+        err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+        })
+    }
+
+    fn assert_still_receiving(receives: &mut JoinSet<Result<SinkOutcome>>) {
+        match receives.try_join_next() {
+            None => {}
+            Some(Ok(Err(err))) => {
+                panic!("the receive worker gave its socket up although nothing was owed: {err:#}")
+            }
+            Some(Ok(Ok(outcome))) => {
+                panic!("the receive worker ended without its END: {outcome:?}")
+            }
+            Some(Err(join)) => panic!("the receive worker panicked: {join}"),
+        }
+    }
+
+    async fn join_stall(receives: &mut JoinSet<Result<SinkOutcome>>) {
+        let err = receives
+            .join_next()
+            .await
+            .expect("one receive worker")
+            .expect("the receive worker does not panic")
+            .expect_err("the receive worker must trip the stall limit");
+        assert!(is_stall(&err), "not the stall limit: {err:#}");
+    }
+
+    /// [`join_stall`] bounded on the paused clock, so a worker that never
+    /// trips fails the test instead of hanging it.
+    async fn bounded_join_stall(receives: &mut JoinSet<Result<SinkOutcome>>) {
+        tokio::time::timeout(TRANSFER_STALL_TIMEOUT * 4, join_stall(receives))
+            .await
+            .expect("owed bytes that never come must trip the stall limit");
+    }
+
+    fn assert_within_a_second_of(started: tokio::time::Instant, at: std::time::Duration) {
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= at && elapsed < at + std::time::Duration::from_secs(1),
+            "tripped after {elapsed:?}, expected {at:?}"
+        );
+    }
+
+    /// `checksum-idle-stall`: the manifest is complete and every file is
+    /// already in step, so nothing is asked for — both ends were hashing.
+    /// The worker outwaits ten stall limits on its idle socket and the
+    /// transfer ends cleanly when the terminator comes.
+    #[tokio::test(start_paused = true)]
+    async fn with_nothing_owed_a_receive_worker_outwaits_the_stall_limit_for_its_end() {
+        let ledger: SharedNeedLedger = Arc::default();
+        ledger.lock().unwrap().manifest_complete();
+        let (mut receives, mut source) = spawn_one_receive(&ledger);
+
+        tokio::time::sleep(TRANSFER_STALL_TIMEOUT * 10).await;
+        assert_still_receiving(&mut receives);
+
+        source.write_all(&[DATA_PLANE_RECORD_END]).await.unwrap();
+        let outcome = receives
+            .join_next()
+            .await
+            .expect("one receive worker")
+            .expect("the receive worker does not panic")
+            .expect("the socket ends cleanly at its END");
+        assert_eq!(outcome.files_written, 0);
+    }
+
+    /// Bytes owed and none arriving still trip the limit as they always
+    /// did: a need granted, the manifest complete, and no record comes.
+    #[tokio::test(start_paused = true)]
+    async fn a_granted_need_that_never_comes_still_trips_the_stall_limit() {
+        let ledger: SharedNeedLedger = Arc::default();
+        ledger.lock().unwrap().grant(
+            FileHeader {
+                relative_path: "a.bin".into(),
+                size: 4,
+                ..Default::default()
+            },
+            false,
+        );
+        ledger.lock().unwrap().manifest_complete();
+        let started = tokio::time::Instant::now();
+        let (mut receives, _source) = spawn_one_receive(&ledger);
+        bounded_join_stall(&mut receives).await;
+        assert_within_a_second_of(started, TRANSFER_STALL_TIMEOUT);
+    }
+
+    /// A record in flight owes its bytes even while the session owes
+    /// nothing else: a FILE record that stops after its tag trips.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_that_stops_mid_way_still_trips_the_stall_limit() {
+        let ledger: SharedNeedLedger = Arc::default();
+        let (mut receives, mut source) = spawn_one_receive(&ledger);
+        let started = tokio::time::Instant::now();
+        source.write_all(&[DATA_PLANE_RECORD_FILE]).await.unwrap();
+        bounded_join_stall(&mut receives).await;
+        assert_within_a_second_of(started, TRANSFER_STALL_TIMEOUT);
+    }
+
+    /// From SourceDone every socket owes its END (the source closed each
+    /// one before saying so): a socket whose END never comes trips the
+    /// limit, so the session's join on its workers is bounded.
+    #[tokio::test(start_paused = true)]
+    async fn after_source_done_a_socket_whose_end_never_comes_trips_the_stall_limit() {
+        let ledger: SharedNeedLedger = Arc::default();
+        ledger.lock().unwrap().manifest_complete();
+        let (mut receives, _source) = spawn_one_receive(&ledger);
+
+        tokio::time::sleep(TRANSFER_STALL_TIMEOUT * 5).await;
+        assert_still_receiving(&mut receives);
+
+        ledger.lock().unwrap().source_done();
+        let done = tokio::time::Instant::now();
+        bounded_join_stall(&mut receives).await;
+        assert_within_a_second_of(done, TRANSFER_STALL_TIMEOUT);
+    }
+
+    /// The session ending (any error, the control stream closing among
+    /// them) aborts its receive plane: an idle worker — waiting without a
+    /// limit because nothing is owed — ends with it and releases its
+    /// socket, rather than outliving the session.
+    #[tokio::test(start_paused = true)]
+    async fn the_session_ending_ends_an_idle_receive_worker() {
+        use crate::remote::transfer::sink::NullSink;
+
+        let ledger: SharedNeedLedger = Arc::default();
+        ledger.lock().unwrap().manifest_complete();
+        let (mut receives, mut source) = spawn_one_receive(&ledger);
+        tokio::time::sleep(TRANSFER_STALL_TIMEOUT * 10).await;
+        assert_still_receiving(&mut receives);
+
+        let mut run = InitiatorReceivePlaneRun {
+            receives,
+            host: String::new(),
+            tcp_port: 0,
+            session_token: Vec::new(),
+            sink: Arc::new(NullSink::new()),
+            progress: None,
+            trace: false,
+            phase_trace: None,
+            small_file_probe: None,
+            stall: production_stall(&ledger),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(1), run.abort_and_join())
+            .await
+            .expect("aborting an idle receive plane is prompt");
+        assert!(
+            run.receives.is_empty(),
+            "no receive worker outlives the abort"
+        );
+        let err = source
+            .write_all(b"x")
+            .await
+            .expect_err("the aborted worker released its socket");
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe, "{err}");
     }
 }

@@ -1386,27 +1386,43 @@ pub async fn execute_receive_pipeline<R: AsyncRead + Unpin + Send>(
     sink: Arc<dyn TransferSink>,
     progress: Option<&RemoteTransferProgress>,
 ) -> Result<SinkOutcome> {
-    execute_receive_pipeline_with_phase(socket, sink, progress, None, None, 0, 0).await
+    execute_receive_pipeline_with_phase(socket, sink, progress, None, None, None, 0, 0).await
 }
 
+/// `record` (D-2026-11-27-1), when given, is told whether a record is in
+/// flight on this socket — from its tag to its end, and for a resume
+/// record from its first BLOCK to its BLOCK_COMPLETE — so the socket's
+/// [`StallGuard::while_owed`](super::stall_guard::StallGuard::while_owed)
+/// counts the wait inside a record and not the wait for the next one.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn execute_receive_pipeline_with_phase<R: AsyncRead + Unpin + Send>(
     socket: &mut R,
     sink: Arc<dyn TransferSink>,
     progress: Option<&RemoteTransferProgress>,
     phase_trace: Option<crate::remote::transfer::session_phase::BoundSessionPhaseTrace>,
     small_file_probe: Option<crate::remote::transfer::small_file_probe::BoundSmallFileProbe>,
+    record: Option<&super::stall_guard::RecordInFlight>,
     epoch: u32,
     socket_id: u32,
 ) -> Result<SinkOutcome> {
     let mut total = SinkOutcome::default();
     let mut phase_armed = phase_trace.is_some();
+    // A resume record is a run of BLOCK records closed by its
+    // BLOCK_COMPLETE; between two of them it is still in flight.
+    let mut resume_open = false;
 
     loop {
+        if let Some(record) = record {
+            record.set(resume_open);
+        }
         let mut tag = [0u8; 1];
         socket
             .read_exact(&mut tag)
             .await
             .context("reading data-plane record tag")?;
+        if let Some(record) = record {
+            record.set(tag[0] != DATA_PLANE_RECORD_END);
+        }
 
         if phase_armed && tag[0] != DATA_PLANE_RECORD_END {
             phase_armed = false;
@@ -1603,8 +1619,13 @@ pub(crate) async fn execute_receive_pipeline_with_phase<R: AsyncRead + Unpin + S
                     p.report_payload(0, outcome.bytes_written);
                 }
                 total.merge(&outcome);
+                // The resume record stays in flight until its
+                // BLOCK_COMPLETE (the source's keepalive BLOCKs keep a
+                // long matching scan from reading as a stall).
+                resume_open = true;
             }
             DATA_PLANE_RECORD_BLOCK_COMPLETE => {
+                resume_open = false;
                 let path = read_string(socket).await?;
                 // otp-7b-2 (review G3): completion-metadata read failures
                 // name the file the record already identified.

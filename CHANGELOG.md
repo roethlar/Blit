@@ -664,6 +664,12 @@ holding one entry.
 
 ### Fixes
 
+- A transfer through a daemon no longer fails because its data connections
+  were quiet for 30 seconds while nothing was due on them. The stall limit
+  now counts only while bytes are owed: a `--checksum` run over a large tree
+  that is already in step, and a `mirror` whose scan takes longer than the
+  limit, used to end with `writing transfer terminator: Broken pipe`. A
+  transfer that is owed bytes and gets none for 30 seconds still fails.
 - A transfer of very many small or empty files through a daemon, and a
   listing (`blit find`, `blit du`) read slower than it arrives — through a
   pager, on a slow terminal — no longer ends with "transfer transport peer

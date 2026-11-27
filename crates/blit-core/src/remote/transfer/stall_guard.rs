@@ -40,20 +40,36 @@
 //!   `crates/blit-core/src/remote/transfer/grpc_fallback.rs`); **slice
 //!   2 pending** (dynamic progress watchdog + retryable `TimedOut`
 //!   error). See that module for details.
+//!
+//! D-2026-11-27-1 (`checksum-idle-stall`): on a session's receiving
+//! sockets the limit counts **only while bytes are owed**
+//! ([`StallGuard::while_owed`]). A socket with a record in flight owes
+//! that record's bytes ([`RecordInFlight`]); every socket of the session
+//! owes what the session has asked for and no record has begun to carry,
+//! and owes its END once the source has said it is done
+//! ([`SessionOwed`]). With nothing owed — both ends hashing a tree that is
+//! already in step — a socket waits for its next record or its
+//! terminator without a limit; a dead peer is told by the control stream
+//! and the socket's keepalive, and the session aborts its receive tasks
+//! when it ends.
 
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::watch;
 use tokio::time::{Instant, Sleep};
 
 /// Idle/stall timeout applied to every data-plane transfer path: if no
 /// data-plane progress (read or write) is observable for this long, the
 /// transfer is aborted with `TimedOut` rather than pinning resources
-/// forever. Owner-decided 30s.
+/// forever. Owner-decided 30s. On a session's receiving sockets it counts
+/// only while bytes are owed (D-2026-11-27-1, [`StallGuard::while_owed`]).
 ///
 /// Applied by (the audit-1c / audit-h3a receive surfaces, now both
 /// inside the unified session):
@@ -69,14 +85,142 @@ use tokio::time::{Instant, Sleep};
 /// `AsyncRead` / `AsyncWrite` and are covered separately (audit-h3c).
 pub const TRANSFER_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// D-2026-11-27-1: whether a record is in flight on ONE receiving socket —
+/// its tag has been read and the record is not complete (a resume record
+/// runs from its first BLOCK to its BLOCK_COMPLETE). Set by the receive
+/// pipeline that reads the socket, read by that socket's
+/// [`StallGuard::while_owed`]; both run in one task.
+#[derive(Clone, Debug, Default)]
+pub struct RecordInFlight(Arc<AtomicBool>);
+
+impl RecordInFlight {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, in_flight: bool) {
+        self.0.store(in_flight, Ordering::Relaxed);
+    }
+
+    pub fn get(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// D-2026-11-27-1: the session's half of "bytes are owed", shared by
+/// every receiving socket of one session (clone it per socket).
+///
+/// `owed` is published by whoever keeps the session's account (the
+/// destination's need ledger): true while the session has asked for
+/// something that no record has begun to carry, or once the source has
+/// said it is done and every socket owes its END. Bytes arriving on any
+/// socket of the session are progress on that account, so an idle socket
+/// is not counted stalled while a sibling is receiving.
+#[derive(Clone, Debug)]
+pub struct SessionOwed {
+    owed: watch::Receiver<bool>,
+    progress: Arc<SessionProgress>,
+}
+
+#[derive(Debug)]
+struct SessionProgress {
+    base: Instant,
+    /// Nanoseconds after `base` at which a socket of the session last
+    /// received bytes, plus one; 0 = none yet.
+    last: AtomicU64,
+}
+
+impl SessionOwed {
+    pub fn new(owed: watch::Receiver<bool>) -> Self {
+        Self {
+            owed,
+            progress: Arc::new(SessionProgress {
+                base: Instant::now(),
+                last: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    fn note_progress(&self, at: Instant) {
+        let nanos = at.saturating_duration_since(self.progress.base).as_nanos();
+        let nanos = u64::try_from(nanos).unwrap_or(u64::MAX - 1);
+        self.progress
+            .last
+            .fetch_max(nanos.saturating_add(1), Ordering::Relaxed);
+    }
+
+    fn last_progress(&self) -> Option<Instant> {
+        match self.progress.last.load(Ordering::Relaxed) {
+            0 => None,
+            plus_one => Some(self.progress.base + Duration::from_nanos(plus_one - 1)),
+        }
+    }
+}
+
+/// A watch receiver's next change, as an owned future (the receiver rides
+/// inside it and comes back with the result). `true` = the publisher is
+/// gone.
+type OwedChange = Pin<Box<dyn Future<Output = (bool, watch::Receiver<bool>)> + Send>>;
+
+fn next_owed_change(mut owed: watch::Receiver<bool>) -> OwedChange {
+    Box::pin(async move {
+        let gone = owed.changed().await.is_err();
+        (gone, owed)
+    })
+}
+
+/// What a [`StallGuard::while_owed`] guard counts against.
+struct Owed {
+    record: RecordInFlight,
+    session: SessionOwed,
+    /// The session's next change; `None` once its publisher is gone.
+    change: Option<OwedChange>,
+    /// The session's value as last seen.
+    session_owed: bool,
+}
+
+impl Owed {
+    /// Take every change of the session's value that is ready, leaving
+    /// the waker registered for the next. Returns whether any came.
+    fn poll_changes(&mut self, cx: &mut Context<'_>) -> bool {
+        let mut changed = false;
+        while let Some(change) = self.change.as_mut() {
+            match change.as_mut().poll(cx) {
+                Poll::Pending => break,
+                Poll::Ready((true, _)) => {
+                    // Nothing keeps the session's account any more, so
+                    // nothing will say bytes stopped being owed: the
+                    // limit applies from here, and the task cannot linger.
+                    self.change = None;
+                    self.session_owed = true;
+                    changed = true;
+                }
+                Poll::Ready((false, mut owed)) => {
+                    self.session_owed = *owed.borrow_and_update();
+                    self.change = Some(next_owed_change(owed));
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+}
+
 /// Wraps an `AsyncRead` so a read that makes no progress within `timeout`
 /// resolves to `io::ErrorKind::TimedOut`. The deadline is re-armed on
 /// every read that returns (data or clean EOF), so it is a per-gap idle
 /// timeout, not a cap on the whole transfer.
+///
+/// [`Self::new`] counts every pending read. [`Self::while_owed`]
+/// (D-2026-11-27-1) counts a pending read only while bytes are owed on the
+/// socket, and from the moment they became owed.
 pub struct StallGuard<R> {
     inner: R,
     timeout: Duration,
     deadline: Pin<Box<Sleep>>,
+    /// Whether `deadline` is counting. Cleared only while nothing is owed.
+    counting: bool,
+    owed: Option<Owed>,
 }
 
 impl<R> StallGuard<R> {
@@ -85,6 +229,93 @@ impl<R> StallGuard<R> {
             inner,
             timeout,
             deadline: Box::pin(tokio::time::sleep(timeout)),
+            counting: true,
+            owed: None,
+        }
+    }
+
+    /// D-2026-11-27-1: a guard on one of a session's receiving sockets
+    /// that counts idle time only while bytes are owed on it — while
+    /// `record` says a record is in flight on this socket (the record's
+    /// own clock, from this socket's last byte, exactly as [`Self::new`]
+    /// counts), or while `session` says the session is owed bytes no
+    /// record has begun to carry (counted from when that became so, and
+    /// held off while any socket of the session is receiving). With
+    /// nothing owed, a pending read waits without a limit.
+    pub fn while_owed(
+        inner: R,
+        timeout: Duration,
+        record: RecordInFlight,
+        session: SessionOwed,
+    ) -> Self {
+        let mut owed = session.owed.clone();
+        let session_owed = *owed.borrow_and_update();
+        Self {
+            inner,
+            timeout,
+            deadline: Box::pin(tokio::time::sleep(timeout)),
+            counting: true,
+            owed: Some(Owed {
+                record,
+                session,
+                change: Some(next_owed_change(owed)),
+                session_owed,
+            }),
+        }
+    }
+
+    /// The inner read is pending: decide whether that counts, and trip
+    /// once it has counted for the whole window.
+    fn poll_stalled(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let mut held_by_session = false;
+        if let Some(owed) = self.owed.as_mut() {
+            let changed = owed.poll_changes(cx);
+            if owed.record.get() {
+                // A record in flight on this socket owes its own bytes:
+                // its clock runs from this socket's last progress.
+                if !self.counting {
+                    self.deadline.as_mut().reset(Instant::now() + self.timeout);
+                    self.counting = true;
+                }
+            } else if owed.session_owed {
+                // The session is owed bytes no record has begun to
+                // carry, or every socket owes its END. The clock runs
+                // from when that became so (a change re-arms it).
+                if !self.counting || changed {
+                    self.deadline.as_mut().reset(Instant::now() + self.timeout);
+                    self.counting = true;
+                }
+                held_by_session = true;
+            } else {
+                // Nothing is owed: wait for the next record or the
+                // terminator without a limit (a change of the session's
+                // account wakes this read; `poll_changes` registered it).
+                self.counting = false;
+                return Poll::Pending;
+            }
+        }
+        loop {
+            match self.deadline.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => {
+                    if held_by_session {
+                        // Bytes arriving on another socket of the session
+                        // are progress on what the session is owed.
+                        let last = self.owed.as_ref().and_then(|o| o.session.last_progress());
+                        if let Some(last) = last {
+                            let until = last + self.timeout;
+                            if until > Instant::now() {
+                                self.deadline.as_mut().reset(until);
+                                continue;
+                            }
+                        }
+                    }
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("transfer stalled: no data received for {:?}", self.timeout),
+                    )));
+                }
+            }
         }
     }
 }
@@ -96,26 +327,26 @@ impl<R: AsyncRead + Unpin> AsyncRead for StallGuard<R> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
+        let before = buf.filled().len();
         match Pin::new(&mut this.inner).poll_read(cx, buf) {
             Poll::Ready(Ok(())) => {
                 // The read completed (delivered bytes, or a clean EOF) —
                 // that's progress, so re-arm the idle deadline.
-                this.deadline.as_mut().reset(Instant::now() + this.timeout);
+                let now = Instant::now();
+                this.deadline.as_mut().reset(now + this.timeout);
+                this.counting = true;
+                if let Some(owed) = &this.owed {
+                    if buf.filled().len() > before {
+                        owed.session.note_progress(now);
+                    }
+                }
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => {
-                // No data available yet. Trip only if the whole idle
-                // window has elapsed since the last progress; otherwise
-                // stay pending (the deadline poll registers our waker).
-                match this.deadline.as_mut().poll(cx) {
-                    Poll::Ready(()) => Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("transfer stalled: no data received for {:?}", this.timeout),
-                    ))),
-                    Poll::Pending => Poll::Pending,
-                }
-            }
+            // No data available yet. Trip only if the whole idle window
+            // has counted; otherwise stay pending (the deadline poll
+            // registers our waker).
+            Poll::Pending => this.poll_stalled(cx),
         }
     }
 }
@@ -346,5 +577,149 @@ mod tests {
         drop(guarded);
         let received = drain.await.unwrap();
         assert_eq!(received, b"xxx");
+    }
+
+    // ----- D-2026-11-27-1: the limit counts only while bytes are owed -----
+
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// A session account the test publishes; keep the sender alive for as
+    /// long as the account should be.
+    fn session(owed: bool) -> (watch::Sender<bool>, SessionOwed) {
+        let (tx, rx) = watch::channel(owed);
+        (tx, SessionOwed::new(rx))
+    }
+
+    /// Bounded on the paused clock, so a guard that stopped counting fails
+    /// the test instead of hanging it.
+    async fn trip(read: impl Future<Output = io::Result<usize>>) -> io::Error {
+        match tokio::time::timeout(LIMIT * 20, read).await {
+            Ok(Ok(n)) => panic!("read {n} byte(s); the guard was expected to trip"),
+            Ok(Err(err)) => err,
+            Err(_) => panic!("the guard never tripped"),
+        }
+    }
+
+    fn assert_tripped_after(err: io::Error, started: Instant, at: Duration) {
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= at && elapsed < at + Duration::from_secs(1),
+            "tripped after {elapsed:?}, expected {at:?}"
+        );
+    }
+
+    /// `checksum-idle-stall`: with nothing owed, a socket idle for ten
+    /// limits is not given up, and takes its terminator when it comes.
+    #[tokio::test(start_paused = true)]
+    async fn nothing_owed_waits_past_the_limit_for_the_terminator() {
+        let (rx, mut tx) = tokio::io::duplex(64);
+        let (_account, session) = session(false);
+        let mut guard = StallGuard::while_owed(rx, LIMIT, RecordInFlight::new(), session);
+        let started = Instant::now();
+        let source = tokio::spawn(async move {
+            tokio::time::sleep(LIMIT * 10).await;
+            tx.write_all(b"E").await.unwrap();
+            tx
+        });
+        let mut buf = [0u8; 1];
+        guard
+            .read_exact(&mut buf)
+            .await
+            .expect("nothing was owed, so a long wait is not a stall");
+        assert_eq!(&buf, b"E");
+        assert!(started.elapsed() >= LIMIT * 10);
+        drop(source.await.unwrap());
+    }
+
+    /// Bytes owed by the session and none arriving trip the limit, counted
+    /// from when they became owed — not from the socket's last byte.
+    #[tokio::test(start_paused = true)]
+    async fn owed_bytes_trip_the_limit_from_when_they_became_owed() {
+        let (rx, _tx) = tokio::io::duplex(64);
+        let (account, session) = session(false);
+        let mut guard = StallGuard::while_owed(rx, LIMIT, RecordInFlight::new(), session);
+        let started = Instant::now();
+        let publisher = tokio::spawn(async move {
+            tokio::time::sleep(LIMIT * 3).await;
+            account.send_replace(true);
+            account
+        });
+        let mut buf = [0u8; 1];
+        let err = trip(guard.read_exact(&mut buf)).await;
+        assert_tripped_after(err, started, LIMIT * 4);
+        drop(publisher.await.unwrap());
+    }
+
+    /// A record in flight on the socket owes its bytes whatever the
+    /// session's account says: a peer that stalls mid-record trips.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_in_flight_trips_the_limit() {
+        let (rx, mut tx) = tokio::io::duplex(64);
+        let (_account, session) = session(false);
+        let record = RecordInFlight::new();
+        let mut guard = StallGuard::while_owed(rx, LIMIT, record.clone(), session);
+        tx.write_all(b"T").await.unwrap();
+        let mut buf = [0u8; 1];
+        guard.read_exact(&mut buf).await.expect("the record's tag");
+        record.set(true);
+        let started = Instant::now();
+        let err = trip(guard.read_exact(&mut buf)).await;
+        assert_tripped_after(err, started, LIMIT);
+    }
+
+    /// While the session is owed bytes, an idle socket is not stalled as
+    /// long as a sibling socket of the session is receiving; once every
+    /// socket is quiet for the limit, it trips. A record in flight is not
+    /// excused by a sibling's bytes.
+    #[tokio::test(start_paused = true)]
+    async fn bytes_on_a_sibling_hold_off_an_idle_socket_but_not_a_stalled_record() {
+        let (_account, session) = session(true);
+        let (idle_rx, _idle_tx) = tokio::io::duplex(64);
+        let (mid_rx, _mid_tx) = tokio::io::duplex(64);
+        let (busy_rx, mut busy_tx) = tokio::io::duplex(64);
+        let mut idle =
+            StallGuard::while_owed(idle_rx, LIMIT, RecordInFlight::new(), session.clone());
+        let mid_record = RecordInFlight::new();
+        mid_record.set(true);
+        let mut mid = StallGuard::while_owed(mid_rx, LIMIT, mid_record, session.clone());
+        let mut busy = StallGuard::while_owed(busy_rx, LIMIT, RecordInFlight::new(), session);
+        let started = Instant::now();
+        let feeder = tokio::spawn(async move {
+            for _ in 0..10 {
+                tokio::time::sleep(LIMIT / 3).await;
+                busy_tx.write_all(b"x").await.unwrap();
+            }
+            busy_tx
+        });
+        let reader = tokio::spawn(async move {
+            let mut buf = [0u8; 10];
+            busy.read_exact(&mut buf).await.expect("a steady sibling");
+        });
+        // A stalled record trips on its own clock.
+        let err = trip(mid.read_exact(&mut [0u8; 1])).await;
+        assert_tripped_after(err, started, LIMIT);
+        // Owed bytes and every socket quiet for the limit trip.
+        let err = trip(idle.read_exact(&mut [0u8; 1])).await;
+        // The sibling's last byte came at 10 × LIMIT/3.
+        assert_tripped_after(err, started, LIMIT / 3 * 10 + LIMIT);
+        reader.await.unwrap();
+        drop(feeder.await.unwrap());
+    }
+
+    /// A session whose account is gone can no longer say bytes stopped
+    /// being owed: the limit applies, so the socket's task cannot linger.
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_whose_session_account_is_gone_applies_the_limit() {
+        let (rx, _tx) = tokio::io::duplex(64);
+        let (account, session) = session(false);
+        let mut guard = StallGuard::while_owed(rx, LIMIT, RecordInFlight::new(), session);
+        let started = Instant::now();
+        tokio::spawn(async move {
+            tokio::time::sleep(LIMIT * 2).await;
+            drop(account);
+        });
+        let err = trip(guard.read_exact(&mut [0u8; 1])).await;
+        assert_tripped_after(err, started, LIMIT * 3);
     }
 }
