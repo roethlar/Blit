@@ -1859,6 +1859,134 @@ mod mode_tests {
         }
     }
 
+    /// cr-alr1-4 (Linux): the file an alias leads to is had in the directory
+    /// the alias's resolution reached, held — though that directory is
+    /// renamed, and another put at its name with a file of the same name,
+    /// before the walk goes on — to write (cut on opening, as a copy cuts
+    /// it), and to resume; with `openat2` and without. Given back as names and
+    /// walked again from the root, the copy cut short the file of the other
+    /// directory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_alias_is_had_in_the_directory_it_reached() {
+        for refused in [false, true] {
+            for resume in [false, true] {
+                let what = format!("no openat2: {refused}, resume: {resume}");
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::create_dir_all(dir.path().join("dst").join("sub")).unwrap();
+                let root = std::fs::canonicalize(dir.path().join("dst")).unwrap();
+                std::fs::write(root.join("sub").join("leaf"), b"reached").unwrap();
+                std::os::unix::fs::symlink(root.join("sub").join("leaf"), dir.path().join("alias"))
+                    .unwrap();
+                let entry = root.join("entry");
+                std::os::unix::fs::symlink(dir.path().join("alias"), &entry).unwrap();
+                let reached = {
+                    use std::os::unix::fs::MetadataExt as _;
+                    let leaf = std::fs::metadata(root.join("sub").join("leaf")).unwrap();
+                    (leaf.dev(), leaf.ino())
+                };
+                {
+                    let root = root.clone();
+                    super::resume::AFTER_AN_ALIAS_IS_PLACED.with(|hook| {
+                        *hook.borrow_mut() = Some(Box::new(move || {
+                            std::fs::rename(root.join("sub"), root.join("sub.old")).unwrap();
+                            std::fs::create_dir(root.join("sub")).unwrap();
+                            std::fs::write(root.join("sub").join("leaf"), b"another's").unwrap();
+                        }));
+                    });
+                }
+                let within = Within::hold(&root);
+                super::NO_OPENAT2.with(|seam| seam.set(refused));
+                let had = if resume {
+                    super::resume::resolve_destination(&entry, Some(&within))
+                        .map_err(|e| std::io::Error::other(format!("{e:#}")))
+                        .and_then(|resolved| resolved.look())
+                        .map(|seen| Some(seen.map(|seen| seen.identity)))
+                } else {
+                    create_regular_within(&entry, Some(&within)).map(|mut file| {
+                        std::io::Write::write_all(&mut file, b"new").unwrap();
+                        None
+                    })
+                };
+                super::NO_OPENAT2.with(|seam| seam.set(false));
+                let placed = super::resume::AFTER_AN_ALIAS_IS_PLACED
+                    .with(|hook| hook.borrow_mut().take())
+                    .is_none();
+                assert!(placed, "{what}: the alias was placed");
+                let had = had.unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(
+                    std::fs::read(root.join("sub").join("leaf")).unwrap(),
+                    b"another's",
+                    "{what}: the other directory's file is left as it was"
+                );
+                if let Some(seen) = had {
+                    assert_eq!(seen, Some(reached), "{what}: had where it was reached");
+                } else {
+                    assert_eq!(
+                        std::fs::read(root.join("sub.old").join("leaf")).unwrap(),
+                        b"new",
+                        "{what}: written where it was reached"
+                    );
+                }
+            }
+        }
+    }
+
+    /// cr-alr1-4 (Linux): an alias's resolution goes back up (`..`) only into
+    /// the directory it came down through: one moved out of the destination
+    /// after it was entered has its `..` outside, and the alias is refused —
+    /// nothing written there, nor where its names lead — with `openat2` and
+    /// without. Taken for the one above it, the place held lay outside the
+    /// destination.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_alias_goes_up_only_into_the_directory_it_came_down_through() {
+        for refused in [false, true] {
+            let what = format!("no openat2: {refused}");
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::create_dir_all(dir.path().join("dst").join("a").join("b")).unwrap();
+            std::fs::create_dir_all(dir.path().join("outside")).unwrap();
+            let root = std::fs::canonicalize(dir.path().join("dst")).unwrap();
+            let outside = std::fs::canonicalize(dir.path().join("outside")).unwrap();
+            std::fs::write(root.join("a").join("leaf"), b"within").unwrap();
+            std::fs::write(outside.join("leaf"), b"theirs").unwrap();
+            let mut text = root.join("a").join("b").into_os_string();
+            text.push("/../leaf");
+            std::os::unix::fs::symlink(&text, dir.path().join("alias")).unwrap();
+            let entry = root.join("entry");
+            std::os::unix::fs::symlink(dir.path().join("alias"), &entry).unwrap();
+            {
+                let (root, outside) = (root.clone(), outside.clone());
+                super::resume::BEFORE_AN_ALIAS_GOES_UP.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        std::fs::rename(root.join("a").join("b"), outside.join("b")).unwrap();
+                    }));
+                });
+            }
+            let within = Within::hold(&root);
+            super::NO_OPENAT2.with(|seam| seam.set(refused));
+            let opened = open_to_write(&entry, Some(&within), false).map(|mut file| {
+                std::io::Write::write_all(&mut file, b"new").unwrap();
+            });
+            super::NO_OPENAT2.with(|seam| seam.set(false));
+            let went_up = super::resume::BEFORE_AN_ALIAS_GOES_UP
+                .with(|hook| hook.borrow_mut().take())
+                .is_none();
+            assert!(went_up, "{what}: the alias went up");
+            assert!(opened.is_err(), "{what}: refused");
+            assert_eq!(
+                std::fs::read(outside.join("leaf")).unwrap(),
+                b"theirs",
+                "{what}"
+            );
+            assert_eq!(
+                std::fs::read(root.join("a").join("leaf")).unwrap(),
+                b"within",
+                "{what}"
+            );
+        }
+    }
+
     /// cr-ecm41-4 (Linux): an absolute link within the destination to an
     /// alias of a regular FILE beneath the root is followed — written
     /// through, with `openat2` and without — and an alias of a file outside

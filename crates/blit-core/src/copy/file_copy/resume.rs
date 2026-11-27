@@ -742,11 +742,11 @@ pub(crate) fn resolve_beneath(
                 return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
             }
             let mut more = walk.splice(&target)?;
-            let Some(next) = more.pop_back() else {
-                return Err(std::io::Error::other(format!(
-                    "{} names no file",
-                    dst.display()
-                )));
+            let next = match more.pop_back() {
+                Some(next) => next,
+                None => walk.step_back()?.ok_or_else(|| {
+                    std::io::Error::other(format!("{} names no file", dst.display()))
+                })?,
             };
             walk.enter(more, false)?;
             last = next;
@@ -917,22 +917,46 @@ impl<'a> Walk<'a> {
 
     /// What a link's `target` puts in its place: an absolute one is walked
     /// from the root, when it names a place beneath it.
+    ///
+    /// cr-alr1-4: an alias — a place beneath the root its own names do not
+    /// say — is gone on from where its resolution reached, the directory it
+    /// ended in held, with the directories it came down through and which
+    /// each was: only what it left unresolved is walked on. Given back as
+    /// names and walked again from the root, a directory renamed between the
+    /// two walks and another put at its name had the file opened, and cut
+    /// short, in that other one.
     fn splice(
         &mut self,
         target: &Path,
     ) -> std::io::Result<std::collections::VecDeque<std::ffi::OsString>> {
         if target.is_absolute() {
-            let place = match self.within.place(target) {
-                Some(place) => Self::names(&place),
-                None => self.alias_place(target)?.ok_or_else(|| self.leads_out())?,
-            };
-            self.here = None;
-            self.names.clear();
-            self.ids.clear();
-            Ok(place)
+            if let Some(place) = self.within.place(target) {
+                self.here = None;
+                self.names.clear();
+                self.ids.clear();
+                return Ok(Self::names(&place));
+            }
+            let reached = self.alias_place(target)?.ok_or_else(|| self.leads_out())?;
+            after_an_alias_is_placed();
+            self.here = reached.here.map(HeldDir::new);
+            self.names = reached.names;
+            self.ids = reached.ids;
+            Ok(reached.rest)
         } else {
             Ok(Self::names(target))
         }
+    }
+
+    /// cr-alr1-4: where the walk stands is a directory it entered — an alias
+    /// reached one, with nothing after it — its name, the walk backed up to
+    /// the one above, found again from the root as the one it came down
+    /// through ([`Self::up`]); `None` at the root.
+    fn step_back(&mut self) -> std::io::Result<Option<std::ffi::OsString>> {
+        let Some(name) = self.names.last().cloned() else {
+            return Ok(None);
+        };
+        self.up()?;
+        Ok(Some(name))
     }
 
     /// cr-ecm39-5: where an absolute `target` lies beneath the root when it
@@ -953,10 +977,7 @@ impl<'a> Walk<'a> {
     /// own count; what the kernel refuses is refused, in its words — `None`
     /// only where it leads out. alias-path-too-long: and by descriptors,
     /// the root known by its identity among the directories on the way.
-    fn alias_place(
-        &mut self,
-        target: &Path,
-    ) -> std::io::Result<Option<std::collections::VecDeque<std::ffi::OsString>>> {
+    fn alias_place(&mut self, target: &Path) -> std::io::Result<Option<AliasPlace>> {
         let root = identity_of(self.root)?;
         real_place(target, root, &mut self.links)
     }
@@ -1076,12 +1097,19 @@ fn identity_of(directory: std::os::unix::io::RawFd) -> std::io::Result<(libc::de
 /// name with more after it is the kernel's `ENOENT`, as before. Refused at
 /// once, an alias into the destination that named directories not yet made
 /// failed the file, where the copy had made them before.
+///
+/// cr-alr1-4: and the place is the one reached, held ([`AliasPlace`]) — not
+/// names for the walk to go down again. A `..` goes back only into the
+/// directory it came down through, as [`Walk::up`] does: its `..` found
+/// elsewhere — the directory moved since it was entered — the resolution is
+/// refused. Taken for the one above, the place held could lie outside the
+/// destination.
 #[cfg(target_os = "linux")]
 fn real_place(
     path: &Path,
     root: (libc::dev_t, libc::ino_t),
     links: &mut usize,
-) -> std::io::Result<Option<std::collections::VecDeque<std::ffi::OsString>>> {
+) -> std::io::Result<Option<AliasPlace>> {
     use std::collections::VecDeque;
     use std::ffi::OsString;
     use std::os::unix::io::AsRawFd as _;
@@ -1143,7 +1171,14 @@ fn real_place(
         if name == ".." {
             // Above `/` is `/`.
             if entered.pop().is_some() {
+                before_an_alias_goes_up();
                 here = open_directory_at(here.as_raw_fd(), c"..")?;
+                let came_through = entered.last().map_or(top, |(_, identity)| *identity);
+                if identity_of(here.as_raw_fd())? != came_through {
+                    return Err(std::io::Error::other(
+                        "a directory on the way was replaced during the copy",
+                    ));
+                }
             }
             continue;
         }
@@ -1183,19 +1218,66 @@ fn real_place(
         }
     }
     // `root` among the directories entered, the deepest first; `/` last.
-    let below = match entered.iter().rposition(|(_, identity)| *identity == root) {
-        Some(at) => &entered[at + 1..],
-        None if top == root => &entered[..],
+    let at = match entered.iter().rposition(|(_, identity)| *identity == root) {
+        Some(at) => at + 1,
+        None if top == root => 0,
         // Outside, where nothing is made: what the kernel says of it.
         None if !unresolved.is_empty() => {
             return Err(std::io::Error::from_raw_os_error(libc::ENOENT))
         }
         None => return Ok(None),
     };
-    let mut place: VecDeque<OsString> = below.iter().map(|(name, _)| name.clone()).collect();
-    place.extend(leaf);
-    place.extend(unresolved);
-    Ok(Some(place))
+    let (names, ids): (Vec<OsString>, Vec<_>) = entered.split_off(at).into_iter().unzip();
+    let mut rest: VecDeque<OsString> = leaf.into_iter().collect();
+    rest.extend(unresolved);
+    Ok(Some(AliasPlace {
+        // `here` is the last of them; none, and it is the root itself.
+        here: (!names.is_empty()).then_some(here),
+        names,
+        ids,
+        rest,
+    }))
+}
+
+/// cr-alr1-4: where an alias's resolution reached beneath the root — the
+/// directory it ended in, held (`None`: the root itself), the directories
+/// below the root it came down through and which each was, and the names it
+/// left for the walk: a last name that is no directory or is not there, and
+/// what was not resolved (cr-alr1-2).
+#[cfg(target_os = "linux")]
+struct AliasPlace {
+    here: Option<std::os::unix::io::OwnedFd>,
+    names: Vec<std::ffi::OsString>,
+    ids: Vec<(libc::dev_t, libc::ino_t)>,
+    rest: std::collections::VecDeque<std::ffi::OsString>,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// Test seams (cr-alr1-4), each run once, on this thread: once an alias
+    /// is placed, before the walk goes on from it; and before an alias's
+    /// resolution goes back up a directory (`..`). Production never sets
+    /// them.
+    pub(crate) static AFTER_AN_ALIAS_IS_PLACED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    pub(crate) static BEFORE_AN_ALIAS_GOES_UP: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(target_os = "linux")]
+fn after_an_alias_is_placed() {
+    #[cfg(test)]
+    if let Some(hook) = AFTER_AN_ALIAS_IS_PLACED.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn before_an_alias_goes_up() {
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_AN_ALIAS_GOES_UP.with(|hook| hook.borrow_mut().take()) {
+        hook();
+    }
 }
 
 #[cfg(target_os = "linux")]
