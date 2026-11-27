@@ -349,3 +349,11 @@ Five of the six are fixed, one per commit, each with guards and mutation proofs,
 - ~~**Q2 — the old spellings**~~ — **settled 2026-11-20 (owner "a")**: `find`'s old options and `rm` of a directory without `-r` are refused with a message naming the replacement; nothing is kept working hidden.
 - ~~**Q3 — comparing a local tree with a daemon's tree**~~ — **settled 2026-11-20 (owner "a")**: not in this plan; making `--dry-run` work for a transfer to or from a daemon gets a plan of its own, which also decides what `check` is for. That plan is owed and not yet drafted. (`check` takes the transfer verbs' pattern options meanwhile: `docs/plan/EXCLUDE_CASE_MATCHING.md` Q11.)
 - ~~**Q4 — before or after the 1.0 tag**~~ — **settled 2026-11-20 (owner "b")**: all six slices before the tag. The drafting agent had recommended 1 to 3 before and 4 to 6 after.
+
+## Ruled 2026-11-27 (D-2026-11-27-5): links, words and `du`
+
+Three of this plan's open questions are the owner's no longer:
+- **Links under the deleting verbs — "Exactly as local rm/find".** `blit rm` and `blit find -delete` follow a link in the middle of a path, and `rm -r link/` empties the directory the link points to and then says what `rm` says, as measured against GNU `rm` 9.12 and `find` (cr-uv1-1, cr-uv1-2, cr-uv4-3's records). The working agent's reading, recorded as an assumption for the owner to overrule: inside the module — a link that leads out of it is refused, and the walk is made beneath the module's root so a link swapped in while a removal runs cannot lead out either.
+- **A Windows daemon gives GNU's words** for a failure's reason, as every other daemon does (`os_reason`).
+- **`blit du` counts disk space used on every system**: on Windows the space a file occupies, not its length.
+Each is a finding of its own, built and checked on NETWATCH-01 where it is Windows' code.
