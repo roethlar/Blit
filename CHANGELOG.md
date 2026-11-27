@@ -105,6 +105,12 @@ part, and a job you can list, read, re-run and retry.
   an option the verb does not take, a filter that cannot be used, a source
   and destination that are one path — saves and exports nothing, so a job
   already saved under that name stays as it was.
+- **A saved job can carry a note** — your own description of it. `--note
+  <text>` with `--save <name>` or `blit jobs save`; `blit jobs note <name>
+  <text>` sets or replaces it afterwards, `""` removes it, and with no text
+  it is shown. `blit jobs list` shows it under the job, and the saved job's
+  exported file holds it. Nothing reads a note for a decision; each command
+  that changes one says what became of it.
 - **`blit jobs retry <job-id|file>`** starts a new run that sends exactly
   the files that failed, with the original options (a `move` runs whole
   again). It refuses a job from another machine, a run still going or

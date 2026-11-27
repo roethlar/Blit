@@ -240,6 +240,8 @@ pub enum JobsCommand {
     Log(JobsLogArgs),
     /// Keep a job run on this machine as a saved job
     Save(JobsSaveArgs),
+    /// Show, set or replace a saved job's note: your own description of it
+    Note(JobsNoteArgs),
     /// Write a job run on this machine, or a saved job, to a file
     Export(JobsExportArgs),
     /// Run a saved job, or a job file, again
@@ -266,6 +268,20 @@ pub struct JobsSaveArgs {
     /// The name to keep it under
     #[arg(value_parser = parse_job_name)]
     pub name: String,
+    /// Keep TEXT as the saved job's note: your own description of it
+    #[arg(long, value_name = "TEXT")]
+    pub note: Option<String>,
+}
+
+/// LIST_JOBS rule 12: `blit jobs note NAME [TEXT]`.
+#[derive(Args, Clone, Debug)]
+pub struct JobsNoteArgs {
+    /// The saved job
+    pub name: String,
+    /// The job's new note, in place of the one it has; "" removes it.
+    /// Without TEXT, the note is shown
+    #[arg(value_name = "TEXT")]
+    pub text: Option<String>,
 }
 
 #[derive(Args, Clone, Debug)]
@@ -630,6 +646,10 @@ pub struct TransferArgs {
     /// again
     #[arg(long, value_name = "NAME", value_parser = parse_job_name, help_heading = "Jobs")]
     pub save: Option<String>,
+    /// Keep TEXT as the saved job's note: your own description of it (with
+    /// --save)
+    #[arg(long, value_name = "TEXT", help_heading = "Jobs")]
+    pub note: Option<String>,
     /// Also write this command's job, and how this run went, to FILE
     #[arg(long, value_name = "FILE", help_heading = "Jobs")]
     pub export: Option<PathBuf>,

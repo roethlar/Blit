@@ -33,6 +33,8 @@ const TEMP_SUFFIX: &str = ".tmp";
 /// The folder-wide lock pruning holds. Not a run's name: a run ID has no
 /// dot.
 const PRUNE_LOCK: &str = "prune.lock";
+/// The saved jobs' folder-wide lock. Not a saved job: those end `.json`.
+const SAVED_LOCK: &str = "saved.lock";
 
 /// What to run again: everything that decides what a transfer does, and
 /// nothing about how it is shown. Local paths are absolute, made from the
@@ -389,6 +391,14 @@ pub struct JobFile {
     pub version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// LIST_JOBS rule 12: the saved job's note — one piece of text, the
+    /// user's own description of the job. Kept, shown and exported as
+    /// given; nothing reads it for a decision. A job without one is written
+    /// without the field, exactly as a blit from before notes writes it, so
+    /// that blit reads it still; a blit from before notes refuses a job
+    /// that has one (this document denies fields it does not know).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     pub spec: JobSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run: Option<RunRecord>,
@@ -400,16 +410,94 @@ impl JobFile {
             format: FILE_FORMAT.into(),
             version: VERSION,
             name,
+            note: None,
             spec,
             run,
         }
     }
 }
 
+/// The longest note a saved job takes, in characters (LIST_JOBS rule 12): a
+/// description, not a document.
+pub const NOTE_MAX_CHARS: usize = 1000;
+
+/// Why `note` cannot be given as a saved job's note, in words, or `None`
+/// when it can. Only its length is asked: the text is the user's, as typed.
+/// A job file edited by hand to hold a longer one still reads — a note
+/// decides nothing, and so cannot make a job unreadable.
+pub fn note_problem(note: &str) -> Option<String> {
+    let length = note.chars().count();
+    (length > NOTE_MAX_CHARS).then(|| {
+        format!(
+            "a job's note is at most {NOTE_MAX_CHARS} characters, and this one has \
+             {length}; shorten it"
+        )
+    })
+}
+
+/// What a command that saves a job asks of the job's note (LIST_JOBS rule
+/// 12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoteChange {
+    /// No note was given: a job replaced under that name keeps its note.
+    Keep,
+    /// This text was given; an empty one removes the note.
+    Set(String),
+}
+
+impl NoteChange {
+    /// `--note TEXT` as typed, or no `--note`.
+    pub fn given(note: Option<&str>) -> Self {
+        match note {
+            Some(text) => NoteChange::Set(text.to_string()),
+            None => NoteChange::Keep,
+        }
+    }
+}
+
+/// What became of a saved job's note.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoteChanged {
+    /// It had none, and has none.
+    None,
+    /// It had none, and has this one.
+    Set(String),
+    /// It had `before`, and has `now`.
+    Replaced { before: String, now: String },
+    /// It has the note it had.
+    Kept(String),
+    /// It had this one, and has none.
+    Removed(String),
+}
+
+impl NoteChanged {
+    fn between(before: Option<String>, now: Option<String>) -> Self {
+        match (before, now) {
+            (None, None) => NoteChanged::None,
+            (None, Some(now)) => NoteChanged::Set(now),
+            (Some(before), None) => NoteChanged::Removed(before),
+            (Some(before), Some(now)) if before == now => NoteChanged::Kept(now),
+            (Some(before), Some(now)) => NoteChanged::Replaced { before, now },
+        }
+    }
+}
+
+/// What [`SavedJobs::save`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Saved {
+    /// A job saved under that name before was replaced.
+    pub replaced: bool,
+    /// What became of the note.
+    pub note: NoteChanged,
+    /// The job replaced could not be read, and why: whatever note it had is
+    /// not kept.
+    pub unread: Option<String>,
+}
+
 /// A job file from a document's bytes: refused unless it and the documents
 /// inside it are formats and versions this build reads.
 pub fn read_job_file(bytes: &[u8]) -> io::Result<JobFile> {
-    let file: JobFile = read_versioned(bytes, FILE_FORMAT)?;
+    let mut file: JobFile = read_versioned(bytes, FILE_FORMAT)?;
     let inner = |format: &str, version: u32, expected: &str| {
         if format != expected {
             return Err(io::Error::new(
@@ -428,6 +516,11 @@ pub fn read_job_file(bytes: &[u8]) -> io::Result<JobFile> {
     inner(&file.spec.format, file.spec.version, SPEC_FORMAT)?;
     if let Some(run) = &file.run {
         inner(&run.format, run.version, RECORD_FORMAT)?;
+    }
+    // An empty note, written by hand, is no note: what `blit jobs note NAME
+    // ""` leaves.
+    if file.note.as_deref() == Some("") {
+        file.note = None;
     }
     Ok(file)
 }
@@ -498,14 +591,71 @@ impl SavedJobs {
         Ok(self.dir.join(format!("{name}.json")))
     }
 
-    /// Keep `spec` as the saved job `name`, replacing one of that name;
-    /// returns whether one was replaced.
-    pub fn save(&self, name: &str, spec: &JobSpec) -> io::Result<bool> {
+    /// The folder-wide lock held while a saved job is read and written
+    /// again (LIST_JOBS rule 12): a note set while the job is saved anew
+    /// would otherwise write the job it read back over the new one, and a
+    /// job deleted meanwhile would come back.
+    fn hold(&self) -> io::Result<File> {
+        let lock = open_lock(&self.dir.join(SAVED_LOCK))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
+    /// Keep `spec` as the saved job `name`, replacing one of that name, its
+    /// note as `note` asks — a job replaced keeps its note unless one is
+    /// given (LIST_JOBS rule 12).
+    pub fn save(&self, name: &str, spec: &JobSpec, note: NoteChange) -> io::Result<Saved> {
         let path = self.path(name)?;
+        if let NoteChange::Set(text) = &note {
+            if let Some(problem) = note_problem(text) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
+            }
+        }
         fs::create_dir_all(&self.dir)?;
-        let replaced = path.exists();
-        write_document(&path, &JobFile::new(Some(name.into()), spec.clone(), None))?;
-        Ok(replaced)
+        let _held = self.hold()?;
+        let (replaced, before, unread) = match fs::read(&path) {
+            Ok(bytes) => match read_job_file(&bytes) {
+                Ok(file) => (true, file.note, None),
+                Err(error) => (true, None, Some(error.to_string())),
+            },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (false, None, None),
+            Err(error) => (path.exists(), None, Some(error.to_string())),
+        };
+        let now = match note {
+            NoteChange::Keep => before.clone(),
+            NoteChange::Set(text) => (!text.is_empty()).then_some(text),
+        };
+        let mut file = JobFile::new(Some(name.into()), spec.clone(), None);
+        file.note = now.clone();
+        write_document(&path, &file)?;
+        Ok(Saved {
+            replaced,
+            note: NoteChanged::between(before, now),
+            unread,
+        })
+    }
+
+    /// Give the saved job `name` the note `note` — an empty one removes it
+    /// — and keep the rest of the job as it is (`blit jobs note`).
+    pub fn set_note(&self, name: &str, note: &str) -> io::Result<NoteChanged> {
+        let path = self.path(name)?;
+        if let Some(problem) = note_problem(note) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
+        }
+        let _held = match self.hold() {
+            Ok(held) => held,
+            // No folder: no saved job at all.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(no_saved(name)),
+            Err(error) => return Err(error),
+        };
+        let mut file = self.load(name)?;
+        let before = file.note.take();
+        let now = (!note.is_empty()).then(|| note.to_string());
+        if before != now {
+            file.note = now.clone();
+            write_document(&path, &file)?;
+        }
+        Ok(NoteChanged::between(before, now))
     }
 
     /// The saved job `name`.
@@ -513,21 +663,21 @@ impl SavedJobs {
         let path = self.path(name)?;
         match fs::read(&path) {
             Ok(bytes) => read_job_file(&bytes),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no saved job named {name}"),
-            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(no_saved(name)),
             Err(error) => Err(error),
         }
     }
 
     /// Remove the saved job `name`.
     pub fn delete(&self, name: &str) -> io::Result<()> {
-        match fs::remove_file(self.path(name)?) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("no saved job named {name}"),
-            )),
+        let path = self.path(name)?;
+        let _held = match self.hold() {
+            Ok(held) => held,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Err(no_saved(name)),
+            Err(error) => return Err(error),
+        };
+        match fs::remove_file(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Err(no_saved(name)),
             other => other,
         }
     }
@@ -557,6 +707,15 @@ impl SavedJobs {
         jobs.sort_by(|a, b| a.0.cmp(&b.0));
         Ok(jobs)
     }
+}
+
+/// The words for a saved job that is not there, the same from every
+/// command that names one.
+fn no_saved(name: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("no saved job named {name}"),
+    )
 }
 
 /// A local endpoint as the spec keeps it: `path` made absolute against
@@ -2338,8 +2497,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let saved = SavedJobs::new(dir.path().join("saved"));
         let job = spec();
-        assert!(!saved.save("nightly", &job).unwrap());
-        assert!(saved.save("nightly", &job).unwrap(), "replaced");
+        assert!(
+            !saved
+                .save("nightly", &job, NoteChange::Keep)
+                .unwrap()
+                .replaced
+        );
+        assert!(
+            saved
+                .save("nightly", &job, NoteChange::Keep)
+                .unwrap()
+                .replaced,
+            "replaced"
+        );
         let file = saved.load("nightly").unwrap();
         assert_eq!((file.name.as_deref(), &file.spec), (Some("nightly"), &job));
         let listed: Vec<String> = saved.list().unwrap().into_iter().map(|(n, _)| n).collect();
@@ -2361,12 +2531,249 @@ mod tests {
             ("a b", "letters, digits"),
             ("0123456789abcdef0123456789abcdef", "kept for run IDs"),
         ] {
-            let error = saved.save(bad, &job).unwrap_err().to_string();
+            let error = saved
+                .save(bad, &job, NoteChange::Keep)
+                .unwrap_err()
+                .to_string();
             assert!(error.contains(reason), "{bad:?}: {error}");
         }
         // Upper-case hex, or another length, is a name like any other.
         assert!(valid_job_name("0123456789ABCDEF0123456789ABCDEF"));
         assert!(valid_job_name("0123456789abcdef"));
+    }
+
+    /// LIST_JOBS rule 12: a note given with a save is kept; a save without
+    /// one keeps the note of the job it replaces; an empty one removes it;
+    /// `set_note` sets, replaces and removes it and leaves the rest of the
+    /// job as it was — and each says what became of it.
+    #[test]
+    fn a_saved_jobs_note_is_set_kept_replaced_and_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = SavedJobs::new(dir.path().join("saved"));
+        let job = spec();
+        let set = |text: &str| NoteChange::Set(text.to_string());
+
+        let first = saved
+            .save("nightly", &job, set("Photos to the NAS"))
+            .unwrap();
+        assert_eq!(
+            (first.replaced, &first.note, &first.unread),
+            (false, &NoteChanged::Set("Photos to the NAS".into()), &None)
+        );
+        assert_eq!(
+            saved.load("nightly").unwrap().note.as_deref(),
+            Some("Photos to the NAS")
+        );
+        // Saved again with no note given: the note stays.
+        let mut other = spec();
+        other.verb = "mirror".into();
+        let again = saved.save("nightly", &other, NoteChange::Keep).unwrap();
+        assert_eq!(
+            (again.replaced, &again.note),
+            (true, &NoteChanged::Kept("Photos to the NAS".into()))
+        );
+        let file = saved.load("nightly").unwrap();
+        assert_eq!(
+            (file.note.as_deref(), file.spec.verb.as_str()),
+            (Some("Photos to the NAS"), "mirror")
+        );
+        // Given anew, it is replaced; given empty, removed.
+        assert_eq!(
+            saved
+                .save("nightly", &other, set("Every night"))
+                .unwrap()
+                .note,
+            NoteChanged::Replaced {
+                before: "Photos to the NAS".into(),
+                now: "Every night".into()
+            }
+        );
+        assert_eq!(
+            saved.save("nightly", &other, set("")).unwrap().note,
+            NoteChanged::Removed("Every night".into())
+        );
+        assert_eq!(saved.load("nightly").unwrap().note, None);
+
+        // `set_note`: the job's spec is left exactly as it was.
+        assert_eq!(
+            saved.set_note("nightly", "line one\nline two").unwrap(),
+            NoteChanged::Set("line one\nline two".into())
+        );
+        let noted = saved.load("nightly").unwrap();
+        assert_eq!(
+            (noted.note.as_deref(), &noted.spec, noted.name.as_deref()),
+            (Some("line one\nline two"), &other, Some("nightly"))
+        );
+        assert_eq!(
+            saved.set_note("nightly", "line one\nline two").unwrap(),
+            NoteChanged::Kept("line one\nline two".into())
+        );
+        assert_eq!(
+            saved.set_note("nightly", "").unwrap(),
+            NoteChanged::Removed("line one\nline two".into())
+        );
+        assert_eq!(saved.set_note("nightly", "").unwrap(), NoteChanged::None);
+
+        // A job that is not there, and a name that is no job's, are refused
+        // in the words `load` and `delete` use.
+        let missing = saved.set_note("weekly", "x").unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert_eq!(missing.to_string(), "no saved job named weekly");
+        let empty = SavedJobs::new(dir.path().join("none-saved"));
+        assert_eq!(
+            empty.set_note("weekly", "x").unwrap_err().to_string(),
+            "no saved job named weekly"
+        );
+        assert!(saved
+            .set_note("a b", "x")
+            .unwrap_err()
+            .to_string()
+            .contains("cannot name a saved job"));
+        // The folder's lock is no saved job.
+        assert_eq!(
+            saved
+                .list()
+                .unwrap()
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            ["nightly"]
+        );
+    }
+
+    /// LIST_JOBS rule 12: a note is set by reading the job and writing it
+    /// back, so every write of a saved job — a save, a note, a delete —
+    /// waits for the folder's lock: one set while the job is saved anew
+    /// cannot write the job it read back over the new one. Held here, each
+    /// waits until it is let go.
+    #[test]
+    fn every_write_of_a_saved_job_waits_for_the_folders_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = SavedJobs::new(dir.path().join("saved"));
+        saved.save("nightly", &spec(), NoteChange::Keep).unwrap();
+        type Write = fn(&SavedJobs);
+        let writes: [(&str, Write); 3] = [
+            ("save", |saved| {
+                saved
+                    .save("nightly", &spec(), NoteChange::Set("saved".into()))
+                    .map(drop)
+                    .unwrap()
+            }),
+            ("set_note", |saved| {
+                saved.set_note("nightly", "noted").map(drop).unwrap()
+            }),
+            ("delete", |saved| saved.delete("nightly").unwrap()),
+        ];
+        for (what, write) in writes {
+            let held = open_lock(&saved.dir().join(SAVED_LOCK)).unwrap();
+            held.lock().unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let writer = {
+                let saved = saved.clone();
+                std::thread::spawn(move || {
+                    write(&saved);
+                    done_tx.send(()).unwrap();
+                })
+            };
+            assert!(
+                done_rx
+                    .recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "{what} wrote while the lock was held"
+            );
+            drop(held);
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap_or_else(|_| panic!("{what} never wrote"));
+            writer.join().unwrap();
+        }
+        assert!(saved.load("nightly").is_err(), "the delete ran last");
+    }
+
+    /// LIST_JOBS rule 12: the longest note is taken, one character more is
+    /// refused with its length and what to do — by `save` and `set_note`
+    /// alike, the job left as it was. A file holding a longer one still
+    /// reads: a note decides nothing.
+    #[test]
+    fn a_note_past_the_longest_is_refused_and_still_read_from_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = SavedJobs::new(dir.path().join("saved"));
+        let job = spec();
+        // Counted in characters, not bytes.
+        let longest = "é".repeat(NOTE_MAX_CHARS);
+        let longer = format!("{longest}x");
+        assert_eq!(note_problem(&longest), None);
+        let said = note_problem(&longer).expect("refused");
+        assert!(
+            said.contains(&format!("at most {NOTE_MAX_CHARS} characters"))
+                && said.contains(&format!("has {}", NOTE_MAX_CHARS + 1))
+                && said.contains("shorten it"),
+            "{said}"
+        );
+        let refused = saved
+            .save("nightly", &job, NoteChange::Set(longer.clone()))
+            .unwrap_err();
+        assert_eq!(refused.to_string(), said);
+        assert!(saved.load("nightly").is_err(), "nothing was saved");
+        saved
+            .save("nightly", &job, NoteChange::Set(longest.clone()))
+            .unwrap();
+        assert_eq!(
+            saved.set_note("nightly", &longer).unwrap_err().to_string(),
+            said
+        );
+        assert_eq!(saved.load("nightly").unwrap().note, Some(longest));
+
+        let mut file = JobFile::new(Some("nightly".into()), job, None);
+        file.note = Some(longer.clone());
+        let read = read_job_file(&serde_json::to_vec(&file).unwrap()).unwrap();
+        assert_eq!(read.note, Some(longer));
+    }
+
+    /// LIST_JOBS rule 12: a job without a note is written as a blit from
+    /// before notes wrote it — no `note` field at all — so that blit reads
+    /// it still; and a job such a blit wrote reads here, as having none. An
+    /// empty note written by hand is none.
+    #[test]
+    fn a_job_without_a_note_is_written_and_read_as_before_notes() {
+        let file = JobFile::new(Some("nightly".into()), spec(), None);
+        let written = serde_json::to_value(&file).unwrap();
+        let mut keys: Vec<&str> = written
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["format", "name", "spec", "version"], "{written}");
+
+        // The fields a blit from before notes wrote, and nothing else.
+        let before_notes = serde_json::json!({
+            "format": FILE_FORMAT,
+            "version": 1,
+            "name": "nightly",
+            "spec": serde_json::to_value(spec()).unwrap(),
+        });
+        let read = read_job_file(&serde_json::to_vec(&before_notes).unwrap()).unwrap();
+        assert_eq!(read, file);
+
+        let mut empty = before_notes.clone();
+        empty["note"] = "".into();
+        assert_eq!(
+            read_job_file(&serde_json::to_vec(&empty).unwrap())
+                .unwrap()
+                .note,
+            None
+        );
+        let mut noted = before_notes;
+        noted["note"] = "Photos to the NAS".into();
+        assert_eq!(
+            read_job_file(&serde_json::to_vec(&noted).unwrap())
+                .unwrap()
+                .note
+                .as_deref(),
+            Some("Photos to the NAS")
+        );
     }
 
     #[test]

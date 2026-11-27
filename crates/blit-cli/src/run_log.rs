@@ -18,7 +18,7 @@ use blit_core::config;
 use blit_core::endpoints::{parse_transfer_endpoint, Endpoint};
 use blit_core::job_log::{self, EventBody, Outcome, Role, RunInfo, RunTag};
 use blit_core::job_record::{
-    self, Failure, JobFile, JobSpec, LiveRun, RunRecord, RunState, RunStore, SavedJobs,
+    self, Failure, JobFile, JobSpec, LiveRun, NoteChange, RunRecord, RunState, RunStore, SavedJobs,
     SpecEndpoint, SpecOptions,
 };
 use blit_core::remote::transfer::RemoteTransferProgress;
@@ -301,9 +301,10 @@ impl CommandRun {
     }
 
     /// `--save NAME` (JOB_LOGS jl-3b): keep this command's job as the
-    /// saved job `name`, before it runs. An error when the job cannot be
-    /// kept — the person asked for it.
-    pub async fn save_as(&self, name: &str, quiet: bool) -> eyre::Result<()> {
+    /// saved job `name`, before it runs, its note as `note` asks (LIST_JOBS
+    /// rule 12). An error when the job cannot be kept — the person asked
+    /// for it.
+    pub async fn save_as(&self, name: &str, note: NoteChange, quiet: bool) -> eyre::Result<()> {
         let started = self.settle_start().await;
         let spec = {
             let mut record = lock(&started.record);
@@ -321,17 +322,21 @@ impl CommandRun {
             .clone()
             .ok_or_else(|| eyre::eyre!("this machine's folder cannot be had"))?;
         let name_owned = name.to_string();
-        let replaced = tokio::task::spawn_blocking(move || {
-            SavedJobs::new(saved_dir(&config_dir)).save(&name_owned, &spec)
+        let given = note != NoteChange::Keep;
+        let saved = tokio::task::spawn_blocking(move || {
+            SavedJobs::new(saved_dir(&config_dir)).save(&name_owned, &spec, note)
         })
         .await??;
         if !quiet {
-            let note = if replaced {
+            let replacing = if saved.replaced {
                 " (replacing the job saved under that name before)"
             } else {
                 ""
             };
-            eprintln!("blit: saved job {name}{note}; `blit jobs run {name}` runs it again");
+            eprintln!("blit: saved job {name}{replacing}; `blit jobs run {name}` runs it again");
+            for line in crate::jobs::saved_note_lines(name, &saved, given) {
+                eprintln!("blit: {}", lower_first(&line));
+            }
         }
         Ok(())
     }
@@ -538,6 +543,15 @@ impl CommandRun {
             )
         })
         .await;
+    }
+}
+
+/// A sentence after `blit: `, which starts in lower case.
+fn lower_first(sentence: &str) -> String {
+    let mut chars = sentence.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
     }
 }
 

@@ -266,6 +266,13 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
   - Why a run that died on a closed output keeps its `.lock` and loses its `.run.json` (F28). The facts are measured; the cause was not read.
   - Whether `--force` beats `--checksum`. It was accepted with `-c` (exit 0), but only against an empty destination, so it was not re-proved.
 
+### Met while the job's notes were built (2026-11-27)
+
+| # | What | The ways |
+|---|---|---|
+| C40 | the key `note` in `blit jobs list --json` | a run's row: the status of a `--detach` run ("still going on HOST"); a saved job's row: the user's note (`lj-notes`) — with the batch's question on one set of names |
+| F33 | a path holding a line break makes a line of its own in `blit jobs list` | `jobs-list-raw-paths`, LOW, admitted 2026-11-27 |
+
 ## Still to sweep
 
 The second pass is made (Intake 3). Owed before the sweep is called made: Windows and macOS, where a host answers; progress output and the question on a real terminal; `jobs cancel` of a transfer still running; IPv6 daemons.

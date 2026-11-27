@@ -1,6 +1,6 @@
 use crate::cli::{
     JobsCancelArgs, JobsCommand, JobsDeleteArgs, JobsExportArgs, JobsListArgs, JobsLogArgs,
-    JobsSaveArgs, JobsWatchArgs, LogRole,
+    JobsNoteArgs, JobsSaveArgs, JobsWatchArgs, LogRole, TransferArgs,
 };
 use crate::run_log::RunOrigin;
 use blit_core::admin::jobs;
@@ -8,7 +8,8 @@ use blit_core::admin::jobs::{CancelJobOutcome, WatchSnapshot};
 use blit_core::generated::{daemon_event, DaemonState, JobLogHeader};
 use blit_core::job_log::{self, LogLine, LogLines, Outcome, Role};
 use blit_core::job_record::{
-    self, DaemonAnswer, JobFile, JobSpec, RunRecord, RunState, RunStore, SavedJobs, StoredRun,
+    self, DaemonAnswer, JobFile, JobSpec, NoteChange, NoteChanged, RunRecord, RunState, RunStore,
+    Saved, SavedJobs, StoredRun,
 };
 use blit_core::remote::endpoint::RemoteEndpoint;
 use eyre::{Context, Result};
@@ -44,6 +45,10 @@ pub async fn run_jobs(command: JobsCommand) -> Result<ExitCode> {
         }
         JobsCommand::Save(args) => {
             run_jobs_save(args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        JobsCommand::Note(args) => {
+            run_jobs_note(args).await?;
             Ok(ExitCode::SUCCESS)
         }
         JobsCommand::Export(args) => {
@@ -95,27 +100,170 @@ async fn local_run(runs: &RunStore, run_id: &str) -> Result<Option<(JobSpec, Run
     Ok(Some((spec, record)))
 }
 
-/// `blit jobs save <job-id> <name>` (JOB_LOGS jl-3b): keep a run's job as
-/// a saved job.
+/// `blit jobs save <job-id> <name> [--note TEXT]` (JOB_LOGS jl-3b): keep a
+/// run's job as a saved job — with the note given, or, replacing a job of
+/// that name, the note it had (LIST_JOBS rule 12).
 async fn run_jobs_save(args: JobsSaveArgs) -> Result<()> {
+    if let Some(problem) = args.note.as_deref().and_then(job_record::note_problem) {
+        eyre::bail!("--note: {problem}");
+    }
     let (_, runs, saved) = local_stores()?;
     let (spec, _) = local_run(&runs, &args.job_id)
         .await?
         .ok_or_else(|| no_such_run(&args.job_id))?;
-    let name = args.name.clone();
-    let replaced = tokio::task::spawn_blocking(move || saved.save(&name, &spec))
+    let (name, note) = (args.name.clone(), NoteChange::given(args.note.as_deref()));
+    let done = tokio::task::spawn_blocking(move || saved.save(&name, &spec, note))
         .await
         .context("saving the job")??;
-    let note = if replaced {
+    let replacing = if done.replaced {
         " (replacing the job saved under that name before)"
     } else {
         ""
     };
     println!(
-        "Saved job {} from run {}{note}; `blit jobs run {}` runs it again.",
+        "Saved job {} from run {}{replacing}; `blit jobs run {}` runs it again.",
         args.name, args.job_id, args.name
     );
+    for line in saved_note_lines(&args.name, &done, args.note.is_some()) {
+        println!("{line}");
+    }
     Ok(())
+}
+
+/// `blit jobs note <name> [text]` (LIST_JOBS rule 12): the saved job's
+/// note shown, or set — replaced, or removed by an empty text — the rest of
+/// the job left as it is.
+async fn run_jobs_note(args: JobsNoteArgs) -> Result<()> {
+    let (_, _, saved) = local_stores()?;
+    let name = args.name.clone();
+    let Some(text) = args.text else {
+        let job = tokio::task::spawn_blocking(move || saved.load(&name))
+            .await
+            .context("reading the saved job")??;
+        match job.note {
+            Some(note) => println!("The note of saved job {}: {}", args.name, shown_note(&note)),
+            None => println!("Saved job {} has no note.", args.name),
+        }
+        return Ok(());
+    };
+    if let Some(problem) = job_record::note_problem(&text) {
+        eyre::bail!("{problem}");
+    }
+    let changed = tokio::task::spawn_blocking(move || saved.set_note(&name, &text))
+        .await
+        .context("setting the note")??;
+    for line in note_lines(&args.name, &changed, true) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+/// LIST_JOBS rule 12: `--note` is a saved job's, refused — with why, and
+/// what to do — on a command that saves none, and when it is longer than a
+/// note can be. Asked first, before anything is read, kept or transferred.
+pub(crate) fn refuse_unkept_note(args: &TransferArgs) -> Result<()> {
+    let Some(note) = &args.note else {
+        return Ok(());
+    };
+    if !saves_a_job(args) {
+        eyre::bail!(
+            "--note is the note of a saved job, and this command saves none: give it with \
+             --save NAME, or set a saved job's note with `blit jobs note NAME \"TEXT\"`"
+        );
+    }
+    if let Some(problem) = job_record::note_problem(note) {
+        eyre::bail!("--note: {problem}");
+    }
+    Ok(())
+}
+
+/// Whether a transfer command saves a job: `--save NAME`. (LIST_JOBS slice
+/// 2: a command given a list saves one too, and is to be answered here.)
+fn saves_a_job(args: &TransferArgs) -> bool {
+    args.save.is_some()
+}
+
+/// What a save said of the saved job's note (LIST_JOBS rule 12): what
+/// became of it — nothing when no note was `given` and the job has none, as
+/// before notes — and, when the job it replaced could not be read, that
+/// any note of it is not kept.
+pub(crate) fn saved_note_lines(name: &str, saved: &Saved, given: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(why) = &saved.unread {
+        lines.push(format!(
+            "The job saved as {name} before could not be read, so any note it had is not \
+             kept: {why}"
+        ));
+    }
+    lines.extend(note_lines(name, &saved.note, given));
+    lines
+}
+
+/// What became of saved job `name`'s note, in words — the job named in each
+/// line, and every note shown by [`shown_note`]. Nothing when the job had
+/// none, has none, and none was `given`.
+pub(crate) fn note_lines(name: &str, changed: &NoteChanged, given: bool) -> Vec<String> {
+    match changed {
+        NoteChanged::None if given => vec![format!("Saved job {name} has no note.")],
+        NoteChanged::None => Vec::new(),
+        NoteChanged::Set(now) => vec![format!(
+            "Set the note of saved job {name}: {}",
+            shown_note(now)
+        )],
+        NoteChanged::Replaced { before, now } => vec![
+            format!("Replaced the note of saved job {name}: {}", shown_note(now)),
+            format!("Its note before: {}", shown_note(before)),
+        ],
+        NoteChanged::Kept(note) => vec![format!(
+            "Saved job {name} keeps its note: {}",
+            shown_note(note)
+        )],
+        NoteChanged::Removed(before) => vec![format!(
+            "Removed the note of saved job {name}; it was: {}",
+            shown_note(before)
+        )],
+    }
+}
+
+/// A note as people are shown it (LIST_JOBS rule 12): on one line, its
+/// characters as typed but for those that move the terminal or the text —
+/// control characters (a line break, a tab, an escape), the line and
+/// paragraph separators, and the marks that reorder text — each written as
+/// `\n`, `\r`, `\t` or `\u{…}`. So a note cannot begin a line of what is
+/// shown, nor change how the rest is read; its exact text is in the job's
+/// file and in `blit jobs list --json`.
+pub(crate) fn shown_note(note: &str) -> String {
+    let mut shown = String::with_capacity(note.len());
+    for character in note.chars() {
+        match character {
+            '\n' => shown.push_str("\\n"),
+            '\r' => shown.push_str("\\r"),
+            '\t' => shown.push_str("\\t"),
+            c if c.is_control() || moves_text(c) => {
+                shown.push_str(&format!("\\u{{{:x}}}", u32::from(c)))
+            }
+            c => shown.push(c),
+        }
+    }
+    shown
+}
+
+/// The characters that are no control character and still break a line or
+/// reorder the text around them: the line and paragraph separators, the
+/// bidirectional marks, embeddings, overrides and isolates, and the zero
+/// width no-break space.
+fn moves_text(character: char) -> bool {
+    matches!(
+        character,
+        '\u{2028}'
+            | '\u{2029}'
+            | '\u{061c}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
 }
 
 fn no_such_run(run_id: &str) -> eyre::Report {
@@ -1141,11 +1289,13 @@ fn write_local_list(
     json: bool,
 ) -> Result<()> {
     let saved_rows = saved_jobs.iter().map(|(name, job)| match job {
+        // LIST_JOBS rule 12: the note as stored, exactly — `null` for none.
         Ok(job) => serde_json::json!({
             "name": name,
             "verb": job.spec.verb,
             "source": job.spec.source.as_arg(),
             "destination": job.spec.destination.as_arg(),
+            "note": job.note,
             "file": saved.dir().join(format!("{name}.json")).display().to_string(),
         }),
         Err(error) => serde_json::json!({ "name": name, "error": error.to_string() }),
@@ -1191,13 +1341,20 @@ fn write_local_list(
             writeln!(out, "Saved jobs ({}):", saved_jobs.len())?;
             for (name, job) in saved_jobs {
                 match job {
-                    Ok(job) => writeln!(
-                        out,
-                        "  {name}  {}  {} -> {}",
-                        job.spec.verb,
-                        job.spec.source.as_arg(),
-                        job.spec.destination.as_arg()
-                    )?,
+                    Ok(job) => {
+                        writeln!(
+                            out,
+                            "  {name}  {}  {} -> {}",
+                            job.spec.verb,
+                            job.spec.source.as_arg(),
+                            job.spec.destination.as_arg()
+                        )?;
+                        // LIST_JOBS rule 12: under its job, on one line of
+                        // its own, set off by its label.
+                        if let Some(note) = &job.note {
+                            writeln!(out, "    note: {}", shown_note(note))?;
+                        }
+                    }
                     Err(error) => writeln!(out, "  {name}  (unreadable: {error})")?,
                 }
             }
@@ -3596,6 +3753,48 @@ mod retry_name_tests {
 
 #[cfg(test)]
 mod tests {
+
+    /// LIST_JOBS rule 12: no character a note can hold reaches what is
+    /// shown as a character that breaks the line, moves the terminal or
+    /// reorders the text — every one of them, the whole of Unicode asked —
+    /// and the rest are shown as typed, a Windows path's `\` included.
+    #[test]
+    fn a_shown_note_holds_no_character_that_moves_the_line() {
+        let moving = |c: char| {
+            c.is_control()
+                || matches!(
+                    c,
+                    '\u{2028}'
+                        | '\u{2029}'
+                        | '\u{061c}'
+                        | '\u{200e}'
+                        | '\u{200f}'
+                        | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{feff}'
+                )
+        };
+        let mut escaped = 0;
+        for c in (0..=0x10ffff).filter_map(char::from_u32) {
+            let shown = super::shown_note(&format!("a{c}b"));
+            if moving(c) {
+                escaped += 1;
+                assert!(
+                    !shown.contains(c) && shown.starts_with("a\\") && shown.ends_with('b'),
+                    "U+{:04X} is shown as {shown:?}",
+                    u32::from(c)
+                );
+            } else {
+                assert_eq!(shown, format!("a{c}b"), "U+{:04X}", u32::from(c));
+            }
+        }
+        // C0, DEL, C1, and the 15 that move text.
+        assert_eq!(escaped, 32 + 1 + 32 + 15);
+        assert_eq!(
+            super::shown_note("D:\\Photos\tto\nthe NAS\r\u{1b}[31m"),
+            "D:\\Photos\\tto\\nthe NAS\\r\\u{1b}[31m"
+        );
+    }
 
     /// Review cr-jlfix1-2: a raw-byte name and a UTF-8 name that reads like
     /// its escape are two files, counted and shown apart; the same file

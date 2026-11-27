@@ -244,6 +244,9 @@ async fn run_command(
     lifecycle_trace: &TransferLifecycleTrace,
     origin: RunOrigin,
 ) -> Result<ExitCode> {
+    // LIST_JOBS rule 12: a note is a saved job's — refused first on a
+    // command that saves none, before anything is read, kept or sent.
+    crate::jobs::refuse_unkept_note(&args)?;
     // EXCLUDE_CASE_MATCHING slice 3b: a pattern file becomes patterns
     // before anything else reads the command — its record included.
     // `move` takes no filter and no pattern file: refused here, files
@@ -282,7 +285,8 @@ async fn run_command(
         let run = run.as_ref().ok_or_else(|| {
             eyre::eyre!("this command cannot be saved as a job: it has no run ID")
         })?;
-        if let Err(error) = run.save_as(name, args.json).await {
+        let note = blit_core::job_record::NoteChange::given(args.note.as_deref());
+        if let Err(error) = run.save_as(name, note, args.json).await {
             run.finish(&Err(eyre::eyre!("{error:#}"))).await;
             return Err(error);
         }

@@ -874,6 +874,7 @@ Owner goal 2026-11-20: "continue all work until 100% complete. review with codex
 | cr-r50-5 | With `--include '*.txt'`, a `.bin` whose time cannot be read is reported as a failed transfer; and when the only selected file's time cannot be read, a local run says the source is empty | `[ ]` MEDIUM; admitted | `.review/findings/cr-r50-5.md` |
 | cr-r50-6 | One file's time could not be read on the first pass; the retry delivered it; the move still exited 1 and left the source, on the first pass's list of what could not be read | `[ ]` MEDIUM; admitted | `.review/findings/cr-r50-6.md` |
 | cr-r50-7 | For two files of the same size and time and different bytes, the helper asked for MD5 or XxHash3 answers "no copy"; the build before answered "copy" | `[ ]` MEDIUM; admitted | `.review/findings/cr-r50-7.md` |
+| lj-notes | `LIST_JOBS.md` slice 5 (Active, D-2026-11-27-8; rule 12, the owner's ruling D-2026-11-27-3): a saved job carries the user's own description — `--note TEXT` wherever a job is saved, `blit jobs note NAME [TEXT]`, shown by `blit jobs list`, kept in the saved job's file; nothing reads it for a decision. A plan's slice, kept here so it is gated and reviewed as a finding is | `[~]` LOW; fixed (`--note`, `blit jobs note`, shown by `blit jobs list`, kept in the saved job's file); awaiting review | `.review/findings/lj-notes.md` |
 
 ## Found outside a review
 

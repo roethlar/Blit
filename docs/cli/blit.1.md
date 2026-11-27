@@ -28,7 +28,8 @@ blit jobs log [--json] [--role ROLE] HOST JOB_ID
 blit jobs log [--json] JOB | FILE
 blit jobs watch [--timeout-secs N] [--json] HOST TRANSFER_ID
 blit jobs cancel [--json] HOST TRANSFER_ID
-blit jobs save JOB_ID NAME
+blit jobs save [--note TEXT] JOB_ID NAME
+blit jobs note NAME [TEXT]
 blit jobs export JOB | NAME FILE
 blit jobs run NAME | FILE
 blit jobs retry JOB | FILE
@@ -434,7 +435,7 @@ Filtering — see FILTERS: `--exclude PATTERN`, `--include PATTERN`,
 `--include-from FILE`, `--files-from FILE`, `--min-size SIZE`,
 `--max-size SIZE`, `--min-age DURATION`, `--max-age DURATION`.
 
-Jobs — see JOBS: `--save NAME`, `--export FILE`.
+Jobs — see JOBS: `--save NAME`, `--note TEXT`, `--export FILE`.
 
 Performance and debugging:
 
@@ -704,6 +705,14 @@ absolute, the patterns its pattern files held, and the lines of its
 `--files-from` list, so it runs the same from any directory and after the
 files are gone. A job runs only on the machine it was made on.
 
+A saved job can have a **note**: one piece of text, your own description
+of the job. `--note TEXT` gives it, with `--save NAME` or with `blit jobs
+save`; given to a command that saves no job, it is refused and nothing is
+done. Saving again under a name keeps the job's note unless `--note` gives
+another; `--note ""` removes it. A note is at most 1000 characters. `blit`
+keeps it, shows it and writes it in the saved job's file; it never acts on
+it. Each command that changes a note says what became of it.
+
 A **job file** is a job written to a file you name, in JSON, with how its
 run went when it is a run: `--export FILE` on the command, or `blit jobs
 export JOB|NAME FILE`.
@@ -722,6 +731,10 @@ job.json` looks for a saved job called `job.json`.
 
 Without HOST: the runs made here, newest first, each with how it ended,
 then the saved jobs. A `--detach` run's outcome is asked of its daemon.
+Under a saved job that has a note, the note, on a line of its own after
+`note:`; a line break, a tab, or any other character that would move the
+line or the text around it is shown as `\n`, `\t` or `\u{…}`. `--json`
+gives each saved job's note exactly, as `note` (`null` when it has none).
 With HOST: the daemon's release, uptime, whether it accepts delegated
 transfers, its modules, its active transfers and its recent ones.
 
@@ -759,11 +772,17 @@ names the files that failed.
 
 Stops an active transfer on a daemon. `--json` prints the outcome as JSON.
 
-### jobs save, export, run, delete
-`blit jobs save JOB_ID NAME` keeps a run made here as the saved job NAME.
+### jobs save, note, export, run, delete
+`blit jobs save [--note TEXT] JOB_ID NAME` keeps a run made here as the
+saved job NAME, with the note TEXT.
+
+`blit jobs note NAME TEXT` gives the saved job NAME the note TEXT, in place
+of the one it has; `blit jobs note NAME ""` removes it; `blit jobs note
+NAME` shows it. Nothing else of the job changes.
 
 `blit jobs export JOB | NAME FILE` writes a run made here, with how it went,
-or a saved job, to FILE.
+or a saved job, to FILE. A saved job's file holds its note, as `note`; a
+run's file holds none.
 
 `blit jobs run NAME | FILE` runs a saved job or a job file again, as a new
 run.
