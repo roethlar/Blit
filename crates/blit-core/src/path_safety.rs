@@ -348,6 +348,15 @@ pub fn contained_join(canonical_module_root: &Path, wire_path: &str) -> Result<P
 /// no canonical root, and containment was silently skipped; now that the
 /// root is captured, the target has to resolve the same way.
 pub fn verify_contained(canonical_module_root: &Path, target: &Path) -> Result<()> {
+    /// What the deepest part of the target there is was found to be.
+    enum Judged {
+        /// Its canonical path.
+        Canonical(PathBuf),
+        /// cr-alr1-1: whether it lies within the root, found as the opener
+        /// finds it.
+        #[cfg(target_os = "linux")]
+        Within(bool),
+    }
     let mut probe: PathBuf = if target.is_absolute() {
         target.to_path_buf()
     } else {
@@ -355,9 +364,24 @@ pub fn verify_contained(canonical_module_root: &Path, target: &Path) -> Result<(
             .with_context(|| format!("resolve current_dir for '{}'", target.display()))?
             .join(target)
     };
-    let canonical_ancestor = loop {
-        match std::fs::canonicalize(&probe) {
-            Ok(c) => break c,
+    let judged = loop {
+        let looked = std::fs::canonicalize(&probe).map(Judged::Canonical);
+        // cr-alr1-1 (Linux): a place whose path is longer than `PATH_MAX`
+        // (`ENAMETOOLONG`) — which the kernel reaches a name at a time, as a
+        // short link to a place deep beneath the root does — is judged as
+        // the opener judges it: walked by descriptors from `/`, the root
+        // known by its identity among the directories on the way. Built
+        // from `/` as a path, it was taken for an escape and ended the whole
+        // run (`PROTOCOL_VIOLATION`) where the opener opens the file.
+        #[cfg(target_os = "linux")]
+        let looked = match looked {
+            Err(error) if error.raw_os_error() == Some(libc::ENAMETOOLONG) => {
+                crate::copy::lies_within(canonical_module_root, &probe).map(Judged::Within)
+            }
+            looked => looked,
+        };
+        match looked {
+            Ok(judged) => break judged,
             // `NotADirectory` means a component partway down the path is a
             // regular file, so the target does not exist — exactly what
             // `NotFound` means for this walk, and NOT evidence of an escape.
@@ -402,13 +426,25 @@ pub fn verify_contained(canonical_module_root: &Path, target: &Path) -> Result<(
             }
         }
     };
-    if !canonical_ancestor.starts_with(canonical_module_root) {
-        bail!(
-            "path '{}' resolves to '{}' which escapes module root '{}'",
+    match judged {
+        Judged::Canonical(canonical_ancestor) => {
+            if !canonical_ancestor.starts_with(canonical_module_root) {
+                bail!(
+                    "path '{}' resolves to '{}' which escapes module root '{}'",
+                    target.display(),
+                    canonical_ancestor.display(),
+                    canonical_module_root.display()
+                );
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Judged::Within(true) => {}
+        #[cfg(target_os = "linux")]
+        Judged::Within(false) => bail!(
+            "path '{}' resolves to a place which escapes module root '{}'",
             target.display(),
-            canonical_ancestor.display(),
             canonical_module_root.display()
-        );
+        ),
     }
     Ok(())
 }
@@ -1767,6 +1803,55 @@ mod containment_tests {
         symlink(&outside, root.join("escape")).unwrap();
         let err = verify_contained(&root, &root.join("escape/anything")).unwrap_err();
         assert!(err.to_string().contains("escapes module root"));
+    }
+
+    /// cr-alr1-1 (Linux): a target reached through a short alias to a place
+    /// more than `PATH_MAX` bytes beneath the root — eleven names of 200
+    /// bytes beneath it, then, through a link outside to that folder, eleven
+    /// more — lies within it, to a file there, to one not yet made, and to
+    /// one under directories not yet made; through such an alias to a place
+    /// as deep outside it, it does not. The kernel opens the file through the
+    /// alias. Built from `/` by `canonicalize`, the place could not be said
+    /// (`ENAMETOOLONG`), was taken for an escape, and the whole run ended.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_target_deeper_than_a_path_can_say_is_judged_as_the_kernel_reaches_it() {
+        let tmp = tempdir().unwrap();
+        let root = module_root(tmp.path());
+        let half: PathBuf = (0..11).map(|_| "d".repeat(200)).collect();
+        let deep_under = |base: &Path, name: &str| {
+            std::fs::create_dir_all(base.join(&half)).unwrap();
+            let short = tmp.path().join(name);
+            symlink(base.join(&half), &short).unwrap();
+            let deep = short.join(&half);
+            std::fs::create_dir_all(&deep).unwrap();
+            std::fs::write(deep.join("leaf"), b"x").unwrap();
+            deep
+        };
+        let deep = deep_under(&root, "short");
+        let away = deep_under(&tmp.path().join("outside"), "shortout");
+        symlink(deep.join("leaf"), root.join("entry")).unwrap();
+        symlink(deep.join("new"), root.join("made")).unwrap();
+        symlink(deep.join("a").join("b"), root.join("tree")).unwrap();
+        symlink(away.join("leaf"), root.join("escape")).unwrap();
+        drop(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(root.join("entry"))
+                .expect("the kernel's own open"),
+        );
+        assert_eq!(
+            std::fs::canonicalize(root.join("entry"))
+                .unwrap_err()
+                .raw_os_error(),
+            Some(libc::ENAMETOOLONG),
+            "deeper than a path can say"
+        );
+        verify_contained(&root, &root.join("entry")).unwrap();
+        verify_contained(&root, &root.join("made")).unwrap();
+        verify_contained(&root, &root.join("tree").join("leaf")).unwrap();
+        let err = verify_contained(&root, &root.join("escape")).unwrap_err();
+        assert!(err.to_string().contains("escapes module root"), "{err:#}");
     }
 
     /// R46-F3: `canonical_dest_root` walks deepest-existing

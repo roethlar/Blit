@@ -1123,6 +1123,94 @@ fn real_place(
 ) -> std::io::Result<Option<AliasPlace>> {
     use std::collections::VecDeque;
     use std::ffi::OsString;
+    let Reached {
+        here,
+        top,
+        mut entered,
+        leaf,
+        unresolved,
+    } = reach(path, links)?;
+    // `root` among the directories entered, the deepest first; `/` last.
+    let at = match entered.iter().rposition(|(_, identity)| *identity == root) {
+        Some(at) => at + 1,
+        None if top == root => 0,
+        // Outside, where nothing is made: what the kernel says of it.
+        None if !unresolved.is_empty() => {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+        }
+        None => return Ok(None),
+    };
+    let (names, ids): (Vec<OsString>, Vec<_>) = entered.split_off(at).into_iter().unzip();
+    let mut rest: VecDeque<OsString> = leaf.map(|(name, _)| name).into_iter().collect();
+    rest.extend(unresolved);
+    Ok(Some(AliasPlace {
+        // `here` is the last of them; none, and it is the root itself.
+        here: (!names.is_empty()).then_some(here),
+        names,
+        ids,
+        rest,
+    }))
+}
+
+/// cr-alr1-1 (Linux): whether `path` (absolute) lies within `root` — is
+/// `root` or beneath it — as the opener finds it: walked by descriptors from
+/// `/` ([`reach`]) and `root` known by its identity among the directories on
+/// the way, or as what `path` names itself. Every name must be there: one
+/// that is not, or that follows what is no directory, is the kernel's error
+/// (`ENOENT`, `ENOTDIR`), for the caller to judge what is there instead. For
+/// the containment check where a path cannot say the place: built from `/`
+/// (`canonicalize`), one more than `PATH_MAX` bytes long was refused (`File
+/// name too long`) where the kernel reaches it a name at a time.
+#[cfg(target_os = "linux")]
+pub(crate) fn lies_within(root: &Path, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt as _;
+    let root = std::fs::metadata(root)?;
+    #[allow(clippy::unnecessary_cast)]
+    let root = (root.dev() as libc::dev_t, root.ino() as libc::ino_t);
+    let reached = reach(path, &mut 0)?;
+    if !reached.unresolved.is_empty() {
+        return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+    }
+    let named = match reached.leaf {
+        None => None,
+        Some((_, Some(identity))) => Some(identity),
+        Some((_, None)) => return Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
+    };
+    Ok(reached.top == root
+        || named == Some(root)
+        || reached
+            .entered
+            .iter()
+            .any(|(_, identity)| *identity == root))
+}
+
+/// What a resolution from `/` reached ([`reach`]).
+#[cfg(target_os = "linux")]
+struct Reached {
+    /// The deepest directory entered, held — `/` where none was.
+    here: std::os::unix::io::OwnedFd,
+    /// Which directory `/` is.
+    top: (libc::dev_t, libc::ino_t),
+    /// The directories entered below `/`, in order, each with which it is:
+    /// the way from `/` to `here`.
+    entered: Vec<(std::ffi::OsString, (libc::dev_t, libc::ino_t))>,
+    /// A last name that is no directory — with which it is — or is not
+    /// there.
+    leaf: Option<(std::ffi::OsString, Option<(libc::dev_t, libc::ino_t)>)>,
+    /// cr-alr1-2: a name not there with more after it, and what follows it.
+    unresolved: std::collections::VecDeque<std::ffi::OsString>,
+}
+
+/// The absolute `path` resolved as the kernel resolves it, a name at a time
+/// from `/`, by descriptors, one directory held at a time — the resolution
+/// [`real_place`] places an alias by and [`lies_within`] judges containment
+/// by (see there): links counted on `links` and refused past
+/// [`MAX_FOLLOWED_LINKS`]; a name a `/` or `/.` follows asked to be a
+/// directory; a `..` gone back only into the directory it came down through.
+#[cfg(target_os = "linux")]
+fn reach(path: &Path, links: &mut usize) -> std::io::Result<Reached> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
     use std::os::unix::io::AsRawFd as _;
     /// What the resolved part names.
     #[derive(PartialEq)]
@@ -1152,11 +1240,8 @@ fn real_place(
     }
     let mut here = open_directory_at(libc::AT_FDCWD, c"/")?;
     let top = identity_of(here.as_raw_fd())?;
-    // The directories entered below `/`, each with which directory it is.
     let mut entered: Vec<(OsString, (libc::dev_t, libc::ino_t))> = Vec::new();
-    // A last name that is no directory, or is not there.
-    let mut leaf: Option<OsString> = None;
-    // cr-alr1-2: a name not there with more after it, and what follows it.
+    let mut leaf: Option<(OsString, Option<(libc::dev_t, libc::ino_t)>)> = None;
     let mut unresolved: VecDeque<OsString> = VecDeque::new();
     let mut found = Found::Directory;
     let mut rest = names_of(path);
@@ -1170,7 +1255,7 @@ fn real_place(
             // there (alias-kernel-words; `ENOTDIR` was said of it). Left to
             // the walk, which makes it where it is to be made.
             Found::Missing => {
-                unresolved.extend(leaf.take());
+                unresolved.extend(leaf.take().map(|(missing, _)| missing));
                 unresolved.push_back(name);
                 unresolved.extend(rest.drain(..));
                 break;
@@ -1218,36 +1303,23 @@ fn real_place(
                 }
                 _ => {
                     found = Found::Other;
-                    leaf = Some(name);
+                    leaf = Some((name, Some((there.st_dev, there.st_ino))));
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 found = Found::Missing;
-                leaf = Some(name);
+                leaf = Some((name, None));
             }
             Err(error) => return Err(error),
         }
     }
-    // `root` among the directories entered, the deepest first; `/` last.
-    let at = match entered.iter().rposition(|(_, identity)| *identity == root) {
-        Some(at) => at + 1,
-        None if top == root => 0,
-        // Outside, where nothing is made: what the kernel says of it.
-        None if !unresolved.is_empty() => {
-            return Err(std::io::Error::from_raw_os_error(libc::ENOENT))
-        }
-        None => return Ok(None),
-    };
-    let (names, ids): (Vec<OsString>, Vec<_>) = entered.split_off(at).into_iter().unzip();
-    let mut rest: VecDeque<OsString> = leaf.into_iter().collect();
-    rest.extend(unresolved);
-    Ok(Some(AliasPlace {
-        // `here` is the last of them; none, and it is the root itself.
-        here: (!names.is_empty()).then_some(here),
-        names,
-        ids,
-        rest,
-    }))
+    Ok(Reached {
+        here,
+        top,
+        entered,
+        leaf,
+        unresolved,
+    })
 }
 
 /// cr-alr1-4: where an alias's resolution reached beneath the root — the
