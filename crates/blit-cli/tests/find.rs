@@ -1706,22 +1706,41 @@ fn find_delete_never_leaves_the_module_through_a_link() {
             }
         }
     }
-    // Typed plainly, a start that is such a link is refused too — as every
-    // read's start that is a link out of the module has been refused since
-    // F2, where `find` would remove the link; that is not this ruling's.
+    // cr-r47-3: typed plainly, a start that is such a link is an entry of
+    // the module — the link itself, never looked through — found as `find`
+    // finds it, and removed as the link, with nothing outside touched. It
+    // was refused, as the start of every read that is a link out of the
+    // module was. Without `-delete` it is listed; with a test it does not
+    // pass, nothing goes.
     for link in links {
-        let ran = blit(
-            &ctx,
-            &["find", &remote(&ctx, &format!("t/{link}")), "-delete", "-y"],
-        );
-        assert_ne!(ran.code, Some(0), "{link}: {}", ran.all());
-        assert!(
-            ran.stderr.contains("path containment"),
+        let start = remote(&ctx, &format!("t/{link}"));
+        let ran = blit(&ctx, &["find", &start]);
+        assert_eq!(
+            (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+            (Some(0), format!("{start}\n").as_bytes(), ""),
             "{link}: {}",
             ran.all()
         );
-        assert!(t.join(link).is_symlink(), "{link} stands");
+        let ran = blit(&ctx, &["find", &start, "-type", "d", "-delete", "-y"]);
+        assert_eq!(ran.code, Some(0), "{link}: {}", ran.all());
+        assert!(t.join(link).is_symlink(), "{link}: no link is a directory");
+        let ran = blit(&ctx, &["find", &start, "-delete", "-y"]);
+        assert_eq!(
+            (ran.code, ran.stdout.as_slice(), ran.stderr.as_str()),
+            (Some(0), &b""[..], ""),
+            "{link}: {}",
+            ran.all()
+        );
+        assert!(!t.join(link).is_symlink(), "{link} went, as the link");
+        assert_eq!(snapshot(&outside), whole, "{link}: outside, byte for byte");
     }
+    symlink(
+        fs::canonicalize(&outside).unwrap().join("victim"),
+        t.join("out-abs"),
+    )
+    .unwrap();
+    symlink("../../outside/victim", t.join("out-rel")).unwrap();
+    symlink("out-abs", t.join("chain-out")).unwrap();
     // Below the start, such a link is an entry, and goes as the link.
     let ran = blit(
         &ctx,

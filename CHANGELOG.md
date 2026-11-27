@@ -672,6 +672,12 @@ holding one entry.
 
 ### Fixes
 
+- `blit find PATH`, PATH a symbolic link named plainly that leads out of
+  its module, was refused; it is the link itself that is named, so it is
+  now listed, and removed by `-delete`, as the link — as `find` does. And
+  `find -delete` removes a PATH it read through a link only while that
+  link is still the one it read: something put in its place during the
+  search stays and is said.
 - `blit rm` followed a path with more symbolic links in it than the system
   allows, when the last of them was typed with a `/` after it, and removed
   what it led to; the system's `rm` refuses that path. The links of one

@@ -766,6 +766,68 @@ pub fn directory_beneath(canonical_root: &Path, below: &Path) -> std::io::Result
     anchored::reach(canonical_root, below).map(|reached| canonical_root.join(reached.names()))
 }
 
+/// cr-r47-3: where a start of `find -delete` stands below a root, found
+/// by [`start_beneath`]: the directory that holds its own entry, which
+/// directory that is and which entry its last name names there, and —
+/// typed with a separator after it — where it leads.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct StartBeneath {
+    /// The directory that holds the start's entry: a path with no link in
+    /// it.
+    pub directory: PathBuf,
+    /// Which directory that is: its device, and its number there.
+    pub directory_identity: (u64, u64),
+    /// The entry the start's last name names in it — itself, a link being
+    /// a link: which file it is, and its kind. `None` when nothing can be
+    /// looked at by that name.
+    pub entry: Option<((u64, u64), MetKind)>,
+    /// Typed with a separator after it: the directory the entry leads to —
+    /// a path with no link in it — or why it leads nowhere.
+    pub led_to: Option<std::io::Result<PathBuf>>,
+}
+
+/// cr-r47-3, D-2026-11-27-5: where the start `below` names in
+/// `canonical_root` stands, for `find -delete` — its directory reached as
+/// [`directory_beneath`] reaches one, every link on the way followed
+/// beneath the root, and its own entry looked at there by its last name,
+/// so that the start's last removal can be held to the directory and the
+/// entry the request was read with. `through` — typed with a separator
+/// after it — the entry is followed too, BY THE SAME WALK: one count of
+/// links for the whole path (cr-r47-2), a link there leading where the
+/// system would lead it. A way out of the root is
+/// [`leads_out_of_the_root`], a root a link now stands at
+/// [`is_the_root_replaced`]; anything else is the system's error for the
+/// name that met it. A `below` with no last name is `InvalidInput`. Unix.
+#[cfg(unix)]
+pub fn start_beneath(
+    canonical_root: &Path,
+    below: &Path,
+    through: bool,
+) -> std::io::Result<StartBeneath> {
+    use anchored::ByName as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let (Some(parent), Some(name)) = (below.parent(), below.file_name()) else {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    };
+    let reached = anchored::reach(canonical_root, parent)?;
+    let held = reached.directory().version()?;
+    let entry = std::ffi::CString::new(name.as_bytes())
+        .ok()
+        .and_then(|name| reached.directory().met(&name).ok())
+        .map(|met| ((met.version.device, met.version.inode), met.kind));
+    Ok(StartBeneath {
+        directory: canonical_root.join(reached.names()),
+        directory_identity: (held.device, held.inode),
+        entry,
+        led_to: through.then(|| {
+            reached
+                .beyond(name)
+                .map(|led| canonical_root.join(led.names()))
+        }),
+    })
+}
+
 /// The words for an operand that is the module's root itself — the one
 /// refusal a removal gives it, typed as the root or reached as it
 /// (AC-3; D-2026-11-27-5).

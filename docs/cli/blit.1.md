@@ -334,7 +334,8 @@ parentheses) and no other test or action — every test given must hold.
 read-only module and never removes a module itself. A link on the way to
 PATH, and PATH itself when it is a link typed with a `/` after it, is
 followed as `find` follows it — but never out of the module, which is
-refused; a Windows daemon refuses such a path instead. Stopping the command stops the removal on the daemon; what
+refused. PATH named plainly is the entry itself: a link is listed, and
+removed by `-delete`, as the link, wherever it points. Stopping the command stops the removal on the daemon; what
 had gone by then is gone.
 
 ### completions
