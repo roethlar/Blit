@@ -1,6 +1,7 @@
 # `--files-from` lists from any tool
 
-**Status**: Draft
+**Status**: Superseded
+**Superseded by**: `docs/plan/LIST_JOBS.md` (D-2026-11-27-2; owner, 2026-11-27: lists are compiled into jobs, and the transfer engine reads none). Kept for its measurements and its seven review rounds; nothing below is to be built from this document.
 **Created**: 2026-11-26
 **Supersedes**: nothing. Once approved it answers two of STATE's open questions (a `--files-from` line that is not a plain relative path; a list saved with a byte-order mark) and, for the list alone, replaces the line rule of `EXCLUDE_CASE_MATCHING.md` Q5 "a" (Q5 below).
 **Decision ref**: — (once approved)
