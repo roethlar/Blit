@@ -605,6 +605,24 @@ pub(crate) fn resolve_destination_following(
     resolve_by_path(dst, within.map(super::Within::path), follow)
 }
 
+/// cr-alr1-3: the system's own error a resolution's report carries — the
+/// error itself, its kind and number, for the caller to decide by as by any
+/// open's — or, where it carries none, the report's words as an error of no
+/// kind. Its words made an error of no kind, the kernel's `ENOENT` reached
+/// the opener's caller as no error it could tell.
+#[cfg(unix)]
+pub(crate) fn system_error(report: eyre::Report) -> std::io::Error {
+    let system = report
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .map(|error| (error.raw_os_error(), error.kind()));
+    match system {
+        Some((Some(number), _)) => std::io::Error::from_raw_os_error(number),
+        Some((None, kind)) => std::io::Error::new(kind, format!("{report:#}")),
+        None => std::io::Error::other(format!("{report:#}")),
+    }
+}
+
 /// [`resolve_destination_following`] by the path: the chain followed by its
 /// names, the directory it ends in canonicalized and checked within `within`
 /// (the root's canonical path), and held — where no root's directory is held
@@ -642,6 +660,23 @@ pub(crate) fn resolve_by_path(dst: &Path, within: Option<&Path>, follow: bool) -
         let named = std::fs::read_link(&target)
             .with_context(|| format!("reading the link {}", target.display()))?;
         if typed_as_directory(&named) {
+            // cr-alr1-3 (Linux): asked of what it names, at the lookup — the
+            // kernel asked to follow the link: a name not there is not there
+            // (`ENOENT`), a file is no directory (`ENOTDIR`), a directory no
+            // file to have (`EISDIR`). Judged by its text, it was no
+            // directory whatever stood there.
+            #[cfg(target_os = "linux")]
+            {
+                let looked = match std::fs::metadata(&target) {
+                    Err(error) => error,
+                    Ok(found) if found.is_dir() => std::io::Error::from_raw_os_error(libc::EISDIR),
+                    Ok(_) => std::io::Error::from_raw_os_error(libc::ENOTDIR),
+                };
+                return Err(looked).with_context(|| {
+                    format!("putting a fresh partial in place of {}", dst.display())
+                });
+            }
+            #[cfg(not(target_os = "linux"))]
             return not_a_file();
         }
         target = match target.parent() {
@@ -749,10 +784,16 @@ pub(crate) fn resolve_beneath(
             walk.count_link()?;
             may_follow(walk.here(), &name)?;
             let target = read_link_at(walk.here(), &name)?;
-            if typed_as_directory(&target) {
-                return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
-            }
             let mut more = walk.splice(&target)?;
+            // cr-alr1-3: a text that asks for a directory — a `/` or `/.`
+            // after it — asks it of what its last name is found to be, at
+            // the lookup: a `.` walked after it, which a name not there
+            // refuses as the kernel does (`ENOENT`), and a file (`ENOTDIR`).
+            // Judged by its text first, it was no directory whatever stood
+            // there, where the kernel says a name not there is not there.
+            if typed_as_directory(&target) {
+                more.push_back(".".into());
+            }
             let next = match more.pop_back() {
                 Some(next) => next,
                 None => walk.step_back()?.ok_or_else(|| {
@@ -761,6 +802,11 @@ pub(crate) fn resolve_beneath(
             };
             walk.enter(more, false)?;
             last = next;
+        }
+        // cr-alr1-3: what was asked to be a directory, and is one, is no file
+        // to have: the kernel's word for opening it (`EISDIR`).
+        if last == "." {
+            return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
         }
         Ok(Resolved {
             directory: walk.into_directory()?,

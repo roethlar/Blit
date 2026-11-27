@@ -462,8 +462,10 @@ fn acquire_to_write(
                 if !a_link {
                     continue;
                 }
-                let resolved = crate::copy::resolve_destination(dst, within)
-                    .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
+                // cr-alr1-3: refused in the system's own error, as the open
+                // before it was.
+                let resolved =
+                    crate::copy::resolve_destination(dst, within).map_err(resume::system_error)?;
                 match resolved
                     .open(libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NONBLOCK)
                 {
@@ -670,7 +672,7 @@ fn open_resolved(dst: &Path, within: &Within, make: bool) -> std::io::Result<Fil
     let resolved = match resume::resolve_beneath(within, dst, !make) {
         Some(resolved) => resolved?,
         None => resume::resolve_by_path(dst, Some(within.path()), !make)
-            .map_err(|error| std::io::Error::other(format!("{error:#}")))?,
+            .map_err(resume::system_error)?,
     };
     let mut flags = libc::O_WRONLY | libc::O_NONBLOCK;
     if make {
@@ -1927,6 +1929,101 @@ mod mode_tests {
                         b"new",
                         "{what}: written where it was reached"
                     );
+                }
+            }
+        }
+    }
+
+    /// cr-alr1-3 (Linux): an alias whose link asks for a directory — a `/` or
+    /// `/.` after its text, on the link at the name (outer) or on the link
+    /// outside it (inner) — is refused in the kernel's own word, the kernel
+    /// asked the same path: to write as its plain open says — `ENOENT` for a
+    /// name not there, `ENOTDIR` for a file, `EISDIR` for a directory — and,
+    /// for `/.`, to make as its creating open says the same; with `openat2`
+    /// and without; nothing made, nothing changed. The outer link's text was
+    /// judged before the lookup, `ENOTDIR` whatever stood there; and the
+    /// creation's retry gave its error back as one of no kind.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_alias_asking_for_a_directory_is_refused_in_the_kernels_word() {
+        let open = |at: &Path, create: bool| {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(create)
+                .truncate(false)
+                .open(at)
+                .err()
+                .and_then(|error| error.raw_os_error())
+        };
+        for refused in [false, true] {
+            for suffix in ["/", "/."] {
+                for outer in [false, true] {
+                    for leaf in ["absent", "file", "dir"] {
+                        let what = format!(
+                            "no openat2: {refused}: {suffix:?} on the {} link, to {leaf}",
+                            if outer { "outer" } else { "inner" }
+                        );
+                        let dir = tempfile::tempdir().unwrap();
+                        std::fs::create_dir_all(dir.path().join("dst").join("sub").join("dir"))
+                            .unwrap();
+                        let root = std::fs::canonicalize(dir.path().join("dst")).unwrap();
+                        std::fs::write(root.join("sub").join("file"), b"kept").unwrap();
+                        let target = root.join("sub").join(leaf);
+                        let alias = dir.path().join("alias");
+                        let entry = root.join("entry");
+                        let with = |path: &Path| {
+                            let mut text = path.as_os_str().to_owned();
+                            text.push(suffix);
+                            std::path::PathBuf::from(text)
+                        };
+                        if outer {
+                            std::os::unix::fs::symlink(&target, &alias).unwrap();
+                            std::os::unix::fs::symlink(with(&alias), &entry).unwrap();
+                        } else {
+                            std::os::unix::fs::symlink(with(&target), &alias).unwrap();
+                            std::os::unix::fs::symlink(&alias, &entry).unwrap();
+                        }
+                        let (kernel_open, kernel_make) = (open(&entry, false), open(&entry, true));
+                        assert!(
+                            !root.join("sub").join("absent").exists(),
+                            "{what}: the kernel"
+                        );
+                        let within = Within::hold(&root);
+                        super::NO_OPENAT2.with(|seam| seam.set(refused));
+                        let opened = open_to_write(&entry, Some(&within), false);
+                        let made = create_regular_within(&entry, Some(&within));
+                        let resumed =
+                            crate::copy::open_resume_partial(&entry, None, 4, Some(&within));
+                        super::NO_OPENAT2.with(|seam| seam.set(false));
+                        assert_eq!(
+                            opened.err().and_then(|e| e.raw_os_error()),
+                            kernel_open,
+                            "{what}: to write"
+                        );
+                        let made = made.err().and_then(|e| e.raw_os_error());
+                        if suffix == "/." {
+                            assert_eq!(made, kernel_make, "{what}: to make");
+                        } else {
+                            // The kernel's creating open says `EISDIR` of
+                            // any name a `/` follows; refused here too.
+                            assert!(made.is_some(), "{what}: to make: {made:?}");
+                        }
+                        assert!(resumed.is_err(), "{what}: to resume");
+                        // No root held: the destination's resolution by its
+                        // path, in the same word.
+                        let by_path = super::resume::resolve_destination(&entry, None)
+                            .err()
+                            .map(super::resume::system_error)
+                            .and_then(|e| e.raw_os_error());
+                        assert_eq!(by_path, kernel_open, "{what}: no root held");
+                        assert!(!root.join("sub").join("absent").exists(), "{what}");
+                        assert_eq!(
+                            std::fs::read(root.join("sub").join("file")).unwrap(),
+                            b"kept",
+                            "{what}"
+                        );
+                        assert!(root.join("sub").join("dir").is_dir(), "{what}");
+                    }
                 }
             }
         }
