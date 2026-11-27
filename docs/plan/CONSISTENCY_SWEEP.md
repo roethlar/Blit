@@ -107,22 +107,186 @@ Each line is an agent's report of something it met and did not fix, as received;
 | C14 | bytes sent | a local `--resume` reports a resumed file's whole size (`TRANSFER_RULINGS.md` T3's) |
 | C15 | a link whose text ends in `/` or `..` at the destination | the kernel says "is a directory"; blit refuses in other words (refused either way) |
 
+## Intake 3 — the sweep's second pass (2026-11-27)
+
+A measuring agent ran the built program (the tree of `47a0ba0f`, Linux, Btrfs; daemons on the loopback only) through every verb's refusals, every summary and `--json` output, and the four routes for the same command, and read the code where it could not run it. It changed nothing. Its whole report, with the commands, is the three tables below as it wrote them; its run scripts are kept outside the repository (`target/agents/sweepread/work/scripts/`). Two things it did against its brief, said here: one `blit scan`, which asks the local network for daemons, and one lookup of a name that does not exist. **Not swept: Windows and macOS** (no host answers).
+
+### What becomes of each fault
+
+| # | Becomes |
+|---|---|
+| F17 | `scan-entry-look-ends-run`, HIGH, admitted 2026-11-27 (measured again by the working agent) — in hand |
+| F25 | `check-unread-dir-silent`, HIGH, admitted 2026-11-27 (measured again by the working agent) |
+| F12 | `retry-pull-lands-deeper`, HIGH, admitted 2026-11-27 |
+| F26 | `move-leftover-no-report`, MEDIUM, admitted 2026-11-27 (its exit status is the owner's, with the batch) |
+| F27 | `question-on-stdout`, MEDIUM, admitted 2026-11-27 |
+| F9, F28 | `closed-output-endings`, MEDIUM, admitted 2026-11-27 |
+| F20 | `jobs-watch-other-pass`, MEDIUM, admitted 2026-11-27 |
+| F21 | `move-refusal-late`, MEDIUM, admitted 2026-11-27 (a read-only module is `cr-r50-3`, in hand) |
+| F29 | `daemon-listening-then-fails`, LOW, admitted 2026-11-27 |
+| F30 | `check-file-dir-empty-name`, LOW, admitted 2026-11-27 |
+| F31 | `df-drops-reason`, LOW, admitted 2026-11-27 |
+| F32 | `json-transferred-zero`, LOW, admitted 2026-11-27 |
+| F14, F19 | read, not measured: F19 is `cr-r49-6`; F14 needs a network to measure and stays here |
+| F23 | a choice — the owner's batch |
+| H18–H29, C16–C39 | the sweep's slices, drawn when the batch is answered; a wording that says what is not so is mended as its command is next touched |
+
+### The ledger's open entries, measured again
+
+| # | At this build | Evidence |
+|---|---|---|
+| F9 | **So, with five endings now.** Into a reader that closes its input at once, `closed(){ exec 0<&-; sleep 1; }`: <br>• exit **101**, a panic (`The application panicked (crashed). Message: failed printing to stdout: Broken pipe`): `copy` (local and push), `copy --json`, `find --json`, `list-modules`, `check`, `completions shell bash` (panic inside clap_complete), `completions remote`, `profile`, `diagnostics dump`<br>• exit **1** (`Error: 0: Broken pipe (os error 32)`): `jobs list`, `jobs list --json`, `du`, `df`, `jobs log`<br>• exit **141**: `find`<br>• exit **0**: `ls`, `ls -l`, `--help`<br>With `\| head -1` the copy's summary fits before `head` exits, so `copy` exits 0 three times in three (racy); `jobs list` exits 1 and `find` 141. The exit 134 in the ledger was not seen. Files still landed: `copy -v H:/m/f9many/ ./c/f9pull/ \| closed` exits 101 with 300 of 300 landed, and push `-v` exits 101 with 4 of 4 landed. A new consequence is F28. | `p "copy local" blit copy ./c/f9src/ ./c/f9dst1/` and the rest of the batch in the F9 run |
+| F12 | **So.** In the measurement below, d1 was stopped while the pull was running and started again within `--wait` (3 seconds). <br>• Attempt 1 wrote into `./c/f12dst/`. <br>• Attempt 2 printed `starting copy 127.0.0.1:47311:/m/f12/src -> ./c/f12dst/src` and wrote the whole tree under `c/f12dst/src/`. <br>• The run ended with exit **0** and `Pull complete: 21 file(s), 3145728051 bytes -> ./c/f12dst/src.` <br>• The 20 small files of attempt 1 stayed at `c/f12dst/f*.txt`, beside `c/f12dst/src/`, so the tree is there twice. | `blit copy --retry 1 --wait 3 H:/m/f12/src ./c/f12dst &` (`src` holds a 3000 MiB file and 20 small ones); poll until `c/f12dst` exists; `dstop d1; dstart d1 47311`. On stderr: `blit: transfer failed, retrying (1/1) in 3s: … socket closed inside a file record body`. |
+| F14 | **So (read, not measured).** The advertisement is built with no address and `.enable_addr_auto()`, and `AdvertiseOptions` has no bind field. With `--bind 127.0.0.1` it would therefore name every interface's address. Measuring it would mean sending multicast on the LAN. | read `crates/blit-core/src/mdns.rs:175-184` (`ServiceInfo::new(…, (), options.port, …).enable_addr_auto()`) and `:81-89` |
+| F17 | **So: a fault, HIGH.** One entry whose `lstat` fails (a directory with read and no search, mode 644) ends the run with exit 1, and nothing is copied. This holds on all four routes, and for `mirror`, `move` and `check`. `ls -l`, `du` and `find` on the same tree go on past it as their namesakes do. | `mkdir -p s/rnox s/ok; echo h > s/rnox/hidden1.txt; echo o > s/ok/o.txt; echo t > s/top.txt; chmod 644 s/rnox; blit copy --retries 0 ./s/ ./o/` → exit 1, `session INTERNAL: stat file …/rnox/hidden1.txt: … Permission denied`, no `o/`. Route runs: `route4 copy lstat f17 --retries 0` (push, pull and d2d the same; the pull and d2d errors print the daemon's own disk path). `route4 mirror lstat …` exits 1 on all routes and deletes nothing. `move` exits 1 and the source stays. `check` exits 1 with `stat file …`. `blit ls -l H:/m/f17adm/rnox/` exits 1, printing `? ?  ? hidden1.txt` and a `cannot access` line for each entry. |
+| F19 | **So (read, not measured).** The gate resolves the source into `IpAddr` (`addrs.map(\|sa\| sa.ip())`), which drops an IPv6 scope ID, and then builds `SocketAddr::new(ip, port)`, whose zone is 0. A link-local `fe80::…%eth0` source is dialed without its zone. Measuring it needs a link-local address and a daemon bound off loopback. | read `crates/blit-daemon/src/delegation_gate.rs:272`, `:342`, `:383` |
+| F20 | **So.** One d2d run had a main pass (2 files failed) and a retry pass in which `noread.txt` was made readable and landed. <br>• `jobs watch` on the retry pass names `noread.txt`, a file that pass landed: `blit: 1 file(s) failed in transfer t1795816055999-33: noread.txt: source: cannot open … noreaddir: … (the job's log names 2 of the 1 failed file(s))`, exit 1. <br>• `blit jobs log H2 t1795816055999-33` prints the main pass's log (`attempt 1`, `FAILED noread.txt`). | `blit copy -v --retries 1 --retry-wait 4 H:/m/f20/src/ H2:/m/f20/ &`; after 2 s, `chmod 644 …/noread.txt`; `blit jobs watch --timeout-secs 5 H2 t1795816055999-33` |
+| F21 | **So, and wider.** A move refuses up front only a link, `..` or a root (read `crates/blit-cli/src/transfers/mod.rs:1117`, `refuse_a_local_source_a_move_cannot_remove`). <br>• Answering `y` with the source's parent read-only: the question is asked, the file is copied, `src/a.txt` is removed and `src` stays, exit 1: `cannot remove './c/f21/ro/src': Permission denied; 1 entries were removed`. <br>• From a read-only module, pull and d2d alike: everything is copied and then `module 'ro' is read-only`, exit 1. The source stays whole and the destination holds a full copy. <br>• `--save` saves the job first: `blit: saved job f21job…` and then the refusal. A refused option is not saved, as the manual says. | `printf 'y\n' \| blit move ./c/f21/ro/src ./c/f21/dst` (`chmod 555 c/f21/ro`); `blit move -y --save f21job …`; `blit move -y H:/ro/sub/ ./ref/mvro/` → `ref/mvro/r.txt` present, `d1/ro/sub/r.txt` present; `blit move -y H:/ro/sub/ H2:/m/mvro/` the same |
+| F23 | **So.** From inside the source: `blit move -y $PWD ../dst` and `blit move -y ../src ../dst` remove the current directory, exit 0. `blit move -y . ../dst` and `blit move -y ./ ../dst` keep it, empty. | the four runs under `c/f23/` |
+
+Still so, met along the way. One line each; the command is in the session.
+
+- **C4.** The closing lines are still:
+  - local `Copy complete in …` and `• Copied: …`
+  - push `Transfer complete: …` and `Destination: …`
+  - pull `Pull complete: … -> …/.`
+  - d2d `Delegated remote-to-remote transfer complete: … (zero-copy 0 bytes) …`
+  - a local `move` says `Copy complete`.
+- **C5.**
+  - The warning about a daemon-like local path is printed three times (`blit copy ./ref/dir/ 127.0.0.1:47311//tmpx/`).
+  - A list line that names nothing gives `missing at retry (not found by the retry scan)` on the first pass and takes `in 30.02s`.
+  - `--detach` prints `retry passes are not applied … (--retries 1 ignored)`.
+- **C6.**
+  - `Location: crates/…` and the backtrace hint follow every user mistake.
+  - Warnings come as `blit: warn:` and as `blit: warning:` (`this run's job is not kept`).
+- **C7.**
+  - `rm` says "only supports remote paths".
+  - `completions remote` names the daemon's disk path (`read_dir /home/…/d1/m/nope`).
+- **C8.** A time through a daemon lands as `.000000000`.
+- **H3.** `--delete-scope all` is accepted by `copy` and `move`, exit 0.
+- **H4.** Every route with a daemon end says `--dry-run is not supported for remote transfers`.
+- **H5.** `blit check H:/m/push1/ ./ref/dir/` gives `source path does not exist: 127.0.0.1:47311:/m/push1/`.
+- **H6.** `check --help` still has a blank text under `--include`, `--files-from`, `--min-size`, `--max-size`, `--min-age` and `--max-age`. So do `list-modules --json`, and `profile`'s `--json` and `--limit`.
+- **H7.** `--min-size 3k` → `invalid size number: 3k`.
+- **H8, H9.** The help texts are unchanged.
+- **H10–H13, H17.** The daemon's `--help` lines are as the ledger quotes them. `Remote transfer daemon for blit v2` and `blitd v2 listening on …` are unchanged.
+- **F18.** `--retry 1` against an unresolvable name makes one attempt.
+- **Fixed and confirmed.**
+  - F6: a refused connection is now tried again (`blit: transfer failed, retrying (1/1) in 1s: … Connection refused`).
+  - F3: an unreadable directory gives exit 2 on all four routes, and `mirror` deletes nothing.
+  - F7: an unknown daemon key stops the daemon (`line 4: unknown key `readonly` in [[module]] #1 … did you mean `read_only`?`, exit 1).
+- **Known and scheduled.**
+  - Links, empty directories and FIFOs are not carried, on all four routes, exit 0 (`route4 copy links|empty|fifo`).
+  - A move leaves them, names each one and exits 1, on all four routes.
+
+
+### Faults
+
+| # | Severity | What | Smallest reproduction and what it printed |
+|---|---|---|---|
+| F25 | **HIGH** | `check` passes over a directory it cannot read, in silence. <br>• Both sides unreadable: it reports **`no differences found`, exit 0**, though the contents differ. <br>• Only one side unreadable: it reports the files there as **missing** on that side. No error is given and the exit is 1 rather than 2 ("could not compare"). <br>• A copy of the same source names the directory as a failure and exits 2. | `mkdir -p s/locked d/locked; echo one > s/locked/x.txt; echo DIFFERENT > d/locked/x.txt; chmod 000 s/locked d/locked; blit check ./s/ ./d/` → `Check complete: 0 files match, no differences found.`, exit 0 (the same with `-c`). <br>Source side only: `Missing on source (1): - locked/x.txt`, exit 1, `"errors": []` under `--json`. <br>Contrast: `blit copy --retries 0 ./s/ ./o/` → `locked: source: cannot read this directory`, exit 2. <br>Read: `crates/blit-core/src/check.rs:68-85` takes `enumerate_local` entries only. |
+| F26 | MEDIUM | A `move` that leaves anything behind (a link, an empty directory) prints **no summary of what it moved**, only an error, exit 1. Under `--json` it prints **nothing on standard output**, though it copied files and removed them from the source. This is the same on all four routes. | `mkdir -p s/emptyd s/full; echo f > s/full/f.txt; blit move -y --json ./s/ ./o/` → stdout empty; stderr `Error: 0: cannot remove '…/s/emptyd': it is a directory nothing was carried into …; 2 entries were removed`; exit 1; `o/full/f.txt` landed and `s/full` is gone. `route4 move empty mvj_empty -y --json` gives the same on every route. |
+| F27 | MEDIUM | `mirror`, `move`, `rm` and `find -delete` write their **question on standard output**. With `--json` the document can then not be parsed. When standard output goes to a file or a pipe, the question goes with it. **Assumption, not measured on a terminal:** the person at the terminal does not see it, and the command waits for an answer. | `printf 'y\n' \| blit mirror --json ./c/q2/ ./c/q2o2/ 2>/dev/null \| python3 -c 'import json,sys; json.load(sys.stdin)'` → `JSONDecodeError: Expecting value: line 1 column 1`; stdout begins `Mirror will delete extraneous files at destination './c/q2o/'. Continue? [y/N]: {`. <br>The same with `rm --json H:/m/q3/a`. |
+| F28 | LOW–MEDIUM | A local run that died on a closed output (F9's panic) **disappears from `jobs list`**. <br>• Its directory holds `ID.lock` and `ID.spec.json` and no `ID.run.json`. <br>• `jobs retry ID` says `no job … on this machine`. <br>• `jobs log ID` shows it, ending `interrupted: the run ended without closing its log`. <br>• A push that died the same way is listed as `interrupted: its command stopped before the run ended`. <br>The files landed. | `blit copy -v ./c/f9src/ ./c/f9dst3/ \| (exec 0<&-; sleep 1)` → exit 101, job `f1657a04…`. <br>`blit jobs list \| grep f1657a04` finds nothing (54 specs on disk, 51 jobs listed; the other two missing ones also died this way). <br>`blit jobs retry f1657a04ad73e689ad21e2f791e09563` → exit 1, `no job … on this machine`. |
+| F29 | LOW | The daemon **says it is listening and then fails**, exit 1. | Start a second daemon on a port in use, `blit-daemon --config dcfg/d1.toml --bind 127.0.0.1 --port 47311 --no-mdns` → `blitd v2 listening on 127.0.0.1:47311` then `Error: transport error Caused by: Address already in use (os error 98)`, exit 1. |
+| F30 | LOW | `check FILE DIR` lists an **empty name** as missing on the destination. | `blit check ./c/wk/file.txt ./c/wk/srcd/` → `Missing on destination (1):` and `  + ` with nothing after it; `--json` → `"missing_on_dest": [""]`. |
+| F31 | LOW | `df` drops the reason a daemon could not be reached; every other verb gives the reason. | `blit df HX:/m/` → `blit df: 127.0.0.1:47399:/m/: connecting to http://127.0.0.1:47399`, exit 1, with no "Connection refused". The same for an unresolved name. Contrast: `blit rm -y HX:/m/x` → `… connecting to http://127.0.0.1:47399: transport error: tcp connect error: tcp connect error: Connection refused (os error 111)`. |
+| F32 | LOW | Several summaries state facts that are not true. <br>• **`--json` `outcome: "transferred"` with `files_transferred: 0`** under `--checksum` or `--size-only` when nothing was to do. Without those options the outcome is `up_to_date`. <br>• `jobs export ID ./c/` (a directory) fails with `writing ./c/: Not a directory (os error 20)`. | `route4 copy plain nd_cmp` (local route), then `NORESET=1 route4 copy plain nd_cmp --json --checksum` → `"files_transferred": 0`, `"outcome": "transferred"`. <br>`blit jobs export 03be852d… ./c/` → exit 1, `Not a directory`. |
+
+These are already known and not counted again: F12, F17, F20, F21 and F23 (part 0).
+
+
+### Help or manual that says what is not so
+
+| # | Where | What it says | What is so |
+|---|---|---|---|
+| H18 | manual, EXIT STATUS | `2` means "a value that is not allowed" | Only values the argument parser checks exit 2: `--retries -1`, and a job name with `/` or a space. Values blit checks itself exit **1** with an error report: `--min-size 3k`, `--min-age 0`, a bad glob (`--exclude '['`, `--exclude '[aé]'`), `find -maxdepth abc`, `find -size 3q`, `find -type x`. |
+| H19 | manual, `ls` | "`2` the path itself could not be listed" | That holds for a missing path (`blit ls H:/m/nope` → 2). It does not hold for an unknown module (`blit ls H:/zz/` → 1), a daemon that is not there (`blit ls HX:/m/` → 1) or `HOST:/` (`blit ls H:/` → 1). None of those uses `ls` words; each is a numbered error report. |
+| H20 | manual, `find` | "`141` the reader of its output went away" | Without `--json`, yes. `find --json` into a closed reader exits **101** (panic). The manual names no ending for any other command (F9). |
+| H21 | the `move` refusals | `--ignore-existing`, the filters and `--detach` each end "then `blit rm` the source manually" | For a local source, `blit rm` refuses: `blit rm -y ./ref/dir/f` → `` `blit rm` only supports remote paths (received local path: ./ref/dir/f) ``. |
+| H22 | `check --help` ("verifies that a destination tree matches what `blit copy` or `blit mirror` would have produced"); manual, `check` ("`2` a file could not be compared") | (as quoted) | Given the arguments of the copy that made the destination, `check` compares other trees (C32). An unreadable directory is never reported (F25). |
+| H23 | manual, TRANSFER OPTIONS `--json` | "print the summary on standard output as one JSON object" | A `move` that leaves an entry prints none (F26). `mirror` without `-y` puts its question first (F27). |
+| H24 | manual, `jobs log HOST JOB_ID` | "from the daemon on HOST for its transfer ID" | It prints every log of the run that the transfer belongs to: the main pass for a retry pass's ID, headed `(attempt 1)` (F20). |
+| H25 | `copy --help`, `-y` | "Skip confirmation prompt for destructive operations (mirror deletions, move)", shown on `copy` | `copy` asks nothing. `blit copy -y ./ref/dir/ ./ref/cy/` is accepted and ignored, exit 0 (with H3). |
+| H26 | manual, `diagnostics perf --limit` | "0 for all" | `blit diagnostics perf --limit 0` → `Performance history (showing up to 0 entries): 163`. `profile --limit 0` lists all. |
+| H27 | every verb's "did not land" closing line | "Everything else in the manifest landed; re-run the same command to converge." | It is printed whatever the cause, including causes a re-run cannot fix: a file where the source has a directory (`route4 copy conflict cp_conf`), and a read-only destination directory (`route4 copy plain cp_rodir`). Push and pull with a directory source onto a destination file also print `affected file: a.txt — partial data at the destination is preserved; re-run the same command to converge (resume transfers only what is still missing)`, though nothing was written and a re-run fails the same way (`blit copy ./c/wk/srcd/ H:/m/wkfile.txt`). |
+| H28 | the run's headline | `Source is empty: 0 files copied` | It is printed for a source that holds files, when `--files-from` names none of them (`blit copy --files-from ./ref/file.txt ./ref/dir/ ./ref/o8c/`) or when its only directory could not be read (`blit copy --retries 0 ./c/ck4/s/ ./c/ck4/o/`). |
+| H29 | refusal words that name the wrong thing | (each command's message, quoted in "What is so") | • `blit completions remote H:/m` → `` requires a remote path (received local path: 127.0.0.1:47311:/m) ``. It is a remote path without its `/`. <br>• `blit ls H:/` → `module path must end with '/'`. It does end with one; the module is missing. <br>• `blit du H` → `remote target must include a module path (e.g., server:/module/path)`. That never names the root form `server://path`, which `copy` names (`remote source must include a module or root (e.g., server:/module/ or server://path)`). |
+
+
+### One thing, several ways
+
+| # | The situation | The ways it comes out (all measured; commands from the session) |
+|---|---|---|
+| C16 | the closing line for deletions | • local: `• Deleted: 2 file(s), 1 dir(s)`<br>• push: `Remote purge removed 3 entries.`<br>• pull: `Mirror purge removed 3 entries.`<br>• d2d: `Mirror purge removed 3 entrie(s) on destination.`<br>`--json`: local has `deleted_files` and `deleted_dirs`; the remote routes have `entries_deleted`. (`route4 mirror plain mi_plain -y` with an extra file and directory at the destination.) |
+| C17 | the `--json` summary of one transfer | **local:** `operation:"copy"\|"mirror"`, `total_bytes`, `files_examined`, `outcome`, `dry_run`, `duration_ms`, `source`, `deleted_files`/`deleted_dirs`, `files_repaired`; no resumed count.<br>**push and pull:** `operation:"push"\|"pull"`, `bytes_transferred`, `entries_deleted`, `files_resumed`, `tcp_fallback`; no `source`, `outcome` or duration.<br>**d2d:** `operation:"delegated_pull"`, `bytes_zero_copy`, `source`, `source_peer_observed`; no resumed count.<br>`operation` is the **verb** locally and the **route** remotely, so a `mirror` push says `"push"` and the verb is lost. The same facts have still other names elsewhere: `jobs watch --json` and `jobs list HOST --json` use `bytes`, `files`, `tcp_fallback_used`, `state`/`ok`, `start_unix_ms`; the local job record uses `files_copied`, `bytes_copied`, `files_deleted`, `started_ms`; `ls --json` uses `mtime_seconds`. |
+| C18 | a failure in `--json` | • copy, mirror and move: `{relative_path, reason, path_shortened}`<br>• ls and du: `{action, path, reason}`<br>• rm: `{path, reason}` (plus `unfinished`)<br>• find: `{deleting, path, reason}`<br>• df: **no document at all**, only the text on stderr (`blit df --json H:/m/nope`)<br>`ls --json` prints the document **and** the text on stderr; du, rm and find print the document only. Each `reason` is words only; no field names the kind of failure (cf. the owner's rule that nothing is decided from prose). |
+| C19 | `--json` when the command fails outright | • transfers, check, list-modules, `jobs list HOST`, `jobs log`: nothing on stdout; the error report goes to stderr.<br>• ls, du, rm, find: a document.<br>• `jobs cancel --json H nope` → `{"outcome":"not_found",…}`, exit 1.<br>• `jobs watch --json H nope` → `{"state":"not_found"}`, exit 2.<br>The last two state the same fact under two field names and two statuses. |
+| C20 | `-v` | • local: planner lines (`• Planned 4 file(s)…`, `Manifest enumeration complete …`), no file names.<br>• push and pull: **every file name on stdout** before the summary.<br>• d2d: one stderr line, `blit: delegation: destination pulling from tcp:127.0.0.1:47311 (0 stream(s))`, and no names.<br>All four print the job ID line on stderr. (`route4 copy plain v_plain -v`) |
+| C21 | nothing to do | **Local copy:**<br>• by default, and with `--ignore-existing` or `--resume`: `Up to date: 4 files examined, 0 changed` (`outcome: up_to_date`)<br>• with `--size-only` or `--checksum`: `Copy complete` / `• Copied: 0 file(s), 0 B` (`outcome: transferred`)<br>• with `-c --ignore-existing` on an already-copied tree: `Copied: 0 file(s)`<br>**Local mirror:** `Mirror complete` / `• Copied: 0 file(s), 0 B` (as C4 says).<br>**Push:** two lines, `Remote already up to date; nothing to upload (…)` and `Transfer complete: 0 file(s), 0 bytes.`<br>**Pull:** `Pull complete: 0 file(s), 0 bytes`.<br>**d2d:** `… transfer complete: 0 file(s), 0 bytes`. |
+| C22 | a dry run's counts | `Copy (dry run) complete` / `• Copied: 3 file(s), 0 B` / `• Average: 0 B/s`. The files are what *would* be sent and the bytes are what *was* sent. `mirror --dry-run` adds `• Deleted: 1 file(s), 0 dir(s)` (nothing was deleted). JSON: `files_transferred: 3`, `total_bytes: 0`, `deleted_files: 1`, `outcome: transferred`, `dry_run: true`. The job log reads "dry run: nothing was written; it would have copied N" (read `crates/blit-core/src/run_log.rs:964`). |
+| C23 | a run that finished and left something undone | • `copy` and `mirror`: the summary, then `N file(s) did not land …`, exit **2**, a JSON document.<br>• `move`: one error report, no summary, exit **1**, no JSON (F26).<br>A move names what it left as the local full path for local and push sources, and **module-relative without host or module** for pull and d2d sources (`cannot remove 's/pull/mv_links/links/lfile'`). |
+| C24 | a path in a message | ls, du, df, rm and find name `HOST:/module/path` as typed. Messages relayed from a daemon name **the daemon's own disk path**: <br>• `creating /home/…/d1/m/o/push/cp_rodir/sub/b.txt: Permission denied` (push and d2d failure reasons)<br>• `enumeration root does not exist: /home/…/d1/m/nope` (pull, mirror, move and d2d of a missing source)<br>• `stat file /home/…/d1/m/…` (F17 on pull and d2d)<br>• `read_dir /home/…` (completions)<br>This extends C7. |
+| C25 | a source that is not there | • local copy, mirror and move: `source path does not exist: ./nope/`, exit 1.<br>• pull, mirror, move and d2d: `session INTERNAL: enumeration root does not exist: <daemon disk path>`, exit 1, called "INTERNAL" for a user's mistake.<br>• ls: `blit ls: cannot access '…': No such file or directory`, exit 2.<br>• du, rm and find: the same words, exit 1.<br>• df: `blit df: …: No such file or directory`, exit 1.<br>• completions: `read_dir …: No such file or directory`, exit 1.<br>• check: `source path does not exist` for a daemon path that exists (H5).<br>• `diagnostics dump`: exit 0, `exists : false`. |
+| C26 | an unknown module, and a read-only one | **Unknown module:**<br>• push and pull: `session MODULE_UNKNOWN: module 'zz' not found`<br>• d2d source: `source refused delegated pull: delegated transfer: session MODULE_UNKNOWN: …`<br>• d2d destination: `delegation rejected by destination daemon: module 'zz' not found`<br>• ls, du, find and completions: `module 'zz' not found` with a `Location:`<br>• df and rm: one line in the namesake's form, `blit rm: cannot remove '…': module 'zz' not found`<br>**Read-only module:**<br>• push: `session READ_ONLY: destination module is read-only`<br>• d2d: `delegation rejected by destination daemon: module 'ro' is read-only`<br>• a move from it: `module 'ro' is read-only`, **after copying** (F21)<br>• rm: `blit rm: cannot remove '…': module 'ro' is read-only`<br>• `find -delete`: an error report<br>All exit 1. |
+| C27 | a daemon not there, or a name that does not resolve | • Every verb but two: a numbered chain, `connecting to http://… / transport error / tcp connect error / tcp connect error / Connection refused` (or `dns error / dns error / failed to lookup …`).<br>• rm: one line holding the whole chain.<br>• df: the first link only (F31).<br>• d2d with the source down: `destination daemon cannot reach source (…); if this host can reach both daemons, pull to a local path first, then push it`.<br>• `jobs watch` prints `Watching transfer t1 … (streaming)...` first.<br>All exit 1. |
+| C28 | a local path where a daemon's is needed, and the reverse | • du, df, find and completions: `` `blit X` requires a remote path (received local path: …) ``<br>• rm: `only supports remote paths`<br>• list-modules, `jobs list`, `jobs watch` and `jobs cancel`: `parsing remote endpoint './ref' / input appears to be a local path`<br>• check given a daemon path: `source path does not exist`<br>• `list-modules H:/m/` **accepts a path and ignores it** (`Modules on 127.0.0.1:47311:/m/:`), and `ls -l H` ignores `-l`. |
+| C29 | an option that does not apply to the command | • `move` refuses it by name, exit **1**: `--force`, `--size-only`, `--ignore-times`, `--ignore-case`, `--match-case`, `--ignore-existing`, filters, `--null`, `--detach`, `--dry-run`.<br>• check, ls, du, df, rm, find, jobs and list-modules refuse it as unknown, exit **2** (`check -v`, `check -y`, `check --dry-run`, `ls -r`, `du -x`, `rm -i`).<br>• `copy` takes `-y` and `--delete-scope`, and `move` takes `--delete-scope`: **accepted and ignored**, exit 0.<br>This extends C2 and H3. |
+| C30 | where the answer is printed | • Transfers' summaries: stdout.<br>• `--detach`'s transfer ID and its two commands: **stderr** (stdout only under `--json`).<br>• `jobs watch`, including the outcome: **stderr** (stdout under `--json`).<br>• Saving a job: `--save` says `blit: saved job NAME (…)` on **stderr**, `jobs save` says `Saved job NAME from run …` on **stdout**.<br>• The question of mirror, move, rm and `find -delete`: **stdout** (F27). |
+| C31 | a value that is refused | Values the argument parser checks: `error: invalid value …`, exit 2. Values blit checks: an error report with a `Location:`, exit 1 (the H18 list). |
+| C32 | the paths `check` and `copy` take | `copy ./src ./out` with `out` an existing directory writes `out/src/a.txt`; `check ./src ./out` then reports `+ a.txt` and `- src/a.txt`, exit 1. Only `check ./src/ ./out/src/` matches. `copy` applies the trailing-slash rule; `check` takes the two paths as two roots. |
+| C33 | how an error looks on stderr | • The CLI's error reports carry ANSI colour codes (`[91m…[0m`, `[35m…[0m`) even when stderr is a file or a pipe; the summary on stdout is plain in a file.<br>• The daemon's errors have another layout: `Error: … Caused by: … Location: crates/blit-daemon/src/runtime.rs:208:10`, with no numbered chain.<br>• `ls`, `du`, `df`, `rm` and `find` use the namesake's one line.<br>This extends C6. |
+| C34 | a file named by an option that cannot be read | • `--files-from ./nolist`: `starting copy …`, then `blit: warning: this run's job is not kept: ./nolist: No such file …`, then `opening files-from list ./nolist: …`.<br>• `--exclude-from ./nolist`: no starting line and no job warning, then `opening pattern file ./nolist / No such file or directory`.<br>Both exit 1. |
+| C35 | the resumed count | • push and pull: `(1 resumed block-wise)`, JSON `files_resumed`.<br>• local and d2d: nothing said and no field. (`route4 copy plain cpp_resume --resume` onto a partial destination.) |
+| C36 | the `starting …` line | • A local destination is shown resolved (`-> ./c/ck/out/src`); a remote one as typed, minus its slash.<br>• A remote source loses the trailing slash it was typed with (`H:/m/s/pull/…/plain/` shows as `…/plain`). That is the slash that decides contents or directory.<br>• Under F12 the line changes between attempts. |
+| C37 | per-file warnings on stderr, for the same two failures | • local: 4 lines (`scan skipping …`, `file failed …` twice, `tar shard member skipped, shard continues: …` — an internal word)<br>• push: 3<br>• pull: 2<br>• d2d: 0<br>(`route4 copy unread cp_unread --retries 0`) |
+| C38 | `df` given `-h` and `-k` | blit always takes `-h` (`blit df -h -k H:/m/` → `Size Used Avail`). GNU `df` takes the last one given (`df -h -k .` → `1K-blocks`). |
+| C39 | small wordings | • `1 entries were removed`; `entrie(s)`.<br>• A job's path is kept with `./` inside (`jobs list` shows `…/work/./c/f9src/`).<br>• "file(s)", "files", "difference(s)" and "files match" are mixed (`Check complete: 1 files match`). |
+
+
+### What could not be swept, and why
+
+- **Windows and macOS.** Out of reach. The only facts about them here come from reading `cfg` branches (F19 is Linux code read).
+- **F14 (mDNS addresses).** Measuring it needs a daemon advertising on the LAN. Rule 2 requires `--no-mdns`, so it was read only. `blit scan` was run once by mistake (see "How it was measured").
+- **F19 (zoned link-local source).** It needs a link-local address on a real interface and a daemon bound off loopback. Both are outside rules 2 and 3, so it was read only. IPv6 routes in general were not measured, because daemons were bound to `127.0.0.1` only.
+- **Unresolvable names.** Measured once through the system resolver, then not repeated (see "How it was measured").
+- **Progress output (`-p`) and the question on a real terminal.** No terminal was available, so the "the command waits unseen" half of F27 is an assumption.
+- **`jobs cancel` of an active transfer.** Not run. Only "not found" and "already finished" were measured, both exit 1.
+- **Already known or scheduled, so not re-proved:**
+  - a full destination (F5)
+  - the in-place overwrite (F2)
+  - hard-linked destinations (C10)
+  - `--resume` speed
+  - two names for one destination file
+  - links out of the destination (F4)
+  - a pull whose one file cannot be written (F15)
+  - the stall gaps (F16)
+  - directory times (C11)
+- **Two observations not chased to a cause:**
+  - Why a run that died on a closed output keeps its `.lock` and loses its `.run.json` (F28). The facts are measured; the cause was not read.
+  - Whether `--force` beats `--checksum`. It was accepted with `-c` (exit 0), but only against an empty destination, so it was not re-proved.
+
 ## Still to sweep
 
-The intake above came from one reading of the help and one of the manual's facts. Owed before the sweep is called made: the same side-by-side reading of every verb's refusals and their wording; of every summary and every `--json` output against each other; of the three routes (local, through a daemon, daemon to daemon) for the same command; and of Windows and macOS where a host answers.
+The second pass is made (Intake 3). Owed before the sweep is called made: Windows and macOS, where a host answers; progress output and the question on a real terminal; `jobs cancel` of a transfer still running; IPv6 daemons.
 
-## For the owner — the batch (drafted; asked when the list work is in)
+## For the owner — the batch (drafted; not yet asked; none blocks work in hand)
 
-In plain words, each with what was measured and a recommendation:
-1. A destination that is a hard link to another file: one rule for a plain copy and for `--resume`, on every system? (C10)
-2. Should a folder keep its own date and permissions when copied, as a file does? (C11)
-3. Should `mirror` replace a folder that stands where the source now has a file or a link (and the reverse) by itself? Today that entry fails and is said.
-4. An overwrite that fails leaves neither the old file nor the new one (F2) — the cost of writing in place, which you ruled. Keep?
-5. A full destination ends the whole run rather than failing file by file (F5). Keep?
-6. Exit status 2 means six things (C1, C2). One meaning per number?
-7. `--force` and `--ignore-times` do the same thing (H2). Keep both names?
-8. One closing line and one wording for every route (C4)?
-9. Sizes: K as 1000 or 1024, the same for `--min-size` and `find -size` (H7)?
+In plain words, each with what the program does today and a recommendation. What is a fault is not here: it is fixed.
+
+1. **A destination file that has a second name (a hard link).** A plain copy writes through it, so the other name changes too (ruled: kept). With `--resume`, on Linux and macOS the file is replaced by a fresh one and the other name keeps its old contents; on Windows it is written through. One rule for both, on every system? *The recommendation is to be made with the reasons of D-2026-11-23-1 (the `--resume` rule, your decision) put beside the question when it is asked.*
+2. **A folder's own date and permissions** are not copied; a file's are. Should a folder keep them? *Recommended: yes.*
+3. **A folder standing where the source now has a file** (or the reverse), under `mirror`: today that entry fails and is said. Should `mirror` replace it by itself? *Recommended: keep it as it is — it fails and is said — because replacing a folder removes everything in it (the plan for carrying folders and links was reviewed three times on that footing).*
+4. **An overwrite that fails** (a full disk, a size limit) leaves neither the old file nor the new one — the cost of writing in place, which you ruled. Keep? *Recommended: keep, and say it in the manual.*
+5. **A destination that runs out of room** ends the whole run at once. A file too large for a limit will fail alone (being fixed). Should a full disk also fail file by file, so that a smaller file may still fit? *Recommended: end the run — every later file would fail too — and say so in one plain line.*
+6. **Exit numbers.** Today 2 means six different things, and the same mistake ends with 1 in one command and 2 in another. One rule: 2 for a command that was refused before it did anything; 1 for a run that finished with something not done; 0 for all done? (Today a copy with failed files exits 2 and a move that left something exits 1.) *Recommended: that rule, on every command.*
+7. **`--force` and `--ignore-times`** do the same thing. Keep both names? *Recommended: keep `--ignore-times`, keep `--force` working but out of the help.*
+8. **Sizes.** `--min-size 100K` means 100,000 bytes and `3k` is refused; `find -size 3k` means 3 × 1024. One meaning? *Recommended: 1024, and both letters' cases taken, as the system's tools do.*
+9. **What `-v` shows.** Through a daemon it lists every file; between two local folders it lists none; daemon to daemon almost nothing. *Recommended: list the files on every route.*
+10. **A `move` whose source is the folder you are standing in.** Typed as `.`, the folder is kept, emptied. Typed by its full path or through `..`, it is removed, as `rm -r` would. *Recommended: keep `rm`'s behaviour and say it in the manual.*
+11. **One report for every route.** The closing lines and the `--json` names differ by route (bytes are `total_bytes` locally and `bytes_transferred` through a daemon; a `mirror` through a daemon calls itself `push`; "nothing to do" reads four ways; a dry run says "Copied: 3 file(s)" for files it did not copy). You asked for one way; this changes names that scripts may read. Go ahead before 1.0? *Recommended: yes — one set of names, "would copy" for a dry run.*
+
+Said, not asked — each follows from a rule you have already given: `copy link dst/` will carry the link itself; a FAT destination has the files whose times it rounded copied again each run (`--size-only` avoids it); on macOS a local `--resume` within one volume stays slower than starting over; `check A B` will read its two paths exactly as `copy A B` does; a command whose output is closed will end quietly, as the system's tools do; `df -h -k` will follow the last option given, as the system's does; the question before a deletion will go to the screen, not into the output.
 
 ## Slices
 
