@@ -191,14 +191,52 @@ fn read_only_config(module: &Path, read_only_key: &str) -> String {
 
 #[test]
 fn a_misspelt_read_only_key_stops_the_daemon_before_it_listens() {
-    ensure_daemon_built();
     let work = tempfile::tempdir().expect("tempdir");
     let module = work.path().join("module");
     fs::create_dir_all(&module).expect("module dir");
-    let config = work.path().join("blitd.toml");
-    fs::write(&config, read_only_config(&module, "readonly")).expect("write config");
-    let stdout_path = work.path().join("daemon.stdout");
-    let stderr_path = work.path().join("daemon.stderr");
+    let (config, stderr) = refused_at_startup(work.path(), &read_only_config(&module, "readonly"));
+    for said in [
+        config.display().to_string(),
+        "unknown key `readonly` in [[module]] #1 (name = \"test\")".to_string(),
+        "did you mean `read_only`?".to_string(),
+        "a [[module]] takes: name, path, comment, read_only, delegation_allowed".to_string(),
+    ] {
+        assert!(stderr.contains(&said), "stderr says {said:?}:\n{stderr}");
+    }
+}
+
+// cr-r47-4: `jobs = [7, { extra = true }]` started a daemon: the list was
+// read for the table by position and its last element dropped.
+#[test]
+fn a_section_of_the_wrong_shape_stops_the_daemon_before_it_listens() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let module = work.path().join("module");
+    fs::create_dir_all(&module).expect("module dir");
+    let text = format!(
+        "jobs = [7, {{ extra = true }}]\n\n{}",
+        read_only_config(&module, "read_only")
+    );
+    let (config, stderr) = refused_at_startup(work.path(), &text);
+    for said in [
+        config.display().to_string(),
+        "has a section of the wrong shape".to_string(),
+        "line 1: `jobs` is an array, and the daemon reads [jobs] as a table".to_string(),
+        "[jobs] takes: keep".to_string(),
+    ] {
+        assert!(stderr.contains(&said), "stderr says {said:?}:\n{stderr}");
+    }
+}
+
+/// Start the daemon on `config_text`, written to a file in `work`, and
+/// require that it refuses the file: it exits 1, as its other startup
+/// failures do, and never says it is listening. The file's path and what
+/// the daemon wrote to stderr.
+fn refused_at_startup(work: &Path, config_text: &str) -> (std::path::PathBuf, String) {
+    ensure_daemon_built();
+    let config = work.join("blitd.toml");
+    fs::write(&config, config_text).expect("write config");
+    let stdout_path = work.join("daemon.stdout");
+    let stderr_path = work.join("daemon.stderr");
     let port = pick_unused_port();
     let mut daemon = Command::new(daemon_bin())
         .arg("--config")
@@ -207,7 +245,7 @@ fn a_misspelt_read_only_key_stops_the_daemon_before_it_listens() {
         .arg("127.0.0.1")
         .arg("--port")
         .arg(port.to_string())
-        .env("STATE_DIRECTORY", work.path().join("state"))
+        .env("STATE_DIRECTORY", work.join("state"))
         .stdin(Stdio::null())
         .stdout(fs::File::create(&stdout_path).expect("stdout file"))
         .stderr(fs::File::create(&stderr_path).expect("stderr file"))
@@ -226,7 +264,7 @@ fn a_misspelt_read_only_key_stops_the_daemon_before_it_listens() {
             let _ = daemon.kill();
             let _ = daemon.wait();
             panic!(
-                "the daemon started on a config with `readonly = true`\nstdout:\n{said}\n\
+                "the daemon started on this config:\n{config_text}\nstdout:\n{said}\n\
                  stderr:\n{}",
                 fs::read_to_string(&stderr_path).unwrap_or_default()
             );
@@ -241,14 +279,7 @@ fn a_misspelt_read_only_key_stops_the_daemon_before_it_listens() {
         "exits as its other startup failures do\nstderr:\n{stderr}"
     );
     assert!(!stdout.contains("listening"), "never listens:\n{stdout}");
-    for said in [
-        config.display().to_string(),
-        "unknown key `readonly` in [[module]] #1 (name = \"test\")".to_string(),
-        "did you mean `read_only`?".to_string(),
-        "a [[module]] takes: name, path, comment, read_only, delegation_allowed".to_string(),
-    ] {
-        assert!(stderr.contains(&said), "stderr says {said:?}:\n{stderr}");
-    }
+    (config, stderr)
 }
 
 #[test]

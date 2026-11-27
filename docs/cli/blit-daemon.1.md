@@ -41,8 +41,9 @@ An option given on the command line overrides the configuration file.
   daemon reads `/etc/blit/config.toml` on Unix, or
   `C:\ProgramData\Blit\config.toml` on Windows, when that file exists, and
   runs with no configuration file otherwise. A configuration file that
-  cannot be read or parsed, or that holds a key or table the daemon does
-  not know, stops the daemon — the file named here and the default one
+  cannot be read or parsed, that holds a key or table the daemon does not
+  know, or that writes a table as something else (a list, a value), stops
+  the daemon — the file named here and the default one
   alike.
 - `--bind ADDR` — the address to listen on for clients (default
   `0.0.0.0`): an IPv4 or IPv6 address, the latter with or without
@@ -71,7 +72,11 @@ The configuration file is TOML. Every key is optional but a module's
 starting**: each is named with its line, the table it is in and the keys
 that table takes (`unknown key `readonly` in [[module]] #1 (name =
 "test"); did you mean `read_only`?`). Nothing is taken under two
-spellings and nothing is guessed.
+spellings and nothing is guessed. So does a table of the wrong shape:
+`[daemon]`, `[delegation]` and `[jobs]` are tables, and each `[[module]]` is
+one; written otherwise — `jobs = [7]`, `module = "x"`, `[module]` with
+single brackets — each is named with its line, what it is written as and
+what that table takes.
 
 ```toml
 [daemon]
@@ -165,7 +170,7 @@ on.
 ## EXIT STATUS
 The daemon runs until it is stopped. It exits 1 when it cannot start: a
 configuration file that cannot be read or parsed, or holds a key or table
-it does not know, a module path that does not exist, a bad `allowed_source_hosts` entry, an address it cannot listen
+it does not know or a table of the wrong shape, a module path that does not exist, a bad `allowed_source_hosts` entry, an address it cannot listen
 on. It exits 2 when its command line cannot be read.
 
 ## SECURITY

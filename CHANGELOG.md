@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- A daemon started on a configuration whose section was written as a list
+  or a value (`jobs = [7]`), reading it by position or not at all. A
+  section that is not a table, and a `[[module]]` that is not one, now stop
+  it, naming the line and what the table takes.
 - **One entry that could not be looked at ended the whole run.** A source
   directory whose names can be listed and whose entries cannot be opened
   (mode 644 on a directory) stopped `copy`, `mirror` and `move` with exit
