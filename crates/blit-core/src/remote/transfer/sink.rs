@@ -2472,6 +2472,15 @@ enum FsRecordMode {
     /// (containable): the body is consumed and dropped, the failure is
     /// reported at commit — today's drain-then-contain, kept (A16).
     Discard(eyre::Report),
+    /// write-failure-ends-pull: the target was made, and a write into it
+    /// failed for this one file (containable — a file-size limit, say,
+    /// never a volume out of room): the target was settled then, as every
+    /// failed write's is, and the rest of the body is consumed and dropped,
+    /// so the stream stays in step; the failure is reported at commit.
+    Failed {
+        error: eyre::Report,
+        settled: Settled,
+    },
     /// `--dry-run`: consume and count, touch nothing (R58-F4, A18).
     DryRun,
 }
@@ -2540,6 +2549,32 @@ impl<'a> FsRecordWriter<'a> {
             self.reported = 0;
         }
     }
+
+    /// write-failure-ends-pull: a write into this record's target failed.
+    /// A failure that is this one file's ([`failure_is_containable`]: the
+    /// destination root stands and its volume takes writes — a full volume
+    /// or an exhausted quota is not, and ends the session as before)
+    /// becomes the record's: its target is settled now, as every failed
+    /// write's is (removed, or left one byte longer than the source where
+    /// it cannot be), what was counted for it is given back, and the rest
+    /// of the body is drained by the writer's callers. Any other failure
+    /// is returned.
+    async fn fail_write(&mut self, error: eyre::Report) -> Result<()> {
+        if !failure_is_containable(&self.sink.dst_root, &self.header.relative_path, &error) {
+            return Err(error);
+        }
+        // As at `abort`: a write still in flight keeps the file from being
+        // handed back as the writer's own handle.
+        if let FsRecordMode::Real { file: Some(file) } = &mut self.mode {
+            use tokio::io::AsyncWriteExt as _;
+            let _ = file.flush().await;
+        }
+        let settled = self.remove_partial();
+        self.withdraw_reported();
+        self.guard_armed = false;
+        self.mode = FsRecordMode::Failed { error, settled };
+        Ok(())
+    }
 }
 
 impl Drop for FsRecordWriter<'_> {
@@ -2557,12 +2592,20 @@ impl RecordWriter for FsRecordWriter<'_> {
     async fn write(&mut self, bytes: &[u8]) -> Result<()> {
         if let FsRecordMode::Real { file: Some(file) } = &mut self.mode {
             use tokio::io::AsyncWriteExt as _;
-            file.write_all(bytes)
-                .await
-                .with_context(|| format!("writing {}", self.dst.display()))?;
-            if let Some(bp) = &self.sink.byte_progress {
-                bp.report(bytes.len() as u64);
-                self.reported += bytes.len() as u64;
+            match file.write_all(bytes).await {
+                Ok(()) => {
+                    if let Some(bp) = &self.sink.byte_progress {
+                        bp.report(bytes.len() as u64);
+                        self.reported += bytes.len() as u64;
+                    }
+                }
+                // write-failure-ends-pull: this file's failure; the bytes
+                // still to come are consumed and dropped.
+                Err(error) => {
+                    let error = eyre::Report::new(error)
+                        .wrap_err(format!("writing {}", self.dst.display()));
+                    self.fail_write(error).await?;
+                }
             }
         }
         self.written += bytes.len() as u64;
@@ -2570,29 +2613,60 @@ impl RecordWriter for FsRecordWriter<'_> {
     }
 
     /// The overlapped receive path: wire reads and disk writes run as
-    /// one double-buffered operation, so a disk failure mid-body leaves
-    /// an unknown number of record bytes unread and stays fatal — the
-    /// stream cannot be resynchronised from here.
+    /// one double-buffered operation. write-failure-ends-pull: the copy
+    /// says which side failed. A read that failed broke the stream, and is
+    /// returned; a write that failed for this one file fails the file —
+    /// its target settled — and the rest of the body is read and dropped,
+    /// so the stream stays in step and the record ends as the source ends
+    /// it. A write the volume refused (out of room, read-only) is still
+    /// returned, as before.
     async fn write_from(
         &mut self,
         reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
     ) -> Result<u64> {
         use crate::remote::transfer::data_plane::{
-            copy_stream_double_buffered, RECEIVE_CHUNK_SIZE,
+            copy_stream_double_buffered, copy_stream_double_buffered_apart, StreamCopyFailure,
+            RECEIVE_CHUNK_SIZE,
         };
         let got = match &mut self.mode {
-            FsRecordMode::Real { file: Some(file) } => {
-                let got = copy_stream_double_buffered(
-                    reader,
-                    file,
-                    RECEIVE_CHUNK_SIZE,
-                    self.sink.byte_progress.as_ref(),
-                )
-                .await
-                .with_context(|| format!("writing {}", self.dst.display()))?;
-                self.reported += got;
-                got
-            }
+            FsRecordMode::Real { file: Some(file) } => match copy_stream_double_buffered_apart(
+                reader,
+                file,
+                RECEIVE_CHUNK_SIZE,
+                self.sink.byte_progress.as_ref(),
+            )
+            .await
+            {
+                Ok(got) => {
+                    self.reported += got;
+                    got
+                }
+                Err(StreamCopyFailure::Read(error)) => {
+                    return Err(error.wrap_err(format!("writing {}", self.dst.display())));
+                }
+                Err(StreamCopyFailure::Write {
+                    error,
+                    consumed,
+                    written,
+                }) => {
+                    self.reported += written;
+                    let error = eyre::Report::new(error)
+                        .wrap_err("writing received bytes to disk")
+                        .wrap_err(format!("writing {}", self.dst.display()));
+                    self.fail_write(error).await?;
+                    let mut drain = tokio::io::sink();
+                    let rest =
+                        copy_stream_double_buffered(reader, &mut drain, RECEIVE_CHUNK_SIZE, None)
+                            .await
+                            .with_context(|| {
+                                format!(
+                                    "draining {} (record not written)",
+                                    self.header.relative_path
+                                )
+                            })?;
+                    consumed + rest
+                }
+            },
             _ => {
                 // Discard / dry-run: consume the body for stream
                 // alignment; never feed the live counter (these bytes
@@ -2627,6 +2701,17 @@ impl RecordWriter for FsRecordWriter<'_> {
                 FsRecordMode::Discard(error) => {
                     self.guard_armed = false;
                     per_file_failure(&sink.dst_root, &header.relative_path, error)
+                }
+                // write-failure-ends-pull: the record was read to its end;
+                // the write that failed is the file's failure, with what
+                // settling its target left.
+                FsRecordMode::Failed { error, settled } => {
+                    self.guard_armed = false;
+                    failed_write_outcome(
+                        &sink.dst_root,
+                        &header.relative_path,
+                        FailedWrite::settled(error, settled),
+                    )
                 }
                 _ => {
                     self.guard_armed = false;
@@ -2756,6 +2841,14 @@ impl RecordWriter for FsRecordWriter<'_> {
         }
         let settled = match &self.mode {
             FsRecordMode::Real { .. } => self.remove_partial(),
+            // write-failure-ends-pull: its target was settled when the
+            // write failed.
+            FsRecordMode::Failed { .. } => {
+                match std::mem::replace(&mut self.mode, FsRecordMode::DryRun) {
+                    FsRecordMode::Failed { settled, .. } => settled,
+                    _ => unreachable!("matched as a failed write"),
+                }
+            }
             // cr-ecm34-4: a discarding writer met its destination's failure
             // already; what that failure left at the destination stays
             // known — its account, and its flag (D-2026-11-24-1).
@@ -10504,6 +10597,196 @@ mod cr_win_1_tests {
         assert!(outcome.failures[0]
             .reason
             .starts_with("source: read error; "));
+    }
+
+    /// write-failure-ends-pull: a streamed record whose target is open only
+    /// to be read, so the writes into it fail for this one file — as a
+    /// file-size limit refuses them — with the target made, as
+    /// `begin_record` makes it.
+    #[cfg(unix)]
+    fn a_record_whose_writes_fail<'a>(
+        sink: &'a FsTransferSink,
+        dst_root: &Path,
+        name: &str,
+        size: u64,
+    ) -> (FsRecordWriter<'a>, PathBuf) {
+        let dst = dst_root.join(name);
+        std::fs::write(&dst, b"").unwrap();
+        let unwritable = tokio::fs::File::from_std(std::fs::File::open(&dst).unwrap());
+        let mut writer = FsRecordWriter::new(
+            sink,
+            make_file_header(name, size),
+            dst.clone(),
+            FsRecordMode::Real {
+                file: Some(unwritable),
+            },
+        );
+        writer.own = std::fs::metadata(&dst)
+            .ok()
+            .as_ref()
+            .and_then(file_identity);
+        (writer, dst)
+    }
+
+    /// write-failure-ends-pull: a write into a streamed record's target that
+    /// fails for this one file fails that record. The rest of the body is
+    /// read to its end and no further — the stream stays in step, the next
+    /// record's bytes untouched — the target is removed as every failed
+    /// write's is, and commit reports the file failed. The write used to be
+    /// returned, and ended the session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_write_that_fails_for_one_file_fails_its_record_and_reads_the_rest() {
+        use tokio::io::AsyncReadExt as _;
+        // Several of the receive path's chunks, so the failure meets the
+        // copy and not only the flush after it.
+        const BODY: u64 = 8 * crate::remote::transfer::data_plane::RECEIVE_CHUNK_SIZE as u64;
+        let tmp = tempdir().unwrap();
+        let dst_root = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst_root).unwrap();
+        let sink = FsTransferSink::new(
+            tmp.path().to_path_buf(),
+            dst_root.clone(),
+            FsSinkConfig::default(),
+        );
+        let (mut writer, dst) = a_record_whose_writes_fail(&sink, &dst_root, "big.bin", BODY);
+        let mut wire = vec![0x5a_u8; BODY as usize];
+        wire.extend_from_slice(b"the next record");
+        let mut stream: &[u8] = &wire;
+        let mut body = (&mut stream).take(BODY);
+        let got = writer
+            .write_from(&mut body)
+            .await
+            .expect("one file's failed write does not end the stream");
+        assert_eq!(got, BODY, "the whole body is read");
+        assert_eq!(stream, b"the next record", "and nothing past it");
+        let outcome = Box::new(writer).commit().await.expect("a per-file outcome");
+        assert!(outcome.file_failed("big.bin"), "{outcome:?}");
+        assert!(
+            outcome.removed_incomplete().contains("big.bin"),
+            "{outcome:?}"
+        );
+        assert!(!outcome.failures[0].left_in_place, "{outcome:?}");
+        assert!(!dst.exists(), "the failed write's target is removed");
+    }
+
+    /// write-failure-ends-pull: the same through the writer's chunk path
+    /// (`write`): the chunk that fails, and those after it, are taken and
+    /// dropped, and the record fails at commit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_chunk_that_fails_for_one_file_fails_its_record_at_commit() {
+        const CHUNK: usize = 4 * 1024 * 1024;
+        let tmp = tempdir().unwrap();
+        let dst_root = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst_root).unwrap();
+        let sink = FsTransferSink::new(
+            tmp.path().to_path_buf(),
+            dst_root.clone(),
+            FsSinkConfig::default(),
+        );
+        let (mut writer, dst) =
+            a_record_whose_writes_fail(&sink, &dst_root, "big.bin", 3 * CHUNK as u64);
+        for _ in 0..3 {
+            writer
+                .write(&vec![0x5a_u8; CHUNK])
+                .await
+                .expect("one file's failed write does not end the stream");
+        }
+        assert_eq!(writer.written(), 3 * CHUNK as u64, "every chunk is taken");
+        let outcome = Box::new(writer).commit().await.expect("a per-file outcome");
+        assert!(outcome.file_failed("big.bin"), "{outcome:?}");
+        assert!(!dst.exists(), "the failed write's target is removed");
+    }
+
+    /// write-failure-ends-pull: a write the volume refuses for want of room
+    /// — a full volume (`ENOSPC`), an exhausted quota (`EDQUOT`), told by
+    /// the error's kind — is not one file's: it is returned, and ends the
+    /// session as it did (whether it should is the owner's question),
+    /// with the record's target still the writer's to settle. A limit on one
+    /// file's size (`EFBIG`) is that file's.
+    #[tokio::test]
+    async fn a_write_with_no_room_left_is_not_one_files_failure() {
+        let tmp = tempdir().unwrap();
+        let dst_root = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst_root).unwrap();
+        let sink = FsTransferSink::new(
+            tmp.path().to_path_buf(),
+            dst_root.clone(),
+            FsSinkConfig::default(),
+        );
+        for (kind, one_files) in [
+            (std::io::ErrorKind::StorageFull, false),
+            (std::io::ErrorKind::QuotaExceeded, false),
+            (std::io::ErrorKind::FileTooLarge, true),
+        ] {
+            let name = format!("{kind:?}.bin");
+            let dst = dst_root.join(&name);
+            std::fs::write(&dst, b"").unwrap();
+            let file = tokio::fs::File::from_std(
+                std::fs::OpenOptions::new().write(true).open(&dst).unwrap(),
+            );
+            let mut writer = FsRecordWriter::new(
+                &sink,
+                make_file_header(&name, 4),
+                dst.clone(),
+                FsRecordMode::Real { file: Some(file) },
+            );
+            let failed = writer
+                .fail_write(
+                    eyre::Report::new(std::io::Error::from(kind))
+                        .wrap_err(format!("writing {}", dst.display())),
+                )
+                .await;
+            assert_eq!(failed.is_ok(), one_files, "{kind:?}: {failed:?}");
+            assert_eq!(
+                matches!(writer.mode, FsRecordMode::Failed { .. }),
+                one_files,
+                "{kind:?}"
+            );
+            drop(writer);
+        }
+    }
+
+    /// write-failure-ends-pull, on a real device: `/dev/full` answers every
+    /// write with `ENOSPC`, and the record's copy returns it.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_record_written_to_a_full_volume_still_ends_the_session() {
+        use tokio::io::AsyncReadExt as _;
+        const BODY: u64 = 4 * crate::remote::transfer::data_plane::RECEIVE_CHUNK_SIZE as u64;
+        let tmp = tempdir().unwrap();
+        let dst_root = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst_root).unwrap();
+        let sink = FsTransferSink::new(
+            tmp.path().to_path_buf(),
+            dst_root.clone(),
+            FsSinkConfig::default(),
+        );
+        let full = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .await
+            .unwrap();
+        let mut writer = FsRecordWriter::new(
+            &sink,
+            make_file_header("full.bin", BODY),
+            dst_root.join("full.bin"),
+            FsRecordMode::Real { file: Some(full) },
+        );
+        let wire = vec![0x5a_u8; BODY as usize];
+        let mut stream: &[u8] = &wire;
+        let mut body = (&mut stream).take(BODY);
+        let error = writer
+            .write_from(&mut body)
+            .await
+            .expect_err("a full volume ends the session");
+        assert!(
+            error.chain().any(|cause| cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::StorageFull)),
+            "{error:#}"
+        );
     }
 
     /// cr-ecm40-6: asked before the manifest names the write sites' failures,

@@ -694,6 +694,9 @@ At the destination:
   write that fails removes the partial file it made. Without
   `--ignore-existing`, when the write was replacing an older file of that
   name, the older file is gone too.
+- A write that fails for one file — a limit on one file's size, say —
+  fails that file: the rest of the transfer goes on, and a retry pass tries
+  it again.
 - A destination that runs out of space stops the whole transfer, rather
   than failing that one file.
 

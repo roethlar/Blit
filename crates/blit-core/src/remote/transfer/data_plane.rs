@@ -1209,21 +1209,76 @@ where
     R: tokio::io::AsyncRead + Unpin + ?Sized,
     W: tokio::io::AsyncWrite + Unpin + ?Sized,
 {
+    copy_stream_double_buffered_apart(src, dst, buffer_size, byte_progress)
+        .await
+        .map_err(|failure| match failure {
+            StreamCopyFailure::Read(error) => error,
+            StreamCopyFailure::Write { error, .. } => {
+                eyre::Report::new(error).wrap_err("writing received bytes to disk")
+            }
+        })
+}
+
+/// write-failure-ends-pull: which side of a double-buffered copy failed,
+/// told apart where it happened.
+#[derive(Debug)]
+pub(crate) enum StreamCopyFailure {
+    /// Reading the body failed: the stream itself is broken, and nothing
+    /// more of it can be read in step.
+    Read(eyre::Report),
+    /// Writing to the destination failed while the stream stayed whole:
+    /// `consumed` bytes of the body have been read from `src` (the buffer
+    /// that failed and the one read beside it among them), `written` of
+    /// them landed (and were reported to the byte counter). The rest of
+    /// the body is still there to be read.
+    Write {
+        error: std::io::Error,
+        consumed: u64,
+        written: u64,
+    },
+}
+
+/// [`copy_stream_double_buffered`], saying which side failed — so a
+/// destination that cannot write one file can still read the rest of its
+/// record and keep the stream in step.
+pub(crate) async fn copy_stream_double_buffered_apart<R, W>(
+    src: &mut R,
+    dst: &mut W,
+    buffer_size: usize,
+    byte_progress: Option<&crate::remote::transfer::progress::ByteProgressSink>,
+) -> std::result::Result<u64, StreamCopyFailure>
+where
+    R: tokio::io::AsyncRead + Unpin + ?Sized,
+    W: tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    let read_failed = |error: std::io::Error| {
+        StreamCopyFailure::Read(eyre::Report::new(error).wrap_err("reading record body"))
+    };
     let cap = buffer_size.max(crate::buffer::DATA_PLANE_BUFFER_FLOOR);
     let mut buf_a = vec![0u8; cap];
     let mut buf_b = vec![0u8; cap];
 
-    let mut bytes_a = src.read(&mut buf_a).await.context("reading record body")?;
+    let mut bytes_a = src.read(&mut buf_a).await.map_err(read_failed)?;
+    let mut consumed = bytes_a as u64;
     let mut total: u64 = 0;
     while bytes_a > 0 {
         let (write_res, read_res) =
             tokio::join!(dst.write_all(&buf_a[..bytes_a]), src.read(&mut buf_b),);
-        write_res.context("writing received bytes to disk")?;
+        // The read beside a failed write decides whether the stream is
+        // still whole: one that failed broke it.
+        let bytes_b = read_res.map_err(read_failed)?;
+        consumed += bytes_b as u64;
+        if let Err(error) = write_res {
+            return Err(StreamCopyFailure::Write {
+                error,
+                consumed,
+                written: total,
+            });
+        }
         total += bytes_a as u64;
         if let Some(progress) = byte_progress {
             progress.report(bytes_a as u64);
         }
-        let bytes_b = read_res.context("reading record body")?;
         std::mem::swap(&mut buf_a, &mut buf_b);
         bytes_a = bytes_b;
     }

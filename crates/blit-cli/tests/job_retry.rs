@@ -59,10 +59,10 @@ fn blit_with_no_room_past(ctx: &TestContext, kib: u32, args: &[&str]) -> Output 
 /// a limit on a file's size to fail: the guards stood down on macOS
 /// (ci-macos-clone-no-room) and asserted nothing of the retry there.
 ///
-/// Such a run is pulled with [`IN_STREAM`]: the failure is then the one
-/// file's, as on a local copy. (Over the TCP data plane, a whole-file
-/// record whose write fails ends the session instead — a fault of its own,
-/// not these guards' subject.)
+/// Such a run is pulled with [`IN_STREAM`]: the failure is the one file's,
+/// as on a local copy. (It is on the TCP data plane too since
+/// write-failure-ends-pull — `one_write_that_fails.rs` guards both
+/// carriers; these guards keep the carrier they were written on.)
 #[cfg(unix)]
 const IN_STREAM: &str = "--force-grpc";
 

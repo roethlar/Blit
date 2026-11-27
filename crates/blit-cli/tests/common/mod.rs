@@ -337,6 +337,11 @@ pub struct DaemonOptions {
     /// Extra daemon CLI flags (e.g. `--no-server-checksums`,
     /// `--force-grpc-data`).
     pub extra_args: Vec<String>,
+    /// write-failure-ends-pull: no file the daemon writes may grow past
+    /// this many bytes (`RLIMIT_FSIZE`, its signal ignored so the write
+    /// returns its error) — one file the daemon receives can then fail to
+    /// be written. Unix only.
+    pub file_size_limit: Option<u64>,
 }
 
 /// One spawned daemon: its port, its module directory, and the child
@@ -445,7 +450,7 @@ pub fn spawn_daemon(
     module_dir: &Path,
     opts: &DaemonOptions,
 ) -> SpawnedDaemon {
-    spawn_daemon_with_config(workspace, name, module_dir, &opts.extra_args, |port| {
+    let config_text = |port: u16| {
         let config = DaemonConfig {
             daemon: DaemonSection {
                 bind: "127.0.0.1".into(),
@@ -467,7 +472,15 @@ pub fn spawn_daemon(
             }),
         };
         toml::to_string(&config).expect("serialize config")
-    })
+    };
+    spawn_daemon_with_config_limited(
+        workspace,
+        name,
+        module_dir,
+        &opts.extra_args,
+        opts.file_size_limit,
+        config_text,
+    )
 }
 
 /// [`spawn_daemon`] with the config file's text written by `config_text`
@@ -480,6 +493,19 @@ pub fn spawn_daemon_with_config(
     name: &str,
     module_dir: &Path,
     extra_args: &[String],
+    config_text: impl Fn(u16) -> String,
+) -> SpawnedDaemon {
+    spawn_daemon_with_config_limited(workspace, name, module_dir, extra_args, None, config_text)
+}
+
+/// [`spawn_daemon_with_config`], with no file the daemon writes allowed to
+/// grow past `file_size_limit` bytes ([`DaemonOptions::file_size_limit`]).
+pub fn spawn_daemon_with_config_limited(
+    workspace: &Path,
+    name: &str,
+    module_dir: &Path,
+    extra_args: &[String],
+    file_size_limit: Option<u64>,
     config_text: impl Fn(u16) -> String,
 ) -> SpawnedDaemon {
     ensure_daemon_built();
@@ -516,6 +542,9 @@ pub fn spawn_daemon_with_config(
         // The daemon's own state (job logs, perf history) stays in this
         // test's workspace, never the developer's config folder.
         cmd.env("STATE_DIRECTORY", workspace.join(format!("{name}-state")));
+        if let Some(limit) = file_size_limit {
+            limit_file_size(&mut cmd, limit);
+        }
         // Drain stderr concurrently so daemon logging cannot fill an unread pipe.
         // The bounded tail is retained for readiness failures and test panics.
         let mut child = cmd
@@ -568,6 +597,35 @@ pub fn spawn_daemon_with_config(
     unreachable!("daemon startup loop always returns or panics")
 }
 
+/// No file `cmd`'s process writes may grow past `limit` bytes: a write
+/// that would fails with `EFBIG` (the `SIGXFSZ` it is sent is ignored, so
+/// the write returns its error), as one file a destination cannot write.
+#[cfg(unix)]
+pub fn limit_file_size(cmd: &mut Command, limit: u64) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: the closure runs in the child before it executes the
+    // program, and calls only `setrlimit` and `signal`, which are safe to
+    // call there.
+    unsafe {
+        cmd.pre_exec(move || {
+            let limit = libc::rlimit {
+                rlim_cur: limit as libc::rlim_t,
+                rlim_max: limit as libc::rlim_t,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(unix))]
+pub fn limit_file_size(_cmd: &mut Command, _limit: u64) {
+    panic!("a file-size limit is set only on unix");
+}
+
 pub struct TestContext {
     pub _work: tempfile::TempDir,
     pub workspace: PathBuf,
@@ -591,6 +649,12 @@ impl TestContextBuilder {
 
     pub fn delegation(mut self, delegation: bool) -> Self {
         self.opts.delegation = delegation;
+        self
+    }
+
+    /// [`DaemonOptions::file_size_limit`].
+    pub fn file_size_limit(mut self, bytes: u64) -> Self {
+        self.opts.file_size_limit = Some(bytes);
         self
     }
 

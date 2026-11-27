@@ -672,6 +672,12 @@ holding one entry.
 
 ### Fixes
 
+- **A transfer through a daemon ended, exit 1, when one file could not be
+  written** (a limit on a file's size, for one), where the same copy
+  between two local folders failed that file alone. It now fails that
+  file, copies the rest, exits 2, and tries the file again in its retry
+  pass — in both directions. A destination that is out of room still
+  stops the whole transfer.
 - A transfer could still hang after one of its data connections had failed,
   when it was waiting on something other than the next message — a change
   in the number of connections not yet acknowledged, a message it could not
