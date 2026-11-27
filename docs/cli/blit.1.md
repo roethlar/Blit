@@ -298,7 +298,8 @@ module, is refused. And no link is followed out of its module: such a path
 is refused. If the module's directory, or one above it, has been replaced
 by a symbolic link since the daemon started, every path is refused and
 nothing is removed. On a Windows daemon a link typed with a `/` after it is not
-removed through.
+removed through, and one named plainly that leads out of the module is
+refused.
 
 #### find
 `blit find [--json] [-y] TARGET [EXPRESSION...]`
@@ -335,7 +336,10 @@ read-only module and never removes a module itself. A link on the way to
 PATH, and PATH itself when it is a link typed with a `/` after it, is
 followed as `find` follows it — but never out of the module, which is
 refused. PATH named plainly is the entry itself: a link is listed, and
-removed by `-delete`, as the link, wherever it points. Stopping the command stops the removal on the daemon; what
+removed by `-delete`, as the link, wherever it points. A Windows daemon
+refuses `-delete` of a PATH reached through a link, removes nothing
+through one typed with a `/` after it, and refuses a PATH that is a link
+out of the module. Stopping the command stops the removal on the daemon; what
 had gone by then is gone.
 
 ### completions

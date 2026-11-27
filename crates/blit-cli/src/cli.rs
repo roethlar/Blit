@@ -172,7 +172,9 @@ pub enum Commands {
     /// it is removed as the link and never followed; on the way to a path,
     /// or named with a `/` after it, it is followed — but never out of the
     /// module, which is refused, and a link to the module itself is the
-    /// module. A wildcard in a path is not expanded. Unlike rm, it asks
+    /// module. A daemon on Windows removes nothing through a link named
+    /// with a `/` after it, and refuses one named plainly that leads out
+    /// of the module. A wildcard in a path is not expanded. Unlike rm, it asks
     /// once before anything is removed, as `mirror` and `move` do; -y
     /// skips the question, and so does -f — and when no answer can be
     /// read, nothing is removed and the exit status is 1. A whole module,
@@ -203,7 +205,9 @@ pub enum Commands {
     /// lists what it would try to remove. A link on the way to PATH, and
     /// PATH itself when it is a link typed with a `/` after it, is
     /// followed as find follows it — but never out of the module, which
-    /// is refused.
+    /// is refused. A daemon on Windows refuses -delete of a PATH reached
+    /// through a link, removes nothing through one typed with a `/` after
+    /// it, and refuses a PATH that is a link out of the module.
     ///
     /// Any other test, action or operator of find is refused by name
     /// before anything is asked of the daemon.
@@ -1087,6 +1091,41 @@ mod tests {
                      diagnostic knob must stay a diagnostic knob:\n{help}"
                 );
             }
+        }
+    }
+
+    /// cr-r47-6: `blit rm --help` and `blit find --help` say what a
+    /// Windows daemon does with a link, beside what a Unix one does: its
+    /// branches do not follow links as the Unix ones do, and were never run
+    /// (D-2026-11-27-5's Windows half is blocked on a host). Read from the
+    /// rendered help with its lines joined, so a sentence wrapped anywhere
+    /// is still found.
+    #[test]
+    fn rm_and_find_help_say_what_a_windows_daemon_does_with_a_link() {
+        let mut command = Cli::command();
+        for (verb, said) in [
+            (
+                "rm",
+                "A daemon on Windows removes nothing through a link named with a `/` after it, \
+                 and refuses one named plainly that leads out of the module.",
+            ),
+            (
+                "find",
+                "A daemon on Windows refuses -delete of a PATH reached through a link, removes \
+                 nothing through one typed with a `/` after it, and refuses a PATH that is a link \
+                 out of the module.",
+            ),
+        ] {
+            let help = command
+                .find_subcommand_mut(verb)
+                .unwrap_or_else(|| panic!("{verb} subcommand exists"))
+                .render_long_help()
+                .to_string();
+            let joined = help.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(
+                joined.contains(said),
+                "`blit {verb} --help` says what a Windows daemon does with a link:\n{help}"
+            );
         }
     }
 
