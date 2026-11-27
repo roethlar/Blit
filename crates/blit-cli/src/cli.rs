@@ -571,14 +571,6 @@ pub struct TransferArgs {
     /// Read --include patterns from FILE, one per line (repeatable); # starts a comment, [ ] writes a space at an edge
     #[arg(long, action = clap::ArgAction::Append, value_name = "FILE", help_heading = "Filtering")]
     pub include_from: Vec<PathBuf>,
-    /// EXCLUDE_CASE_MATCHING slice 3b: for each `exclude` pattern, the
-    /// pattern file it was read from (`None`: typed) — filled when the
-    /// files are read into `exclude`, empty otherwise. Never a flag.
-    #[arg(skip)]
-    pub exclude_origin: Vec<Option<PathBuf>>,
-    /// The same for `include`.
-    #[arg(skip)]
-    pub include_origin: Vec<Option<PathBuf>>,
     /// cr-ecm5-3: what `exclude` resolved to against the source, once,
     /// when the command began (`run_command`) — the filter every pass of
     /// it runs with, and what its warnings and its question describe.

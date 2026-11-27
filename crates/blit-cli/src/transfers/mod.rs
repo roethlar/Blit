@@ -152,7 +152,8 @@ fn reject_unusable_filter(args: &TransferArgs) -> Result<()> {
 /// source stores under several names (hard links), all of them excluded.
 ///
 /// Returns what the excludes resolved to, for the line about capital
-/// letters (cr-ecm4-3): that line is said of the same effective patterns.
+/// letters (cr-ecm4-3): whether it is due is asked of the same effective
+/// patterns.
 /// cr-ecm5-3: and it is the resolution the command began with
 /// ([`resolve_excludes_once`]), the one its filter is built from — not
 /// another reading of the disk.
@@ -193,17 +194,17 @@ pub(crate) fn resolve_excludes_once(args: &mut TransferArgs) {
 }
 
 /// EXCLUDE_CASE_MATCHING slice 3b (AC-8, AC-11): the patterns of each
-/// pattern file in `files`, in order, each with the file it came from.
-/// Read off the async runtime's workers. The first file that cannot be
-/// read, or holds an rsync rule line, refuses the command.
-pub(crate) async fn read_pattern_files(files: &[PathBuf]) -> Result<Vec<(String, PathBuf)>> {
+/// pattern file in `files`, in order. Read off the async runtime's
+/// workers. The first file that cannot be read, or holds an rsync rule
+/// line, refuses the command.
+pub(crate) async fn read_pattern_files(files: &[PathBuf]) -> Result<Vec<String>> {
     let mut read = Vec::new();
     for file in files {
         let path = file.clone();
         let patterns = tokio::task::spawn_blocking(move || FileFilter::load_pattern_file(&path))
             .await
             .context("reading a pattern file")??;
-        read.extend(patterns.into_iter().map(|pattern| (pattern, file.clone())));
+        read.extend(patterns);
     }
     Ok(read)
 }
@@ -213,8 +214,7 @@ pub(crate) async fn read_pattern_files(files: &[PathBuf]) -> Result<Vec<(String,
 /// else looks at them — so the validation, the filter, the wire, the
 /// deletion scope and the job record all see patterns and never a file
 /// (Q6: a job keeps the patterns read, and runs again with the file
-/// gone). Each pattern's origin is kept for the line about capital
-/// letters. `move` takes no pattern: its files are left unread and it
+/// gone). `move` takes no pattern: its files are left unread and it
 /// refuses the options by name.
 pub(crate) async fn absorb_pattern_files(args: &mut TransferArgs) -> Result<()> {
     if args.exclude_from.is_empty() && args.include_from.is_empty() {
@@ -222,16 +222,8 @@ pub(crate) async fn absorb_pattern_files(args: &mut TransferArgs) -> Result<()> 
     }
     let excludes = read_pattern_files(&args.exclude_from).await?;
     let includes = read_pattern_files(&args.include_from).await?;
-    args.exclude_origin = vec![None; args.exclude.len()];
-    args.include_origin = vec![None; args.include.len()];
-    for (pattern, file) in excludes {
-        args.exclude.push(pattern);
-        args.exclude_origin.push(Some(file));
-    }
-    for (pattern, file) in includes {
-        args.include.push(pattern);
-        args.include_origin.push(Some(file));
-    }
+    args.exclude.extend(excludes);
+    args.include.extend(includes);
     args.exclude_from.clear();
     args.include_from.clear();
     Ok(())
@@ -493,9 +485,10 @@ pub(crate) fn reject_move_options(args: &TransferArgs) -> Result<()> {
 /// holds a letter. `mirror` shows it in its question; a run that asks
 /// nothing prints it as a note.
 ///
-/// cr-ecm4-3: `resolved` is what this run's excludes resolved to; the line
-/// is derived from it, so an exclude just reported as unable to match
-/// anything is not then described as matching.
+/// cr-ecm4-3: `resolved` is what this run's excludes resolved to; whether
+/// a pattern holds a letter is asked of it, so an exclude just reported as
+/// unable to match anything does not bring the line. The line itself is
+/// one fixed sentence (owner ruling 2026-11-27, [`filter::case_note`]).
 fn case_note(args: &TransferArgs, resolved: &filter::ResolvedExcludes) -> Option<String> {
     if args.ignore_case || args.match_case || args.yes {
         return None;
@@ -506,33 +499,7 @@ fn case_note(args: &TransferArgs, resolved: &filter::ResolvedExcludes) -> Option
     if args.files_from.is_some() || args.retry_only.is_some() || args.retry_only_raw.is_some() {
         return None;
     }
-    // Slice 3b: each pattern with the pattern file it was read from.
-    let origin = |origins: &[Option<PathBuf>], at: usize| {
-        origins
-            .get(at)
-            .and_then(Option::as_ref)
-            .map(|file| file.display().to_string())
-    };
-    let with_origins = |patterns: &[String], origins: &[Option<PathBuf>]| -> Vec<Option<String>> {
-        (0..patterns.len()).map(|at| origin(origins, at)).collect()
-    };
-    let exclude_files = with_origins(&args.exclude, &args.exclude_origin);
-    let include_files = with_origins(&args.include, &args.include_origin);
-    fn paired<'a>(
-        patterns: &'a [String],
-        files: &'a [Option<String>],
-    ) -> Vec<(&'a str, Option<&'a str>)> {
-        patterns
-            .iter()
-            .map(String::as_str)
-            .zip(files.iter().map(Option::as_deref))
-            .collect()
-    }
-    filter::case_note(
-        &paired(&args.exclude, &exclude_files),
-        &paired(&args.include, &include_files),
-        resolved,
-    )
+    filter::case_note(resolved, &args.include).map(str::to_owned)
 }
 
 /// cr-ecm5-6: the line a `mirror --delete-scope all` shows in place of
@@ -1746,8 +1713,6 @@ mod tests {
             files_from_text: None,
             exclude_from: Vec::new(),
             include_from: Vec::new(),
-            exclude_origin: Vec::new(),
-            include_origin: Vec::new(),
             resolved_excludes: None,
             save: None,
             export: None,
@@ -1824,8 +1789,6 @@ mod tests {
             files_from_text: None,
             exclude_from: Vec::new(),
             include_from: Vec::new(),
-            exclude_origin: Vec::new(),
-            include_origin: Vec::new(),
             resolved_excludes: None,
             save: None,
             export: None,
@@ -1908,8 +1871,6 @@ mod tests {
             files_from_text: None,
             exclude_from: Vec::new(),
             include_from: Vec::new(),
-            exclude_origin: Vec::new(),
-            include_origin: Vec::new(),
             resolved_excludes: None,
             save: None,
             export: None,

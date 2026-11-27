@@ -2,7 +2,12 @@
 //! capital letters, through the real binary — in `mirror`'s question, and
 //! as a note on stderr from a run that asks nothing.
 //!
-//! Every case runs on every OS with no skip: the line is built from the
+//! Owner ruling 2026-11-27, "fixed sentence only": the line is ALWAYS the
+//! plain rule and nothing else — no pattern echoed, no spelling shown, no
+//! "would also match", no "may", no count of patterns — and it is due when
+//! a pattern the run's filter applies holds a letter that has another case.
+//!
+//! Every case runs on every OS with no skip: the line is decided from the
 //! command's words alone, never from a disk.
 
 use std::fs;
@@ -15,11 +20,20 @@ use tempfile::tempdir;
 mod common;
 use common::{cli_bin, run_with_timeout};
 
-/// AC-3's line, to the letter, for `--exclude '*Cache'`.
-const CACHE_LINE: &str = "\"*Cache\" matches Cache only; capital letters matter \
-     (--ignore-case would also match cache, CACHE).";
+/// The line, to the letter: one fixed sentence, the same for every pattern.
+const SENTENCE: &str =
+    "patterns match exactly as typed; capital letters matter (--ignore-case ignores them)";
 const QUESTION: &str = "Mirror will delete extraneous files at destination '";
 const MARK: &str = "capital letters matter";
+/// Words only the example the line used to make held; none may appear.
+const EXAMPLE_WORDS: [&str; 6] = [
+    "would also match",
+    "would stop matching",
+    "may stop matching",
+    "changes what",
+    "only as typed",
+    "more pattern",
+];
 
 struct Ran {
     code: Option<i32>,
@@ -88,10 +102,71 @@ fn untouched(dst: &Path) -> bool {
         && !dst.join("keep.txt").exists()
 }
 
+/// The lines of `text` that speak of capital letters.
+fn speaking_of_case(text: &str) -> Vec<&str> {
+    text.lines().filter(|line| line.contains(MARK)).collect()
+}
+
+/// No word of the example the line used to make, anywhere in the run.
+fn no_example(ran: &Ran, what: &str) {
+    for words in EXAMPLE_WORDS {
+        assert!(
+            !ran.all().contains(words),
+            "{what}: {words:?} in\n{}",
+            ran.all()
+        );
+    }
+}
+
+/// `mirror` asked its question with the sentence on the line just before
+/// it, and said nothing else of capital letters.
+fn asked_with_the_sentence(ran: &Ran, what: &str) {
+    assert!(
+        ran.stdout.contains(&format!("{SENTENCE}\n{QUESTION}")),
+        "{what}: the sentence, then the question:\n{}",
+        ran.all()
+    );
+    assert_eq!(
+        speaking_of_case(&ran.all()),
+        [SENTENCE],
+        "{what}: once, alone on its line:\n{}",
+        ran.all()
+    );
+    no_example(ran, what);
+}
+
+/// A run that asks nothing printed the sentence once, as a note on stderr,
+/// and nothing of it on stdout.
+fn noted_with_the_sentence(ran: &Ran, what: &str) {
+    assert_eq!(
+        speaking_of_case(&ran.stderr),
+        [format!("blit: {SENTENCE}")],
+        "{what}: once, alone on its line:\n{}",
+        ran.all()
+    );
+    assert!(
+        speaking_of_case(&ran.stdout).is_empty(),
+        "{what}: stdout is the summary alone:\n{}",
+        ran.all()
+    );
+    no_example(ran, what);
+}
+
+/// Nothing was said of capital letters.
+fn silent(ran: &Ran, what: &str) {
+    assert!(
+        speaking_of_case(&ran.all()).is_empty(),
+        "{what}:\n{}",
+        ran.all()
+    );
+    no_example(ran, what);
+}
+
 /// AC-3: `mirror --exclude '*Cache'` without `-y` shows the line once, as
-/// part of its question and just before it; "no" — and nobody answering —
-/// deletes nothing; "yes" goes on, and deletes exactly what the line said
-/// the pattern does not name.
+/// part of its question and just before it — the one sentence, with no
+/// pattern echoed and no example. "no" — and nobody answering — deletes
+/// nothing; "yes" goes on, and the pattern names only what it names as
+/// typed: `bCache` is kept, `cCACHE` deleted.
 ///
 /// UTILITY_VERBS_LOCAL_PARITY AC-10: "no" ends the command with exit
 /// status 0; with nobody to answer it ends with 1 and names the option
@@ -113,12 +188,8 @@ fn mirror_shows_the_line_in_its_question_before_any_delete() {
             ],
             answer,
         );
-        assert!(
-            ran.stdout.contains(&format!("{CACHE_LINE}\n{QUESTION}")),
-            "the line, then the question:\n{}",
-            ran.all()
-        );
-        assert_eq!(ran.all().matches(MARK).count(), 1, "{}", ran.all());
+        asked_with_the_sentence(&ran, &format!("{answer:?}"));
+        assert!(!ran.all().contains("*Cache"), "not echoed: {}", ran.all());
         assert!(untouched(&dst), "{answer:?}: nothing copied or deleted");
         if answer.is_some() {
             assert!(ran.stdout.contains("Aborted."), "{}", ran.all());
@@ -148,12 +219,12 @@ fn mirror_shows_the_line_in_its_question_before_any_delete() {
         Some("y\n"),
     );
     assert_eq!(ran.code, Some(0), "{}", ran.all());
-    assert!(ran.stdout.contains(&format!("{CACHE_LINE}\n{QUESTION}")));
+    asked_with_the_sentence(&ran, "answered yes");
     assert!(dst.join("keep.txt").exists());
     assert!(dst.join("bCache/saved.txt").exists(), "named as typed");
     assert!(
         !dst.join("cCACHE").exists(),
-        "not named as typed, as the line said"
+        "not named as typed: capital letters matter"
     );
     assert!(!dst.join("extra.txt").exists());
 }
@@ -184,14 +255,11 @@ fn mirror_with_a_case_mode_typed_asks_its_question_alone() {
     }
 }
 
-/// AC-5: one line however many patterns (the first that holds a letter,
-/// excludes before includes, and a count of the others that do); no line
-/// when no pattern holds a letter; no question and no line with `-y`.
+/// AC-5: one line however many patterns — the same sentence, no pattern
+/// named and none counted; no line when no pattern holds a letter; no
+/// question and no line with `-y`.
 #[test]
 fn the_line_is_one_line_or_none() {
-    let several = "\"Thumbs.db\" matches Thumbs.db only, and 2 more patterns match only as \
-                   typed; capital letters matter (--ignore-case would also match thumbs.db, \
-                   THUMBS.DB).";
     let tmp = tempdir().unwrap();
     let (src, dst) = trees(tmp.path());
     let ran = blit(
@@ -213,12 +281,10 @@ fn the_line_is_one_line_or_none() {
         ],
         Some("n\n"),
     );
-    assert!(
-        ran.stdout.contains(&format!("{several}\n{QUESTION}")),
-        "{}",
-        ran.all()
-    );
-    assert_eq!(ran.all().matches(MARK).count(), 1, "{}", ran.all());
+    asked_with_the_sentence(&ran, "several patterns");
+    for typed in ["*.TXT", "Thumbs.db", "*Cache"] {
+        assert!(!ran.all().contains(typed), "{typed} echoed: {}", ran.all());
+    }
     assert!(untouched(&dst));
 
     // No pattern holds a letter: the question alone.
@@ -236,7 +302,7 @@ fn the_line_is_one_line_or_none() {
         Some("n\n"),
     );
     assert!(ran.stdout.contains(QUESTION), "{}", ran.all());
-    assert!(!ran.all().contains(MARK), "{}", ran.all());
+    silent(&ran, "no letter");
     assert!(untouched(&dst));
 
     // `-y`: no question, no line, and the mirror runs.
@@ -253,11 +319,8 @@ fn the_line_is_one_line_or_none() {
         None,
     );
     assert_eq!(ran.code, Some(0), "{}", ran.all());
-    assert!(
-        !ran.all().contains(MARK) && !ran.all().contains("Continue?"),
-        "{}",
-        ran.all()
-    );
+    silent(&ran, "-y");
+    assert!(!ran.all().contains("Continue?"), "{}", ran.all());
     assert!(dst.join("keep.txt").exists() && !dst.join("extra.txt").exists());
 }
 
@@ -267,8 +330,7 @@ fn the_line_is_one_line_or_none() {
 /// A `mirror --dry-run` asks nothing either and notes the same way.
 #[test]
 fn copy_prints_the_line_as_a_note_and_asks_nothing() {
-    let note = "blit: \"*.cfg\" matches .cfg only; capital letters matter (--ignore-case would \
-                also match .CFG).";
+    let note = format!("blit: {SENTENCE}");
     let fixture = || {
         let tmp = tempdir().unwrap();
         let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
@@ -292,16 +354,14 @@ fn copy_prints_the_line_as_a_note_and_asks_nothing() {
         None,
     );
     assert_eq!(noted.code, Some(0), "{}", noted.all());
-    assert_eq!(noted.stderr.matches(note).count(), 1, "{}", noted.all());
-    assert_eq!(noted.all().matches(MARK).count(), 1, "{}", noted.all());
-    assert!(!noted.stdout.contains(MARK), "stdout is the summary alone");
+    noted_with_the_sentence(&noted, "copy");
     assert!(!noted.all().contains("Continue?"), "{}", noted.all());
     assert!(dst.join("keep.txt").exists() && !dst.join("a.cfg").exists());
     assert!(
         dst.join("B.CFG").exists(),
-        "not named as typed, as the note said"
+        "not named as typed: capital letters matter"
     );
-    let before_start = noted.stderr.find(note) < noted.stderr.find("starting copy");
+    let before_start = noted.stderr.find(&note) < noted.stderr.find("starting copy");
     assert!(
         before_start,
         "the note comes before the transfer: {}",
@@ -323,7 +383,7 @@ fn copy_prints_the_line_as_a_note_and_asks_nothing() {
             None,
         );
         assert_eq!(ran.code, noted.code, "{quiet}: {}", ran.all());
-        assert!(!ran.all().contains(MARK), "{quiet}: {}", ran.all());
+        silent(&ran, quiet);
         // The note changes nothing else: a run that reads the pattern the
         // same way (every mode here but `--ignore-case`, which also leaves
         // `B.CFG` out) copies the same files and prints the same summary.
@@ -352,7 +412,7 @@ fn copy_prints_the_line_as_a_note_and_asks_nothing() {
         None,
     );
     assert_eq!(ran.code, Some(0));
-    assert!(!ran.all().contains(MARK), "{}", ran.all());
+    silent(&ran, "no letter");
 
     // A dry-run mirror asks nothing: the same note, no question.
     let tmp = tempdir().unwrap();
@@ -370,12 +430,7 @@ fn copy_prints_the_line_as_a_note_and_asks_nothing() {
         None,
     );
     assert_eq!(ran.code, Some(0), "{}", ran.all());
-    assert_eq!(
-        ran.stderr.matches(&format!("blit: {CACHE_LINE}")).count(),
-        1,
-        "{}",
-        ran.all()
-    );
+    noted_with_the_sentence(&ran, "mirror --dry-run");
     assert!(!ran.all().contains("Continue?"), "{}", ran.all());
     assert!(untouched(&dst));
 }
@@ -384,7 +439,7 @@ fn copy_prints_the_line_as_a_note_and_asks_nothing() {
 /// command it was made from did — the record keeps the mode as typed.
 #[test]
 fn a_job_run_again_shows_the_line_as_its_first_run_did() {
-    let note = "blit: \"*.cfg\" matches .cfg only";
+    let note = format!("blit: {SENTENCE}");
     for (mode, noted) in [(None, true), (Some("--match-case"), false)] {
         let tmp = tempdir().unwrap();
         let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
@@ -399,8 +454,8 @@ fn a_job_run_again_shows_the_line_as_its_first_run_did() {
         let first = blit(tmp.path(), &args, None);
         assert_eq!(first.code, Some(0), "{}", first.all());
         assert_eq!(
-            first.stderr.contains(note),
-            noted,
+            first.stderr.matches(&note).count(),
+            usize::from(noted),
             "{mode:?}: {}",
             first.all()
         );
@@ -408,34 +463,22 @@ fn a_job_run_again_shows_the_line_as_its_first_run_did() {
         let again = blit(tmp.path(), &["jobs", "run", job.to_str().unwrap()], None);
         assert_eq!(again.code, Some(0), "{}", again.all());
         assert_eq!(
-            again.stderr.contains(note),
-            noted,
+            again.stderr.matches(&note).count(),
+            usize::from(noted),
             "{mode:?}: {}",
             again.all()
         );
+        no_example(&again, "a job run again");
     }
 }
 
-/// cr-ecm3-5: the line follows what the matcher does. A pattern whose only
-/// letters sit in a class (`*[a-z]`), and one whose letter has no single
-/// upper form in the standard tables (`*ß`), are spoken of like any other —
-/// as typed, this mirror deletes `TEST` and `CAPẞ`, which `--ignore-case`
-/// would keep, and the line was silent about both.
+/// cr-ecm3-5: a pattern whose only letters sit in a class (`*[a-z]`), and
+/// one whose letter has no single upper form in the standard tables
+/// (`*ß`), bring the line like any other — as typed, this mirror deletes
+/// `TEST` and `CAPẞ`, which `--ignore-case` would keep.
 #[test]
-fn the_line_speaks_of_every_pattern_whose_reading_depends_on_case() {
-    for (pattern, line, kept_only_ignoring_case) in [
-        (
-            "*[a-z]",
-            "\"*[a-z]\" matches [a-z] only; capital letters matter (--ignore-case would also \
-             match [A-Z]).",
-            "TEST",
-        ),
-        (
-            "*ß",
-            "\"*ß\" matches ß only; capital letters matter (--ignore-case would also match ẞ).",
-            "CAPẞ",
-        ),
-    ] {
+fn the_line_is_due_for_a_letter_in_a_class_or_without_a_single_upper_form() {
+    for (pattern, kept_only_ignoring_case) in [("*[a-z]", "TEST"), ("*ß", "CAPẞ")] {
         let tmp = tempdir().unwrap();
         let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
         write(&src, "keep.1");
@@ -447,14 +490,10 @@ fn the_line_speaks_of_every_pattern_whose_reading_depends_on_case() {
             Some("y\n"),
         );
         assert_eq!(asked.code, Some(0), "{}", asked.all());
-        assert!(
-            asked.stdout.contains(&format!("{line}\n{QUESTION}")),
-            "{pattern}: {}",
-            asked.all()
-        );
+        asked_with_the_sentence(&asked, pattern);
         assert!(
             !dst.join(kept_only_ignoring_case).exists(),
-            "{pattern}: as typed it is not named, as the line said"
+            "{pattern}: as typed it is not named"
         );
 
         write(&dst, kept_only_ignoring_case);
@@ -479,18 +518,173 @@ fn the_line_speaks_of_every_pattern_whose_reading_depends_on_case() {
     }
 }
 
-/// cr-ecm4-3: the line is said of the filter the run uses.
+/// Owner ruling 2026-11-27: whether the line is due is read off the
+/// patterns' text — a letter that has another case, anywhere in a pattern
+/// — and nothing is asked of a filter. So a pattern that already takes
+/// both cases (`{a,A}`, `[Aa]`, `*.[Jj][Pp][Gg]`) brings it, as any pattern
+/// with a letter does; the line used to stay silent for these once a
+/// filter had shown that the option changed nothing. And a class range
+/// that spans capitals with no letter written in it (`[@-[]`) does not,
+/// where the line used to state the rule.
+#[test]
+fn the_line_is_due_for_any_letter_and_for_nothing_else() {
+    let tmp = tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+    write(&src, "keep.txt");
+    fs::create_dir_all(&dst).unwrap();
+    let (from, to) = (with_slash(&src), with_slash(&dst));
+    for (option, pattern, due) in [
+        ("--exclude", "{a,A}", true),
+        ("--exclude", "{ab,AB,aB,Ab}", true),
+        ("--exclude", "[Aa]", true),
+        ("--exclude", "*.[Jj][Pp][Gg]", true),
+        ("--include", "{x,X}", true),
+        ("--exclude", "[@-[]*", false),
+        ("--exclude", "[`-{]*", false),
+        ("--exclude", "[0-9]?.1", false),
+    ] {
+        let ran = blit(
+            tmp.path(),
+            &["copy", "--dry-run", option, pattern, &from, &to],
+            None,
+        );
+        assert_eq!(ran.code, Some(0), "{pattern}: {}", ran.all());
+        let what = format!("{option} {pattern}");
+        if due {
+            noted_with_the_sentence(&ran, &what);
+        } else {
+            silent(&ran, &what);
+        }
+    }
+}
+
+/// No pattern brings an example: every shape that once had one of its own
+/// — a spelling, a name checked against the filter, a class that "would"
+/// or "may" stop matching a letter, a count of the others — and one the
+/// option cannot widen at all get the same sentence, once.
+#[test]
+fn no_pattern_brings_an_example() {
+    let tmp = tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+    write(&src, "keep.txt");
+    fs::create_dir_all(&dst).unwrap();
+    let (from, to) = (with_slash(&src), with_slash(&dst));
+    let deep = format!("{}s{}", "{".repeat(249), "}".repeat(249));
+    let mut shapes: Vec<(&str, &str)> = [
+        "*Cache",
+        "photo[!x].jpg",
+        "{Σ,σ}",
+        "{[a-c],A,B}",
+        "{[!a].1,A.1,[!b].2}",
+        "[!a]*.txt",
+        "IMG_*.jpg",
+        "**//Cache",
+        "*/Cache",
+        "Cache/**",
+        "**/Cache/**",
+        "{{{{{{{{s}}}}}}}}",
+        "q[b-~]",
+        "*ß",
+        "Straße",
+    ]
+    .into_iter()
+    .map(|pattern| ("--exclude", pattern))
+    .collect();
+    shapes.extend(["*a", "{a?,?b}", "1*a*2", "a?b", "*.Jpg"].map(|pattern| ("--include", pattern)));
+    shapes.push(("--exclude", &deep));
+    for (option, pattern) in shapes {
+        let ran = blit(
+            tmp.path(),
+            &["copy", "--dry-run", option, pattern, &from, &to],
+            None,
+        );
+        assert_eq!(ran.code, Some(0), "{pattern}: {}", ran.all());
+        noted_with_the_sentence(&ran, &format!("{option} {pattern}"));
+    }
+
+    // Beside one another, and beside a pattern with no letter: once.
+    let ran = blit(
+        tmp.path(),
+        &[
+            "copy",
+            "--dry-run",
+            "--exclude",
+            "Keep",
+            "--exclude",
+            "[!a].dat",
+            "--exclude",
+            "??",
+            "--include",
+            "*a",
+            &from,
+            &to,
+        ],
+        None,
+    );
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    noted_with_the_sentence(&ran, "several shapes");
+}
+
+/// One sentence however many patterns: a thousand from a pattern file and
+/// one typed, past every bound the line used to have (16 asked about, 64
+/// widened, 1,000 checked), still give the sentence once — and a thousand
+/// with no letter give nothing.
+#[test]
+fn one_sentence_however_many_patterns() {
+    let tmp = tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+    write(&src, "keep.txt");
+    fs::create_dir_all(&dst).unwrap();
+    let (from, to) = (with_slash(&src), with_slash(&dst));
+    let lettered = tmp.path().join("lettered.txt");
+    let thousand: String = (0..1000).map(|n| format!("name{n:04}.Dat\n")).collect();
+    fs::write(&lettered, thousand).unwrap();
+    let ran = blit(
+        tmp.path(),
+        &[
+            "copy",
+            "--dry-run",
+            "--exclude",
+            "*Cache",
+            "--exclude-from",
+            lettered.to_str().unwrap(),
+            &from,
+            &to,
+        ],
+        None,
+    );
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    noted_with_the_sentence(&ran, "a thousand and one");
+
+    let digits = tmp.path().join("digits.txt");
+    let thousand: String = (0..1000).map(|n| format!("{n:04}.1\n")).collect();
+    fs::write(&digits, thousand).unwrap();
+    let ran = blit(
+        tmp.path(),
+        &[
+            "copy",
+            "--dry-run",
+            "--exclude-from",
+            digits.to_str().unwrap(),
+            &from,
+            &to,
+        ],
+        None,
+    );
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    silent(&ran, "a thousand with no letter");
+}
+
+/// cr-ecm4-3: the line is due for the filter the run uses.
 ///
-/// A negated class: `--ignore-case` makes `[!x]` take less, and the line
-/// says so instead of showing `PHOTO[!x].JPG` as something the option
-/// "would also match" — a glob admitting names the option does not match.
-/// What it says is what happens: as typed `photoX.jpg` is named and kept;
-/// with the option it is not, and is deleted.
+/// A negated class gets the sentence like any pattern with a letter, and
+/// what happens is what the pattern says as typed: `photoX.jpg` is named
+/// and kept; with the option it is not, and is deleted.
 ///
-/// An exclude the run has just reported as unable to match anything is not
-/// then described as matching, nor counted; and an absolute exclude under
-/// the source is described as what it names there, the source's own path
-/// never shown in another case.
+/// An exclude the run has just reported as unable to match anything is in
+/// no filter and brings no line; an absolute exclude under the source
+/// counts by what it names there — `Data` brings the line, `123` does not,
+/// though the source's own path holds letters.
 #[test]
 fn the_line_is_said_of_the_filter_the_run_uses() {
     let tmp = tempdir().unwrap();
@@ -509,14 +703,7 @@ fn the_line_is_said_of_the_filter_the_run_uses() {
         Some("y\n"),
     );
     assert_eq!(asked.code, Some(0), "{}", asked.all());
-    let line = "\"photo[!x].jpg\" matches exactly as typed; capital letters matter \
-                (--ignore-case changes what it matches: [!x] would stop matching X).";
-    assert!(
-        asked.stdout.contains(&format!("{line}\n{QUESTION}")),
-        "{}",
-        asked.all()
-    );
-    assert!(!asked.all().contains("also match"), "{}", asked.all());
+    asked_with_the_sentence(&asked, "photo[!x].jpg");
     assert!(dst.join("photoX.jpg").exists(), "as typed, [!x] takes X");
     assert!(
         !dst.join("PHOTOY.JPG").exists(),
@@ -540,12 +727,12 @@ fn the_line_is_said_of_the_filter_the_run_uses() {
     assert_eq!(ignoring.code, Some(0), "{}", ignoring.all());
     assert!(
         !dst.join("photoX.jpg").exists(),
-        "with the option [!x] stops matching X, as the line said"
+        "with the option [!x] stops matching X"
     );
     assert!(dst.join("PHOTOY.JPG").exists(), "and other capitals match");
 
     // An exclude that cannot match anything: said once, and no line about
-    // capital letters is made from it.
+    // capital letters comes of it.
     let outside = tmp.path().join("elsewhere").join("Thing");
     let outside = outside.to_str().unwrap();
     let alone = blit(
@@ -560,7 +747,7 @@ fn the_line_is_said_of_the_filter_the_run_uses() {
         "{}",
         alone.all()
     );
-    assert!(!alone.all().contains(MARK), "{}", alone.all());
+    silent(&alone, "unmatchable alone");
     assert!(alone.stdout.contains(QUESTION), "{}", alone.all());
     let beside = blit(
         tmp.path(),
@@ -575,37 +762,38 @@ fn the_line_is_said_of_the_filter_the_run_uses() {
         ],
         Some("n\n"),
     );
-    assert!(
-        beside.stdout.contains(&format!("{CACHE_LINE}\n{QUESTION}")),
-        "the pattern that can match, and no count of the other:\n{}",
-        beside.all()
-    );
+    asked_with_the_sentence(&beside, "unmatchable beside *Cache");
 
-    // An absolute exclude under the source: echoed as typed, described as
-    // what it names there.
+    // An absolute exclude under the source: by what it names there.
     write(&src, "Data/in.txt");
+    write(&src, "123/in.txt");
     let inside = src.join("Data");
-    let inside = inside.to_str().unwrap();
     let absolute = blit(
         tmp.path(),
-        &["mirror", "--exclude", inside, &from, &to],
+        &["mirror", "--exclude", inside.to_str().unwrap(), &from, &to],
         Some("n\n"),
     );
+    asked_with_the_sentence(&absolute, "absolute, naming Data");
+    let digits = src.join("123");
+    let digits = digits.to_str().unwrap();
     assert!(
-        absolute.stdout.contains(&format!(
-            "\"{inside}\" matches Data only; capital letters matter (--ignore-case would also \
-             match data, DATA).\n{QUESTION}"
-        )),
-        "{}",
-        absolute.all()
+        digits.chars().any(char::is_alphabetic),
+        "the source's own path holds letters: {digits}"
     );
+    let no_letter = blit(
+        tmp.path(),
+        &["mirror", "--exclude", digits, &from, &to],
+        Some("n\n"),
+    );
+    assert!(no_letter.stdout.contains(QUESTION), "{}", no_letter.all());
+    silent(&no_letter, "absolute, naming 123");
 }
 
 /// cr-ecm5-6: under `--delete-scope all` a filter chooses what is copied
 /// and protects nothing at the destination, and the question says so in
 /// place of the line about capital letters. That line appeared as usual
-/// with `--exclude '*Cache'` — "matches Cache only" — and the mirror then
-/// deleted the destination's own `bCache`, which the pattern names.
+/// with `--exclude '*Cache'` and the mirror then deleted the destination's
+/// own `bCache`, which the pattern names.
 #[test]
 fn delete_scope_all_says_a_filter_protects_nothing_at_the_destination() {
     const SCOPE_LINE: &str = "--delete-scope all: the filter chooses what is copied, not what \
@@ -663,7 +851,7 @@ fn delete_scope_all_says_a_filter_protects_nothing_at_the_destination() {
         &["mirror", "--exclude", "*Cache", &from, &to],
         Some("n\n"),
     );
-    assert!(subset.stdout.contains(CACHE_LINE), "{}", subset.all());
+    asked_with_the_sentence(&subset, "the default scope");
     assert!(
         !subset.all().contains("--delete-scope all:"),
         "{}",
@@ -707,38 +895,30 @@ fn delete_scope_all_says_a_filter_protects_nothing_at_the_destination() {
         ],
         None,
     );
-    assert!(copy.stderr.contains(CACHE_LINE), "{}", copy.all());
+    noted_with_the_sentence(&copy, "copy --delete-scope all");
 }
 
-/// cr-ecm5-4: what the line shows keeps a directory the pattern requires.
+/// cr-ecm5-4: a star that is a whole directory level the pattern requires.
 /// `*/Cache` names `Cache` one level down, never at the top. The line used
 /// to drop the `*/` and say `--ignore-case` would also match `cache`; the
 /// mirror run that way deleted the top-level `cache` and kept `sub/cache`.
-/// Now it shows `*/cache`, and that is what happens.
+/// The line is now the one sentence, and that is still what the option
+/// does.
 #[test]
-fn the_line_keeps_a_directory_level_the_pattern_requires() {
+fn a_directory_level_the_pattern_requires_is_read_as_before() {
     let tmp = tempdir().unwrap();
     let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
     write(&src, "keep.1");
     let (from, to) = (with_slash(&src), with_slash(&dst));
-    let fill = || {
-        write(&dst, "cache");
-        write(&dst, "sub/cache");
-    };
+    write(&dst, "cache");
+    write(&dst, "sub/cache");
 
-    fill();
     let asked = blit(
         tmp.path(),
         &["mirror", "--exclude", "*/Cache", &from, &to],
         Some("n\n"),
     );
-    let line = "\"*/Cache\" matches */Cache only; capital letters matter \
-                (--ignore-case would also match */cache, */CACHE).";
-    assert!(
-        asked.stdout.contains(&format!("{line}\n{QUESTION}")),
-        "{}",
-        asked.all()
-    );
+    asked_with_the_sentence(&asked, "*/Cache");
 
     let ignoring = blit(
         tmp.path(),
@@ -754,27 +934,18 @@ fn the_line_keeps_a_directory_level_the_pattern_requires() {
         None,
     );
     assert_eq!(ignoring.code, Some(0), "{}", ignoring.all());
-    assert!(
-        dst.join("sub/cache").exists(),
-        "one level down it is named, as the line showed"
-    );
-    assert!(
-        !dst.join("cache").exists(),
-        "at the top it is not, as the line showed"
-    );
+    assert!(dst.join("sub/cache").exists(), "one level down it is named");
+    assert!(!dst.join("cache").exists(), "at the top it is not");
 }
 
-/// cr-ecm6-2: `Cache/**` names what is UNDER a folder `Cache`, never a
-/// file of that name, and the line shows it so. It used to trim the `/**`
-/// and say `--ignore-case` would also match `cache`; the mirror run that
-/// way deleted the destination's own FILE `cache`. Now it shows `cache/**`
-/// — and with the option the file is deleted as before (the pattern never
-/// named it) while what is under a folder `cache` is kept. (cr-ecm16-4:
-/// for `**/Cache/**` the line shows `cache/x`, a name under such a folder
-/// that the option changes: past the `**` the two spellings share paths,
-/// such as `Cache/cache/x`, and the spelling is not printed.)
+/// cr-ecm6-2: `**/Cache/**` names what is UNDER a folder `Cache`, never a
+/// file of that name. The line used to trim the `/**` and say
+/// `--ignore-case` would also match `cache`; the mirror run that way
+/// deleted the destination's own FILE `cache`. The line is now the one
+/// sentence; with the option the file is deleted as before (the pattern
+/// never named it) while what is under a folder `CACHE` is kept.
 #[test]
-fn the_line_keeps_what_is_under_a_folder_apart_from_the_folder() {
+fn what_is_under_a_folder_is_read_apart_from_the_folder_as_before() {
     let tmp = tempdir().unwrap();
     let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
     write(&src, "keep.1");
@@ -787,13 +958,7 @@ fn the_line_keeps_what_is_under_a_folder_apart_from_the_folder() {
         &["mirror", "--exclude", "**/Cache/**", &from, &to],
         Some("n\n"),
     );
-    let line = "\"**/Cache/**\" matches exactly as typed; capital letters matter \
-                (--ignore-case would also match cache/x, CACHE/x).";
-    assert!(
-        asked.stdout.contains(&format!("{line}\n{QUESTION}")),
-        "{}",
-        asked.all()
-    );
+    asked_with_the_sentence(&asked, "**/Cache/**");
 
     let ignoring = blit(
         tmp.path(),
@@ -811,218 +976,154 @@ fn the_line_keeps_what_is_under_a_folder_apart_from_the_folder() {
     assert_eq!(ignoring.code, Some(0), "{}", ignoring.all());
     assert!(
         dst.join("sub/CACHE/inside.txt").exists(),
-        "what is under a folder of that name is named, as the line showed"
+        "what is under a folder of that name is named"
     );
-    assert!(
-        !dst.join("cache").exists(),
-        "a file of that name is not, as the line showed"
-    );
+    assert!(!dst.join("cache").exists(), "a file of that name is not");
 }
 
-/// cr-ecm7-2, cr-ecm7-3, cr-ecm7-4, cr-ecm8-2, cr-ecm9-2, cr-ecm10-2, cr-ecm10-1, cr-ecm10-5: commands whose line claimed
-/// something the mirror then contradicted — or was absent when it had
-/// something to say — each shown the line it gets now and run both ways.
-///
-/// - `**//Cache`: the line showed `Cache` and said the option would also
-///   match `cache`; with the option the destination's own `cache` was
-///   deleted. The second `/` is the pattern's own, and with it the pattern
-///   names no entry at all: the line now offers no spelling.
-/// - `Keep` and `[!a].dat`: the line gave `Keep`'s spellings and counted
-///   the second pattern; as typed the mirror kept `A.dat`, with the option
-///   it deleted it. The pattern the option narrows is the one shown.
-/// - `{a,A}` and `*.Doc`: the line chose `{a,A}` and offered `{a,a}` and
-///   `{A,A}`, both matched already; what changes is that `x.doc` is kept.
+/// Patterns whose readings were each once the subject of a line that
+/// claimed something the mirror then contradicted (cr-ecm7-2, cr-ecm7-3,
+/// cr-ecm7-4, cr-ecm8-2, cr-ecm9-2, cr-ecm10-1, cr-ecm10-2, cr-ecm10-5,
+/// cr-ecm11-3, cr-ecm11-5, cr-ecm12-4, cr-ecm13-7, cr-ecm14-5) — and two
+/// whose readings the option does not change. Each
+/// now gets the one sentence, claiming nothing about any name, and each is
+/// run both ways to pin what the mirror keeps.
 #[test]
-fn the_line_claims_only_what_the_mirror_then_does() {
+fn every_pattern_shape_gets_the_one_sentence_and_mirrors_as_before() {
     struct Case {
         excludes: &'static [&'static str],
         includes: &'static [&'static str],
-        line: &'static str,
         /// Destination-only entries, with whether each is kept as typed
         /// and whether it is kept with `--ignore-case`.
         entries: &'static [(&'static str, bool, bool)],
     }
     for case in [
+        // The second `/` is the pattern's own: it names no entry at all.
         Case {
             excludes: &["**//Cache"],
             includes: &[],
-            line: "\"**//Cache\" matches exactly as typed; capital letters matter \
-                   (--ignore-case ignores them).",
             entries: &[("cache", false, false), ("Cache", false, false)],
         },
+        // A pattern the option NARROWS: as typed `[!a]` takes `A`.
         Case {
             excludes: &["Keep", "[!a].dat"],
             includes: &[],
-            line: "\"[!a].dat\" matches exactly as typed, and 1 more pattern matches only as \
-                   typed; capital letters matter (--ignore-case changes what they match: [!a] \
-                   would stop matching A).",
             entries: &[
                 ("A.dat", true, false),
                 ("b.dat", true, true),
                 ("keep", false, true),
             ],
         },
-        // cr-ecm8-2: a letter that is neither the lower nor the upper case
-        // of the ones written. The line was absent; the mirror deleted `ς`,
-        // which `--ignore-case` keeps.
+        // A letter that is neither the lower nor the upper case of the
+        // ones written: the option keeps `ς` too.
         Case {
             excludes: &["{Σ,σ}"],
             includes: &[],
-            line: "\"{Σ,σ}\" matches {Σ,σ} only; capital letters matter (--ignore-case would \
-                   also match ς).",
             entries: &[("ς", false, true), ("σ", true, true)],
         },
-        // cr-ecm8-2: a class beside the letters. The line was absent; the
-        // mirror deleted `C`. Not every name can be asked about, so the
-        // line states the rule and claims no more.
+        // A class beside the letters.
         Case {
             excludes: &["{[a-c],A,B}"],
             includes: &[],
-            line: "\"{[a-c],A,B}\" matches exactly as typed; capital letters matter \
-                   (--ignore-case ignores them).",
             entries: &[("C", false, true), ("B", true, true), ("c", true, true)],
         },
-        // cr-ecm8-2: the narrowing was credited to `[!a]` and `A`; `A.1`
-        // stays kept, and `B.2` is what the option stops keeping.
+        // `A.1` stays kept by the alternative beside the class; `B.2` is
+        // what the option stops keeping.
         Case {
             excludes: &["{[!a].1,A.1,[!b].2}"],
             includes: &[],
-            line: "\"{[!a].1,A.1,[!b].2}\" matches exactly as typed; capital letters matter \
-                   (--ignore-case changes what it matches: [!b] would stop matching B).",
             entries: &[
                 ("A.1", true, true),
                 ("B.2", true, false),
                 ("x.1", true, true),
             ],
         },
-        // cr-ecm9-2: one real loss is enough, and it is shown first. The
-        // line gave `Keep`'s spellings; `A.txt` stays kept by the
-        // alternative beside the class, and `B.txt` is what the option
-        // stops keeping.
         Case {
             excludes: &["Keep", "{[!ab].txt,A.txt}"],
             includes: &[],
-            line: "\"{[!ab].txt,A.txt}\" matches exactly as typed, and 1 more pattern matches \
-                   only as typed; capital letters matter (--ignore-case changes what they \
-                   match: [!ab] would stop matching B).",
             entries: &[
                 ("A.txt", true, true),
                 ("B.txt", true, false),
                 ("keep", false, true),
             ],
         },
-        // cr-ecm9-2: a gain is judged against the whole filter. For `a`
-        // the line offered `A`, which the pattern beside it keeps already;
-        // what the option changes is `x.doc`.
         Case {
             excludes: &["a", "A", "*.Doc"],
             includes: &[],
-            line: "\"*.Doc\" matches .Doc only, and 2 more patterns match only as typed; \
-                   capital letters matter (--ignore-case would also match .doc, .DOC).",
             entries: &[("A", true, true), ("a", true, true), ("x.doc", false, true)],
         },
-        // cr-ecm10-1: beside `./A` there was no line at all — `./A` keeps
-        // `A` at the root, where the name was tried — and the mirror
-        // deleted `sub/A`, which the option keeps. The line stays, in
-        // words that claim nothing about any one name.
+        // `./A` keeps `A` at the root only; `sub/A` the option keeps.
         Case {
             excludes: &["a", "./A"],
             includes: &[],
-            line: "\"a\" matches exactly as typed, and 1 more pattern matches only as typed; \
-                   capital letters matter (--ignore-case ignores them).",
             entries: &[("sub/A", false, true), ("A", true, true), ("a", true, true)],
         },
-        // cr-ecm10-1: the line gave `Keep`'s spellings; the one name tried
-        // for `[!a]*.txt` was `Ax.txt`, which the third pattern keeps, and
-        // the option gave up `Ay.txt`.
         Case {
             excludes: &["Keep", "[!a]*.txt", "Ax.txt"],
             includes: &[],
-            line: "\"[!a]*.txt\" matches exactly as typed, and 2 more patterns match only as \
-                   typed; capital letters matter (--ignore-case changes what they match: [!a] \
-                   would stop matching A).",
             entries: &[
                 ("Ay.txt", true, false),
                 ("Ax.txt", true, true),
                 ("keep", false, true),
             ],
         },
-        // cr-ecm10-2: includes and excludes together. The line named the
-        // loss of `A` at `[!a].bin`; no include names `A.bin`, and both
-        // mirrors leave it alone. What the option gives up is `B.txt`.
+        // Includes and excludes together.
         Case {
             excludes: &["[!a].bin", "[!b].txt"],
             includes: &["*.txt"],
-            line: "\"[!b].txt\" matches exactly as typed, and 2 more patterns match only as \
-                   typed; capital letters matter (--ignore-case changes what they match: [!b] \
-                   would stop matching B).",
             entries: &[("A.bin", true, true), ("B.txt", true, false)],
         },
-        // cr-ecm11-3: the line said `--ignore-case would also match A`.
-        // Both mirrors keep `A`, which `[Aa]` leaves out either way; the
-        // file the option's mirror deletes is `xA`, and that is the name
-        // the line now prints — the one it checked.
         Case {
             excludes: &["[Aa]"],
             includes: &["*a"],
-            line: "\"*a\" matches exactly as typed; capital letters matter (--ignore-case \
-                   would also match xA).",
             entries: &[("xA", true, false), ("A", true, true), ("a", true, true)],
         },
-        // cr-ecm13-7: and with alternatives of which one changes — the
-        // line said `would also match {A,B}`.
         Case {
             excludes: &["[Aa]"],
             includes: &["{a,b}"],
-            line: "\"{a,b}\" matches exactly as typed; capital letters matter (--ignore-case \
-                   would also match B).",
             entries: &[("B", true, false), ("A", true, true), ("b", false, false)],
         },
-        // cr-ecm14-5: and with a wildcard in the include, beside a pattern
-        // that leaves some of its names out — the line said `would also
-        // match A?B`, and `A1B` is one of those: both mirrors keep it.
         Case {
             excludes: &["?1?"],
             includes: &["a?b"],
-            line: "\"a?b\" matches exactly as typed; capital letters matter (--ignore-case \
-                   would also match AxB).",
             entries: &[
                 ("AxB", true, false),
                 ("A1B", true, true),
                 ("axb", false, false),
             ],
         },
-        // cr-ecm12-4: and with a class in the include — the line said
-        // `would also match [A]`.
         Case {
             excludes: &["[Aa]"],
             includes: &["*[a]"],
-            line: "\"*[a]\" matches exactly as typed; capital letters matter (--ignore-case \
-                   would also match xA).",
             entries: &[("xA", true, false), ("A", true, true), ("a", true, true)],
         },
-        // cr-ecm10-5: `Q[b-~]` was offered as a spelling the option would
-        // also match, beside the pattern typed exactly so. What the
-        // option adds is `QB`; no spelling of the pattern denotes it, and
-        // none is offered.
         Case {
             excludes: &["q[b-~]", "Q[b-~]"],
             includes: &[],
-            line: "\"q[b-~]\" matches exactly as typed, and 1 more pattern matches only as \
-                   typed; capital letters matter (--ignore-case ignores them).",
             entries: &[("QB", false, true), ("Qb", true, true), ("qb", true, true)],
         },
         Case {
-            // cr-ecm11-5: `{a,A}` reads the same both ways and is counted
-            // all the same — by its text, like every other pattern.
             excludes: &["{a,A}", "*.Doc"],
             includes: &[],
-            line: "\"*.Doc\" matches .Doc only, and 1 more pattern matches only as typed; \
-                   capital letters matter (--ignore-case would also match .doc, .DOC).",
             entries: &[
                 ("x.doc", false, true),
                 ("x.Doc", true, true),
                 ("a", true, true),
+            ],
+        },
+        // Two the option reads no differently: the sentence all the same.
+        Case {
+            excludes: &["{a,A}"],
+            includes: &[],
+            entries: &[("a", true, true), ("A", true, true), ("b", false, false)],
+        },
+        Case {
+            excludes: &["*.[Jj][Pp][Gg]"],
+            includes: &[],
+            entries: &[
+                ("x.jpg", true, true),
+                ("X.JPG", true, true),
+                ("x.png", false, false),
             ],
         },
     ] {
@@ -1054,12 +1155,7 @@ fn the_line_claims_only_what_the_mirror_then_does() {
             Some("y\n"),
         );
         assert_eq!(asked.code, Some(0), "{:?}: {}", case.excludes, asked.all());
-        assert!(
-            asked.stdout.contains(&format!("{}\n{QUESTION}", case.line)),
-            "{:?}: {}",
-            case.excludes,
-            asked.all()
-        );
+        asked_with_the_sentence(&asked, &format!("{:?}", case.excludes));
         // ci-macos-case-mirror: whether the filesystem folds case, asked of
         // it. Told by `KEEP.1`, a mirror whose includes leave `keep.1` out
         // never made it, and on a filesystem that folds — `b` and `B` one
@@ -1295,13 +1391,14 @@ fn the_list_read_before_the_question_is_the_list_that_runs() {
     assert!(dst.join("first.txt").exists() && !dst.join("second.txt").exists());
 }
 
-/// cr-ecm5-3: the filter the question showed is the filter that runs. An
-/// absolute exclude through an alias of a folder in the source is shown as
-/// what it names there, `first/Keep`. While the question waits, the alias
-/// is pointed at another folder; the operator, who was shown `first/Keep`,
-/// says yes — and `first/Keep` is what is left out. The excludes used to
-/// be resolved again once the answer was in, to `second/Keep` by then, and
-/// the confirmed mirror copied `first/Keep`.
+/// cr-ecm5-3: the filter resolved before the question is the filter that
+/// runs. An absolute exclude through an alias of a folder in the source
+/// names `first/Keep` when the command begins, and the question is asked
+/// with the line about capital letters. While it waits, the alias is
+/// pointed at another folder; the operator says yes — and `first/Keep` is
+/// what is left out. The excludes used to be resolved again once the
+/// answer was in, to `second/Keep` by then, and the confirmed mirror
+/// copied `first/Keep`.
 ///
 /// Unix: an alias is a symbolic link, which Windows does not let every
 /// account make. The rule itself — a filter is built from the resolution
@@ -1309,7 +1406,7 @@ fn the_list_read_before_the_question_is_the_list_that_runs() {
 /// `blit_core::transfers::filter`.
 #[cfg(unix)]
 #[test]
-fn the_filter_the_question_showed_is_the_filter_that_runs() {
+fn the_filter_resolved_before_the_question_is_the_filter_that_runs() {
     use std::io::{Read as _, Write as _};
     use std::sync::{Arc, Mutex};
 
@@ -1354,7 +1451,7 @@ fn the_filter_the_question_showed_is_the_filter_that_runs() {
     });
     let text_shown = || String::from_utf8_lossy(&shown.lock().unwrap()).into_owned();
 
-    // The question is on the screen, and it describes `first/Keep`.
+    // The question is on the screen, with the line before it.
     let asked = std::time::Instant::now();
     while !text_shown().contains("Continue?") {
         assert!(
@@ -1365,12 +1462,12 @@ fn the_filter_the_question_showed_is_the_filter_that_runs() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(
-        text_shown().contains(&format!("\"{exclude}\" matches first/Keep only")),
+        text_shown().contains(&format!("{SENTENCE}\n{QUESTION}")),
         "{}",
         text_shown()
     );
 
-    // The alias moves; then the operator answers what they were shown.
+    // The alias moves; then the operator answers.
     fs::remove_file(&alias).unwrap();
     std::os::unix::fs::symlink(src.join("second"), &alias).unwrap();
     child.stdin.take().unwrap().write_all(b"y\n").unwrap();
@@ -1382,7 +1479,7 @@ fn the_filter_the_question_showed_is_the_filter_that_runs() {
     assert!(dst.join("other.txt").exists(), "{said}");
     assert!(
         !dst.join("first/Keep").exists(),
-        "what the question showed as excluded is left out\n{said}"
+        "what was excluded when the question was asked is left out\n{said}"
     );
     assert!(
         dst.join("second/Keep/g.txt").exists(),
@@ -1427,7 +1524,8 @@ fn no_line_when_a_list_of_names_overrides_the_patterns() {
 }
 
 /// cr-ecm3-5: one line, whatever is typed. A pattern holding a line break
-/// is echoed with the break written as its escape.
+/// brings the sentence alone on its line; nothing of the pattern is echoed,
+/// so nothing spills onto another.
 #[test]
 fn a_pattern_holding_a_line_break_still_makes_one_line() {
     let tmp = tempdir().unwrap();
@@ -1446,16 +1544,10 @@ fn a_pattern_holding_a_line_break_still_makes_one_line() {
         None,
     );
     assert_eq!(ran.code, Some(0), "{}", ran.all());
-    let noted: Vec<&str> = ran.stderr.lines().filter(|l| l.contains(MARK)).collect();
-    assert_eq!(noted.len(), 1, "{}", ran.stderr);
+    noted_with_the_sentence(&ran, "a line break");
     assert!(
-        noted[0].starts_with(r#"blit: "first\nSecond" matches first\nSecond only;"#),
-        "{}",
-        noted[0]
-    );
-    assert!(
-        !ran.stderr.lines().any(|l| l.starts_with("Second")),
-        "nothing spills onto a second line: {}",
+        !ran.stderr.contains("first") && !ran.stderr.contains("Second"),
+        "nothing of the pattern is echoed: {}",
         ran.stderr
     );
 }

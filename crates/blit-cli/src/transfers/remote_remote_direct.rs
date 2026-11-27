@@ -391,8 +391,6 @@ mod delegated_options_tests {
             files_from_text: None,
             exclude_from: Vec::new(),
             include_from: Vec::new(),
-            exclude_origin: Vec::new(),
-            include_origin: Vec::new(),
             resolved_excludes: None,
             save: None,
             export: None,

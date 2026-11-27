@@ -233,93 +233,36 @@ pub fn build(inputs: &FilterInputs<'_>) -> Result<FileFilter> {
     Ok(filter)
 }
 
-/// EXCLUDE_CASE_MATCHING slice 2 (AC-3, AC-5, AC-9): the one line a front
-/// end shows when a run's patterns are read exactly as typed and nobody
-/// said so — `"*Cache" matches Cache only; capital letters matter
-/// (--ignore-case would also match cache, CACHE).` — or `None` when no
-/// pattern's reading depends on case. Built from the first such pattern,
-/// excludes before includes; the others are counted. WHEN to show it is
-/// the front end's: not with a case mode stated, and not when the operator
+/// EXCLUDE_CASE_MATCHING (AC-3, AC-5, AC-9): the note a front end shows
+/// when a run's patterns are read exactly as typed and nobody said so —
+/// one fixed sentence, the plain rule and nothing else (owner ruling
+/// 2026-11-27, "fixed sentence only"):
+///
+/// `patterns match exactly as typed; capital letters matter (--ignore-case ignores them)`
+///
+/// `Some` when at least one pattern the run's filter applies holds a letter
+/// that has another case ([`crate::case_fold::holds_a_cased_letter`]):
+/// an exclude as `resolved` holds it — so one that can match nothing is in
+/// no filter and does not count, and an absolute one counts by what it
+/// names below the source, never by the source's own path — or an
+/// `include`. `None` otherwise. Read off the patterns' text alone: no
+/// filter is asked about any name.
+///
+/// WHEN to show it is the front end's: not with a case mode stated, not
+/// when a list of names overrides the patterns, and not when the operator
 /// has waived the question.
-///
-/// Slice 3b (AC-8): each pattern comes with the pattern file it was read
-/// from, `None` for one typed on the command line, and the line says
-/// which the operator did not type: `and 2 more patterns (from skip.txt)
-/// match only as typed`.
-///
-/// cr-ecm4-3: the line is derived from the EFFECTIVE filter — `resolved`,
-/// what [`resolve_excludes`] made of these same excludes:
-/// - an exclude it reported as unable to match anything is passed over,
-///   neither shown nor counted (the run has just said it matches nothing;
-///   the line then said it "matches … only");
-/// - an absolute exclude is echoed as typed and described as the pattern
-///   it became below the source, so the source's own path is never shown
-///   in another case (`/srv/Data` under `/srv` matches `Data`, and the
-///   option would also match `data`, `DATA` — never `/SRV/DATA`).
-pub fn case_note(
-    exclude: &[(&str, Option<&str>)],
-    include: &[(&str, Option<&str>)],
-    resolved: &ResolvedExcludes,
-) -> Option<String> {
-    case_note_on(exclude, include, resolved, cfg!(windows))
+pub fn case_note(resolved: &ResolvedExcludes, include: &[String]) -> Option<&'static str> {
+    resolved
+        .patterns
+        .iter()
+        .chain(include)
+        .any(|pattern| crate::case_fold::holds_a_cased_letter(pattern))
+        .then_some(CASE_NOTE)
 }
 
-/// [`case_note`] under one platform's path rule (`windows`).
-fn case_note_on(
-    exclude: &[(&str, Option<&str>)],
-    include: &[(&str, Option<&str>)],
-    resolved: &ResolvedExcludes,
-    windows: bool,
-) -> Option<String> {
-    use crate::case_fold::{Noted, Role};
-    let mut noted: Vec<Noted> = Vec::with_capacity(exclude.len() + include.len());
-    for (at, &(typed, file)) in exclude.iter().enumerate() {
-        if resolved.unmatchable.iter().any(|pattern| pattern == typed) {
-            continue;
-        }
-        // What an absolute exclude became (the first of them, when the
-        // entry it names is stored under several names), without the
-        // `./` that anchors it at the source: that is how it is written
-        // for the matcher, not part of what it names.
-        let became = resolved
-            .became
-            .get(at)
-            .and_then(|span| resolved.patterns.get(span.start))
-            .filter(|_| is_absolute_pattern(typed, windows))
-            .map(|pattern| pattern.strip_prefix("./").unwrap_or(pattern));
-        noted.push(Noted {
-            typed,
-            read_as: became.unwrap_or(typed),
-            file,
-            role: Role::Exclude,
-        });
-    }
-    noted.extend(include.iter().map(|&(typed, file)| Noted {
-        typed,
-        read_as: typed,
-        file,
-        role: Role::Include,
-    }));
-    // cr-ecm9-2: with the lists the filter itself holds, so that what is
-    // said of one pattern is judged against all of them.
-    let included: Vec<String> = include
-        .iter()
-        .map(|&(typed, _)| typed.to_string())
-        .collect();
-    let includes = wire_includes(&included, windows);
-    crate::case_fold::case_note_of(
-        &noted,
-        crate::case_fold::Whole {
-            excludes: &resolved.patterns,
-            includes: &includes,
-            // cr-ecm13-6: as [`validate`] holds the command to it — the
-            // excludes that can match nothing are in no list, and are
-            // patterns all the same.
-            refused_with_the_option: refuse_unreadable(resolved.unmatchable.clone(), true).is_err(),
-        },
-        windows,
-    )
-}
+/// What [`case_note`] says.
+const CASE_NOTE: &str =
+    "patterns match exactly as typed; capital letters matter (--ignore-case ignores them)";
 
 /// Everything about a filter that can be refused from the command's own
 /// words, checked without building it: the patterns, exactly as [`build`]
@@ -495,11 +438,6 @@ pub struct ResolvedExcludes {
     /// `patterns`: the filesystem matched one of them and nothing names
     /// which, so all are excluded. The caller notes each one.
     pub expanded: Vec<(String, Vec<String>)>,
-    /// cr-ecm4-3: for each exclude as typed, in order, where what it
-    /// became sits in `patterns` — one pattern, several for an entry in
-    /// `expanded`, none for one in `unmatchable`. What is said about a
-    /// pattern ([`case_note`]) is said of these.
-    pub became: Vec<std::ops::Range<usize>>,
 }
 
 /// cr-g3fix4-1: the one-line note for an absolute `--exclude` that names
@@ -571,7 +509,6 @@ fn resolve_excludes_on(
             .iter()
             .map(|pattern| typed_exclude_dialect(pattern, windows).into_owned())
             .collect();
-        resolved.became = (0..exclude.len()).map(|at| at..at + 1).collect();
         return resolved;
     }
     let resolved_root = source_root.and_then(|root| std::fs::canonicalize(root).ok());
@@ -583,12 +520,10 @@ fn resolve_excludes_on(
         roots.push(canonical.to_string_lossy().into_owned());
     }
     for pattern in exclude {
-        let first = resolved.patterns.len();
         if !is_absolute_pattern(pattern, windows) {
             resolved
                 .patterns
                 .push(typed_exclude_dialect(pattern, windows).into_owned());
-            resolved.became.push(first..first + 1);
             continue;
         }
         // The pattern as typed, else through the resolved root: its
@@ -628,7 +563,6 @@ fn resolve_excludes_on(
             // is a path on Windows and the glob `keep` to a Linux peer.
             _ => resolved.unmatchable.push(pattern.clone()),
         }
-        resolved.became.push(first..resolved.patterns.len());
     }
     resolved
 }
@@ -2375,7 +2309,6 @@ mod tests {
             [".java"],
             "what cannot match is in no filter"
         );
-        assert_eq!(resolved.became, [0..0, 0..0, 0..1]);
 
         let remote = resolve_excludes(&exc, None);
         assert_eq!(
@@ -4673,157 +4606,108 @@ mod tests {
         assert!(passes(&received, "a.jpg") && !passes(&received, "b.jpg"));
     }
 
-    /// cr-ecm13-6: the line validates what the command validates. An
-    /// absolute exclude that lies outside the source is in no filter — it
-    /// can match nothing — and is still held to being a pattern: with an
-    /// `s` inside 249 pairs of braces in one, the command with
-    /// `--ignore-case` is refused, and beside it `*Cache` was offered
-    /// `cache, CACHE`. The same pattern under the source, or none, and the
-    /// line is as it was.
+    /// The note, to the letter (owner ruling 2026-11-27, "fixed sentence
+    /// only").
+    const SENTENCE: &str =
+        "patterns match exactly as typed; capital letters matter (--ignore-case ignores them)";
+
+    /// Owner ruling 2026-11-27: the note is one fixed sentence, whatever
+    /// the patterns hold — no pattern echoed, no spelling, no example, no
+    /// `may`, no count — and nothing is asked of a filter to compose it.
+    /// The shapes that each had an example of their own, or a reading the
+    /// line had to settle, get the same sentence; so do a pattern whose two
+    /// readings are the same (`{a,A}`), one whose classes take both cases
+    /// already, one the option cannot widen beside one it can (cr-ecm13-6),
+    /// and a thousand patterns past every bound the line had.
     #[test]
-    fn the_case_note_offers_nothing_of_a_command_that_would_be_refused() {
+    fn the_case_note_is_one_sentence_whatever_the_patterns_hold() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        let deep = format!(
-            "/nowhere-under-the-source/{}s{}",
-            "{".repeat(249),
-            "}".repeat(249)
-        );
-        let note = |exclude: &[String]| {
-            let resolved = resolve_excludes(exclude, Some(&root));
-            let typed: Vec<(&str, Option<&str>)> = exclude
-                .iter()
-                .map(|pattern| (pattern.as_str(), None))
-                .collect();
-            case_note(&typed, &[], &resolved)
+        let note = |exclude: &[String], include: &[String]| {
+            case_note(&resolve_excludes(exclude, Some(&root)), include)
         };
-        let command = |exclude: &[String], ignore_case: bool| {
-            let mut inputs = inputs(&[], exclude);
-            inputs.source_root = Some(&root);
-            inputs.ignore_case = ignore_case;
-            validate(&inputs)
+        let owned = |patterns: &[&str]| -> Vec<String> {
+            patterns.iter().map(|pattern| pattern.to_string()).collect()
         };
-
-        let both = ["*Cache".to_string(), deep.clone()];
-        assert_eq!(
-            resolve_excludes(&both, Some(&root)).unmatchable,
-            std::slice::from_ref(&deep)
-        );
-        assert!(command(&both, false).is_ok(), "as typed the command runs");
-        assert!(
-            command(&both, true).is_err(),
-            "with the option it is refused"
-        );
-        assert_eq!(
-            note(&both).as_deref(),
-            Some(
-                "\"*Cache\" matches exactly as typed; capital letters matter (--ignore-case \
-                 ignores them)."
-            )
-        );
-        // Without that pattern the command runs either way, and the line
-        // has its example.
-        let alone = ["*Cache".to_string()];
-        assert!(command(&alone, true).is_ok());
-        assert_eq!(
-            note(&alone).as_deref(),
-            Some(
-                "\"*Cache\" matches Cache only; capital letters matter (--ignore-case would also \
-                 match cache, CACHE)."
-            )
-        );
-        // And beside an outside pattern the option CAN read.
-        let harmless = [
-            "*Cache".to_string(),
-            "/nowhere-under-the-source/Thing".to_string(),
-        ];
-        assert!(command(&harmless, true).is_ok());
-        assert!(
-            note(&harmless).is_some_and(|line| line.ends_with("would also match cache, CACHE)."))
-        );
+        let deep = format!("{}s{}", "{".repeat(249), "}".repeat(249));
+        let thousand: Vec<String> = (0..1000).map(|n| format!("name{n:04}.Dat")).collect();
+        for (exclude, include) in [
+            (owned(&["*Cache"]), vec![]),
+            (owned(&["{a,A}"]), vec![]),
+            (owned(&["*.[Jj][Pp][Gg]"]), vec![]),
+            (owned(&["photo[!x].jpg"]), vec![]),
+            (owned(&["[!a]*.txt", "Ax.txt", "Keep"]), vec![]),
+            (
+                owned(&["{Σ,σ}", "**//Cache", "*/Cache", "Cache/**"]),
+                vec![],
+            ),
+            (owned(&["??", "*.1", "Thumbs.db"]), owned(&["*.TXT"])),
+            (owned(&["[Aa]"]), owned(&["*a", "{a?,?b}", "1*a*2"])),
+            (vec![deep.clone(), "*Cache".to_string()], vec![]),
+            (thousand.clone(), vec![]),
+            (vec![], thousand.clone()),
+        ] {
+            assert_eq!(
+                note(&exclude, &include),
+                Some(SENTENCE),
+                "{:?} / {include:?}",
+                exclude.first()
+            );
+        }
     }
 
-    /// cr-ecm4-3: the line about capital letters is derived from the
-    /// effective filter. An exclude reported as unable to match anything is
-    /// neither shown nor counted — the same outside-root pattern was said
-    /// to match nothing and, a line later, to "match … only" — and an
-    /// absolute exclude is described as the pattern it became below the
-    /// source.
+    /// The note is due when a pattern the run's filter APPLIES holds a
+    /// letter that has another case. An exclude that can match nothing is
+    /// in no filter and does not count (cr-ecm4-3, cr-ecm8-1); an absolute
+    /// exclude counts by what it names below the source, never by the
+    /// source's own path; an include counts as typed. No letter, no note.
     #[test]
-    fn the_case_note_is_derived_from_the_effective_filter() {
+    fn the_case_note_is_due_only_for_a_pattern_the_filter_applies() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         std::fs::create_dir_all(root.join("Data")).unwrap();
+        std::fs::create_dir_all(root.join("123")).unwrap();
         let inside = format!("{}/Data", root.display());
+        let no_letter_inside = format!("{}/123", root.display());
         let outside = "/nowhere-under-the-source/Thing".to_string();
-        let typed = |patterns: &[&String]| -> Vec<String> {
-            patterns.iter().map(|pattern| pattern.to_string()).collect()
+        let note = |exclude: &[&String], include: &[&str], root: Option<&Path>| {
+            let exclude: Vec<String> = exclude.iter().map(|pattern| pattern.to_string()).collect();
+            let include: Vec<String> = include.iter().map(|pattern| pattern.to_string()).collect();
+            case_note(&resolve_excludes(&exclude, root), &include)
         };
-        let note = |exclude: &[String], include: &[&str], root: Option<&Path>| {
-            let resolved = resolve_excludes(exclude, root);
-            let exclude: Vec<(&str, Option<&str>)> = exclude
-                .iter()
-                .map(|pattern| (pattern.as_str(), None))
-                .collect();
-            let include: Vec<(&str, Option<&str>)> =
-                include.iter().map(|pattern| (*pattern, None)).collect();
-            case_note(&exclude, &include, &resolved)
-        };
+        let (tmp, digits) = ("*.tmp".to_string(), "??.1".to_string());
 
-        // Each typed exclude with what it became.
-        let tmp = "*.tmp".to_string();
-        let mixed = typed(&[&outside, &inside, &tmp]);
-        let resolved = resolve_excludes(&mixed, Some(&root));
+        // What the excludes become, as the filter holds them.
+        let resolved = resolve_excludes(&[outside.clone(), no_letter_inside.clone()], Some(&root));
         assert_eq!(resolved.unmatchable, std::slice::from_ref(&outside));
-        assert_eq!(resolved.became, [0..0, 0..1, 1..2]);
-        assert_eq!(resolved.patterns[0], "./Data");
+        assert_eq!(resolved.patterns, ["./123"]);
 
-        // The unmatchable one is passed over; the absolute one is echoed
-        // as typed and described as what the matcher is given.
-        assert_eq!(
-            note(&mixed, &[], Some(&root)),
-            Some(format!(
-                "\"{inside}\" matches Data only, and 1 more pattern matches only as typed; \
-                 capital letters matter (--ignore-case would also match data, DATA)."
-            ))
+        // Due.
+        assert_eq!(note(&[&inside], &[], Some(&root)), Some(SENTENCE));
+        assert_eq!(note(&[&outside, &tmp], &[], Some(&root)), Some(SENTENCE));
+        assert_eq!(note(&[&outside], &["*.Jpg"], Some(&root)), Some(SENTENCE));
+        assert_eq!(note(&[&inside, &tmp], &[], None), Some(SENTENCE));
+        // Not due.
+        assert_eq!(note(&[], &[], Some(&root)), None);
+        assert_eq!(note(&[&digits], &["*.1", "??"], Some(&root)), None);
+        assert_eq!(note(&[&outside], &[], Some(&root)), None);
+        assert!(
+            root.to_str().unwrap().chars().any(char::is_alphabetic),
+            "the source's own path holds letters: {}",
+            root.display()
         );
-        // Nothing but a pattern that cannot match: no line at all.
-        assert_eq!(note(&typed(&[&outside]), &[], Some(&root)), None);
-        // An include is read as typed, and still spoken of.
-        assert_eq!(
-            note(&typed(&[&outside]), &["*.Jpg"], Some(&root)).as_deref(),
-            Some(
-                "\"*.Jpg\" matches .Jpg only; capital letters matter (--ignore-case would also \
-                 match .jpg, .JPG)."
-            )
-        );
+        assert_eq!(note(&[&no_letter_inside], &[], Some(&root)), None);
         // A source that is not local: every absolute exclude is
-        // unmatchable there, and none is spoken of.
-        assert_eq!(note(&typed(&[&inside, &outside]), &[], None), None);
-        assert_eq!(
-            note(&typed(&[&inside, &tmp]), &[], None).as_deref(),
-            Some(
-                "\"*.tmp\" matches .tmp only; capital letters matter (--ignore-case would also \
-                 match .TMP)."
-            )
-        );
-        // Relative patterns alone: as before.
-        assert_eq!(
-            note(&typed(&[&"*Cache".to_string()]), &[], Some(&root)).as_deref(),
-            Some(
-                "\"*Cache\" matches Cache only; capital letters matter (--ignore-case would also \
-                 match cache, CACHE)."
-            )
-        );
+        // unmatchable there, and none counts.
+        assert_eq!(note(&[&inside, &outside], &[], None), None);
     }
 
     /// cr-ecm5-3: a filter is built from the resolution its caller hands
     /// it, and reads no disk for the excludes again. The front end resolves
-    /// once, shows the operator what the patterns became, and asks; the
-    /// filter that then runs must be that one. Resolved a second time, an
-    /// absolute exclude through an alias that had moved meanwhile named
-    /// another entry, and the confirmed mirror copied what the question
-    /// said was excluded.
+    /// once, before it warns or asks anything; the filter that then runs
+    /// must be that one. Resolved a second time, an absolute exclude
+    /// through an alias that had moved meanwhile named another entry, and
+    /// the confirmed mirror copied what was excluded when it asked.
     #[test]
     fn a_filter_is_built_from_the_resolution_it_is_handed() {
         let dir = tempfile::tempdir().unwrap();
@@ -4834,7 +4718,6 @@ mod tests {
         let typed = vec!["/an-alias-that-has-moved/Keep".to_string()];
         let shown = ResolvedExcludes {
             patterns: vec!["./first/Keep".to_string()],
-            became: std::iter::once(0..1).collect(),
             ..ResolvedExcludes::default()
         };
         let mut given = inputs(&[], &typed);
@@ -4851,7 +4734,7 @@ mod tests {
         let passes = |rel: &str| filter.allows_entry(Some(Path::new(rel)), Path::new(rel), 1, None);
         assert!(
             !passes("first/Keep"),
-            "what the question showed is excluded"
+            "what was resolved when the question was asked is excluded"
         );
         assert!(passes("second/Keep"));
         assert_eq!(build_spec(&given).unwrap().exclude, shown.patterns);
@@ -4859,7 +4742,6 @@ mod tests {
         // And validation judges those patterns, not the typed text.
         let unusable = ResolvedExcludes {
             patterns: vec!["./first/[".to_string()],
-            became: std::iter::once(0..1).collect(),
             ..ResolvedExcludes::default()
         };
         validate(&given).expect("the resolution handed in is usable");
@@ -5075,7 +4957,6 @@ mod tests {
         let windows = resolve_excludes_on(&typed, None, true);
         assert_eq!(windows.unmatchable, [r"\keep", r"C:\data\Cache"]);
         assert_eq!(windows.patterns, ["*.tmp"]);
-        assert_eq!(windows.became, [0..0, 0..1, 1..1]);
 
         // What a command builds from that resolution: the filter here and
         // the spec for the peer hold the one pattern that can match.

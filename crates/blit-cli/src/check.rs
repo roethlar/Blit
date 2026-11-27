@@ -32,13 +32,8 @@ pub async fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     // transfer verbs read them, into the same lists as the typed patterns.
     let mut exclude = args.exclude.clone();
     let mut include = args.include.clone();
-    let from_files = |read: Vec<(String, PathBuf)>| read.into_iter().map(|(pattern, _)| pattern);
-    exclude.extend(from_files(
-        crate::transfers::read_pattern_files(&args.exclude_from).await?,
-    ));
-    include.extend(from_files(
-        crate::transfers::read_pattern_files(&args.include_from).await?,
-    ));
+    exclude.extend(crate::transfers::read_pattern_files(&args.exclude_from).await?);
+    include.extend(crate::transfers::read_pattern_files(&args.include_from).await?);
 
     // audit-19: an absolute `--exclude` under the source is made
     // relative; one that cannot match anything is named, once.

@@ -331,12 +331,20 @@ fn an_rsync_rule_line_refuses_the_run_and_a_class_names_the_real_entry() {
     assert_eq!(names(&dst), ["- name.txt"]);
 }
 
-/// AC-8: the line about capital letters says which patterns the operator
-/// did not type — the count names the file when the pattern shown was
-/// typed and the others were read, and the pattern shown names its file
-/// when it was read itself.
+/// AC-8, owner ruling 2026-11-27 ("fixed sentence only"): a pattern read
+/// from a file brings the line about capital letters exactly as the same
+/// pattern typed does — the one sentence, once, naming neither the pattern
+/// nor the file — and a file whose patterns hold no letter brings none.
 #[test]
-fn the_line_about_capital_letters_names_the_pattern_file() {
+fn the_line_about_capital_letters_is_one_sentence_for_patterns_from_a_file() {
+    const SENTENCE: &str =
+        "patterns match exactly as typed; capital letters matter (--ignore-case ignores them)";
+    let speaking_of_case = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|line| line.contains("capital letters"))
+            .map(str::to_string)
+            .collect()
+    };
     let tmp = tempdir().unwrap();
     let (src, dst) = trees(tmp.path(), &["extra.txt"]);
     let (from, to) = (with_slash(&src), with_slash(&dst));
@@ -353,24 +361,35 @@ fn the_line_about_capital_letters_names_the_pattern_file() {
         &from,
         &to,
     ]);
-    let line = format!(
-        "\"Thumbs.db\" matches Thumbs.db only, and 2 more patterns (from {file}) match only as \
-         typed; capital letters matter (--ignore-case would also match thumbs.db, THUMBS.DB)."
-    );
     assert!(
-        ran.stdout.contains(&format!("{line}\nMirror will delete")),
+        ran.stdout
+            .contains(&format!("{SENTENCE}\nMirror will delete")),
         "{}",
         ran.all()
     );
+    assert_eq!(speaking_of_case(&ran.all()), [SENTENCE], "{}", ran.all());
     assert_eq!(names(&dst), ["extra.txt"], "nobody answered");
 
     let ran = blit(&["copy", "--exclude-from", file, &from, &to]);
-    let note = format!(
-        "blit: \"*.tmp\" (from {file}) matches .tmp only, and 1 more pattern (from {file}) \
-         matches only as typed; capital letters matter (--ignore-case would also match .TMP)."
-    );
     assert_eq!(ran.code, Some(0), "{}", ran.all());
-    assert_eq!(ran.stderr.matches(&note).count(), 1, "{}", ran.all());
+    assert_eq!(
+        speaking_of_case(&ran.all()),
+        [format!("blit: {SENTENCE}")],
+        "{}",
+        ran.all()
+    );
+
+    let digits = tmp.path().join("digits.txt");
+    fs::write(&digits, "??\n*.1\n# a comment with letters\n").unwrap();
+    let ran = blit(&[
+        "copy",
+        "--exclude-from",
+        digits.to_str().unwrap(),
+        &from,
+        &to,
+    ]);
+    assert_eq!(ran.code, Some(0), "{}", ran.all());
+    assert!(speaking_of_case(&ran.all()).is_empty(), "{}", ran.all());
 }
 
 /// AC-12: `check` takes both options and reads the files as the transfer

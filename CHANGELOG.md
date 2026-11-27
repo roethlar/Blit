@@ -139,46 +139,15 @@ part, and a job you can list, read, re-run and retry.
   `copy`, `mirror` and `check` take both options; a saved job keeps the
   one typed.
 - When a `mirror` asks before deleting and no mode was typed, the question
-  starts with one line built from your pattern: `"*Cache" matches Cache
-  only; capital letters matter (--ignore-case would also match cache,
-  CACHE).` `copy` prints it once on stderr and goes on. No line with
-  either mode typed, with `-y`, or when no pattern holds a letter. The
-  line describes the patterns the run uses: an exclude that cannot match
-  anything is not spoken of, and an absolute exclude is described as what
-  it names under the source. Where the option would make a pattern match
-  LESS — a negated class such as `[!x]`, which then refuses `X` too — the
-  line says so instead of showing a spelling: `(--ignore-case changes
-  what it matches: [!x] would stop matching X).` A loss is shown before
-  any gain; where a class could take less and no file shows it, the line
-  says it `may`. An example — a spelling, a letter — is shown only when
-  one name, put to the run's whole filter in both modes, is treated
-  differently; otherwise the line states the rule and no more (`"a"
-  matches exactly as typed, and 1 more pattern matches only as typed;
-  capital letters matter (--ignore-case ignores them).`, for `--exclude a
-  --exclude A`). The example printed is the name that was checked: where
-  the pattern's own spelling is not that name, the name is printed and
-  nothing is said of what the pattern matches "only" (`"*a" matches
-  exactly as typed; capital letters matter (--ignore-case would also
-  match xA).`, beside `--exclude '[Aa]'`, which leaves `A` out either
-  way). The same where the spelling reads as a name the pattern has as
-  typed: for `--include '1*a*2'` the line shows `1xAx2`, not `1*A*2`,
-  which reads as `1aA2` — a file that is copied either way; for
-  `--include '{a?,?b}'` it shows `Ax`, not `{A?,?B}`, which reads as
-  `Ab`. A spelling is printed only where it is shown to share no name
-  with the pattern as typed — which follows what the filter matches: a
-  `*` crosses separators, and a pattern with none also matches the whole
-  path from the root (`--include 'IMG_*.jpg'` shows `img_x.jpg` beside
-  `IMG_*.JPG`; both `IMG_*.jpg` and `img_*.jpg` match
-  `IMG_a/img_b.jpg`). A pattern that reads the same both ways, such as
-  `{a,A}`, is never the one shown; the count beside it is of every other
-  pattern with a letter in it, whatever their order. Nothing concrete is
-  said of `--ignore-case` unless the command could run with it: where
-  some pattern cannot be read that way, or there are more than 64
-  patterns to check, the line states the rule (and names a class that
-  `may` stop matching a letter). The line's cost does not grow with the
-  number of patterns. Under `--delete-scope
-  all`, where a filter chooses what is copied and protects nothing at the
-  destination, the question says that instead.
+  starts with one line: `patterns match exactly as typed; capital letters
+  matter (--ignore-case ignores them)`. `copy` prints it once on stderr and
+  goes on. It is the same sentence whatever the patterns are: no pattern is
+  echoed and no example is given. No line with either mode typed, with
+  `-y`, or when no pattern the run uses holds a letter that has another
+  case — an exclude that cannot match anything does not bring it, and an
+  absolute exclude counts by what it names under the source. Under
+  `--delete-scope all`, where a filter chooses what is copied and protects
+  nothing at the destination, the question says that instead.
 - `?` and a bracket class match one byte in both modes. A class holding a
   letter beyond ASCII (`[aé].txt`) is refused with the spelling that works
   (`{a,é}.txt`), on the command line, in a pattern file, from a saved job

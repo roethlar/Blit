@@ -91,18 +91,14 @@ the source side too, and adds a retry pass.
   deletes alike, and on a daemon at either end. Letters of any alphabet
   pair one to one (`Übung` names `übung`; `ß` is not `SS`). `blit check`
   takes the same options, so it reads a tree as the transfer did.
-- **`mirror` shows how your pattern will match before it asks.** When a
+- **`mirror` says how patterns match before it asks.** When a
   `mirror` is about to ask before deleting and you gave patterns without
   saying how to read them, the question starts with one line:
-  `"*Cache" matches Cache only; capital letters matter (--ignore-case
-  would also match cache, CACHE).` `copy`, which asks nothing, prints the
+  `patterns match exactly as typed; capital letters matter (--ignore-case
+  ignores them)`. `copy`, which asks nothing, prints the
   same line once as a note and goes on. Saying it yourself —
   `--match-case` (the default, stated) or `--ignore-case` — or `-y`
-  leaves the line out. Where `--ignore-case` would make a pattern match
-  less — a negated class such as `[!x]`, which then refuses `X` as well —
-  the line says that instead: `(--ignore-case changes what it matches:
-  [!x] would stop matching X).`, or `may stop matching` where no file
-  name shows it. With `--delete-scope all` a filter only
+  leaves the line out. With `--delete-scope all` a filter only
   chooses what is copied — every destination entry the filtered source
   lacks is deleted, excluded ones included — and the question says so.
 - **`?` and a bracket class match one byte**, with or without
