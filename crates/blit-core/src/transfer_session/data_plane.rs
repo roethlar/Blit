@@ -3407,7 +3407,8 @@ mod tests {
     }
 
     /// Bytes owed and none arriving still trip the limit as they always
-    /// did: a need granted, the manifest complete, and no record comes.
+    /// did: a need granted and asked for, the manifest complete, and no
+    /// record comes.
     #[tokio::test(start_paused = true)]
     async fn a_granted_need_that_never_comes_still_trips_the_stall_limit() {
         let ledger: SharedNeedLedger = Arc::default();
@@ -3419,11 +3420,121 @@ mod tests {
             },
             false,
         );
+        ledger.lock().unwrap().needs_sent(["a.bin"]);
         ledger.lock().unwrap().manifest_complete();
         let started = tokio::time::Instant::now();
         let (mut receives, _source) = spawn_one_receive(&ledger);
         bounded_join_stall(&mut receives).await;
         assert_within_a_second_of(started, TRANSFER_STALL_TIMEOUT);
+    }
+
+    /// cr-r46-2: a destination slow to send its requests. The need is
+    /// granted — reserved, so a record answering it would find it — before
+    /// its `NeedBatch` leaves, and the source's manifest is complete, but
+    /// the send is held for three stall limits: nothing is owed until the
+    /// request has gone out, so the receive worker keeps its socket. From
+    /// the send on the need is owed, and a record that never comes trips
+    /// the limit, counted from the send.
+    #[tokio::test(start_paused = true)]
+    async fn a_need_is_not_owed_while_its_request_waits_to_go_out() {
+        use super::super::transport::{FrameRx, FrameTransport, FrameTx};
+        use crate::generated::{transfer_frame::Frame, TransferFrame};
+        use crate::remote::transfer::sink::NullSink;
+        use tokio::sync::oneshot;
+
+        /// Holds the first `NeedBatch` until released.
+        struct HeldNeedBatch {
+            entered: Option<oneshot::Sender<()>>,
+            release: Option<oneshot::Receiver<()>>,
+        }
+        #[async_trait]
+        impl FrameTx for HeldNeedBatch {
+            async fn send(&mut self, frame: TransferFrame) -> Result<()> {
+                if matches!(frame.frame, Some(Frame::NeedBatch(_))) {
+                    if let Some(entered) = self.entered.take() {
+                        let _ = entered.send(());
+                    }
+                    if let Some(release) = self.release.take() {
+                        let _ = release.await;
+                    }
+                }
+                Ok(())
+            }
+        }
+        struct Silent;
+        #[async_trait]
+        impl FrameRx for Silent {
+            async fn recv(&mut self) -> Result<Option<TransferFrame>> {
+                std::future::pending().await
+            }
+        }
+
+        let dst = tempdir().unwrap();
+        let ledger: SharedNeedLedger = Arc::default();
+        // As at ManifestComplete: the source owes every need asked for.
+        ledger.lock().unwrap().manifest_complete();
+        let (mut receives, _source) = spawn_one_receive(&ledger);
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let mut transport = FrameTransport::new(
+            Box::new(HeldNeedBatch {
+                entered: Some(entered_tx),
+                release: Some(release_rx),
+            }),
+            Box::new(Silent),
+        );
+        let repair = Arc::new(super::super::AttributeRepair {
+            enabled: false,
+            repaired: AtomicU64::new(0),
+            left_listed: false,
+            kept: StdMutex::new(Vec::new()),
+            phase_probe: super::super::LocalPhaseProbe::disabled(),
+        });
+        let dir_stats = Arc::default();
+        let sink = NullSink::new();
+        let compare = crate::manifest::CompareOptions::default();
+        let mut needed_paths = Vec::new();
+        let mut need_batch_seq = 0;
+        let ask = super::super::diff_chunk_and_send_needs(
+            &mut transport,
+            &sink,
+            vec![FileHeader {
+                relative_path: "a.bin".into(),
+                size: 4,
+                ..Default::default()
+            }],
+            dst.path(),
+            None,
+            &compare,
+            false,
+            crate::copy::DEFAULT_BLOCK_SIZE,
+            &ledger,
+            &mut needed_paths,
+            None,
+            None,
+            &mut need_batch_seq,
+            &repair,
+            &dir_stats,
+        );
+        let mut released = None;
+        let slow_destination = async {
+            entered_rx.await.expect("the NeedBatch send began");
+            assert!(
+                ledger.lock().unwrap().granted("a.bin").is_some(),
+                "the need is granted before its request leaves"
+            );
+            tokio::time::sleep(TRANSFER_STALL_TIMEOUT * 3).await;
+            assert_still_receiving(&mut receives);
+            released = Some(tokio::time::Instant::now());
+            release_tx.send(()).expect("the send is still held");
+        };
+        let (asked, ()) = tokio::join!(ask, slow_destination);
+        asked.expect("the need was asked for");
+        assert_eq!(needed_paths, ["a.bin"]);
+
+        bounded_join_stall(&mut receives).await;
+        assert_within_a_second_of(released.expect("released"), TRANSFER_STALL_TIMEOUT);
     }
 
     /// A record in flight owes its bytes even while the session owes

@@ -6278,7 +6278,9 @@ async fn diff_chunk_and_send_needs(
     // Grant into the shared ledger BEFORE the NeedBatch goes out (dedup
     // is the ledger's). The source can only send a payload after
     // receiving its need, so grant-before-send orders the data-plane
-    // receive's lookup strictly after the grant exists.
+    // receive's lookup strictly after the grant exists. cr-r46-2: the
+    // grant is a reservation; the need is owed only once the batch has
+    // gone out (`needs_sent`, below).
     let fresh: Vec<(FileHeader, bool)> = {
         let mut ledger = ledger.lock().expect("need ledger lock poisoned");
         needed
@@ -6326,6 +6328,20 @@ async fn diff_chunk_and_send_needs(
     transport
         .send(frame(Frame::NeedBatch(NeedBatch { entries })))
         .await?;
+    // cr-r46-2: asked for only now — the stall limit counts nothing the
+    // source has not been asked for, and a send that failed returned
+    // above with its needs still unowed. A need the source has already
+    // answered on a socket while the send was finishing is left as the
+    // ledger holds it.
+    ledger
+        .lock()
+        .expect("need ledger lock poisoned")
+        .needs_sent(
+            fresh
+                .iter()
+                .filter(|(_, resume)| !*resume)
+                .map(|(header, _)| header.relative_path.as_str()),
+        );
     if let Some(trace) = phase_trace {
         trace.event(
             "need_batch_sent",
@@ -11479,17 +11495,38 @@ mod tests {
         }
     }
 
+    /// The destination's control sends, with its first `NeedBatch` held
+    /// back for `hold` — a destination slow to send its requests.
+    struct HoldFirstNeedBatch {
+        inner: Box<dyn transport::FrameTx>,
+        hold: Option<std::time::Duration>,
+    }
+
+    #[async_trait::async_trait]
+    impl transport::FrameTx for HoldFirstNeedBatch {
+        async fn send(&mut self, frame: TransferFrame) -> Result<()> {
+            if matches!(frame.frame, Some(Frame::NeedBatch(_))) {
+                if let Some(hold) = self.hold.take() {
+                    tokio::time::sleep(hold).await;
+                }
+            }
+            self.inner.send(frame).await
+        }
+    }
+
     /// Run one TCP session in `open`'s layout with the destination's
     /// receive stall limit at [`SHORT_STALL_LIMIT`]. `hold_after_manifest`
     /// keeps the source at work after its ManifestComplete for that long
     /// once the destination's receive workers are up. The live dial is
     /// kept quiet (a sample source that never yields) so no resize races
-    /// the hold.
+    /// the hold. `hold_first_need_batch` keeps the destination's first
+    /// `NeedBatch` from leaving for that long.
     async fn run_short_stall_session(
         open: SessionOpen,
         source: Arc<dyn TransferSource>,
         dst_root: PathBuf,
         hold_after_manifest: Option<std::time::Duration>,
+        hold_first_need_batch: Option<std::time::Duration>,
     ) -> (
         Result<TransferSummary>,
         Result<DestinationOutcome>,
@@ -11544,6 +11581,19 @@ mod tests {
             local_apply: None,
         };
         let (source_transport, dest_transport) = transport::in_process_pair();
+        let dest_transport = match hold_first_need_batch {
+            Some(hold) => {
+                let (tx, rx) = dest_transport.split();
+                transport::FrameTransport::new(
+                    Box::new(HoldFirstNeedBatch {
+                        inner: tx,
+                        hold: Some(hold),
+                    }),
+                    rx,
+                )
+            }
+            None => dest_transport,
+        };
         let session = tokio::spawn(async move {
             tokio::join!(
                 run_source(source_cfg, source_transport, source),
@@ -11603,6 +11653,7 @@ mod tests {
                 Arc::new(FsTransferSource::new(src_root)),
                 dst_root,
                 Some(SHORT_STALL_LIMIT * 3),
+                None,
             )
             .await;
             let source_summary = source_result
@@ -11653,7 +11704,7 @@ mod tests {
                 pause: SHORT_STALL_LIMIT * 3,
             });
             let (source_result, destination_result, events) =
-                run_short_stall_session(open, source, dst_root.clone(), None).await;
+                run_short_stall_session(open, source, dst_root.clone(), None, None).await;
             let source_summary = source_result
                 .unwrap_or_else(|e| panic!("source failed under {initiator_role:?}: {e:#}"));
             let destination = destination_result
@@ -11813,6 +11864,56 @@ mod tests {
                     "{label}, {initiator_role:?}"
                 );
             }
+        }
+    }
+
+    /// cr-r46-2, end to end (the reviewer's reproduction): the
+    /// destination's first `NeedBatch` leaves three stall limits after its
+    /// needs were granted. They are not owed before the request has gone
+    /// out, so no receive worker gives its socket up while it waits, and
+    /// every file lands — under either initiator. Without the fix the
+    /// needs were owed from their grant and the source, asked at last,
+    /// wrote into a closed socket (`Broken pipe`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_need_is_not_owed_before_its_request_has_gone_out_in_both_layouts() {
+        const FILES: usize = 3;
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let src_root = tmp.path().join("src");
+            let dst_root = tmp.path().join("dst");
+            std::fs::create_dir_all(&src_root).unwrap();
+            std::fs::create_dir_all(&dst_root).unwrap();
+            for index in 0..FILES {
+                std::fs::write(src_root.join(format!("n{index}.txt")), format!("{index}")).unwrap();
+            }
+            let open = SessionOpen {
+                initiator_role: initiator_role as i32,
+                compare_mode: ComparisonMode::SizeMtime as i32,
+                in_stream_bytes: false,
+                ..Default::default()
+            };
+            let (source_result, destination_result, events) = run_short_stall_session(
+                open,
+                Arc::new(FsTransferSource::new(src_root)),
+                dst_root.clone(),
+                None,
+                Some(SHORT_STALL_LIMIT * 3),
+            )
+            .await;
+            let source_summary = source_result
+                .unwrap_or_else(|e| panic!("source failed under {initiator_role:?}: {e:#}"));
+            let destination = destination_result
+                .unwrap_or_else(|e| panic!("destination failed under {initiator_role:?}: {e:#}"));
+            assert_eq!(source_summary, destination.summary);
+            assert_eq!(source_summary.files_transferred, FILES as u64);
+            assert_eq!(source_summary.files_failed, 0);
+            for index in 0..FILES {
+                assert_eq!(
+                    std::fs::read_to_string(dst_root.join(format!("n{index}.txt"))).unwrap(),
+                    format!("{index}")
+                );
+            }
+            assert_destination_receive_tasks_stopped(&events);
         }
     }
 }

@@ -32,9 +32,12 @@
 //! D-2026-11-27-1: the ledger is also the session's account of whether
 //! the data plane is OWED bytes no record has begun to carry, published
 //! to every receiving socket's stall guard ([`NeedLedger::owed_bytes`]).
-//! A need is owed once it is asked for in full — an ordinary need from
-//! its grant, a resume need once its hash list has gone out — and the
-//! source's `ManifestComplete` has arrived (until then the source may
+//! A need is owed once it is asked for in full — an ordinary need once
+//! the `NeedBatch` that asks for it has gone out, a resume need once its
+//! hash list has gone out too (cr-r46-2: a grant is only a reservation
+//! until then, made before the request leaves so a record answering it
+//! always finds it here; the source cannot answer what it has not been
+//! sent) — and the source's `ManifestComplete` has arrived (until then the source may
 //! still be scanning and the contract lets it hold every payload: mirror
 //! and complete-scan sessions must); it stops being owed by the session
 //! when a record announces it, and is then the announcing socket's own
@@ -81,10 +84,11 @@ pub(super) enum RecordKind {
 
 #[derive(Clone, Debug)]
 pub(super) enum NeedState {
-    /// The need went out; nothing has been announced for it. `asked`
-    /// (D-2026-11-27-1): the destination has finished asking for it — at
-    /// the grant for an ordinary need, when its hash list goes out for a
-    /// resume need (the source holds that need until then).
+    /// The need is granted; nothing has been announced for it. `asked`
+    /// (D-2026-11-27-1): the destination has finished asking for it — once
+    /// the `NeedBatch` carrying an ordinary need has gone out (cr-r46-2:
+    /// until then the grant is a reservation), once its hash list has gone
+    /// out for a resume need (the source holds that need until then).
     Granted {
         header: FileHeader,
         resume: bool,
@@ -179,6 +183,32 @@ impl NeedLedger {
         self.publish();
     }
 
+    /// cr-r46-2: the `NeedBatch` asking for these needs has gone out, so
+    /// the destination has finished asking for each ordinary one among
+    /// them; from here (and the source's `ManifestComplete`) it is owed.
+    /// A no-op for a path that is not an ordinary grant still waiting for
+    /// its request: a resume grant is asked for by its hash list
+    /// ([`Self::hashes_sent`]), and a need the source has already answered
+    /// — its record announced, or a skip, while the send was finishing —
+    /// is no longer the session's to be owed.
+    pub(super) fn needs_sent<'a>(&mut self, paths: impl IntoIterator<Item = &'a str>) {
+        for path in paths {
+            if let Some(NeedState::Granted {
+                header,
+                resume: false,
+                asked: false,
+            }) = self.entries.get(path)
+            {
+                let state = NeedState::Granted {
+                    header: header.clone(),
+                    resume: false,
+                    asked: true,
+                };
+                self.replace(path, state);
+            }
+        }
+    }
+
     /// A resume grant's hash list has gone out, so the destination has
     /// finished asking for it. A no-op for anything that is not a resume
     /// grant still waiting for its list.
@@ -223,6 +253,11 @@ impl NeedLedger {
     /// Record a fresh grant. Returns `false` when the path was already
     /// granted in this session (the dedup the old insert-only `granted`
     /// set provided): a duplicate manifest path is granted at most once.
+    ///
+    /// cr-r46-2: a grant is a reservation, made before the request that
+    /// asks for it leaves (so a record answering it always finds it here);
+    /// it is not owed until that request has gone out ([`Self::needs_sent`],
+    /// [`Self::hashes_sent`]).
     pub(super) fn grant(&mut self, header: FileHeader, resume: bool) -> bool {
         if self.entries.contains_key(&header.relative_path) {
             return false;
@@ -233,7 +268,7 @@ impl NeedLedger {
             NeedState::Granted {
                 header,
                 resume,
-                asked: !resume,
+                asked: false,
             },
         );
         self.open += 1;
@@ -674,11 +709,12 @@ mod tests {
         let watch = ledger.owed_bytes();
         ledger.grant(header("a"), false);
         ledger.grant(header("r"), true);
+        ledger.needs_sent(["a", "r"]);
         assert!(!ledger.owed(), "before ManifestComplete nothing is due");
         ledger.manifest_complete();
         assert!(
             ledger.owed(),
-            "a granted need is due once the manifest is complete"
+            "a need asked for is due once the manifest is complete"
         );
         assert!(*watch.borrow());
         ledger.activate_file("a", SOCK0).unwrap();
@@ -704,6 +740,61 @@ mod tests {
         assert!(*watch.borrow());
     }
 
+    /// cr-r46-2: a grant is a reservation until the request asking for it
+    /// has gone out. Nothing is owed for a granted need whose `NeedBatch`
+    /// has not left (or whose send failed: it never leaves), however long
+    /// that takes; it is owed from the send on. A need the source answered
+    /// while the send was still finishing — its record announced, or a
+    /// skip — is not made owed again by the late mark, and a resume grant
+    /// is asked for by its hash list, not by its batch.
+    #[test]
+    fn a_grant_is_owed_only_once_its_request_has_gone_out() {
+        let mut ledger = NeedLedger::default();
+        let watch = ledger.owed_bytes();
+        ledger.manifest_complete();
+        ledger.grant(header("a"), false);
+        ledger.grant(header("r"), true);
+        assert!(
+            !ledger.owed(),
+            "a need whose request has not gone out is not owed"
+        );
+        assert!(!*watch.borrow());
+        ledger.needs_sent(["a", "r"]);
+        assert!(ledger.owed(), "owed once its NeedBatch has gone out");
+        assert!(*watch.borrow());
+        ledger.activate_file("a", SOCK0).unwrap();
+        assert!(
+            !ledger.owed(),
+            "a resume grant is not asked for by its batch"
+        );
+        ledger.hashes_sent("r");
+        assert!(ledger.owed());
+        ledger.activate_resume("r", SOCK1).unwrap();
+        assert!(!ledger.owed());
+
+        // Answered before the send returned: the record came first, or
+        // a skip did. The mark that follows leaves each as it is.
+        ledger.grant(header("b"), false);
+        ledger.grant(header("c"), false);
+        ledger.activate_file("b", SOCK0).unwrap();
+        ledger.skip("c").unwrap();
+        ledger.needs_sent(["b", "c"]);
+        assert!(!ledger.owed(), "an answered need is not owed again");
+        assert!(matches!(
+            ledger.entries.get("b"),
+            Some(NeedState::Active { .. })
+        ));
+        assert!(matches!(ledger.entries.get("c"), Some(NeedState::Failed)));
+
+        // A second mark counts once.
+        ledger.grant(header("d"), false);
+        ledger.needs_sent(["d"]);
+        ledger.needs_sent(["d"]);
+        ledger.skip("d").unwrap();
+        assert!(!ledger.owed(), "d was counted once and left once");
+        assert!(!*watch.borrow());
+    }
+
     /// Every way out of `Granted` takes the need off the account: a skip,
     /// a shard reservation, and a zero-block resume completion.
     #[test]
@@ -712,11 +803,13 @@ mod tests {
         ledger.manifest_complete();
         assert!(!ledger.owed(), "nothing granted, nothing owed");
         ledger.grant(header("s"), false);
+        ledger.needs_sent(["s"]);
         assert!(ledger.owed());
         ledger.skip("s").unwrap();
         assert!(!ledger.owed());
         ledger.grant(header("m1"), false);
         ledger.grant(header("m2"), false);
+        ledger.needs_sent(["m1", "m2"]);
         assert!(ledger.owed());
         ledger
             .reserve_shard_members(&[header("m1"), header("m2")], SOCK0)
