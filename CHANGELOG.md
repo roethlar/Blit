@@ -666,6 +666,11 @@ holding one entry.
 
 ### Fixes
 
+- `blit move --help` shows what `move` takes: the fourteen options it always
+  refuses (`--dry-run`, `--detach`, the filters, `--ignore-existing`,
+  `--null`, `--force`, `--ignore-times`, `--size-only`) and `--delete-scope`,
+  which does nothing for a move, are no longer listed. Typed, each is refused
+  exactly as before.
 - **A transfer's data port follows `--bind`.** It used to listen on every
   address of the machine (`0.0.0.0`) whatever the daemon was bound to; it
   now listens only on the address the transfer's client reached. A daemon

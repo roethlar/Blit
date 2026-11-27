@@ -85,14 +85,32 @@ pub enum Commands {
     /// Mirror a directory, deleting extraneous files at destination (rsync-style slash semantics)
     #[command(after_long_help = format!("{PATH_SEMANTICS_HELP}\n\n{PATTERN_HELP}"))]
     Mirror(TransferArgs),
-    /// Move files (copy + remove source, rsync-style slash semantics)
-    // cr-ecm2-5: `move` takes no pattern, so it refuses both case modes by
-    // name (`transfers::run_move_inner`); its help does not offer them.
-    // They still parse, which is what lets the refusal say why.
+    /// Move files (copy, then remove from the source what was carried; rsync-style slash semantics)
+    // TRANSFER_RULINGS T4 (D-2026-11-27-4): `move`'s help offers only what
+    // `move` takes. Each option hidden here but the last is refused by name
+    // on every `move` (`transfers::reject_move_options`), in its own words;
+    // `--delete-scope` is accepted and does nothing, for no move deletes at
+    // its destination. They still parse, which is what lets each refusal say
+    // why. cr-ecm2-5 hid the case modes and pattern files first.
+    #[command(mut_arg("dry_run", |arg| arg.hide(true)))]
+    #[command(mut_arg("detach", |arg| arg.hide(true)))]
+    #[command(mut_arg("exclude", |arg| arg.hide(true)))]
+    #[command(mut_arg("include", |arg| arg.hide(true)))]
     #[command(mut_arg("match_case", |arg| arg.hide(true)))]
     #[command(mut_arg("ignore_case", |arg| arg.hide(true)))]
     #[command(mut_arg("exclude_from", |arg| arg.hide(true)))]
     #[command(mut_arg("include_from", |arg| arg.hide(true)))]
+    #[command(mut_arg("files_from", |arg| arg.hide(true)))]
+    #[command(mut_arg("min_size", |arg| arg.hide(true)))]
+    #[command(mut_arg("max_size", |arg| arg.hide(true)))]
+    #[command(mut_arg("min_age", |arg| arg.hide(true)))]
+    #[command(mut_arg("max_age", |arg| arg.hide(true)))]
+    #[command(mut_arg("ignore_existing", |arg| arg.hide(true)))]
+    #[command(mut_arg("null", |arg| arg.hide(true)))]
+    #[command(mut_arg("force", |arg| arg.hide(true)))]
+    #[command(mut_arg("ignore_times", |arg| arg.hide(true)))]
+    #[command(mut_arg("size_only", |arg| arg.hide(true)))]
+    #[command(mut_arg("delete_scope", |arg| arg.hide(true)))]
     Move(TransferArgs),
     /// Discover daemons advertising via mDNS
     Scan(ScanArgs),
@@ -1028,8 +1046,10 @@ mod tests {
                 .unwrap_or_else(|| panic!("{subcommand} subcommand exists"))
                 .render_long_help()
                 .to_string();
+            // TRANSFER_RULINGS T4: an option all three verbs take — `move`'s
+            // help no longer offers `--dry-run`, which it refuses.
             assert!(
-                help.contains("--dry-run"),
+                help.contains("--checksum"),
                 "{subcommand} help does not look like real help; the \
                  assertions below would prove nothing:\n{help}"
             );
@@ -1040,6 +1060,143 @@ mod tests {
                      runtime tuning is discovered, not configured, and a \
                      diagnostic knob must stay a diagnostic knob:\n{help}"
                 );
+            }
+        }
+    }
+
+    /// What `move` refuses on every invocation, and `--delete-scope`, which
+    /// it does nothing with — written out here, not read from the code that
+    /// hides them, so a name dropped there is caught here.
+    const NOT_TAKEN_BY_MOVE: [&str; 19] = [
+        "--dry-run",
+        "--detach",
+        "--exclude",
+        "--include",
+        "--match-case",
+        "--ignore-case",
+        "--exclude-from",
+        "--include-from",
+        "--files-from",
+        "--min-size",
+        "--max-size",
+        "--min-age",
+        "--max-age",
+        "--ignore-existing",
+        "--null",
+        "--force",
+        "--ignore-times",
+        "--size-only",
+        "--delete-scope",
+    ];
+
+    /// The long option names a rendered help offers: those that begin one of
+    /// its option lines (`  -c, --checksum`, `      --size-only`, or in the
+    /// short form `  -y, --yes   Skip ...`), never a name met in prose — a
+    /// description line is indented further, and the short form's
+    /// description follows a gap of two spaces.
+    fn offered_options(help: &str) -> std::collections::BTreeSet<String> {
+        help.lines()
+            .filter_map(|line| {
+                let text = line.trim_start();
+                let indent = line.len() - text.len();
+                (indent <= 6 && text.starts_with('-')).then_some(text)
+            })
+            .flat_map(|text| {
+                let flags = text.split("  ").next().unwrap_or_default();
+                flags
+                    .split_whitespace()
+                    .map(|word| word.trim_end_matches(','))
+                    .filter(|word| word.starts_with("--"))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    fn rendered_help(verb: &str, long: bool) -> String {
+        let mut command = Cli::command();
+        let subcommand = command
+            .find_subcommand_mut(verb)
+            .unwrap_or_else(|| panic!("{verb} subcommand exists"));
+        if long {
+            subcommand.render_long_help().to_string()
+        } else {
+            subcommand.render_help().to_string()
+        }
+    }
+
+    /// TRANSFER_RULINGS T4 (AC-5): `move --help` and `move -h` offer none of
+    /// the options `move` always refuses, nor `--delete-scope`; they do offer
+    /// `--checksum`, an option `move` takes. `copy` and `mirror` offer every
+    /// one of them, so this cannot pass by the help being empty or a name
+    /// being spelled otherwise.
+    #[test]
+    fn move_help_offers_nothing_move_does_not_take() {
+        for long in [true, false] {
+            let form = if long { "--help" } else { "-h" };
+            let help = rendered_help("move", long);
+            let offered = offered_options(&help);
+            assert!(
+                offered.contains("--checksum"),
+                "`blit move {form}` does not offer --checksum; the assertions \
+                 below would prove nothing:\n{help}"
+            );
+            for option in NOT_TAKEN_BY_MOVE {
+                assert!(
+                    !offered.contains(option),
+                    "`blit move {form}` offers {option}, which move never \
+                     takes:\n{help}"
+                );
+            }
+            for verb in ["copy", "mirror"] {
+                let help = rendered_help(verb, long);
+                let offered = offered_options(&help);
+                for option in NOT_TAKEN_BY_MOVE {
+                    assert!(
+                        offered.contains(option),
+                        "`blit {verb} {form}` does not offer {option}:\n{help}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// TRANSFER_RULINGS T4, from the other side: every option `move --help`
+    /// offers, typed alone, passes what `move` refuses for its options — so
+    /// a refusal added later, and not hidden, fails here.
+    #[test]
+    fn every_option_move_help_offers_is_one_move_takes() {
+        let help = rendered_help("move", true);
+        let offered = offered_options(&help);
+        assert!(offered.contains("--checksum"), "{help}");
+        let command = Cli::command();
+        let move_command = command.find_subcommand("move").expect("move");
+        for option in &offered {
+            if option == "--help" {
+                continue;
+            }
+            let long = option.trim_start_matches("--");
+            let arg = command
+                .get_arguments()
+                .chain(move_command.get_arguments())
+                .find(|arg| arg.get_long() == Some(long))
+                .unwrap_or_else(|| panic!("{option} is an argument"));
+            let mut argv = vec!["blit".to_string(), "move".to_string(), option.clone()];
+            if arg.get_action().takes_values() {
+                let value = arg
+                    .get_possible_values()
+                    .first()
+                    .map(|value| value.get_name().to_string())
+                    .unwrap_or_else(|| "1".to_string());
+                argv.push(value);
+            }
+            argv.extend(["src".to_string(), "dst".to_string()]);
+            let cli = Cli::try_parse_from(&argv).unwrap_or_else(|e| panic!("{argv:?}: {e}"));
+            let Commands::Move(args) = cli.command else {
+                panic!("expected Move");
+            };
+            if let Err(refusal) = crate::transfers::reject_move_options(&args) {
+                panic!("`blit move --help` offers {option}, which move refuses: {refusal:#}");
             }
         }
     }

@@ -270,6 +270,153 @@ fn local_move_rejects_size_only_flag() {
     );
 }
 
+// ── TRANSFER_RULINGS T4: hidden from `move --help`, still refused ───
+
+/// What `move` says of any filter option.
+const MOVE_FILTER_REFUSAL: &str = "move does not support filters (--exclude / --include / \
+     --exclude-from / --include-from / --min-size / --max-size / --min-age / --max-age / \
+     --files-from): the source-delete step would silently remove files that were filtered \
+     out of the transfer. Run `blit copy` with filters first, then `blit rm` the remaining \
+     source manually if needed.";
+
+/// TRANSFER_RULINGS T4 (AC-5): every option `move` refuses — none of which
+/// `blit move --help` offers — typed with `move` alone, is refused with
+/// exactly these words as the error's line and exit status 1, and nothing
+/// is moved. Written out here, not read from the code that says them.
+#[test]
+fn move_refuses_every_option_its_help_hides_in_its_own_words() {
+    let compare = "move already transfers every file unconditionally (a compare-mode \
+         skip before the source-delete could lose data), so the flag adds nothing. Use \
+         `blit move --checksum` to skip only files whose content is proven identical.";
+    let case = "it takes no --exclude or --include pattern for the option to act on";
+    let cases: Vec<(Vec<&str>, String)> = vec![
+        (vec!["--dry-run"], "move does not support --dry-run".into()),
+        (
+            vec!["--detach"],
+            "move does not support --detach: the source-delete step needs the CLI to \
+             await transfer completion, so detaching would silently turn a move into a \
+             copy. Use `blit copy --detach SRC DST` and `blit rm SRC` once you've \
+             confirmed the transfer completed via `blit jobs list`."
+                .into(),
+        ),
+        (vec!["--exclude", "*.log"], MOVE_FILTER_REFUSAL.into()),
+        (vec!["--include", "*.txt"], MOVE_FILTER_REFUSAL.into()),
+        (
+            vec!["--exclude-from", "never-read"],
+            MOVE_FILTER_REFUSAL.into(),
+        ),
+        (
+            vec!["--include-from", "never-read"],
+            MOVE_FILTER_REFUSAL.into(),
+        ),
+        (
+            vec!["--files-from", "never-read"],
+            MOVE_FILTER_REFUSAL.into(),
+        ),
+        (vec!["--min-size", "1"], MOVE_FILTER_REFUSAL.into()),
+        (vec!["--max-size", "1G"], MOVE_FILTER_REFUSAL.into()),
+        (vec!["--min-age", "1h"], MOVE_FILTER_REFUSAL.into()),
+        (vec!["--max-age", "7d"], MOVE_FILTER_REFUSAL.into()),
+        (
+            vec!["--match-case"],
+            format!("move does not support --match-case: {case}"),
+        ),
+        (
+            vec!["--ignore-case"],
+            format!("move does not support --ignore-case: {case}"),
+        ),
+        (
+            vec!["--ignore-existing"],
+            "move does not support --ignore-existing: the source file would be skipped \
+             during the transfer and then permanently removed by the source-delete step. \
+             Run `blit copy --ignore-existing` first, then `blit rm` the source manually \
+             if you really want that semantic."
+                .into(),
+        ),
+        (
+            vec!["--null"],
+            "move does not support --null: --null writes nothing to the destination, but \
+             move would still delete the source afterward, which would erase data with no \
+             copy. Use --null only with `blit copy SRC DST` between two local paths for \
+             read-path benchmarking."
+                .into(),
+        ),
+        (
+            vec!["--force"],
+            format!("move does not support --force: {compare}"),
+        ),
+        (
+            vec!["--ignore-times"],
+            format!("move does not support --ignore-times: {compare}"),
+        ),
+        (
+            vec!["--size-only"],
+            "move does not support --size-only: a same-size file whose content changed \
+             would be skipped during the transfer and then permanently removed by the \
+             source-delete step. Use `blit move --checksum` for a content-verified move, \
+             or plain `blit move` (which transfers every file unconditionally)."
+                .into(),
+        ),
+    ];
+    assert_eq!(cases.len(), 18, "every option move refuses");
+    for (option, refusal) in &cases {
+        let tmp = tempdir().expect("tempdir");
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("file.txt"), b"src content").unwrap();
+
+        let mut cmd = cli_command();
+        cmd.current_dir(tmp.path()).arg("move").arg("--yes");
+        cmd.args(option);
+        cmd.arg(format!("{}/", src.display()))
+            .arg(format!("{}/", dst.display()));
+        let output = run_with_timeout(cmd, Duration::from_secs(15));
+        let stderr = without_colour(&String::from_utf8_lossy(&output.stderr));
+        let what = format!(
+            "{option:?}\nstdout: {}\nstderr: {stderr}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(output.status.code(), Some(1), "{what}");
+        // The report's line `   0: <the error>`, whole: a word added at
+        // the end is a change too.
+        let line = format!("0: {refusal}");
+        assert!(
+            stderr.lines().any(|said| said.trim() == line),
+            "expected the refusal {refusal:?}\n{what}"
+        );
+        assert_eq!(
+            fs::read(src.join("file.txt")).unwrap(),
+            b"src content",
+            "{what}"
+        );
+        assert!(
+            fs::read_dir(&dst).unwrap().next().is_none(),
+            "nothing was moved\n{what}"
+        );
+    }
+}
+
+/// The report's text without its terminal colours.
+fn without_colour(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI: ESC [ parameters… final letter.
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[test]
 fn windows_metadata_downgrade_warns_and_copies_primary_bytes() {
     let tmp = tempdir().expect("tempdir");

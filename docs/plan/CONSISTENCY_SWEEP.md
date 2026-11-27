@@ -47,7 +47,7 @@ The agent that rewrote `docs/cli/blit.1.md` ran the built program (`35e19ea4`, L
 
 | # | Where | What it says, and what is so |
 |---|---|---|
-| H1 | `move --help` | lists the options `move` refuses — ruled 2026-11-27: hidden (`TRANSFER_RULINGS.md` T4); it also lists `--delete-scope`, which does nothing there |
+| H1 | `move --help` | listed the options `move` refuses — hidden 2026-11-27 (`tr-t4`), `--delete-scope` with them; `--delete-scope` typed is still accepted and ignored by `move` and `copy` (H3) |
 | H2 | `--force` | "Force exact mirror even if destination files are newer (dangerous)"; it sends every file, exactly as `--ignore-times` does, on `copy` too; with `--checksum` or `--size-only` it wins in silence |
 | H3 | `--delete-scope` | accepted and ignored by `copy` and `move` |
 | H4 | `--dry-run` | "Perform a dry run without making changes"; refused with any daemon end and by `move`, and the help says neither (`REMOTE_DRY_RUN.md` is the draft that would lift the first) |
