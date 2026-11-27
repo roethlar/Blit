@@ -38,6 +38,7 @@ The agent that rewrote `docs/cli/blit.1.md` ran the built program (`35e19ea4`, L
 | F8 | A transfer's data connections listen on every address (`0.0.0.0`) whatever the daemon's `--bind` says | measured by both agents | `data-plane-binds-all-addresses`, HIGH, admitted 2026-11-27 |
 | F9 | Output piped into a program that stops reading: `copy … | head -1` aborts (exit 134); `jobs list | head` prints `Error: Broken pipe`, exit 1; `find` exits 141 | measured | a finding — one situation, three endings |
 | F10 | The destination does not notice a data connection it has given up until the source says it is done, so a source that wedges while bytes are owed hangs the run instead of failing it | read by the stall fix's agent, not measured | a finding (`stall-unnoticed-until-source-done`), to be measured |
+| F12 | `--retry`, which gives the whole command again after the connection failed, settles the destination afresh: a pull into a destination that was not there, cut off once the first attempt had made it, would write the second attempt under the source's name inside it | read by the reviewer of `list-jobs-plan-r5`, not measured | a finding, to be measured (`jobs retry` already keeps the first run's answer: cr-ecm13-2) |
 | F11 | With `CARGO_TARGET_DIR` set to a directory not named `target`, every guard that starts a daemon fails at setup (the harness takes the name for a cross-compile triple) | met by three agents | a finding, LOW — the test harness |
 
 ### Help that says what is not so
