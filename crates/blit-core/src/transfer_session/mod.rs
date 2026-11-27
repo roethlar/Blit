@@ -11354,6 +11354,57 @@ mod tests {
         }
     }
 
+    /// cr-r50-5, on the wire in both layouts (the source end applies the
+    /// filter the open carries): only an entry the run selects fails over
+    /// a time that cannot be read — an unselected `.bin` failed a run of
+    /// `*.txt` — and a selected one still does.
+    #[tokio::test]
+    async fn only_a_selected_entry_fails_over_its_time_on_the_wire() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            for (include, failed) in [("*.txt", 0u64), ("*.bin", 1)] {
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let root = tmp.path().canonicalize().expect("canonical tempdir");
+                let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+                std::fs::create_dir_all(&src_root).unwrap();
+                std::fs::create_dir_all(&dst_root).unwrap();
+                std::fs::write(src_root.join("note.txt"), b"selected").unwrap();
+                std::fs::write(src_root.join("blob.bin"), b"left out").unwrap();
+                let _unread =
+                    crate::remote::transfer::source::time_unreadable_at(src_root.join("blob.bin"));
+                let open = SessionOpen {
+                    initiator_role: initiator_role as i32,
+                    compare_mode: ComparisonMode::SizeMtime as i32,
+                    in_stream_bytes: true,
+                    filter: Some(FilterSpec {
+                        include: vec![include.to_string()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                };
+                let (source_result, destination_result) = run_in_stream_session(
+                    open,
+                    Arc::new(FsTransferSource::new(src_root.clone())),
+                    &dst_root,
+                )
+                .await;
+                source_result
+                    .unwrap_or_else(|e| panic!("{initiator_role:?} {include}: source: {e:#}"));
+                let summary = destination_result
+                    .unwrap_or_else(|e| panic!("{initiator_role:?} {include}: destination: {e:#}"))
+                    .summary;
+                assert_eq!(
+                    summary.files_failed, failed,
+                    "{initiator_role:?} {include}: {summary:?}"
+                );
+                assert_eq!(
+                    summary.files_transferred,
+                    1 - failed,
+                    "{initiator_role:?} {include}"
+                );
+            }
+        }
+    }
+
     /// otp-11b: plan-only mode (the local carrier's dry-run) counts
     /// the full plan without deleting anything.
     #[test]

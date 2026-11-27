@@ -608,8 +608,10 @@ So a file changed within the same second, to the same size, is left alone
 whatever its contents; use `--checksum` when that matters. A destination
 filesystem that keeps coarser times than the source (FAT keeps even
 seconds) has such files sent again on every run; use `--size-only` there.
-A source file whose modification time cannot be read is not sent: it is
-reported with the run's failures. When the destination's file is of the
+A source file whose modification time cannot be read is not sent: when the
+filters select it, it is reported with the run's failures; when they leave
+it out, it is passed over like any other (an age limit needs the time, so
+such a file is reported). When the destination's file is of the
 source's size and ITS modification time cannot be read, the two cannot be
 compared: the file is not sent, the destination's is left as it is, and
 it is reported with the run's failures.

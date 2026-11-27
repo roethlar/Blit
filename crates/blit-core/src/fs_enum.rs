@@ -95,6 +95,12 @@ pub struct FileFilter {
     /// destination can keep its own spelling of every entry an exclude
     /// left out. `None` everywhere else: nothing is recorded.
     pub(crate) pruned: Option<std::sync::Arc<PrunedPaths>>,
+    /// cr-r50-5: the whole of the run's selection — set only on the rules a
+    /// source walks with (`FilteredSource`), which apply its excludes
+    /// alone. The walk asks it of an entry it must fail before it fails it
+    /// ([`Self::selects_untimed`]): an entry the run does not select fails
+    /// nothing. `None` everywhere else: every entry is selected.
+    pub(crate) selection: Option<std::sync::Arc<FileFilter>>,
     /// The compiled patterns, taken at this filter's FIRST match and kept:
     /// the pattern fields are read once. To match other patterns, build
     /// another filter ([`Self::clone_without_cache`], then set them).
@@ -772,10 +778,32 @@ impl FileFilter {
             ignore_case: self.ignore_case,
             destination: self.destination.clone(),
             pruned: self.pruned.clone(),
+            selection: self.selection.clone(),
             compiled_includes: OnceCell::new(),
             compiled_files: OnceCell::new(),
             compiled_dirs: OnceCell::new(),
             compiled_subtrees: OnceCell::new(),
+        }
+    }
+
+    /// cr-r50-5: whether the run selects the file at `rel_path` below
+    /// `root` (empty for a source that is that one file) of `size` bytes,
+    /// its time not known — asked by a walk of an entry whose time it could
+    /// not read, before that is made the entry's failure. The selection
+    /// ([`Self::selection`]) is asked as the scan's own filter asks of every
+    /// entry it is given, with no time: a rule that needs one (an age
+    /// bound) cannot decide without it, so the entry is selected — and
+    /// fails, as the run cannot tell it was not to be copied. Without a
+    /// selection every entry is selected.
+    pub(crate) fn selects_untimed(&self, rel_path: &Path, root: &Path, size: u64) -> bool {
+        let Some(selection) = self.selection.as_deref() else {
+            return true;
+        };
+        if rel_path.as_os_str().is_empty() {
+            let root_name = root.file_name().map(Path::new);
+            selection.allows_root_file(root_name, root, size, None)
+        } else {
+            selection.allows_entry(Some(rel_path), rel_path, size, None)
         }
     }
 
@@ -1264,6 +1292,7 @@ impl Default for FileFilter {
             ignore_case: false,
             destination: None,
             pruned: None,
+            selection: None,
             compiled_includes: OnceCell::new(),
             compiled_files: OnceCell::new(),
             compiled_dirs: OnceCell::new(),

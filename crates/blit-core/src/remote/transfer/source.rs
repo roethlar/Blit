@@ -801,6 +801,9 @@ fn spawn_manifest_task_with(
 
     let (manifest_tx, manifest_rx) = mpsc::channel::<FileHeader>(64);
     let handle = tokio::task::spawn_blocking(move || -> Result<u64> {
+        // cr-r50-5: the run's selection, which an entry must pass before its
+        // time not being read can fail it (`FileFilter::selects_untimed`).
+        let untimed_rules = filter.clone_without_cache();
         let enumerator = FileEnumerator::new(filter).with_excluded_subtree(excluded_subtree);
         heartbeat.begin();
         let mut enumerated: u64 = 0;
@@ -894,8 +897,13 @@ fn spawn_manifest_task_with(
                 // that cannot be read is no time, never 1970: the entry is
                 // failed as itself (reported with the run's failures, its
                 // destination left alone), and goes on no manifest and in
-                // no move's account.
+                // no move's account. cr-r50-5: an entry the run selects —
+                // one it does not was failed too, before the selection
+                // (which runs on the headers) had seen it.
                 let Some(mtime) = scanned_mtime_seconds(&absolute, &entry.metadata) else {
+                    if !untimed_rules.selects_untimed(&entry.relative_path, &root, size) {
+                        return Ok(());
+                    }
                     record_unreadable_entry(
                         &unreadable,
                         &rel,
@@ -1394,6 +1402,17 @@ impl FilteredSource {
                 Some(recorder)
             }
             _ => None,
+        };
+        // cr-r50-5: and with them the run's whole selection, which the walk
+        // asks of an entry whose time it cannot read before it fails it —
+        // the selection below runs on headers, and such an entry has none.
+        // An unselected file failed the run over its time.
+        let pruning = if self.filter.is_empty() {
+            pruning
+        } else {
+            let mut rules = pruning.unwrap_or_default();
+            rules.selection = Some(Arc::new(self.filter.clone_without_cache()));
+            Some(rules)
         };
         let (header_rx, mut scan) = if seeing {
             self.inner

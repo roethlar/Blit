@@ -1050,13 +1050,17 @@ pub async fn run_local_session(
     // TRANSFER_RULINGS T1: "up to date" says every file is of the source's
     // size and second — never of a run in which a file failed, which is
     // not (a run whose only change failed printed "Up to date").
-    let outcome_class = if fast_path_shape && scanned_files == 0 {
-        TransferOutcome::SourceEmpty
-    } else if fast_path_shape && copied_files == 0 && outcome.summary.files_failed == 0 {
-        TransferOutcome::UpToDate
-    } else {
-        TransferOutcome::Transferred
-    };
+    // cr-r50-5: and "empty" says the scan found nothing to carry — never of
+    // one that selected an entry and could not carry it (a time it could
+    // not read), which is a run with a failure.
+    let outcome_class =
+        if fast_path_shape && scanned_files == 0 && outcome.summary.files_failed == 0 {
+            TransferOutcome::SourceEmpty
+        } else if fast_path_shape && copied_files == 0 && outcome.summary.files_failed == 0 {
+            TransferOutcome::UpToDate
+        } else {
+            TransferOutcome::Transferred
+        };
 
     let summary = LocalMirrorSummary {
         planned_files: outcome.needed_paths.len(),
@@ -3637,5 +3641,84 @@ mod tests {
                 "{mode:?}"
             );
         }
+    }
+
+    /// cr-r50-5: the run's selection is applied before an entry's time is
+    /// asked for, so only an entry it selects can fail over its time: with
+    /// `--include '*.txt'` an unselected `.bin` whose time cannot be read
+    /// failed the run. A size bound is applied so too. And a scan that
+    /// selected an entry and could not carry it is a run with a failure,
+    /// never "Source is empty": with the one selected file's time unread,
+    /// the local outcome said `SourceEmpty`. An age bound needs the time it
+    /// cannot have: the entry is selected, and fails.
+    #[tokio::test]
+    async fn only_a_selected_entry_fails_over_its_time() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+        std::fs::create_dir_all(src_root.join("d")).expect("mkdir src");
+        std::fs::write(src_root.join("note.txt"), b"selected").expect("write");
+        std::fs::write(src_root.join("d/blob.bin"), b"left out").expect("write");
+        std::fs::write(src_root.join("big.txt"), vec![b'x'; 4096]).expect("write");
+        let _bin = crate::remote::transfer::source::time_unreadable_at(src_root.join("d/blob.bin"));
+        let _big = crate::remote::transfer::source::time_unreadable_at(src_root.join("big.txt"));
+        let run = |filter: FileFilter| {
+            let _ = std::fs::remove_dir_all(&dst_root);
+            run_local_session(
+                &src_root,
+                &dst_root,
+                LocalMirrorOptions {
+                    filter,
+                    perf_history: false,
+                    ..Default::default()
+                },
+            )
+        };
+
+        // `*.txt` and at most 1 KiB: neither unread file is selected.
+        let filter = |include: &str, set: fn(&mut FileFilter)| {
+            let mut filter = FileFilter::default();
+            filter.include_files = vec![include.to_string()];
+            set(&mut filter);
+            filter
+        };
+        let selecting = || filter("*.txt", |f| f.max_size = Some(1024));
+        let summary = run(selecting()).await.expect("the run completes");
+        assert_eq!(
+            (summary.copied_files, summary.files_failed),
+            (1, 0),
+            "an unselected entry fails nothing: {summary:?}"
+        );
+        assert_eq!(summary.outcome, TransferOutcome::Transferred);
+        assert_eq!(
+            std::fs::read(dst_root.join("note.txt")).expect("read"),
+            b"selected"
+        );
+
+        // `*.bin` alone: the one selected file cannot be carried.
+        let summary = run(filter("*.bin", |_| {}))
+            .await
+            .expect("the run completes");
+        assert_eq!(
+            (summary.copied_files, summary.files_failed),
+            (0, 1),
+            "{summary:?}"
+        );
+        assert_eq!(summary.failures[0].relative_path, "d/blob.bin");
+        assert_eq!(
+            summary.outcome,
+            TransferOutcome::Transferred,
+            "a run with a failure, never an empty source: {summary:?}"
+        );
+
+        // An age bound needs the time: the entry is selected, and fails.
+        let summary = run(filter("*.bin", |f| {
+            f.max_age = Some(std::time::Duration::from_secs(3600));
+            f.reference_time = Some(std::time::SystemTime::now());
+        }))
+        .await
+        .expect("the run completes");
+        assert_eq!(summary.files_failed, 1, "{summary:?}");
+        assert_eq!(summary.failures[0].relative_path, "d/blob.bin");
     }
 }
