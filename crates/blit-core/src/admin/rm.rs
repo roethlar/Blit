@@ -771,6 +771,133 @@ mod tests {
         assert_eq!(delete_local_path(&typed(true), &[ticket]).unwrap(), 0);
     }
 
+    /// cr-r50-2: a move's removal shows the source it opened to be the one
+    /// it read BEFORE it looks below it — for a named source and for one
+    /// that is emptied and left (a module's root, `.`) alike. The source
+    /// is looked at by its own name, a link standing there never followed.
+    ///
+    /// - A named `src`, read, then put aside and another directory made in
+    ///   its place holding the very `sub` that was read: nothing goes, and
+    ///   the source is the removal's failure. `sub/f.txt` was taken — it was
+    ///   the file sent — before the source itself was asked about.
+    /// - A directory emptied and left, read, then put in a link's place —
+    ///   dangling, or to the very directory read, moved aside: the removal's
+    ///   failure, and nothing is removed through the link. The dangling one
+    ///   was "not there", `Ok(0)`, the move ended well; the other was
+    ///   emptied through the link.
+    /// - Gone, with nothing at its name: nothing to remove.
+    ///
+    /// Unix: elsewhere a directory is told by its path alone (cr-r46-4),
+    /// and another directory at it is not seen.
+    #[cfg(unix)]
+    #[test]
+    fn a_moves_removal_shows_its_source_is_the_one_read_before_it_looks_below() {
+        use crate::moved::{confirm, held, keep, Account, Stays, Version};
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let seen = |at: &Path| Version::of(&std::fs::symlink_metadata(at).unwrap());
+        // As a walk records it: the source, `sub` and the file in it, which
+        // landed.
+        let read = |src: &Path| {
+            std::fs::create_dir_all(src.join("sub")).unwrap();
+            std::fs::write(src.join("sub/f.txt"), b"sent").unwrap();
+            let mut account = Account::of(src);
+            account.record_directory(b"", &seen(src));
+            account.record_directory(b"sub", &seen(&src.join("sub")));
+            account.record(b"sub/f.txt", &seen(&src.join("sub/f.txt")));
+            let ticket = keep(account);
+            confirm(&ticket, &[]);
+            ticket
+        };
+
+        // A named source.
+        let src = top.join("src");
+        let aside = top.join("aside");
+        for typed in [src.clone(), PathBuf::from(format!("{}/", src.display()))] {
+            let ticket = read(&src);
+            std::fs::rename(&src, &aside).unwrap();
+            std::fs::create_dir(&src).unwrap();
+            std::fs::rename(aside.join("sub"), src.join("sub")).unwrap();
+            let error = delete_local_path(&typed, &[ticket]).expect_err("not the source read");
+            assert!(
+                error
+                    .to_string()
+                    .contains(crate::moved::REPLACED_SOURCE_STAYS),
+                "{}: {error:#}",
+                typed.display()
+            );
+            assert!(
+                error.to_string().ends_with("; 0 entries were removed"),
+                "{}: {error:#}",
+                typed.display()
+            );
+            assert_eq!(
+                std::fs::read(src.join("sub/f.txt")).unwrap(),
+                b"sent",
+                "nothing below it was taken: {}",
+                typed.display()
+            );
+            std::fs::remove_dir_all(&src).unwrap();
+            std::fs::remove_dir_all(&aside).unwrap();
+        }
+
+        // Emptied and left (`deletion::empty_what_may_go`), the root it is
+        // removed in being itself: a daemon's module root.
+        let root = top.join("module");
+        let empty = |ticket: Vec<u8>| {
+            let accounts = held(&[ticket]).expect("kept");
+            let here: Vec<&crate::moved::Closed> = accounts.iter().map(AsRef::as_ref).collect();
+            let keep = |relative_path: &Path, met: &crate::deletion::Met| {
+                crate::moved::why_it_stays(&here, relative_path, met)
+            };
+            let mut failures = Vec::new();
+            let removed = crate::deletion::empty_what_may_go(
+                &root,
+                Some(&root),
+                None,
+                &keep,
+                &mut |failure| {
+                    failures.push((
+                        failure.relative_path,
+                        crate::moved::Stays::of(&failure.error),
+                    ));
+                    Ok(())
+                },
+            )
+            .expect("an answer");
+            (removed, failures)
+        };
+        let replaced = vec![(PathBuf::new(), Some(Stays::Replaced))];
+        // A link to nothing in its place.
+        let ticket = read(&root);
+        std::fs::rename(&root, &aside).unwrap();
+        std::os::unix::fs::symlink("nowhere", &root).unwrap();
+        assert_eq!(empty(ticket), (0, replaced.clone()), "a dangling link");
+        std::fs::remove_file(&root).unwrap();
+        // A link to the very directory read, moved aside.
+        std::fs::rename(&aside, &root).unwrap();
+        let ticket = read(&root);
+        std::fs::rename(&root, &aside).unwrap();
+        std::os::unix::fs::symlink("aside", &root).unwrap();
+        assert_eq!(empty(ticket), (0, replaced), "a link to what was read");
+        assert_eq!(
+            std::fs::read(aside.join("sub/f.txt")).unwrap(),
+            b"sent",
+            "nothing is removed through it"
+        );
+        std::fs::remove_file(&root).unwrap();
+        // Gone, nothing at its name: nothing to remove.
+        std::fs::rename(&aside, &root).unwrap();
+        let ticket = read(&root);
+        std::fs::rename(&root, &aside).unwrap();
+        assert_eq!(empty(ticket), (0, Vec::new()), "gone");
+        // As it was read: what is in it goes, and it stays.
+        std::fs::rename(&aside, &root).unwrap();
+        let ticket = read(&root);
+        assert_eq!(empty(ticket), (2, Vec::new()), "as read");
+        assert!(root.is_dir() && !root.join("sub").exists());
+    }
+
     /// A relative path written with `/`, as this system writes it.
     fn native(name: &str) -> String {
         name.split('/')

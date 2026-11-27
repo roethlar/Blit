@@ -1354,6 +1354,12 @@ mod rm_tests {
                     .unwrap();
             let recorded = if as_read { content } else { [0u8; 32] };
             let mut account = Account::of(&src);
+            // cr-r50-2: the source itself, as every walk records it — what
+            // shows the removal it is the one read.
+            account.record_directory(
+                b"",
+                &blit_core::moved::Version::of(&fs::symlink_metadata(&src).unwrap()),
+            );
             for name in ["a", "b"] {
                 account.record(name.as_bytes(), &version);
                 account.record_content(name.as_bytes(), &recorded);
@@ -1471,6 +1477,112 @@ mod rm_tests {
         // The one read, in its place: what is in it goes, and it stays.
         assert_eq!(remove(&root, "./", &accounts), (1, Vec::new()));
         assert!(root.is_dir() && !root.join("a.txt").exists());
+    }
+
+    /// cr-r50-2, on a daemon: a move's removal shows the source it opened
+    /// to be the one it read before it looks below it, the source looked
+    /// at by its own name and a link there never followed — for a named
+    /// source and for the module's root alike.
+    ///
+    /// - `src`, read, then put aside and another directory made in its
+    ///   place holding the very `sub` read: nothing goes, and the source is
+    ///   the failure. `sub/f.txt` was taken before the source was asked.
+    /// - The module's root, read, then a link to nothing put in its place:
+    ///   the failure — it answered `(0, [])`, the reviewer's case — and a
+    ///   link to the very directory read, moved aside: the failure, and
+    ///   nothing removed through the link, where it was emptied.
+    /// - Gone, nothing at its name: nothing to remove.
+    #[cfg(unix)]
+    #[test]
+    fn a_moves_removal_shows_its_source_is_the_one_read_before_it_looks_below() {
+        use blit_core::moved::{Account, Version, REPLACED_SOURCE_STAYS};
+        let tmp = tempfile::tempdir().unwrap();
+        let top = fs::canonicalize(tmp.path()).unwrap();
+        let root = top.join("module");
+        let aside = top.join("aside");
+        let seen = |at: &Path| Version::of(&fs::symlink_metadata(at).unwrap());
+        // As a walk records it: the source, `sub` and its file, which landed.
+        let read = |src: &Path| {
+            fs::create_dir_all(src.join("sub")).unwrap();
+            fs::write(src.join("sub/f.txt"), "sent").unwrap();
+            let mut account = Account::of(src);
+            account.record_directory(b"", &seen(src));
+            account.record_directory(b"sub", &seen(&src.join("sub")));
+            account.record(b"sub/f.txt", &seen(&src.join("sub/f.txt")));
+            let ticket = blit_core::moved::keep(account);
+            blit_core::moved::confirm(&ticket, &[]);
+            blit_core::moved::held(&[ticket]).expect("kept")
+        };
+        let remove = |operand: &str, sent: &[std::sync::Arc<_>]| {
+            let operands =
+                read_operands_of(vec![operand.to_string()], Vec::new(), true).expect("operands");
+            let mut failures = Vec::new();
+            let removed = remove_each(
+                &root,
+                &root,
+                &operands,
+                blit_core::deletion::RmOptions {
+                    recursive: true,
+                    force: true,
+                },
+                Some(sent),
+                &|| false,
+                &mut |failure| {
+                    failures.push((failure.relative_path, failure.reason));
+                    Ok(())
+                },
+            )
+            .expect("an answer");
+            (removed, failures)
+        };
+        let replaced = || (0, vec![(String::new(), REPLACED_SOURCE_STAYS.to_string())]);
+
+        // A named source.
+        fs::create_dir_all(&root).unwrap();
+        let src = root.join("src");
+        for typed in ["src", "src/"] {
+            let accounts = read(&src);
+            fs::rename(&src, &aside).unwrap();
+            fs::create_dir(&src).unwrap();
+            fs::rename(aside.join("sub"), src.join("sub")).unwrap();
+            assert_eq!(remove(typed, &accounts), replaced(), "{typed}");
+            assert_eq!(
+                fs::read_to_string(src.join("sub/f.txt")).unwrap(),
+                "sent",
+                "nothing below it was taken: {typed}"
+            );
+            fs::remove_dir_all(&src).unwrap();
+            fs::remove_dir_all(&aside).unwrap();
+        }
+
+        // The module's root: a link to nothing in its place.
+        let accounts = read(&root);
+        fs::rename(&root, &aside).unwrap();
+        std::os::unix::fs::symlink("nowhere", &root).unwrap();
+        assert_eq!(remove("", &accounts), replaced(), "a dangling link");
+        fs::remove_file(&root).unwrap();
+        // A link to the very directory read, moved aside.
+        fs::rename(&aside, &root).unwrap();
+        let accounts = read(&root);
+        fs::rename(&root, &aside).unwrap();
+        std::os::unix::fs::symlink("aside", &root).unwrap();
+        assert_eq!(remove("./", &accounts), replaced(), "a link to it");
+        assert_eq!(
+            fs::read_to_string(aside.join("sub/f.txt")).unwrap(),
+            "sent",
+            "nothing is removed through it"
+        );
+        fs::remove_file(&root).unwrap();
+        // Gone, nothing at its name: nothing to remove, and nothing said.
+        fs::rename(&aside, &root).unwrap();
+        let accounts = read(&root);
+        fs::rename(&root, &aside).unwrap();
+        assert_eq!(remove("", &accounts), (0, Vec::new()), "gone");
+        // The one read, in its place: what is in it goes, and it stays.
+        fs::rename(&aside, &root).unwrap();
+        let accounts = read(&root);
+        assert_eq!(remove("", &accounts), (2, Vec::new()), "as read");
+        assert!(root.is_dir() && !root.join("sub").exists());
     }
 
     #[cfg(unix)]

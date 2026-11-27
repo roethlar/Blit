@@ -323,7 +323,11 @@ pub enum MetKind {
 /// that is no directory is asked about before it goes; a directory
 /// (local-move-loses-uncarried) once what was removed below it has left
 /// it empty, just before it is removed by itself — never with anything
-/// in it — and only if nothing below it stayed.
+/// in it — and only if nothing below it stayed. cr-r50-2: the operand
+/// itself, a directory, is asked about first too, as it was opened and
+/// before anything in it is visited (Unix): any reason but that nothing
+/// was carried into it ([`crate::moved::Stays::NotCarried`]) leaves it, and
+/// everything in it, untouched.
 pub type Keep<'a> = &'a dyn Fn(&Path, &Met) -> Option<std::io::Error>;
 
 /// How [`remove_as_rm`] treats one operand: `rm`'s own two options.
@@ -677,6 +681,28 @@ fn stays_other_than_left(keep: Keep<'_>, met: &Met) -> Option<std::io::Error> {
         .filter(|error| crate::moved::Stays::of(error) != Some(crate::moved::Stays::NotCarried))
 }
 
+/// cr-r50-2: why a move's removal (`keep`) must not empty `dir` — the
+/// source's own directory, as it was OPENED — at all: it is not the
+/// directory the move read there ([`stays_other_than_left`]; a hand-made
+/// account that says nothing of what was read there shows nothing either).
+/// Asked before anything in it is visited, of the directory that is held,
+/// never of a name that may lead elsewhere by now.
+#[cfg(unix)]
+fn opened_stays(keep: Keep<'_>, dir: &anchored::Dir) -> Option<std::io::Error> {
+    match dir.version() {
+        Ok(version) => stays_other_than_left(
+            keep,
+            &Met {
+                kind: MetKind::Directory,
+                version,
+                links: 1,
+                content: Content::NotAsked,
+            },
+        ),
+        Err(error) => Some(error),
+    }
+}
+
 /// cr-r46-6: [`remove_what_may_go`] of what is IN the directory `target`,
 /// the directory itself left where it is — a move's removal of a source
 /// that is no entry it can take by its own name: `.`, the current
@@ -684,6 +710,12 @@ fn stays_other_than_left(keep: Keep<'_>, met: &Met) -> Option<std::io::Error> {
 /// entry below it is asked about as `keep` answers, as below any operand;
 /// `target` itself is not, and stays. A `target` that is not there is
 /// nothing to remove; one that is no directory is that failure.
+///
+/// cr-r50-2: `target` is looked at by its own name in the directory that
+/// holds it, a link standing there never followed — a link, dangling or
+/// not, is what stands there, asked about as `keep` answers — and the
+/// directory opened is shown by `keep` to be the one the move read before
+/// anything in it is visited.
 ///
 /// A move of `.` copied what was in it and then refused `.`; a move of a
 /// module's root copied the module and then refused its root.
@@ -952,41 +984,70 @@ fn remove_operand(
             removal.fail(PathBuf::new(), leaves_the_root());
             return Ok(());
         };
-        let opened = anchored::reach(root, below).and_then(|reached| {
-            // Held as it was reached, and opened again, to be listed.
-            let version = reached.directory().version()?;
-            Ok((version, reached.directory().open_child(c".")?))
-        });
-        match opened {
-            Ok((version, dir)) => {
-                // cr-r46-7: and it is the directory the move read there.
-                // It stays whatever `keep` says of it — nothing landed in
-                // it, or something did — unless it is not that one.
-                let met = Met {
-                    kind: MetKind::Directory,
-                    version,
-                    links: 1,
-                    content: Content::NotAsked,
-                };
-                if let Some(error) = keep.and_then(|keep| stays_other_than_left(keep, &met)) {
-                    removal.fail(PathBuf::new(), error);
-                    return Ok(());
-                }
-                frames.push(Frame {
-                    relative_path: PathBuf::new(),
-                    name: c".".to_owned(),
-                    dir,
-                    kept: false,
-                });
-            }
-            // Not there: nothing to remove. Anything else — no directory
-            // there, one that cannot be read — is said.
+        // cr-r50-2: the directory is looked at as ITSELF — by its name in
+        // the directory that holds it, a link standing there never followed
+        // — and the one opened is shown to be the one the move read before
+        // anything in it is visited. It was reached through every link,
+        // its own last name too: a module's root put in a link's place,
+        // dangling, was "not there" — nothing to remove, the move ended
+        // well — and one to the very directory read, moved aside, was
+        // emptied through the link.
+        let holder = match (below.parent(), below.file_name()) {
+            (Some(above), Some(name)) => anchored::reach(root, above).and_then(|reached| {
+                Ok((
+                    reached.into_directory(),
+                    std::ffi::CString::new(name.as_bytes())?,
+                ))
+            }),
+            // The root itself, by its name in the directory above it.
+            _ if below.as_os_str().is_empty() => anchored::the_root_as_an_entry(root),
+            _ => Err(std::io::Error::from(std::io::ErrorKind::InvalidInput)),
+        };
+        let (holder, name) = match holder {
+            Ok(found) => found,
+            // Gone, with the way to it: nothing to remove.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => {
                 removal.fail(PathBuf::new(), error);
                 return Ok(());
             }
+        };
+        let dir = match holder.open_child(&name) {
+            Ok(dir) => dir,
+            // Not there: nothing to remove.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            // No directory stands there — a link, dangling or not, a file:
+            // what does is asked about, as it is (cr-r46-7), and is never
+            // gone through or passed over as not there.
+            Err(error) if anchored::is_no_directory(&error) => {
+                let error = match holder.met(&name) {
+                    Ok(met) => keep
+                        .and_then(|keep| keep(Path::new(""), &met))
+                        .unwrap_or_else(not_a_directory),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(error) => error,
+                };
+                removal.fail(PathBuf::new(), error);
+                return Ok(());
+            }
+            Err(error) => {
+                removal.fail(PathBuf::new(), error);
+                return Ok(());
+            }
+        };
+        // cr-r46-7: and it is the directory the move read there. It stays
+        // whatever `keep` says of it — nothing landed in it, or something
+        // did — unless it is not that one.
+        if let Some(error) = keep.and_then(|keep| opened_stays(keep, &dir)) {
+            removal.fail(PathBuf::new(), error);
+            return Ok(());
         }
+        frames.push(Frame {
+            relative_path: PathBuf::new(),
+            name: c".".to_owned(),
+            dir,
+            kept: false,
+        });
         return empty_frames(
             frames,
             None,
@@ -1134,6 +1195,7 @@ fn remove_operand(
     }
     let through_a_link = led_to.is_some();
 
+    between("opening the operand", Path::new(""));
     let opened = match &led_to {
         // The directory the link leads to, held as it was reached: opened
         // again, to be listed, by itself.
@@ -1141,12 +1203,37 @@ fn remove_operand(
         None => above.open_child(&name),
     };
     match opened {
-        Ok(dir) => frames.push(Frame {
-            relative_path: PathBuf::new(),
-            name,
-            dir,
-            kept: false,
-        }),
+        // cr-r50-2: a move's removal shows the directory it opened to be
+        // the source it read before anything in it is visited. It asked of
+        // the source once it had emptied it: what was below a directory put
+        // in the source's place — the very directories and files read,
+        // moved into it — was taken first.
+        Ok(dir) => {
+            if let Some(error) = keep.and_then(|keep| opened_stays(keep, &dir)) {
+                removal.fail(PathBuf::new(), error);
+                return Ok(());
+            }
+            frames.push(Frame {
+                relative_path: PathBuf::new(),
+                name,
+                dir,
+                kept: false,
+            });
+        }
+        // cr-r50-2: no directory stands there any more — a link or a file
+        // put in its place since it was looked at: what does is asked
+        // about, as it is.
+        Err(error) if keep.is_some() && anchored::is_no_directory(&error) => {
+            let error = match above.met(&name) {
+                Ok(met) => keep
+                    .and_then(|keep| keep(Path::new(""), &met))
+                    .unwrap_or_else(not_a_directory),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => error,
+            };
+            removal.fail(PathBuf::new(), error);
+            return Ok(());
+        }
         // It cannot be read, so it cannot be emptied — and it may be
         // empty: `rm` finds out by removing it (cr-uv2-4). Reached
         // through a link typed `link/`, `rm` tries the link's name as a
@@ -2378,6 +2465,19 @@ mod anchored {
     }
 
     impl Dir {
+        /// cr-r50-2: this directory as it stands — the one that was
+        /// opened, whatever its name leads to by now.
+        pub(super) fn version(&self) -> io::Result<crate::moved::Version> {
+            let mut found = std::mem::MaybeUninit::<stat>::uninit();
+            // SAFETY: the descriptor is this open directory's for the
+            // length of the call and `found` is room for one record.
+            if unsafe { fstat(self.descriptor(), found.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: the call succeeded, so the record is filled in.
+            Ok(version_of(&unsafe { found.assume_init() }))
+        }
+
         fn from_descriptor(fd: RawFd) -> io::Result<Self> {
             if fd < 0 {
                 return Err(io::Error::last_os_error());
@@ -2446,6 +2546,21 @@ mod anchored {
         fn drop(&mut self) {
             // SAFETY: the stream is open and is not used after this.
             unsafe { libc::closedir(self.stream.as_ptr()) };
+        }
+    }
+
+    /// cr-r50-2: `root` as an entry of the directory that holds it — that
+    /// directory, opened a name at a time and never through a link, as the
+    /// root itself is (cr-r47-1), and `root`'s own name in it — so that
+    /// `root` itself is looked at, and opened, by its name, a link standing
+    /// there never followed. A root with no name (`/`) is no link: it is
+    /// held itself, as `.` in itself.
+    pub(super) fn the_root_as_an_entry(root: &Path) -> io::Result<(Passage, CString)> {
+        match (root.parent(), root.file_name()) {
+            (Some(holder), Some(name)) => {
+                Ok((Passage::open_root(holder)?, CString::new(name.as_bytes())?))
+            }
+            _ => Ok((Passage::open_path(root)?, c".".to_owned())),
         }
     }
 
@@ -3696,6 +3811,66 @@ mod rm_tests {
             b"one file, and more",
             "the only copy of what was written"
         );
+    }
+
+    /// cr-r50-2: a move's source put in a link's place after the removal
+    /// looked at it and before it opened it is asked about as what stands
+    /// there — told by the move's own reason — and nothing is removed
+    /// through the link. It was the system's `Too many levels of symbolic
+    /// links`, a reason no kind tells.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_swapped_for_a_link_before_it_is_opened_is_told_as_it_stands() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (src, aside) = (root.join("src"), root.join("aside"));
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("f"), b"read").unwrap();
+        // As a move's removal answers for the source itself: a directory
+        // may go on, anything else is another source.
+        let keep = |path: &Path, met: &Met| {
+            (path.as_os_str().is_empty() && met.kind != MetKind::Directory)
+                .then(|| std::io::Error::from(crate::moved::Stays::Replaced))
+        };
+        let swapped = std::rc::Rc::new(std::cell::Cell::new(false));
+        let mut failures = Vec::new();
+        let removed = {
+            let (from, to, done) = (src.clone(), aside.clone(), std::rc::Rc::clone(&swapped));
+            let _hook = between_each(move |stage, _| {
+                if stage == "opening the operand" && !done.get() {
+                    fs::rename(&from, &to).unwrap();
+                    std::os::unix::fs::symlink("aside", &from).unwrap();
+                    done.set(true);
+                }
+            });
+            remove_what_may_go(
+                &src,
+                false,
+                Some(&root),
+                RmOptions {
+                    recursive: true,
+                    force: true,
+                },
+                None,
+                Some(&keep),
+                &mut |failure| {
+                    failures.push((
+                        failure.relative_path,
+                        crate::moved::Stays::of(&failure.error),
+                    ));
+                    Ok(())
+                },
+            )
+            .unwrap()
+        };
+        assert!(swapped.get(), "swapped between the look and the open");
+        assert_eq!(removed, 0);
+        assert_eq!(
+            failures,
+            [(PathBuf::new(), Some(crate::moved::Stays::Replaced))]
+        );
+        assert_eq!(fs::read(aside.join("f")).unwrap(), b"read");
+        assert!(fs::symlink_metadata(&src).unwrap().is_symlink());
     }
 
     /// What a test does between a check and the act it guards, on this

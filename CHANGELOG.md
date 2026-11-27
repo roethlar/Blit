@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- A `move` checked that its source was still the directory it had read only
+  after it had gone through what was in it, and a module's root replaced by
+  a link that led nowhere was reported as moved. The source is now shown to
+  be the one that was read before anything in it is touched; anything else
+  standing there stops the removal and is said.
 - `blit find PATH`, PATH a symbolic link named plainly that leads out of
   its module, was refused; it is the link itself that is named, so it is
   now listed, and removed by `-delete`, as the link — as `find` does. And
