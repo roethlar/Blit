@@ -709,9 +709,30 @@ thread_local! {
     pub(crate) static NO_OPENAT2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    /// Test seam (openat2-walk-raced): this thread's next walks by the
+    /// kernel are answered as walks a rename raced — `EAGAIN`, the call
+    /// itself not made — this many times. Production never sets it.
+    pub(crate) static OPENAT2_RACED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How often a walk the kernel could not vouch for is asked again before
+/// its `EAGAIN` is the answer (openat2-walk-raced).
+#[cfg(target_os = "linux")]
+const WALKS_ASKED_AGAIN: u32 = 64;
+
 /// `place`, beneath `directory`, opened with `flags` (and `mode`, for one
 /// made) by the kernel's own walk, which refuses any way out of `directory`
 /// (`openat2`, `RESOLVE_BENEATH`, no magic links).
+///
+/// openat2-walk-raced: under `RESOLVE_BENEATH` the kernel answers `EAGAIN`
+/// when a rename or a mount ANYWHERE on the machine raced its walk through
+/// a `..` — it could not show the walk stayed beneath — and says the call
+/// may be made again (openat2(2)). It is, a bounded number of times: such
+/// an answer says nothing of the place, and it was a file's failure
+/// ("Resource temporarily unavailable") whenever something else on the
+/// machine renamed a file at that moment.
 #[cfg(target_os = "linux")]
 fn openat2_beneath(
     directory: std::os::unix::io::RawFd,
@@ -733,22 +754,44 @@ fn openat2_beneath(
     how.flags = (flags | libc::O_CLOEXEC) as u64;
     how.mode = mode;
     how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
-    // SAFETY: `directory` is open for the call; `place` is a NUL-terminated
-    // path and `how` a properly sized `open_how`, both outliving it.
-    let opened = unsafe {
-        libc::syscall(
-            libc::SYS_openat2,
-            directory,
-            place.as_ptr(),
-            &how as *const libc::open_how,
-            std::mem::size_of::<libc::open_how>(),
-        )
-    };
-    if opened < 0 {
-        return Err(std::io::Error::last_os_error());
+    let mut asked_again = 0;
+    loop {
+        #[cfg(test)]
+        let raced = OPENAT2_RACED.with(|left| {
+            let walks = left.get();
+            left.set(walks.saturating_sub(1));
+            walks > 0
+        });
+        #[cfg(not(test))]
+        let raced = false;
+        let error = if raced {
+            std::io::Error::from_raw_os_error(libc::EAGAIN)
+        } else {
+            // SAFETY: `directory` is open for the call; `place` is a
+            // NUL-terminated path and `how` a properly sized `open_how`,
+            // both outliving it.
+            let opened = unsafe {
+                libc::syscall(
+                    libc::SYS_openat2,
+                    directory,
+                    place.as_ptr(),
+                    &how as *const libc::open_how,
+                    std::mem::size_of::<libc::open_how>(),
+                )
+            };
+            if opened >= 0 {
+                // SAFETY: `opened` is an open descriptor nothing else owns.
+                return Ok(unsafe { OwnedFd::from_raw_fd(opened as i32) });
+            }
+            std::io::Error::last_os_error()
+        };
+        if error.raw_os_error() == Some(libc::EAGAIN) && asked_again < WALKS_ASKED_AGAIN {
+            asked_again += 1;
+            std::thread::yield_now();
+            continue;
+        }
+        return Err(error);
     }
-    // SAFETY: `opened` is an open descriptor nothing else owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(opened as i32) })
 }
 
 /// cr-ecm37-1: `directory` and every directory above it that is missing,
@@ -2363,6 +2406,60 @@ mod mode_tests {
         resolved.unwrap();
         let most = super::resume::WALK_HELD.with(|(_, most)| most.get());
         assert!(most <= 2, "held {most} at once");
+    }
+
+    /// openat2-walk-raced: a walk the kernel answers `EAGAIN` — a rename
+    /// somewhere raced it — is asked again, and the place is opened; one
+    /// raced without end is still that error, after a bounded number of
+    /// walks. It was returned at the first: a file failed with "Resource
+    /// temporarily unavailable" because another process renamed something.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_walk_a_rename_raced_is_asked_again() {
+        use std::os::unix::io::AsRawFd as _;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let held = File::open(dir.path()).unwrap();
+        let walk = || {
+            super::openat2_beneath(
+                held.as_raw_fd(),
+                Path::new("sub"),
+                libc::O_PATH | libc::O_DIRECTORY,
+                0,
+            )
+        };
+        match walk() {
+            Err(error)
+                if matches!(error.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EPERM)) =>
+            {
+                eprintln!("no openat2 here ({error}): nothing to ask again");
+                return;
+            }
+            plain => drop(plain.expect("a plain walk")),
+        }
+
+        super::OPENAT2_RACED.with(|left| left.set(3));
+        let opened = walk();
+        assert_eq!(
+            super::OPENAT2_RACED.with(std::cell::Cell::get),
+            0,
+            "each raced walk was asked again"
+        );
+        opened.expect("opened by the walk that was not raced");
+
+        super::OPENAT2_RACED.with(|left| left.set(u32::MAX));
+        let refused = walk();
+        let left = super::OPENAT2_RACED.with(|left| left.replace(0));
+        assert_eq!(
+            refused.err().and_then(|error| error.raw_os_error()),
+            Some(libc::EAGAIN),
+            "raced without end, it is still the kernel's answer"
+        );
+        assert_eq!(
+            u32::MAX - left,
+            super::WALKS_ASKED_AGAIN + 1,
+            "and asked a bounded number of times"
+        );
     }
 
     /// cr-ecm39-6 (Linux): an ordinary path is found by the kernel's own walk

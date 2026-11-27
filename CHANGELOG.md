@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- On Linux a file could fail with "Resource temporarily unavailable" when
+  another program renamed a file at the moment blit opened its destination
+  through a symbolic link: the kernel reports that its check was
+  interrupted and may be asked again, and blit did not ask. It now does.
 - A destination file of the source's size whose modification time could
   not be read was written over by a copy, while `blit check` called the
   same pair an error. It is now one outcome: the file is not sent, the
