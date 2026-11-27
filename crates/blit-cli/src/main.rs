@@ -253,6 +253,11 @@ async fn run_command(
     if matches!(verb, Verb::Move) {
         crate::transfers::reject_move_filters(&args)?;
     } else {
+        // mirror-list-deletes-unlisted: `mirror` takes no list — refused
+        // first, as `move`'s filters are, before anything is read or kept.
+        if matches!(verb, Verb::Mirror) {
+            crate::transfers::reject_mirror_list(&args, TransferKind::Mirror)?;
+        }
         crate::transfers::absorb_pattern_files(&mut args).await?;
         // cr-ecm5-3: and the excludes are resolved against the source
         // once, here — what is validated, warned about, shown in the

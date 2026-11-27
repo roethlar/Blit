@@ -192,6 +192,12 @@ impl NormalizedTransferOperation {
             .with_context(|| format!("invalid compare_mode {}", spec.compare_mode))?;
         let mirror_mode = mirror_mode_from_proto(spec.mirror_mode)
             .with_context(|| format!("invalid mirror_mode {}", spec.mirror_mode))?;
+        // mirror-list-deletes-unlisted: the delegated request a daemon is
+        // handed holds no mirror of a list, whoever sent it.
+        refuse_a_listed_mirror(
+            matches!(mirror_mode, MirrorMode::FilteredSubset | MirrorMode::All),
+            spec.filter.as_ref(),
+        )?;
         if spec.ignore_existing && matches!(compare_mode, ComparisonMode::Force) {
             bail!("ignore_existing=true with compare_mode=Force is contradictory");
         }
@@ -273,6 +279,7 @@ pub(crate) fn filter_from_spec(spec: ProtoFilterSpec) -> Result<FileFilter> {
         globset::Glob::new(pat).with_context(|| format!("invalid exclude glob '{pat}'"))?;
     }
 
+    let listed_at_all = spec_holds_a_list(&spec);
     let mut filter = FileFilter::default();
     filter.include_files = spec.include;
     filter.exclude_files = spec.exclude;
@@ -285,15 +292,7 @@ pub(crate) fn filter_from_spec(spec: ProtoFilterSpec) -> Result<FileFilter> {
     if filter.min_age.is_some() || filter.max_age.is_some() {
         filter.reference_time = Some(SystemTime::now());
     }
-    // cr-ecm4-2: a list that was given is a list, however many names it
-    // holds — an empty one lets nothing pass, exactly as it does where it
-    // was read. (The two lists alone cannot tell "empty" from "none".)
-    if spec.files_from_set
-        || spec.files_from_root
-        || !spec.files_from.is_empty()
-        || !spec.files_from_raw.is_empty()
-        || !spec.files_from_unnamed.is_empty()
-    {
+    if listed_at_all {
         let mut listed = std::collections::HashSet::new();
         // cr-ecm11-1: the source itself, by the mark a list has for it.
         if spec.files_from_root {
@@ -326,6 +325,33 @@ pub(crate) fn filter_from_spec(spec: ProtoFilterSpec) -> Result<FileFilter> {
         .validate_globs()
         .map_err(|refusal| eyre::eyre!(refusal))?;
     Ok(filter)
+}
+
+/// Whether a wire filter holds a list of files — a `--files-from` list, or
+/// a retry's exact paths — whatever it names.
+///
+/// cr-ecm4-2: a list that was given is a list, however many names it
+/// holds — an empty one lets nothing pass, exactly as it does where it
+/// was read. (The two lists alone cannot tell "empty" from "none".)
+pub fn spec_holds_a_list(spec: &ProtoFilterSpec) -> bool {
+    spec.files_from_set
+        || spec.files_from_root
+        || !spec.files_from.is_empty()
+        || !spec.files_from_raw.is_empty()
+        || !spec.files_from_unnamed.is_empty()
+}
+
+/// mirror-list-deletes-unlisted: a mirror (`mirror`) asked for with a list
+/// in `filter` is refused, typed ([`MirrorListRefusal`]).
+///
+/// [`MirrorListRefusal`]: crate::transfer_session::MirrorListRefusal
+pub(crate) fn refuse_a_listed_mirror(mirror: bool, filter: Option<&ProtoFilterSpec>) -> Result<()> {
+    if mirror && filter.is_some_and(spec_holds_a_list) {
+        return Err(eyre::Report::new(
+            crate::transfer_session::MirrorListRefusal,
+        ));
+    }
+    Ok(())
 }
 
 /// cr-ecm7-1: one listed name off the wire, as this host's path. The wire
@@ -446,6 +472,10 @@ pub fn delegated_spec_from_options(
     options: &DelegatedSpecOptions,
 ) -> Result<TransferOperationSpec> {
     use crate::remote::endpoint::RemotePath;
+
+    // mirror-list-deletes-unlisted: refused here, before either daemon is
+    // contacted — both delegated entry points build their request here.
+    refuse_a_listed_mirror(options.mirror_mode, options.filter.as_ref())?;
 
     let (module, rel_path) = match &endpoint.path {
         RemotePath::Module { module, rel_path } => (module.clone(), rel_path.clone()),
@@ -687,11 +717,124 @@ mod delegated_spec_tests {
         assert!(normalized.resume.enabled);
         assert!(normalized.filter.is_some());
     }
+
+    /// mirror-list-deletes-unlisted: the delegated trigger is never built
+    /// for a mirror given a list of files — refused typed, under either
+    /// scope, whatever the list holds, before either daemon is contacted.
+    /// A copy with the list, and a mirror with patterns only, are built.
+    #[test]
+    fn a_delegated_mirror_of_a_list_is_never_built() {
+        let lists = [
+            FilterSpec {
+                files_from: vec!["a.txt".into()],
+                files_from_set: true,
+                ..Default::default()
+            },
+            FilterSpec {
+                files_from_set: true,
+                ..Default::default()
+            },
+            FilterSpec {
+                files_from_unnamed: vec!["./a.txt".into()],
+                files_from_set: true,
+                ..Default::default()
+            },
+            FilterSpec {
+                files_from: vec!["a.txt".into()],
+                files_from_set: true,
+                files_from_exact: true,
+                ..Default::default()
+            },
+        ];
+        for list in lists {
+            for delete_all_scope in [false, true] {
+                let opts = DelegatedSpecOptions {
+                    mirror_mode: true,
+                    delete_all_scope,
+                    filter: Some(list.clone()),
+                    ..DelegatedSpecOptions::default()
+                };
+                let refused = delegated_spec_from_options(&module_ep("x"), &opts)
+                    .expect_err("a mirror of a list is refused");
+                assert!(
+                    refused
+                        .downcast_ref::<crate::transfer_session::MirrorListRefusal>()
+                        .is_some(),
+                    "{list:?}, all {delete_all_scope}: {refused:#}"
+                );
+            }
+            let copy = DelegatedSpecOptions {
+                filter: Some(list.clone()),
+                ..DelegatedSpecOptions::default()
+            };
+            delegated_spec_from_options(&module_ep("x"), &copy).expect("a copy of a list");
+        }
+        let patterns = DelegatedSpecOptions {
+            mirror_mode: true,
+            filter: Some(FilterSpec {
+                exclude: vec!["*.tmp".into()],
+                ..Default::default()
+            }),
+            ..DelegatedSpecOptions::default()
+        };
+        delegated_spec_from_options(&module_ep("x"), &patterns).expect("a mirror of patterns");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// mirror-list-deletes-unlisted: a delegated request that asks for a
+    /// mirror together with a list of files — as an asker of an earlier
+    /// build sends it, or one that calls its list a retry's — is refused at
+    /// the gate every delegated request passes (`from_spec`), typed, under
+    /// either scope. The same request as a copy, and a mirror with no list,
+    /// are accepted.
+    #[test]
+    fn a_spec_that_mirrors_a_list_is_refused() {
+        let listed = |exact: bool, root: bool| ProtoFilterSpec {
+            files_from: if root { vec![] } else { vec!["a.txt".into()] },
+            files_from_set: !root,
+            files_from_root: root,
+            files_from_exact: exact,
+            ..ProtoFilterSpec::default()
+        };
+        for filter in [
+            listed(false, false),
+            listed(true, false),
+            listed(true, true),
+        ] {
+            for mirror in [ProtoMirrorMode::All, ProtoMirrorMode::FilteredSubset] {
+                let spec = TransferOperationSpec {
+                    mirror_mode: mirror as i32,
+                    filter: Some(filter.clone()),
+                    ..empty_spec()
+                };
+                let refused = NormalizedTransferOperation::from_spec(spec)
+                    .expect_err("a mirror of a list is refused");
+                assert!(
+                    refused
+                        .downcast_ref::<crate::transfer_session::MirrorListRefusal>()
+                        .is_some(),
+                    "{mirror:?}, {filter:?}: {refused:#}"
+                );
+            }
+            for off in [ProtoMirrorMode::Off, ProtoMirrorMode::Unspecified] {
+                let copy = TransferOperationSpec {
+                    mirror_mode: off as i32,
+                    filter: Some(filter.clone()),
+                    ..empty_spec()
+                };
+                NormalizedTransferOperation::from_spec(copy).expect("a copy of a list");
+            }
+        }
+        let mirror = TransferOperationSpec {
+            mirror_mode: ProtoMirrorMode::All as i32,
+            ..empty_spec()
+        };
+        NormalizedTransferOperation::from_spec(mirror).expect("a mirror with no list");
+    }
 
     /// JOB_LOGS review cr-jl4-2: a retry's file named by its exact bytes
     /// is listed by them on an origin that can hold such names, and on

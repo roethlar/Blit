@@ -143,6 +143,11 @@ pub async fn run_push_session(
     source: Arc<dyn TransferSource>,
     mut options: PushSessionOptions,
 ) -> Result<TransferSummary> {
+    // mirror-list-deletes-unlisted: refused before the daemon is contacted.
+    crate::remote::transfer::operation_spec::refuse_a_listed_mirror(
+        options.mirror_enabled,
+        options.filter.as_ref(),
+    )?;
     // ph-1: the perf facts this end needs, lifted before the option
     // fields are moved into `SessionOpen` / the instruments.
     let started = std::time::Instant::now();
@@ -421,6 +426,11 @@ pub async fn run_pull_session(
     dest_root: PathBuf,
     options: PullSessionOptions,
 ) -> Result<DestinationOutcome> {
+    // mirror-list-deletes-unlisted: refused before the daemon is contacted.
+    crate::remote::transfer::operation_spec::refuse_a_listed_mirror(
+        options.mirror_enabled,
+        options.filter.as_ref(),
+    )?;
     options
         .lifecycle_trace
         .attach_initiator_role(SessionPhaseRole::Destination);
@@ -442,6 +452,12 @@ pub async fn run_pull_session_with_client(
     dest_root: PathBuf,
     mut options: PullSessionOptions,
 ) -> Result<DestinationOutcome> {
+    // mirror-list-deletes-unlisted: and here, for a caller that connected
+    // itself (the delegated destination daemon) — before the RPC opens.
+    crate::remote::transfer::operation_spec::refuse_a_listed_mirror(
+        options.mirror_enabled,
+        options.filter.as_ref(),
+    )?;
     // ph-1: same lift as the push side — the perf facts are read before
     // the option fields move into the open / the instruments.
     let started = std::time::Instant::now();
@@ -767,6 +783,132 @@ mod endpoint_module_path_tests {
     fn empty_rel_path_is_the_module_root() {
         let (_, path) = endpoint_module_path(&endpoint(PathBuf::new())).expect("resolves");
         assert_eq!(path, "");
+    }
+}
+
+/// mirror-list-deletes-unlisted: the client's push and pull refuse a
+/// mirror given a list of files, typed, before the daemon is contacted —
+/// asked of a port nobody listens on, so a session that got as far as
+/// connecting fails another way. A copy with the same list does try to
+/// connect.
+#[cfg(test)]
+mod mirror_list_tests {
+    use super::*;
+    use crate::transfer_session::MirrorListRefusal;
+
+    /// A loopback endpoint nothing listens on.
+    fn nobody_there() -> RemoteEndpoint {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        RemoteEndpoint {
+            host: "127.0.0.1".into(),
+            port,
+            path: RemotePath::Module {
+                module: "m".into(),
+                rel_path: PathBuf::new(),
+            },
+        }
+    }
+
+    fn lists() -> Vec<FilterSpec> {
+        vec![
+            FilterSpec {
+                files_from: vec!["a.txt".into()],
+                files_from_set: true,
+                ..FilterSpec::default()
+            },
+            FilterSpec {
+                files_from_set: true,
+                ..FilterSpec::default()
+            },
+            FilterSpec {
+                files_from: vec!["a.txt".into()],
+                files_from_set: true,
+                files_from_exact: true,
+                ..FilterSpec::default()
+            },
+        ]
+    }
+
+    fn refused_as_itself(result: Result<impl Sized>, what: &str) {
+        match result {
+            Ok(_) => panic!("{what}: ran"),
+            Err(refused) => assert!(
+                refused.downcast_ref::<MirrorListRefusal>().is_some(),
+                "{what}: {refused:#}"
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn push_and_pull_refuse_a_mirror_of_a_list_before_connecting() {
+        let tmp = tempfile::tempdir().unwrap();
+        for list in lists() {
+            for kind in [MirrorMode::All, MirrorMode::FilteredSubset] {
+                let source: Arc<dyn TransferSource> =
+                    Arc::new(crate::remote::transfer::source::FsTransferSource::new(
+                        tmp.path().to_path_buf(),
+                    ));
+                let push = run_push_session(
+                    &nobody_there(),
+                    source,
+                    PushSessionOptions {
+                        filter: Some(list.clone()),
+                        mirror_enabled: true,
+                        mirror_kind: kind,
+                        ..PushSessionOptions::default()
+                    },
+                )
+                .await;
+                refused_as_itself(push, &format!("push {kind:?} {list:?}"));
+
+                let pull_options = || PullSessionOptions {
+                    filter: Some(list.clone()),
+                    mirror_enabled: true,
+                    mirror_kind: kind,
+                    ..PullSessionOptions::default()
+                };
+                let pull =
+                    run_pull_session(&nobody_there(), tmp.path().to_path_buf(), pull_options())
+                        .await;
+                refused_as_itself(pull, &format!("pull {kind:?} {list:?}"));
+
+                // A caller that connected itself (the delegated destination
+                // daemon): refused before the RPC opens.
+                let endpoint = nobody_there();
+                let channel = crate::client::endpoint(endpoint.control_plane_uri())
+                    .unwrap()
+                    .connect_lazy();
+                let client = BlitClient::new(crate::client::bounded(channel));
+                let pull = run_pull_session_with_client(
+                    client,
+                    &endpoint,
+                    tmp.path().to_path_buf(),
+                    pull_options(),
+                )
+                .await;
+                refused_as_itself(pull, &format!("pull with a client {kind:?} {list:?}"));
+            }
+            // A copy of the same list is no refusal: it gets as far as the
+            // daemon that is not there.
+            let copy = run_pull_session(
+                &nobody_there(),
+                tmp.path().to_path_buf(),
+                PullSessionOptions {
+                    filter: Some(list.clone()),
+                    ..PullSessionOptions::default()
+                },
+            )
+            .await
+            .expect_err("nobody is there");
+            assert!(
+                copy.downcast_ref::<MirrorListRefusal>().is_none(),
+                "{copy:#}"
+            );
+        }
     }
 }
 

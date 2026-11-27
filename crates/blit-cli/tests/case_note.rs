@@ -1288,82 +1288,29 @@ fn an_exclude_whose_rule_does_not_compile_is_refused_before_the_question() {
     }
 }
 
-/// `blit <args>` with a question in it: once the question is on the
-/// screen, `meanwhile` runs (it is given everything shown so far); then
-/// the answer is "y".
-fn answered_yes_after(scratch: &Path, args: &[&str], meanwhile: impl FnOnce(&str)) -> Ran {
-    use std::io::{Read as _, Write as _};
-    use std::sync::{Arc, Mutex};
-
-    let mut child = std::process::Command::new(cli_bin())
-        .arg("--config-dir")
-        .arg(scratch.join("settings"))
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn blit");
-    let shown = Arc::new(Mutex::new(Vec::new()));
-    let reader = {
-        let (mut stdout, shown) = (child.stdout.take().unwrap(), Arc::clone(&shown));
-        std::thread::spawn(move || {
-            let mut chunk = [0u8; 4096];
-            while let Ok(read) = stdout.read(&mut chunk) {
-                if read == 0 {
-                    break;
-                }
-                shown.lock().unwrap().extend_from_slice(&chunk[..read]);
-            }
-        })
-    };
-    let mut stderr = child.stderr.take().unwrap();
-    let said = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text);
-        text
-    });
-    let text_shown = || String::from_utf8_lossy(&shown.lock().unwrap()).into_owned();
-
-    let asked = std::time::Instant::now();
-    while !text_shown().contains("Continue?") {
-        assert!(
-            asked.elapsed() < Duration::from_secs(60),
-            "no question: {}",
-            text_shown()
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    meanwhile(&text_shown());
-    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
-    let status = child.wait().expect("wait for blit");
-    reader.join().unwrap();
-    Ran {
-        code: status.code(),
-        stdout: text_shown(),
-        stderr: said.join().unwrap(),
-    }
-}
-
-/// cr-ecm6-4: the list the question was asked about is the list that
-/// runs. `run_command` reads `--files-from` once, before anything is
-/// asked, for the job's record; the filter used to open the file again
-/// when it was built, after the answer. Changed from `first.txt` to
-/// `second.txt` while the question was open, the mirror copied
-/// `second.txt` — and its saved job replays `first.txt`. Now the run
-/// copies what the record holds.
+/// cr-ecm6-4 pinned here that the list a mirror's question was asked about
+/// is the list that runs. Since mirror-list-deletes-unlisted a mirror asks
+/// no question about a list: it takes none. `mirror --files-from` is
+/// refused before the list is read (a list that is not there is not
+/// reported missing), before the question (the `y` waiting on standard
+/// input is never read) and before a job is saved (`--save picked` keeps
+/// nothing). That a list is read once and the job keeps what ran is
+/// `copy`'s now, and stays pinned where it is decided:
+/// `blit_core::transfers::filter::tests::a_list_is_built_from_what_its_caller_read`,
+/// `run_log::tests::the_spec_keeps_the_list_the_run_started_with` and
+/// `saved_jobs::a_saved_job_runs_again_exactly_from_anywhere`.
 #[test]
-fn the_list_read_before_the_question_is_the_list_that_runs() {
+fn a_mirror_given_a_list_asks_nothing_reads_nothing_and_saves_nothing() {
     let tmp = tempdir().unwrap();
     let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
     write(&src, "first.txt");
     write(&src, "second.txt");
-    fs::create_dir_all(&dst).unwrap();
+    write(&dst, "extra.txt");
+    // Never written: a list that was read would be reported missing.
     let list = tmp.path().join("list.txt");
-    fs::write(&list, "first.txt\n").unwrap();
     let (from, to) = (with_slash(&src), with_slash(&dst));
 
-    let ran = answered_yes_after(
+    let ran = blit(
         tmp.path(),
         &[
             "mirror",
@@ -1374,21 +1321,34 @@ fn the_list_read_before_the_question_is_the_list_that_runs() {
             &from,
             &to,
         ],
-        |_shown| fs::write(&list, "second.txt\n").unwrap(),
+        Some("y\n"),
     );
-    assert_eq!(ran.code, Some(0), "{}", ran.all());
-    assert!(dst.join("first.txt").exists(), "{}", ran.all());
+    assert_eq!(ran.code, Some(1), "{}", ran.all());
     assert!(
-        !dst.join("second.txt").exists(),
-        "the list as it was when the command began\n{}",
+        ran.all().contains("mirror does not take --files-from"),
+        "{}",
         ran.all()
     );
+    assert!(
+        !ran.all().contains("files-from list"),
+        "the list is not read\n{}",
+        ran.all()
+    );
+    assert!(
+        !ran.all().contains(QUESTION),
+        "nothing asked\n{}",
+        ran.all()
+    );
+    assert!(dst.join("extra.txt").exists() && !dst.join("first.txt").exists());
 
-    // The saved job is that same list: run again, it copies the same file.
-    fs::remove_file(dst.join("first.txt")).unwrap();
+    // Nothing was saved: there is no job to run.
     let again = blit(tmp.path(), &["jobs", "run", "picked"], Some("y\n"));
-    assert_eq!(again.code, Some(0), "{}", again.all());
-    assert!(dst.join("first.txt").exists() && !dst.join("second.txt").exists());
+    assert_ne!(again.code, Some(0), "{}", again.all());
+    assert!(
+        again.all().contains("no saved job named picked"),
+        "{}",
+        again.all()
+    );
 }
 
 /// cr-ecm5-3: the filter resolved before the question is the filter that

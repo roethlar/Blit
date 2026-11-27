@@ -990,6 +990,122 @@ async fn unknown_module_refuses_the_session() {
     daemon.stop().await;
 }
 
+/// mirror-list-deletes-unlisted: a daemon asked — by any client, of any
+/// build — for a mirror together with a list of files refuses the session
+/// at OPEN, with a `PROTOCOL_VIOLATION` in the refusal's own words, before
+/// it accepts; nothing in its module changes. The open is built by hand,
+/// frame by frame, as a client of an earlier build of this contract sends
+/// it: this build's own client refuses before it sends anything. Both
+/// roles — the daemon as DESTINATION (a push, where the daemon deletes)
+/// and as SOURCE (a pull, where the asker deletes) — and every kind of
+/// list, a retry's exact paths too: no retry asks for a mirror.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hand_built_open_that_mirrors_a_list_is_refused_at_open() {
+    use blit_core::generated::transfer_frame::Frame;
+    use blit_core::generated::{
+        FilterSpec, MirrorMode, SessionHello, SessionOpen, TransferFrame, TransferRole,
+    };
+    use blit_core::transfer_session::transport::{grpc_client_transport, GRPC_CHANNEL_FRAMES};
+    use blit_core::transfer_session::{HelloConfig, MirrorListRefusal};
+
+    let daemon = Daemon::start(false).await;
+    write_tree(
+        &daemon.dest_root,
+        &[
+            ("a.txt", b"listed", 1_600_000_001),
+            ("only.txt", b"not listed", 1_600_000_002),
+            ("keep/deep.txt", b"not listed either", 1_600_000_003),
+        ],
+    );
+    std::fs::create_dir_all(daemon.dest_root.join("empty")).unwrap();
+    let before = collect_tree(&daemon.dest_root);
+    let lists = [
+        FilterSpec {
+            files_from: vec!["a.txt".into()],
+            files_from_set: true,
+            ..FilterSpec::default()
+        },
+        FilterSpec {
+            files_from_unnamed: vec!["./a.txt".into()],
+            files_from_set: true,
+            ..FilterSpec::default()
+        },
+        FilterSpec {
+            files_from_set: true,
+            ..FilterSpec::default()
+        },
+        FilterSpec {
+            files_from: vec!["a.txt".into()],
+            files_from_set: true,
+            files_from_exact: true,
+            ..FilterSpec::default()
+        },
+    ];
+    for role in [TransferRole::Source, TransferRole::Destination] {
+        for kind in [MirrorMode::All, MirrorMode::FilteredSubset] {
+            for list in &lists {
+                let case = format!("initiator {role:?}, {kind:?}, {list:?}");
+                let mut client = connect_transfer_client_with_trace(
+                    &daemon.endpoint,
+                    &TransferLifecycleTrace::disabled(),
+                )
+                .await
+                .expect("connect");
+                let (out_tx, out_rx) = tokio::sync::mpsc::channel(GRPC_CHANNEL_FRAMES);
+                let inbound = client
+                    .transfer(tokio_stream::wrappers::ReceiverStream::new(out_rx))
+                    .await
+                    .expect("the Transfer RPC opens")
+                    .into_inner();
+                let mut transport = grpc_client_transport(out_tx, inbound);
+                let hello = HelloConfig::default();
+                for frame in [
+                    Frame::Hello(SessionHello {
+                        build_id: hello.build_id,
+                        contract_version: hello.contract_version,
+                    }),
+                    Frame::Open(SessionOpen {
+                        initiator_role: role as i32,
+                        module: "test".into(),
+                        mirror_enabled: true,
+                        mirror_kind: kind as i32,
+                        filter: Some(list.clone()),
+                        in_stream_bytes: true,
+                        ..SessionOpen::default()
+                    }),
+                ] {
+                    transport
+                        .send(TransferFrame { frame: Some(frame) })
+                        .await
+                        .expect("send");
+                }
+                let mut refusal = None;
+                while let Some(frame) = transport.recv().await.expect("the daemon answers") {
+                    match frame.frame {
+                        Some(Frame::Hello(_)) => continue,
+                        Some(Frame::Error(error)) => {
+                            refusal = Some(error);
+                            break;
+                        }
+                        other => panic!("{case}: refused before anything else, not {other:?}"),
+                    }
+                }
+                let refusal = refusal.unwrap_or_else(|| panic!("{case}: no SessionError"));
+                assert_eq!(
+                    refusal.code,
+                    session_error::Code::ProtocolViolation as i32,
+                    "{case}: {}",
+                    refusal.message
+                );
+                assert_eq!(refusal.message, MirrorListRefusal.to_string(), "{case}");
+                assert_eq!(collect_tree(&daemon.dest_root), before, "{case}");
+                assert!(daemon.dest_root.join("empty").is_dir(), "{case}");
+            }
+        }
+    }
+    daemon.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn same_size_newer_destination_is_skipped_not_clobbered() {
     // The unified SizeMtime decision (finding doc compare section): the

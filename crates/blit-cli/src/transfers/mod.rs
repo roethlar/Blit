@@ -266,6 +266,27 @@ pub(crate) fn reject_move_filters(args: &TransferArgs) -> Result<()> {
     Ok(())
 }
 
+/// mirror-list-deletes-unlisted (`docs/plan/LIST_JOBS.md` slice 1):
+/// `mirror` takes no `--files-from`. A list chooses what is copied, and a
+/// mirror deletes what its source does not hold: read through a list,
+/// `mirror -y --delete-scope all --files-from list` deleted every
+/// destination file the list did not name — the whole destination when no
+/// line matched — and exited 0. Refused under every delete scope, with or
+/// without `-y` or `--dry-run`, before the list is read; asked FIRST by
+/// `run_command`, so no job is saved or replaced (cr-ecm4-4), and again
+/// where the command is dispatched — which is also where a saved or
+/// hand-edited job of an earlier build that holds `mirror` and a list is
+/// refused. A retry's list is not this option: a mirror's retry runs as a
+/// copy of the files that failed (`retry_only`), never as a mirror.
+pub(crate) fn reject_mirror_list(args: &TransferArgs, mode: TransferKind) -> Result<()> {
+    if mode.is_mirror() && args.files_from.is_some() {
+        return Err(eyre::Report::new(
+            blit_core::transfer_session::MirrorListRefusal,
+        ));
+    }
+    Ok(())
+}
+
 /// What `copy` and `mirror` refuse before any banner, warning or question:
 /// an option the route cannot honour, and a filter that cannot be used.
 /// One function, asked where the command is dispatched and — cr-ecm4-4 —
@@ -275,6 +296,9 @@ fn reject_transfer_options(
     mode: TransferKind,
     route: &TransferRoute,
 ) -> Result<()> {
+    // mirror-list-deletes-unlisted: before any other refusal, so the words
+    // a user meets are always these.
+    reject_mirror_list(args, mode)?;
     // R54-F1 (data-loss / silent bug): `--null` only works
     // correctly for LOCAL COPY. Outside that envelope it's
     // either destructive or silently ignored:

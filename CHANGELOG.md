@@ -666,6 +666,13 @@ holding one entry.
 
 ### Fixes
 
+- **`mirror` no longer takes `--files-from`.** Read through a list, `mirror
+  -y --delete-scope all --files-from LIST` deleted every destination file
+  the list did not name — the whole destination when no line matched — and
+  could exit 0. It is now refused before anything is read or changed, on
+  every route and by a daemon whoever asks; a saved job that holds a
+  `mirror` and a list is refused when run. `copy --files-from` is as it
+  was. **A script that mirrors with a list must be changed.**
 - `blit move --help` shows what `move` takes: the fourteen options it always
   refuses (`--dry-run`, `--detach`, the filters, `--ignore-existing`,
   `--null`, `--force`, `--ignore-times`, `--size-only`) and `--delete-scope`,

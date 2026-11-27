@@ -503,6 +503,109 @@ async fn delegated_mirror_purges_extraneous_locally() {
     dst.stop().await;
 }
 
+/// mirror-list-deletes-unlisted: a delegated request for a mirror together
+/// with a list of files — handed to the destination daemon as a client of
+/// an earlier build sends it — is refused at the request's gate, at the
+/// DELEGATION_REJECTED phase and in the refusal's own words, before the
+/// destination daemon contacts the source: no `Started`, and neither tree
+/// changes. Under either scope, with a list of names, one that names
+/// nothing, and a retry's exact paths (no retry asks for a mirror).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegated_mirror_of_a_list_is_refused_before_either_tree_changes() {
+    use blit_core::generated::delegated_pull_error::Phase;
+    use blit_core::generated::FilterSpec;
+    use blit_core::transfer_session::MirrorListRefusal;
+
+    let src = Daemon::start("srcmod", false).await;
+    let dst = Daemon::start("dstmod", true).await;
+    write_tree(&src.root, SRC_TREE);
+    write_tree(
+        &dst.root,
+        &[
+            ("a.txt", b"old", 1_500_000_000),
+            ("only.txt", b"not listed", 1_500_000_001),
+            ("keep/deep.txt", b"not listed either", 1_500_000_002),
+        ],
+    );
+    let tree = |root: &std::path::Path| {
+        let mut out = std::collections::BTreeMap::new();
+        for entry in walkdir_entries(root) {
+            let rel = entry.strip_prefix(root).unwrap().to_path_buf();
+            out.insert(rel, std::fs::read(&entry).ok());
+        }
+        out
+    };
+    let (src_before, dst_before) = (tree(&src.root), tree(&dst.root));
+    let lists = [
+        FilterSpec {
+            files_from: vec!["a.txt".into()],
+            files_from_set: true,
+            ..FilterSpec::default()
+        },
+        FilterSpec {
+            files_from_unnamed: vec!["./a.txt".into()],
+            files_from_set: true,
+            ..FilterSpec::default()
+        },
+        FilterSpec {
+            files_from: vec!["a.txt".into()],
+            files_from_set: true,
+            files_from_exact: true,
+            ..FilterSpec::default()
+        },
+    ];
+    for mirror in [MirrorMode::All, MirrorMode::FilteredSubset] {
+        for list in &lists {
+            let case = format!("{mirror:?}, {list:?}");
+            let events = run_delegated(
+                dst.port,
+                src.port,
+                "dstmod",
+                TransferOperationSpec {
+                    mirror_mode: mirror as i32,
+                    filter: Some(list.clone()),
+                    ..spec("srcmod")
+                },
+            )
+            .await;
+            let payloads: Vec<_> = events.iter().map(|e| e.payload.clone()).collect();
+            match payloads.as_slice() {
+                [Some(ProgressPayload::Error(error))] => {
+                    assert_eq!(error.phase, Phase::DelegationRejected as i32, "{case}");
+                    assert_eq!(
+                        error.upstream_message,
+                        MirrorListRefusal.to_string(),
+                        "{case}"
+                    );
+                }
+                other => panic!("{case}: refused and nothing else, not {other:?}"),
+            }
+            assert_eq!(tree(&dst.root), dst_before, "{case}: the destination");
+            assert_eq!(tree(&src.root), src_before, "{case}: the source");
+        }
+    }
+
+    src.stop().await;
+    dst.stop().await;
+}
+
+/// Every entry under `root`, directories included, deepest last.
+fn walkdir_entries(root: &std::path::Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path.clone());
+            }
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
+}
+
 /// cr-pfc4-1: a delegated MIRROR is the topology where the destination
 /// contains a per-file failure and still deletes extraneous entries
 /// (Q1(a)). The destination's

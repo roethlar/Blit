@@ -456,7 +456,8 @@ be given more than once; the others once.
 - `--match-case` — read every pattern exactly as typed. This is the
   default; saying it only silences the note below. The two cannot be given
   together.
-- `--files-from FILE` — take only the files FILE lists.
+- `--files-from FILE` — take only the files FILE lists. `copy` and `check`
+  only: `mirror` refuses it.
 - `--min-size SIZE`, `--max-size SIZE` — take only files of at least, at
   most, SIZE.
 - `--min-age DURATION`, `--max-age DURATION` — take only files last
@@ -525,7 +526,8 @@ with the spelling that names an entry really called that. A file that
 cannot be read stops the command.
 
 ### --files-from
-FILE lists files by their paths below the source, one per line. Spaces at
+For `copy` and `check`. FILE lists files by their paths below the source,
+one per line. Spaces at
 the start and end of a line are dropped; blank lines and lines that begin
 with `#` are skipped. Names are matched exactly; `--ignore-case` does not
 apply to them.
@@ -565,9 +567,11 @@ kept.
 source does not hold, including the ones the filter left out. When a
 filter is given, `mirror`'s question says so.
 
-With `--files-from`, only listed names are in reach under subset. A listed
-name the source lacks is reported as not landed, and is not deleted under
-either scope — so under subset nothing at all is deleted.
+`mirror` does not take `--files-from`: a list chooses files, and a mirror
+would delete what it does not name. It is refused before anything is read
+or changed, under either scope, with or without `-y`; so is a saved job
+that holds a `mirror` and a list. Use `copy --files-from` to copy the
+listed files.
 
 A destination directory the source does not have is deleted with
 everything in it, unless something in it is kept. Empty destination

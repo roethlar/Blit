@@ -83,7 +83,13 @@ pub enum Commands {
     #[command(after_long_help = format!("{PATH_SEMANTICS_HELP}\n\n{PATTERN_HELP}"))]
     Copy(TransferArgs),
     /// Mirror a directory, deleting extraneous files at destination (rsync-style slash semantics)
+    // mirror-list-deletes-unlisted: `mirror` takes no `--files-from` — a
+    // mirror read through a list deleted what the list did not name — and
+    // refuses it by name (`transfers::reject_mirror_list`); its help does
+    // not offer it. It still parses, which is what lets the refusal say why
+    // and what to use instead.
     #[command(after_long_help = format!("{PATH_SEMANTICS_HELP}\n\n{PATTERN_HELP}"))]
+    #[command(mut_arg("files_from", |arg| arg.hide(true)))]
     Mirror(TransferArgs),
     /// Move files (copy, then remove from the source what was carried; rsync-style slash semantics)
     // TRANSFER_RULINGS T4 (D-2026-11-27-4): `move`'s help offers only what
@@ -1152,6 +1158,16 @@ mod tests {
                 let help = rendered_help(verb, long);
                 let offered = offered_options(&help);
                 for option in NOT_TAKEN_BY_MOVE {
+                    // mirror-list-deletes-unlisted: `mirror` refuses a
+                    // list, and its help does not offer one.
+                    if verb == "mirror" && option == "--files-from" {
+                        assert!(
+                            !offered.contains(option),
+                            "`blit mirror {form}` offers --files-from, which mirror \
+                             refuses:\n{help}"
+                        );
+                        continue;
+                    }
                     assert!(
                         offered.contains(option),
                         "`blit {verb} {form}` does not offer {option}:\n{help}"

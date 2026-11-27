@@ -767,6 +767,60 @@ impl fmt::Display for SessionFault {
 
 impl std::error::Error for SessionFault {}
 
+/// mirror-list-deletes-unlisted (`docs/plan/LIST_JOBS.md` slice 1): a
+/// mirror was asked to take a list of files. A list chooses what is
+/// copied; a mirror deletes what its source does not hold, so a mirror
+/// read through a list deleted every destination file the list did not
+/// name — under `--delete-scope all` the whole destination when no line
+/// matched — and exited as if it had done what it was asked. Refused
+/// wherever a mirror can be started — the local session, the client's
+/// push and pull, the delegated request, a daemon asked by any client —
+/// before anything is read, copied or deleted.
+///
+/// A list of any kind is refused, the exact paths of a retry included: no
+/// retry asks for a mirror (a mirror's retry, in the run or by `blit jobs
+/// retry`, is a copy of the files that failed and deletes nothing), so a
+/// mirror that comes with one was not asked for by blit, and a peer
+/// cannot get past the refusal by calling its list a retry's.
+///
+/// Typed, so a caller tells the refusal by what it is: a front end, a
+/// test, the delegated handler. A daemon that refuses a session for it
+/// sends it as a `PROTOCOL_VIOLATION` at OPEN, in these words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MirrorListRefusal;
+
+impl fmt::Display for MirrorListRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "mirror does not take --files-from: a list chooses files, and a mirror would \
+             delete what it does not name. Use copy --files-from to copy the listed files.",
+        )
+    }
+}
+
+impl std::error::Error for MirrorListRefusal {}
+
+/// Whether `open` asks for a mirror together with a list of files — the
+/// combination [`MirrorListRefusal`] refuses. A mirror deletes only when
+/// `mirror_enabled` is set, whatever `mirror_kind` says.
+fn open_mirrors_a_list(open: &SessionOpen) -> bool {
+    open.mirror_enabled
+        && open
+            .filter
+            .as_ref()
+            .is_some_and(crate::remote::transfer::operation_spec::spec_holds_a_list)
+}
+
+/// [`open_mirrors_a_list`] as the refusal a responder sends at OPEN.
+fn refuse_a_listed_mirror(open: &SessionOpen) -> std::result::Result<(), SessionFault> {
+    if open_mirrors_a_list(open) {
+        return Err(SessionFault::protocol_violation(
+            MirrorListRefusal.to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Downcast a driver-internal error back to its fault, wrapping
 /// non-fault failures (fs errors, planner errors, transport failures)
 /// as INTERNAL — an end that aborts says why before closing. A
@@ -929,6 +983,10 @@ fn resume_negotiated(open: &SessionOpen) -> bool {
 }
 
 fn source_open_validator(open: &SessionOpen) -> std::result::Result<(), SessionFault> {
+    // mirror-list-deletes-unlisted: the SOURCE refuses too. On a pull the
+    // end that deletes is the asker, and an asker of an earlier build
+    // would delete what the list does not name.
+    refuse_a_listed_mirror(open)?;
     // otp-6a: filters are honored on the source scan (see
     // `source_send_half`). Validate the globs here so a malformed pattern
     // from a peer is refused at OPEN — peer-notified on the responder —
@@ -954,6 +1012,8 @@ fn destination_open_validator(open: &SessionOpen) -> std::result::Result<(), Ses
             ));
         }
     }
+    // mirror-list-deletes-unlisted: a mirror takes no list, whoever asks.
+    refuse_a_listed_mirror(open)?;
     // The dest enumerates its tree through this filter when scoping a
     // FilteredSubset mirror, so its globs must be valid — validate at OPEN
     // (peer-notified refusal), symmetric with `source_open_validator`.
@@ -1501,6 +1561,10 @@ pub async fn run_source(
         let declared = TransferRole::try_from(open.initiator_role);
         if declared != Ok(TransferRole::Source) {
             eyre::bail!("run_source initiator must declare TRANSFER_ROLE_SOURCE in SessionOpen");
+        }
+        // mirror-list-deletes-unlisted: refused as itself, before any frame.
+        if open_mirrors_a_list(open) {
+            return Err(eyre::Report::new(MirrorListRefusal));
         }
         if let Err(fault) = source_open_validator(open) {
             eyre::bail!("run_source initiator config unsupported: {fault}");
@@ -4206,6 +4270,10 @@ pub async fn run_destination(
                 eyre::bail!(
                     "run_destination initiator must declare TRANSFER_ROLE_DESTINATION in SessionOpen"
                 );
+            }
+            // mirror-list-deletes-unlisted: refused as itself, before any frame.
+            if open_mirrors_a_list(&open) {
+                return Err(eyre::Report::new(MirrorListRefusal));
             }
             if let Err(fault) = destination_open_validator(&open) {
                 eyre::bail!("run_destination initiator config unsupported: {fault}");
@@ -7600,6 +7668,188 @@ async fn receive_tar_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lists a mirror is refused with: a list of names, one holding no
+    /// name (only the marker says it was given), a list of lines that name
+    /// nothing, a retry's exact paths, and a retry of a source that is one
+    /// file.
+    fn every_kind_of_list() -> Vec<(&'static str, FilterSpec)> {
+        vec![
+            (
+                "a list of names",
+                FilterSpec {
+                    files_from: vec!["a.txt".into()],
+                    files_from_set: true,
+                    ..FilterSpec::default()
+                },
+            ),
+            (
+                "a list that names nothing",
+                FilterSpec {
+                    files_from_set: true,
+                    ..FilterSpec::default()
+                },
+            ),
+            (
+                "lines that name nothing",
+                FilterSpec {
+                    files_from_unnamed: vec!["./a.txt".into()],
+                    files_from_set: true,
+                    ..FilterSpec::default()
+                },
+            ),
+            (
+                "a retry's exact paths",
+                FilterSpec {
+                    files_from: vec!["a.txt".into()],
+                    files_from_set: true,
+                    files_from_exact: true,
+                    ..FilterSpec::default()
+                },
+            ),
+            (
+                "a retry of the source itself",
+                FilterSpec {
+                    files_from_root: true,
+                    files_from_exact: true,
+                    ..FilterSpec::default()
+                },
+            ),
+        ]
+    }
+
+    fn mirror_open(
+        role: TransferRole,
+        kind: MirrorMode,
+        filter: Option<FilterSpec>,
+    ) -> SessionOpen {
+        SessionOpen {
+            initiator_role: role as i32,
+            mirror_enabled: kind != MirrorMode::Off,
+            mirror_kind: kind as i32,
+            filter,
+            ..SessionOpen::default()
+        }
+    }
+
+    /// mirror-list-deletes-unlisted: a responder refuses at OPEN, on either
+    /// role, an open that asks for a mirror together with a list of any
+    /// kind — a `PROTOCOL_VIOLATION` in the refusal's own words, which is
+    /// what an asker of an earlier build is sent. A copy with the list, and
+    /// a mirror with no list (or only patterns), pass.
+    #[test]
+    fn an_open_that_mirrors_a_list_is_refused_on_either_role() {
+        type Validator = fn(&SessionOpen) -> std::result::Result<(), SessionFault>;
+        let validators: [(&str, Validator); 2] = [
+            ("source", source_open_validator),
+            ("destination", destination_open_validator),
+        ];
+        for (role, validate) in validators {
+            for kind in [MirrorMode::All, MirrorMode::FilteredSubset] {
+                for (what, list) in every_kind_of_list() {
+                    let open = mirror_open(TransferRole::Source, kind, Some(list.clone()));
+                    let fault = validate(&open).expect_err("refused at open");
+                    assert_eq!(
+                        fault.code,
+                        session_error::Code::ProtocolViolation,
+                        "{role}, {kind:?}, {what}"
+                    );
+                    assert_eq!(
+                        fault.message,
+                        MirrorListRefusal.to_string(),
+                        "{role}, {kind:?}, {what}: in the refusal's words"
+                    );
+                    let copy = mirror_open(TransferRole::Source, MirrorMode::Off, Some(list));
+                    validate(&copy).unwrap_or_else(|f| panic!("{role}, {what}: a copy: {f}"));
+                }
+                let patterns = FilterSpec {
+                    exclude: vec!["*.tmp".into()],
+                    ..FilterSpec::default()
+                };
+                for filter in [None, Some(patterns)] {
+                    validate(&mirror_open(TransferRole::Source, kind, filter))
+                        .unwrap_or_else(|f| panic!("{role}, {kind:?}: a mirror with no list: {f}"));
+                }
+            }
+        }
+    }
+
+    /// mirror-list-deletes-unlisted: an INITIATOR given such an open — a
+    /// SOURCE (push) or a DESTINATION (pull) — refuses it typed
+    /// ([`MirrorListRefusal`]) before it sends a frame: the peer's end of
+    /// the transport hears nothing.
+    #[tokio::test]
+    async fn an_initiator_refuses_to_open_a_mirror_of_a_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at_once = std::time::Duration::from_secs(10);
+        for (what, list) in every_kind_of_list() {
+            for kind in [MirrorMode::All, MirrorMode::FilteredSubset] {
+                // SOURCE initiator.
+                let (ours, mut theirs) = transport::in_process_pair();
+                let cfg = SourceSessionConfig {
+                    hello: HelloConfig::default(),
+                    endpoint: SessionEndpoint::initiator(mirror_open(
+                        TransferRole::Source,
+                        kind,
+                        Some(list.clone()),
+                    )),
+                    plan_options: PlanOptions::default(),
+                    data_plane_host: None,
+                    instruments: SourceInstruments::default(),
+                };
+                let source: Arc<dyn TransferSource> =
+                    Arc::new(FsTransferSource::new(tmp.path().to_path_buf()));
+                // Bounded: an initiator that did not refuse would wait for a
+                // peer HELLO that never comes.
+                let refused = tokio::time::timeout(at_once, run_source(cfg, ours, source))
+                    .await
+                    .unwrap_or_else(|_| panic!("source, {kind:?}, {what}: opened a session"))
+                    .expect_err(what);
+                assert!(
+                    refused.downcast_ref::<MirrorListRefusal>().is_some(),
+                    "source, {kind:?}, {what}: {refused:#}"
+                );
+                assert!(
+                    theirs.recv().await.unwrap_or(None).is_none(),
+                    "source, {kind:?}, {what}: no frame was sent"
+                );
+
+                // DESTINATION initiator.
+                let (ours, mut theirs) = transport::in_process_pair();
+                let cfg = DestinationSessionConfig {
+                    hello: HelloConfig::default(),
+                    endpoint: SessionEndpoint::initiator(mirror_open(
+                        TransferRole::Destination,
+                        kind,
+                        Some(list.clone()),
+                    )),
+                    data_plane_host: None,
+                    receiver_capacity: None,
+                    instruments: DestinationInstruments::default(),
+                    local_apply: None,
+                };
+                let refused = tokio::time::timeout(
+                    at_once,
+                    run_destination(
+                        cfg,
+                        ours,
+                        DestinationTarget::Fixed(tmp.path().to_path_buf()),
+                    ),
+                )
+                .await
+                .unwrap_or_else(|_| panic!("destination, {kind:?}, {what}: opened a session"))
+                .expect_err(what);
+                assert!(
+                    refused.downcast_ref::<MirrorListRefusal>().is_some(),
+                    "destination, {kind:?}, {what}: {refused:#}"
+                );
+                assert!(
+                    theirs.recv().await.unwrap_or(None).is_none(),
+                    "destination, {kind:?}, {what}: no frame was sent"
+                );
+            }
+        }
+    }
 
     /// EXCLUDE_CASE_MATCHING AC-10 (slice 1b): "a daemon handed such a
     /// pattern refuses at session open" — on either role. The open's

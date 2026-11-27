@@ -317,10 +317,12 @@ fn mirror_ignore_case_reaches_a_daemon_at_either_end() {
 }
 
 /// cr-ecm4-2: a `--files-from` list that holds no name overrides the
-/// patterns at a daemon as it does here: nothing is copied and nothing is
-/// in the deletion scope. Sent as it once was, the list read as "no list"
-/// at the peer, which then applied the include — pushed, the daemon took
-/// `new.JPG` and deleted its own `only.JPG`; pulled, it sent `new.JPG`.
+/// patterns at a daemon as it does here: nothing is copied. Sent as it
+/// once was, the list read as "no list" at the peer, which then applied
+/// the include — pushed, the daemon took `new.JPG`; pulled, it sent it.
+/// (This ran as a mirror, whose deletion scope the list also decided; a
+/// mirror takes no list since mirror-list-deletes-unlisted —
+/// `mirror_list_refusal.rs` — so the guard is a copy's.)
 #[test]
 fn a_list_that_holds_no_name_overrides_the_patterns_at_a_daemon_too() {
     let ctx = common::TestContext::new();
@@ -344,8 +346,7 @@ fn a_list_that_holds_no_name_overrides_the_patterns_at_a_daemon_too() {
         let (ok, said) = daemon_run(
             &ctx,
             &[
-                "mirror",
-                "--yes",
+                "copy",
                 "--ignore-case",
                 "--include",
                 "*.jpg",
@@ -362,20 +363,23 @@ fn a_list_that_holds_no_name_overrides_the_patterns_at_a_daemon_too() {
         );
         assert!(
             destination.join("only.JPG").exists() && destination.join("kept.txt").exists(),
-            "{route}: nothing is in the deletion scope\n{said}"
+            "{route}: the destination's own files stay\n{said}"
         );
     }
 }
 
 /// cr-ecm7-1: a listed name is the same folder and file between two local
 /// folders, pushed to a daemon and pulled from one — however the list
-/// writes its separators — and what the list does not name is neither
-/// copied nor, on a mirror, deleted. A name goes to a daemon by its
-/// components; it went as the text the listing machine writes a path in,
-/// which another kind of machine reads as another path.
+/// writes its separators — and what the list does not name is not copied.
+/// A name goes to a daemon by its components; it went as the text the
+/// listing machine writes a path in, which another kind of machine reads
+/// as another path.
 ///
 /// Where a file may itself be called `sub\name.txt` (not on Windows), the
-/// listed `sub/name.txt` is never that file: it is kept.
+/// listed `sub/name.txt` is never that file: it is kept. (This ran as a
+/// mirror, which also must not have deleted what the list does not name;
+/// a mirror takes no list since mirror-list-deletes-unlisted —
+/// `mirror_list_refusal.rs` — so the guard is a copy's.)
 #[test]
 fn a_listed_name_is_the_same_file_at_a_daemon() {
     let ctx = common::TestContext::new();
@@ -416,14 +420,7 @@ fn a_listed_name_is_the_same_file_at_a_daemon() {
         refill(destination, &theirs);
         let (ok, said) = daemon_run(
             &ctx,
-            &[
-                "mirror",
-                "--yes",
-                "--files-from",
-                list.to_str().unwrap(),
-                from,
-                to,
-            ],
+            &["copy", "--files-from", list.to_str().unwrap(), from, to],
         );
         assert!(ok, "{route}\n{said}");
         assert!(
@@ -595,6 +592,11 @@ fn an_include_reads_the_same_locally_and_through_a_daemon() {
 /// removed two empty directories nobody listed, and a local mirror removed
 /// one that both sides held. Locally, pushed to a daemon and pulled from
 /// one; with a list that names nothing, and with one that names a file.
+///
+/// mirror-list-deletes-unlisted: such a mirror deleted every FILE the list
+/// did not name under `--delete-scope all`, and it is refused now — so
+/// this guard asks that the refused mirror leave the destination's
+/// directories, and everything else, as they were, and copy nothing.
 #[test]
 fn under_a_list_of_names_a_mirror_leaves_unlisted_directories_alone() {
     let ctx = common::TestContext::new();
@@ -626,7 +628,7 @@ fn under_a_list_of_names_a_mirror_leaves_unlisted_directories_alone() {
             &local,
         ),
     ] {
-        for (list, copied) in [(&nothing, false), (&one, true)] {
+        for list in [&nothing, &one] {
             refill(source, &["listed.txt", "unlisted.txt"]);
             refill(destination, &["stale.txt"]);
             for dir in ["empty-on-both", "holds/empty-below"] {
@@ -646,11 +648,14 @@ fn under_a_list_of_names_a_mirror_leaves_unlisted_directories_alone() {
                 ],
             );
             let case = format!("{route}, {}", list.file_name().unwrap().to_string_lossy());
-            assert!(ok, "{case}\n{said}");
-            assert_eq!(
-                destination.join("listed.txt").exists(),
-                copied,
-                "{case}: what the list names is copied, and nothing else\n{said}"
+            assert!(!ok, "{case}: refused\n{said}");
+            assert!(
+                said.contains("mirror does not take --files-from"),
+                "{case}: refused for the list\n{said}"
+            );
+            assert!(
+                !destination.join("listed.txt").exists(),
+                "{case}: nothing is copied\n{said}"
             );
             assert!(!destination.join("unlisted.txt").exists(), "{case}\n{said}");
             for kept in [

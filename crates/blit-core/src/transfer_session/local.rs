@@ -763,6 +763,13 @@ pub async fn run_local_session(
     dst_root: &Path,
     options: LocalMirrorOptions,
 ) -> Result<LocalMirrorSummary> {
+    // mirror-list-deletes-unlisted: a mirror takes no list of files —
+    // refused before anything is read, made or deleted. The local open
+    // carries no filter (the filter rides `LocalApply` and the source
+    // chain), so the session's own check at OPEN cannot see it here.
+    if options.mirror && options.filter.files_from.is_some() {
+        return Err(eyre::Report::new(super::MirrorListRefusal));
+    }
     let started = Instant::now();
     // ls-1: resolve the probe once, here, so every phase folds into one
     // accumulator and the environment is read exactly once per session.
@@ -2485,6 +2492,141 @@ mod tests {
                 .expect("the rest of the manifest landed")
                 .len(),
             1_048_577
+        );
+    }
+
+    /// Every entry under `root` — a file by its bytes, a directory as
+    /// `None` — keyed by its path below `root`.
+    fn tree_of(root: &Path) -> std::collections::BTreeMap<String, Option<Vec<u8>>> {
+        fn walk(
+            root: &Path,
+            dir: &Path,
+            out: &mut std::collections::BTreeMap<String, Option<Vec<u8>>>,
+        ) {
+            for entry in std::fs::read_dir(dir).expect("read a folder of the tree") {
+                let path = entry.expect("an entry").path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if path.is_dir() {
+                    out.insert(rel, None);
+                    walk(root, &path, out);
+                } else {
+                    out.insert(rel, Some(std::fs::read(&path).expect("read a file")));
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    /// mirror-list-deletes-unlisted: the local session entry refuses a
+    /// mirror given a list of files — typed, under either delete scope,
+    /// with a list of names, one that names nothing and a retry's exact
+    /// paths alike, dry run or not — and nothing at either end changes. A
+    /// copy given the same list still runs. Measured before the refusal:
+    /// under `All`, every destination entry the list did not name deleted,
+    /// and with a list naming nothing, all of them.
+    #[tokio::test]
+    async fn a_local_mirror_given_a_list_is_refused_and_changes_nothing() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (src_root, dst_root) = (tmp.path().join("src"), tmp.path().join("dst"));
+        for (root, files) in [
+            (&src_root, &[("a.txt", "alpha"), ("sub/c.txt", "deep")][..]),
+            (
+                &dst_root,
+                &[
+                    ("a.txt", "old"),
+                    ("only.txt", "kept"),
+                    ("keep/p.txt", "kept"),
+                ],
+            ),
+        ] {
+            for (rel, body) in files {
+                let path = root.join(rel);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, body).unwrap();
+            }
+        }
+        std::fs::create_dir_all(dst_root.join("empty")).unwrap();
+        let (src_before, dst_before) = (tree_of(&src_root), tree_of(&dst_root));
+
+        let lists: [(&str, Vec<&str>, bool); 3] = [
+            ("a list of names", vec!["a.txt"], false),
+            ("a list that names nothing", vec![], false),
+            ("a retry's exact paths", vec!["a.txt"], true),
+        ];
+        for (what, names, exact) in lists {
+            for delete_scope in [
+                LocalMirrorDeleteScope::All,
+                LocalMirrorDeleteScope::FilteredSubset,
+            ] {
+                for dry_run in [false, true] {
+                    let mut filter = FileFilter::default();
+                    filter.files_from = Some(names.iter().map(PathBuf::from).collect());
+                    filter.files_from_exact = exact;
+                    let options = LocalMirrorOptions {
+                        mirror: true,
+                        delete_scope,
+                        dry_run,
+                        filter,
+                        perf_history: false,
+                        ..LocalMirrorOptions::default()
+                    };
+                    let case = format!("{what}, {delete_scope:?}, dry run {dry_run}");
+                    let refused = run_local_session(&src_root, &dst_root, options.clone())
+                        .await
+                        .expect_err(&case);
+                    assert!(
+                        refused
+                            .downcast_ref::<super::super::MirrorListRefusal>()
+                            .is_some(),
+                        "{case}: refused as itself: {refused:#}"
+                    );
+                    // The CLI's and the TUI's chokepoint says the same.
+                    let refused = crate::transfers::local::run(&src_root, &dst_root, options)
+                        .await
+                        .expect_err(&case);
+                    assert!(
+                        refused
+                            .chain()
+                            .any(|cause| cause.is::<super::super::MirrorListRefusal>()),
+                        "{case}: {refused:#}"
+                    );
+                    assert_eq!(tree_of(&dst_root), dst_before, "{case}: the destination");
+                    assert_eq!(tree_of(&src_root), src_before, "{case}: the source");
+                }
+            }
+        }
+
+        // A copy takes the list, as before: the one file named, nothing deleted.
+        let mut filter = FileFilter::default();
+        filter.files_from = Some([PathBuf::from("a.txt")].into_iter().collect());
+        let copied = run_local_session(
+            &src_root,
+            &dst_root,
+            LocalMirrorOptions {
+                mirror: false,
+                filter,
+                compare_mode: LocalCompareMode::Force,
+                perf_history: false,
+                ..LocalMirrorOptions::default()
+            },
+        )
+        .await
+        .expect("a copy with a list runs");
+        assert_eq!(copied.copied_files, 1);
+        assert_eq!(
+            std::fs::read_to_string(dst_root.join("a.txt")).unwrap(),
+            "alpha"
+        );
+        assert!(dst_root.join("only.txt").exists() && dst_root.join("keep/p.txt").exists());
+        assert!(
+            !dst_root.join("sub/c.txt").exists(),
+            "not listed: not copied"
         );
     }
 
