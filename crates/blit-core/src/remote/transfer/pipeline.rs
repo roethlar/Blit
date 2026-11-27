@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use eyre::{eyre, Context, Result};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use super::payload::{PreparedPayload, TransferPayload};
 use super::progress::{
@@ -205,23 +205,42 @@ enum SinkCommand {
 pub struct ElasticPipelineControl {
     tx: mpsc::UnboundedSender<SinkCommand>,
     sealed: AtomicBool,
+    /// cr-r49-3: turns true once the pipeline has met its first error.
+    failed: watch::Receiver<bool>,
 }
 
 /// Opaque receiver half consumed by [`execute_sink_pipeline_elastic`].
 pub struct ElasticPipelineCommands {
     rx: mpsc::UnboundedReceiver<SinkCommand>,
+    failed: watch::Sender<bool>,
 }
 
 impl ElasticPipelineControl {
     pub fn channel() -> (Self, ElasticPipelineCommands) {
         let (tx, rx) = mpsc::unbounded_channel();
+        let (failed_tx, failed) = watch::channel(false);
         (
             Self {
                 tx,
                 sealed: AtomicBool::new(false),
+                failed,
             },
-            ElasticPipelineCommands { rx },
+            ElasticPipelineCommands {
+                rx,
+                failed: failed_tx,
+            },
         )
+    }
+
+    /// cr-r49-3: a watch that turns true the moment the supervisor records
+    /// the pipeline's first error — a worker that failed (its socket given
+    /// up, a payload it could not prepare or write), a worker that
+    /// panicked, a membership change that could not be applied — and
+    /// stays false while it runs, after it ends cleanly, and when the
+    /// owner aborts it. It works before and after [`Self::seal`]: a closed
+    /// payload queue cannot say which of those it was.
+    pub fn failure_watch(&self) -> watch::Receiver<bool> {
+        self.failed.clone()
     }
 
     pub async fn add(&self, member: SinkMember) -> Result<MembershipOutcome> {
@@ -693,11 +712,26 @@ pub async fn execute_sink_pipeline_elastic(
     // — initial and added — has finished, which only happens once the
     // queue closed and drained (or errored/retired), so control is
     // moot beyond that point.
-    let mut control_rx = control_rx.map(|commands| commands.rx);
+    let (mut control_rx, failed) = match control_rx {
+        Some(commands) => (Some(commands.rx), Some(commands.failed)),
+        None => (None, None),
+    };
+    // cr-r49-3: the first error recorded is told to the owner at once
+    // ([`ElasticPipelineControl::failure_watch`]) — here, at the top of the
+    // turn after it was recorded, which every arm (a `continue` among
+    // them) reaches, and below once the loop has ended.
+    let tell_failure = |first_err: &Option<eyre::Report>| {
+        if first_err.is_some() {
+            if let Some(failed) = &failed {
+                failed.send_replace(true);
+            }
+        }
+    };
     let mut control_open = control_rx.is_some();
     let mut finish_requested = false;
     let mut first_err: Option<eyre::Report> = None;
     loop {
+        tell_failure(&first_err);
         if join_set.is_empty() && (!control_open || finish_requested) {
             break;
         }
@@ -1167,6 +1201,7 @@ pub async fn execute_sink_pipeline_elastic(
             }
         }
     }
+    tell_failure(&first_err);
     drop(work_rx);
     forwarder.abort();
     let _ = forwarder.await;

@@ -2454,7 +2454,21 @@ async fn source_send_half(
         membership_test_gate: instruments.dial_membership_test_gate.clone(),
     };
 
-    let result: Result<TransferSummary> = async {
+    // cr-r49-3 (cr-r46-3, the source's side): a send worker that fails —
+    // its socket given up at the write-stall limit, a payload it could not
+    // prepare — ends the session wherever the send half is waiting: in the
+    // walk, for the destination's next need, in a control send the
+    // destination is not reading (a manifest entry, a resize, the
+    // manifest's end), in the settlement of a resize after the payload
+    // queue is sealed. The whole send half runs inside the one
+    // construction, so a wait added to it later is cut short too.
+    let worker_failed = data_plane
+        .as_ref()
+        .map(data_plane::SourceDataPlane::worker_failed);
+    let raced: Option<Result<TransferSummary>> = tokio::select! {
+    biased;
+    () = worker_failure(worker_failed.as_ref()) => None,
+    result = async {
         // Streaming manifest: entries go out as enumeration produces them
         // (immediate start in every direction — plan §Design 2). The open
         // carries no source path (the source end owns its local endpoint) but
@@ -2647,14 +2661,6 @@ async fn source_send_half(
                             None => resize.proposals = None,
                         }
                         continue;
-                    }
-                    // cr-r46-3, the source's side: a send worker that
-                    // failed while the walk goes on (needs answered early,
-                    // over TCP) ends the session now, not at the next need
-                    // or after the walk.
-                    () = send_plane_stopped(data_plane.as_ref()) => {
-                        let dp = data_plane.as_ref().expect("only a TCP send pipeline stops");
-                        return Err(send_plane_stopped_error(dp, &mut events).await);
                     }
                     header = header_rx.recv() => header,
                 };
@@ -3140,8 +3146,20 @@ async fn source_send_half(
                 "source receive half ended before TransferSummary",
             ))),
         }
-    }
-    .await;
+    } => Some(result),
+    };
+    // cr-r49-3: the send half stopped where it waited because a send worker
+    // failed; the pipeline gives the failure, and a reason the destination
+    // frames is preferred as `prefer_peer_fault` rules.
+    let result = match raced {
+        Some(result) => result,
+        None => Err(match data_plane.as_ref() {
+            Some(dp) => send_plane_stopped_error(dp, &mut events).await,
+            None => eyre::Report::new(SessionFault::internal(
+                "a data-plane send worker failed after its plane had finished",
+            )),
+        }),
+    };
 
     if result.is_err() {
         if let Some(dp) = data_plane.as_mut() {
@@ -3209,18 +3227,7 @@ async fn drain_ready_source_events(
     Ok(())
 }
 
-/// cr-r46-3, the source's side: resolves once the TCP send pipeline has
-/// stopped taking payloads — a send worker failed — while this end waits on
-/// the control lane ([`data_plane::SourceDataPlane::stopped`]); never on the
-/// in-stream carrier. Cancel-safe.
-async fn send_plane_stopped(data_plane: Option<&data_plane::SourceDataPlane>) {
-    match data_plane {
-        Some(dp) => dp.stopped().await,
-        None => std::future::pending().await,
-    }
-}
-
-/// The error a stopped send pipeline ended with, the destination's framed
+/// The error a failed send pipeline ended with, the destination's framed
 /// reason preferred as [`prefer_peer_fault`] prefers it. Joining the
 /// pipeline for its error is raced against a fault the destination frames,
 /// so a send worker the break left waiting cannot hold this end either.
@@ -3280,14 +3287,6 @@ async fn wait_for_source_input(
                     resize,
                     small_file_probe,
                 ).await;
-            }
-            // cr-r46-3, the source's side: a send worker that failed while
-            // this end waits for the destination's next need ends the
-            // wait, rather than the destination's next word — which a
-            // destination wedged on its disk never sends.
-            () = send_plane_stopped(data_plane) => {
-                let dp = data_plane.expect("only a TCP send pipeline stops");
-                return Err(send_plane_stopped_error(dp, events).await);
             }
             proposal = proposal => {
                 match proposal {
@@ -3912,6 +3911,28 @@ fn peer_reason_window(report: &eyre::Report, window: std::time::Duration) -> std
         window
     } else {
         std::time::Duration::ZERO
+    }
+}
+
+/// cr-r49-3: the failure arm of the one construction every wait of a
+/// session end goes through while its data plane runs. Each end's whole
+/// driver — every wait for a control frame, every control send the peer
+/// may not be reading, every resize it settles, every long step of its own
+/// — is one arm of a biased `select!` whose other arm, polled first so a
+/// driver that is always ready cannot starve it, is this: it resolves once
+/// a worker of the plane has failed, and the driver is dropped where it
+/// waits (what it may be waiting in is safe to drop for an end about to
+/// fail: a blocking step aborts through its drop guard, the send pipeline
+/// and a receive worker's failure are kept in their planes) and the plane
+/// is asked for the failure. A wait added to the driver later is cut short
+/// too, without naming the failure. No plane, no failure: it never
+/// resolves. (A `select!` in place, not a function the driver is handed
+/// to: a debug build copies a future that large onto the stack at every
+/// move, and the sessions must fit a small stack — `tests/stack_budget.rs`.)
+async fn worker_failure(failed: Option<&data_plane::WorkerFailed>) {
+    match failed {
+        Some(failed) => failed.wait().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -5392,25 +5413,30 @@ async fn destination_session_inner(
     // data-plane receive does.
     let mut local_run = local_apply.as_ref().map(|la| la.start(progress.clone()));
 
-    let result: Result<DestinationOutcome> = async {
+    // cr-r46-3, cr-r49-3: a receive worker that fails — a socket given up
+    // at the stall limit among them — ends the session in either layout,
+    // wherever this loop is waiting: for the next control frame (a wedged
+    // source may never send one), in a control send the source is not
+    // reading (a `NeedBatch`, `NeedComplete`, a resize's acknowledgement),
+    // in a long step of its own (a chunk's diff hashing under
+    // `--checksum`, a resume's block hashes). The whole loop runs inside
+    // the one construction, so a wait added to it later is cut short too.
+    // A worker that ends cleanly does not end it. (The mirror's delete pass
+    // runs once `SourceDone` has joined every worker, so none is left to
+    // fail during it.)
+    let worker_failed = data_plane_recv
+        .as_ref()
+        .map(data_plane::DestRecvPlane::worker_failed);
+    // Whether the source has said `SourceDone`: it then frames no reason
+    // of its own, so a worker failing as the plane finishes is reported at
+    // once, as `prefer_peer_error` rules.
+    let mut source_said_done = false;
+    let raced: Option<Result<DestinationOutcome>> = tokio::select! {
+    biased;
+    () = worker_failure(worker_failed.as_ref()) => None,
+    result = async {
     loop {
-        // cr-r46-3: a receive worker that fails — a socket given up at the
-        // stall limit among them — wakes the session in either layout,
-        // rather than waiting for a control frame a wedged source may
-        // never send (its result was otherwise collected only at
-        // SourceDone). Biased to the failure, so a busy control stream
-        // cannot starve it; a worker that ends cleanly does not wake it.
-        let received = match data_plane_recv.as_mut() {
-            Some(plane) => tokio::select! {
-                biased;
-                failure = plane.failed() => {
-                    return Err(prefer_peer_error(transport, failure, receive_stall_limit).await);
-                }
-                received = transport.recv() => received?,
-            },
-            None => transport.recv().await?,
-        };
-        let received = match received {
+        let received = match transport.recv().await? {
             Some(f) => f,
             None => return Err(eyre::Report::new(SessionFault::closed("peer closed mid-session"))),
         };
@@ -6121,6 +6147,7 @@ async fn destination_session_inner(
                     .lock()
                     .expect("need ledger lock poisoned")
                     .source_done();
+                source_said_done = true;
                 // Completion, both carriers: the shared `outstanding`
                 // set must be empty (every granted need claimed exactly
                 // once). In-stream claims inline above; the data-plane
@@ -6483,8 +6510,29 @@ async fn destination_session_inner(
             }
         }
     }
-    }
-    .await;
+    } => Some(result),
+    };
+    // cr-r49-3: the loop stopped where it waited because a worker failed;
+    // the plane gives the failure (a worker that failed is collected at
+    // once), and the source's own framed reason is preferred as
+    // `prefer_peer_error` rules.
+    let result = match raced {
+        Some(result) => result,
+        None => Err(match data_plane_recv.as_mut() {
+            Some(plane) => {
+                let failure = plane.failed().await;
+                let window = if source_said_done {
+                    std::time::Duration::ZERO
+                } else {
+                    receive_stall_limit
+                };
+                prefer_peer_error(transport, failure, window).await
+            }
+            None => eyre::Report::new(SessionFault::internal(
+                "a data-plane worker failed after its plane had finished",
+            )),
+        }),
+    };
 
     if result.is_err() {
         let data_plane_was_live = data_plane_recv.is_some();
@@ -7461,6 +7509,7 @@ fn hash_file_abortable(path: &Path, abort: &AtomicBool) -> Result<Vec<u8>> {
     // cr-ecm30-5: through the one opener every comparison that hashes a
     // file shares.
     let mut file = crate::checksum::open_regular_file(path)?;
+    while_diff_hashing(path, abort);
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
@@ -7474,6 +7523,36 @@ fn hash_file_abortable(path: &Path, abort: &AtomicBool) -> Result<Vec<u8>> {
         hasher.update(&buf[..got]);
     }
     Ok(hasher.finalize().as_bytes().to_vec())
+}
+
+/// Test seam (cr-r49-3): runs once a destination file the diff hashes under
+/// `--checksum` is open, with the diff's abort flag — for a test to make
+/// that hash a long one, which the session ending cuts short. Keyed by
+/// path. Production never sets it.
+#[cfg(test)]
+pub(crate) type DiffHashHook = Arc<dyn Fn(&Path, &AtomicBool) + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) static DIFF_HASH_HOOKS: std::sync::Mutex<Vec<(PathBuf, DiffHashHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn while_diff_hashing(_path: &Path, _abort: &AtomicBool) {
+    #[cfg(test)]
+    {
+        let hooks: Vec<DiffHashHook> = DIFF_HASH_HOOKS
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(at, _)| at == _path)
+                    .map(|(_, hook)| Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(_path, _abort);
+        }
+    }
 }
 
 /// otp-7a: hash the destination's existing partial for one
@@ -12987,6 +13066,61 @@ mod tests {
         Result<DestinationOutcome>,
         Vec<crate::remote::transfer::session_phase::SessionPhaseEvent>,
     ) {
+        run_stall_session(
+            open,
+            source,
+            dst_root,
+            StallSessionHooks {
+                hold_after_manifest,
+                destination_tx: hold_first_need_batch.map(|hold| -> WrapTx {
+                    Box::new(move |inner| {
+                        Box::new(HoldFirstNeedBatch {
+                            inner,
+                            hold: Some(hold),
+                        })
+                    })
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    /// Wraps one end's control sends.
+    type WrapTx =
+        Box<dyn FnOnce(Box<dyn transport::FrameTx>) -> Box<dyn transport::FrameTx> + Send>;
+
+    /// What a guard does to a session [`run_stall_session`] runs.
+    #[derive(Default)]
+    struct StallSessionHooks {
+        /// As [`run_short_stall_session`]'s.
+        hold_after_manifest: Option<std::time::Duration>,
+        /// Wraps the destination's control sends.
+        destination_tx: Option<WrapTx>,
+        /// Wraps the source's control sends.
+        source_tx: Option<WrapTx>,
+        /// How long the whole session may take; a minute when unset. A
+        /// guard for a wait that hangs fails here, by this bound.
+        within: Option<std::time::Duration>,
+    }
+
+    /// [`run_short_stall_session`], with the hooks a guard needs.
+    async fn run_stall_session(
+        open: SessionOpen,
+        source: Arc<dyn TransferSource>,
+        dst_root: PathBuf,
+        hooks: StallSessionHooks,
+    ) -> (
+        Result<TransferSummary>,
+        Result<DestinationOutcome>,
+        Vec<crate::remote::transfer::session_phase::SessionPhaseEvent>,
+    ) {
+        let StallSessionHooks {
+            hold_after_manifest,
+            destination_tx,
+            source_tx,
+            within,
+        } = hooks;
         let initiator_role = open.initiator_role();
         let (source_endpoint, dest_endpoint, source_host, dest_host) = match initiator_role {
             TransferRole::Source => (
@@ -13035,21 +13169,16 @@ mod tests {
             },
             local_apply: None,
         };
-        let (source_transport, dest_transport) = loopback_pair();
-        let dest_transport = match hold_first_need_batch {
-            Some(hold) => {
-                let (tx, rx) = dest_transport.split();
-                transport::FrameTransport::new(
-                    Box::new(HoldFirstNeedBatch {
-                        inner: tx,
-                        hold: Some(hold),
-                    }),
-                    rx,
-                )
-                .with_local_addr(loopback())
+        let wrap = |transport: transport::FrameTransport, wrap: Option<WrapTx>| match wrap {
+            Some(wrap) => {
+                let (tx, rx) = transport.split();
+                transport::FrameTransport::new(wrap(tx), rx).with_local_addr(loopback())
             }
-            None => dest_transport,
+            None => transport,
         };
+        let (source_transport, dest_transport) = loopback_pair();
+        let source_transport = wrap(source_transport, source_tx);
+        let dest_transport = wrap(dest_transport, destination_tx);
         let session = tokio::spawn(async move {
             tokio::join!(
                 run_source(source_cfg, source_transport, source),
@@ -13067,14 +13196,60 @@ mod tests {
             tokio::time::sleep(hold).await;
             gate.release();
         }
-        let (source_result, destination_result) =
-            tokio::time::timeout(std::time::Duration::from_secs(60), session)
-                .await
-                .expect("session timed out")
-                .expect("session task panicked");
+        let within = within.unwrap_or(std::time::Duration::from_secs(60));
+        let (source_result, destination_result) = tokio::time::timeout(within, session)
+            .await
+            .unwrap_or_else(|_| panic!("session timed out: it did not end within {within:?}"))
+            .expect("session task panicked");
         drop(quiet_samples);
         let events = events.lock().unwrap().clone();
         (source_result, destination_result, events)
+    }
+
+    /// A control send held for ever: the `skip + 1`-th frame `holds` picks
+    /// never leaves — as a send to a peer that has stopped reading — while
+    /// every other frame, before and after, does. `held` is told when the
+    /// hold begins.
+    struct HoldFrameTx {
+        inner: Box<dyn transport::FrameTx>,
+        holds: fn(&Option<Frame>) -> bool,
+        skip: usize,
+        done: bool,
+        held: Arc<tokio::sync::Notify>,
+    }
+
+    impl HoldFrameTx {
+        fn wrap(
+            holds: fn(&Option<Frame>) -> bool,
+            skip: usize,
+            held: &Arc<tokio::sync::Notify>,
+        ) -> WrapTx {
+            let held = Arc::clone(held);
+            Box::new(move |inner| {
+                Box::new(HoldFrameTx {
+                    inner,
+                    holds,
+                    skip,
+                    done: false,
+                    held,
+                })
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl transport::FrameTx for HoldFrameTx {
+        async fn send(&mut self, frame: TransferFrame) -> Result<()> {
+            if !self.done && (self.holds)(&frame.frame) {
+                if self.skip == 0 {
+                    self.done = true;
+                    self.held.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                self.skip -= 1;
+            }
+            self.inner.send(frame).await
+        }
     }
 
     /// `checksum-idle-stall`, end to end: a `--checksum` copy of a tree
@@ -13595,6 +13770,615 @@ mod tests {
                 started.elapsed()
             );
             assert_destination_receive_tasks_stopped(&events);
+        }
+    }
+
+    // ----- cr-r49-3: a failed worker ends every wait the session makes. Each
+    // guard holds one end in a wait the old code made without watching its
+    // workers, and fails by its own bound (`within`) without the fix. -----
+
+    /// The destination's checks of one guard's ending: it ends with its
+    /// receive worker's stall (structured: `TimedOut`), the source is told,
+    /// and every receive task has stopped.
+    fn assert_ended_by_the_receive_stall(
+        source_result: Result<TransferSummary>,
+        destination_result: Result<DestinationOutcome>,
+        events: &[crate::remote::transfer::session_phase::SessionPhaseEvent],
+        initiator_role: TransferRole,
+    ) {
+        let destination = destination_result.expect_err(&format!(
+            "a wedged source cannot complete the session under {initiator_role:?}"
+        ));
+        let fault = destination
+            .downcast_ref::<SessionFault>()
+            .unwrap_or_else(|| panic!("an unstructured failure: {destination:#}"));
+        assert_eq!(
+            fault.io_kind,
+            Some(std::io::ErrorKind::TimedOut),
+            "the destination ends with its receive worker's stall under \
+             {initiator_role:?}: {destination:#}"
+        );
+        let source = source_result.expect_err("the wedged source does not succeed");
+        let told = source
+            .downcast_ref::<SessionFault>()
+            .unwrap_or_else(|| panic!("an unstructured failure: {source:#}"));
+        assert!(
+            told.peer_notified && told.code == fault.code,
+            "the source ends with the destination's fault under {initiator_role:?}: {source:#}"
+        );
+        assert_destination_receive_tasks_stopped(events);
+    }
+
+    /// `files` small files at a fresh source, an empty destination.
+    fn small_tree(files: usize) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_root = tmp.path().join("src");
+        let dst_root = tmp.path().join("dst");
+        std::fs::create_dir_all(&src_root).unwrap();
+        std::fs::create_dir_all(&dst_root).unwrap();
+        for index in 0..files {
+            std::fs::write(
+                src_root.join(format!("a{index:03}.txt")),
+                format!("{index}"),
+            )
+            .unwrap();
+        }
+        (tmp, src_root, dst_root)
+    }
+
+    fn tcp_open(initiator_role: TransferRole, compare_mode: ComparisonMode) -> SessionOpen {
+        SessionOpen {
+            initiator_role: initiator_role as i32,
+            compare_mode: compare_mode as i32,
+            in_stream_bytes: false,
+            ..Default::default()
+        }
+    }
+
+    /// cr-r49-3, the reviewer's case: the destination's `NeedComplete`
+    /// send is held — a source that has stopped reading its control lane —
+    /// while the source, asked for its files, wedges owing them. The
+    /// receive workers give their sockets up at the stall limit, and the
+    /// session ends with that stall although the destination is still in
+    /// its send — under either initiator. Without the fix it waited in the
+    /// send for ever (bounded here by `within`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_need_complete_send_does_not_outlast_a_receive_stall_in_both_layouts() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let (_tmp, src_root, dst_root) = small_tree(3);
+            let held = Arc::new(tokio::sync::Notify::new());
+            let (source_result, destination_result, events) = run_stall_session(
+                tcp_open(initiator_role, ComparisonMode::SizeMtime),
+                Arc::new(WedgedPayloadSource {
+                    inner: FsTransferSource::new(src_root),
+                }),
+                dst_root,
+                StallSessionHooks {
+                    destination_tx: Some(HoldFrameTx::wrap(
+                        |frame| matches!(frame, Some(Frame::NeedComplete(_))),
+                        0,
+                        &held,
+                    )),
+                    within: Some(SHORT_STALL_LIMIT * 10),
+                    ..Default::default()
+                },
+            )
+            .await;
+            tokio::time::timeout(std::time::Duration::from_secs(1), held.notified())
+                .await
+                .expect("the destination's NeedComplete send was held");
+            assert_ended_by_the_receive_stall(
+                source_result,
+                destination_result,
+                &events,
+                initiator_role,
+            );
+        }
+    }
+
+    /// cr-r49-3: a send blocked because the source stopped reading —
+    /// the destination's last `NeedBatch`, held — after an earlier batch
+    /// asked for bytes a wedged source never begins. The session ends with
+    /// the receive workers' stall although the destination is still in the
+    /// send — under either initiator. Without the fix it waited in the
+    /// send for ever (bounded by `within`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_need_batch_send_does_not_outlast_a_receive_stall_in_both_layouts() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let (_tmp, src_root, dst_root) = small_tree(DEST_DIFF_CHUNK + 1);
+            let held = Arc::new(tokio::sync::Notify::new());
+            let (source_result, destination_result, events) = run_stall_session(
+                tcp_open(initiator_role, ComparisonMode::SizeMtime),
+                Arc::new(WedgedPayloadSource {
+                    inner: FsTransferSource::new(src_root),
+                }),
+                dst_root,
+                StallSessionHooks {
+                    // The first chunk's batch leaves; the manifest's last
+                    // chunk's is held.
+                    destination_tx: Some(HoldFrameTx::wrap(
+                        |frame| matches!(frame, Some(Frame::NeedBatch(_))),
+                        1,
+                        &held,
+                    )),
+                    within: Some(SHORT_STALL_LIMIT * 10),
+                    ..Default::default()
+                },
+            )
+            .await;
+            tokio::time::timeout(std::time::Duration::from_secs(1), held.notified())
+                .await
+                .expect("the destination's last NeedBatch send was held");
+            assert_ended_by_the_receive_stall(
+                source_result,
+                destination_result,
+                &events,
+                initiator_role,
+            );
+        }
+    }
+
+    /// A source whose walk gives its entries in name order — so a test
+    /// knows which chunk of the destination's diff each falls in — and
+    /// whose every payload's preparation waits for ever, as a read from a
+    /// hung disk would (its files can still be opened, for the checksums
+    /// its walk takes under `--checksum`).
+    struct OrderedWedgedSource {
+        inner: FsTransferSource,
+    }
+
+    #[async_trait::async_trait]
+    impl TransferSource for OrderedWedgedSource {
+        fn scan(
+            &self,
+            filter: Option<crate::fs_enum::FileFilter>,
+            unreadable_paths: Arc<StdMutex<Vec<crate::remote::transfer::source::Unreadable>>>,
+        ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
+            let (mut walked, mut walk) = self.inner.scan(filter, unreadable_paths);
+            let (tx, rx) = mpsc::channel(16);
+            let task = tokio::spawn(async move {
+                let mut headers = Vec::new();
+                while let Some(header) = walked.recv().await {
+                    headers.push(header);
+                }
+                walk.finish().await?;
+                headers.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+                let sent = headers.len() as u64;
+                for header in headers {
+                    if tx.send(header).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(sent)
+            });
+            (rx, SourceScan::new(task))
+        }
+
+        async fn prepare_payload(&self, _payload: TransferPayload) -> Result<PreparedPayload> {
+            std::future::pending().await
+        }
+
+        async fn open_file(&self, header: &FileHeader) -> Result<OpenedSourceFile> {
+            self.inner.open_file(header).await
+        }
+
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+    }
+
+    /// cr-r49-3: a long step of the destination's own — its diff hashing a
+    /// file of the manifest's last chunk under `--checksum` — after an
+    /// earlier chunk asked for bytes a wedged source never begins. The
+    /// session ends with the receive workers' stall, and the hash is cut
+    /// short — under either initiator. Without the fix it waited for the
+    /// hash (thirty seconds here; bounded by `within`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_long_diff_hash_does_not_outlast_a_receive_stall_in_both_layouts() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            // The first chunk: files the destination lacks, asked for while
+            // the walk goes on. The last: one file it holds alike, hashed.
+            let (_tmp, src_root, dst_root) = small_tree(DEST_DIFF_CHUNK);
+            std::fs::write(src_root.join("b-hashed.bin"), b"alike").unwrap();
+            let hashed = dst_root.join("b-hashed.bin");
+            std::fs::write(&hashed, b"alike").unwrap();
+            let cut_short = Arc::new(AtomicBool::new(false));
+            let saw = Arc::clone(&cut_short);
+            DIFF_HASH_HOOKS.lock().unwrap().push((
+                hashed.clone(),
+                Arc::new(move |_path: &Path, abort: &AtomicBool| {
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                    while std::time::Instant::now() < until {
+                        if abort.load(Ordering::Acquire) {
+                            saw.store(true, Ordering::Release);
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }),
+            ));
+            let (source_result, destination_result, events) = run_stall_session(
+                tcp_open(initiator_role, ComparisonMode::Checksum),
+                Arc::new(OrderedWedgedSource {
+                    inner: FsTransferSource::new(src_root),
+                }),
+                dst_root,
+                StallSessionHooks {
+                    within: Some(SHORT_STALL_LIMIT * 10),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !cut_short.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            DIFF_HASH_HOOKS
+                .lock()
+                .unwrap()
+                .retain(|(at, _)| at != &hashed);
+            assert!(
+                cut_short.load(Ordering::Acquire),
+                "the hash under way was cut short under {initiator_role:?}"
+            );
+            assert_ended_by_the_receive_stall(
+                source_result,
+                destination_result,
+                &events,
+                initiator_role,
+            );
+        }
+    }
+
+    /// A source whose walk holds after `after` entries until `walk` is
+    /// released, and whose every payload's preparation waits for a permit
+    /// of `prepare` and then fails — a source that cannot read what it was
+    /// asked for.
+    struct HeldWalkFaultSource {
+        inner: FsTransferSource,
+        after: u64,
+        walk: Arc<DialTerminalTestGate>,
+        prepare: Arc<PayloadGate>,
+    }
+
+    #[async_trait::async_trait]
+    impl TransferSource for HeldWalkFaultSource {
+        fn scan(
+            &self,
+            filter: Option<crate::fs_enum::FileFilter>,
+            unreadable_paths: Arc<StdMutex<Vec<crate::remote::transfer::source::Unreadable>>>,
+        ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
+            let (mut walked, mut walk) = self.inner.scan(filter, unreadable_paths);
+            let (tx, rx) = mpsc::channel(16);
+            let after = self.after;
+            let gate = Arc::clone(&self.walk);
+            let task = tokio::spawn(async move {
+                let mut sent = 0u64;
+                while let Some(header) = walked.recv().await {
+                    if tx.send(header).await.is_err() {
+                        break;
+                    }
+                    sent += 1;
+                    if sent == after {
+                        gate.hold().await;
+                    }
+                }
+                drop(walked);
+                walk.finish().await?;
+                Ok(sent)
+            });
+            (rx, SourceScan::new(task))
+        }
+
+        async fn prepare_payload(&self, _payload: TransferPayload) -> Result<PreparedPayload> {
+            self.prepare.entered.fetch_add(1, Ordering::SeqCst);
+            self.prepare.changed.notify_waiters();
+            self.prepare
+                .permits
+                .acquire()
+                .await
+                .map_err(|_| eyre::eyre!("payload test gate closed"))?
+                .forget();
+            Err(eyre::eyre!("injected send worker fault"))
+        }
+
+        async fn open_file(&self, header: &FileHeader) -> Result<OpenedSourceFile> {
+            self.inner.open_file(header).await
+        }
+
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+    }
+
+    /// Both ends of one guard end with the source's own cause.
+    fn assert_both_ends_name_the_source_worker(
+        source_result: Result<TransferSummary>,
+        destination_result: Result<DestinationOutcome>,
+        initiator_role: TransferRole,
+    ) {
+        for (end, result) in [
+            ("source", source_result.err()),
+            ("destination", destination_result.err()),
+        ] {
+            let error = result
+                .unwrap_or_else(|| panic!("the {end} cannot succeed under {initiator_role:?}"));
+            let fault = error
+                .downcast_ref::<SessionFault>()
+                .unwrap_or_else(|| panic!("an unstructured failure: {error:#}"));
+            assert_eq!(
+                fault.code,
+                session_error::Code::DataPlaneFailed,
+                "the {end} ends with the source's cause under {initiator_role:?}: {error:#}"
+            );
+            assert!(
+                format!("{error:#}").contains("injected send worker fault"),
+                "the {end} names the source's cause under {initiator_role:?}: {error:#}"
+            );
+        }
+    }
+
+    /// cr-r49-3, the source's side: a control send the destination is not
+    /// reading — the next manifest entry, held — while needs answered
+    /// during the walk are being prepared; the source's send worker then
+    /// fails. The source ends at once with its own cause though it is still
+    /// in the send, and the destination, which noticed the socket given up
+    /// and waits for the source's reason, ends with it too — under either
+    /// initiator. Without the fix the source waited in the send for ever
+    /// (bounded by `within`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_manifest_send_does_not_outlast_a_send_worker_failure_in_both_layouts() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let (_tmp, src_root, dst_root) = small_tree(DEST_DIFF_CHUNK + 2);
+            let walk = DialTerminalTestGate::new();
+            let prepare = PayloadGate::new();
+            let held = Arc::new(tokio::sync::Notify::new());
+            let session = tokio::spawn(run_stall_session(
+                tcp_open(initiator_role, ComparisonMode::SizeMtime),
+                Arc::new(HeldWalkFaultSource {
+                    inner: FsTransferSource::new(src_root),
+                    after: DEST_DIFF_CHUNK as u64,
+                    walk: Arc::clone(&walk),
+                    prepare: Arc::clone(&prepare),
+                }),
+                dst_root,
+                StallSessionHooks {
+                    // The first chunk's entries leave; the next is held.
+                    source_tx: Some(HoldFrameTx::wrap(
+                        |frame| matches!(frame, Some(Frame::ManifestEntry(_))),
+                        DEST_DIFF_CHUNK,
+                        &held,
+                    )),
+                    within: Some(SHORT_STALL_LIMIT * 10),
+                    ..Default::default()
+                },
+            ));
+            // The first chunk is asked for while the walk holds; a send
+            // worker takes its first payload.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                prepare.wait_for_entered(1),
+            )
+            .await
+            .expect("a send worker is preparing a payload");
+            walk.release();
+            tokio::time::timeout(std::time::Duration::from_secs(10), held.notified())
+                .await
+                .expect("the source's next manifest entry is held");
+            let failed_at = std::time::Instant::now();
+            prepare.release(1024);
+            let (source_result, destination_result, _events) =
+                session.await.expect("session task panicked");
+            assert!(
+                failed_at.elapsed() < SHORT_STALL_LIMIT * 5,
+                "the source did not wait in its send: {:?}",
+                failed_at.elapsed()
+            );
+            assert_both_ends_name_the_source_worker(
+                source_result,
+                destination_result,
+                initiator_role,
+            );
+        }
+    }
+
+    /// A source whose payloads are held in preparation by `gate` (as
+    /// [`GatedTransferSource`]), and whose `late` file's preparation waits
+    /// for `late` and then fails.
+    struct LateFaultSource {
+        inner: FsTransferSource,
+        gate: Arc<PayloadGate>,
+        late: Arc<PayloadGate>,
+        late_name: &'static str,
+    }
+
+    #[async_trait::async_trait]
+    impl TransferSource for LateFaultSource {
+        fn scan(
+            &self,
+            filter: Option<crate::fs_enum::FileFilter>,
+            unreadable_paths: Arc<StdMutex<Vec<crate::remote::transfer::source::Unreadable>>>,
+        ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
+            self.inner.scan(filter, unreadable_paths)
+        }
+
+        async fn prepare_payload(&self, payload: TransferPayload) -> Result<PreparedPayload> {
+            self.gate.entered.fetch_add(1, Ordering::SeqCst);
+            self.gate.changed.notify_waiters();
+            let late = matches!(
+                &payload,
+                TransferPayload::File(header) if header.relative_path == self.late_name
+            );
+            if late {
+                self.late.entered.fetch_add(1, Ordering::SeqCst);
+                self.late.changed.notify_waiters();
+                self.late
+                    .permits
+                    .acquire()
+                    .await
+                    .map_err(|_| eyre::eyre!("late test gate closed"))?
+                    .forget();
+                return Err(eyre::eyre!("injected send worker fault"));
+            }
+            self.gate
+                .permits
+                .acquire()
+                .await
+                .map_err(|_| eyre::eyre!("payload test gate closed"))?
+                .forget();
+            self.inner.prepare_payload(payload).await
+        }
+
+        async fn open_file(&self, header: &FileHeader) -> Result<OpenedSourceFile> {
+            self.inner.open_file(header).await
+        }
+
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+    }
+
+    /// cr-r49-3, the reviewer's other case: the payload queue is sealed
+    /// with a resize's acknowledgement pending (the destination's, held)
+    /// when a send worker fails. The source ends at once with its own
+    /// cause instead of waiting for the acknowledgement, and the
+    /// destination, which noticed the socket given up and waits for the
+    /// source's reason, ends with it too. Without the fix the source
+    /// waited until the destination gave up waiting for that reason — a
+    /// stall limit, thirty seconds here (bounded by the guard's own limit).
+    async fn run_resize_pending_when_a_send_worker_fails(initiator_role: TransferRole) {
+        const LATE: &str = "payload-15.bin";
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_root = tmp.path().join("src");
+        let dst_root = tmp.path().join("dst");
+        std::fs::create_dir_all(&src_root).expect("source dir");
+        std::fs::create_dir_all(&dst_root).expect("destination dir");
+        let content = vec![0x6b; 129 * 1024];
+        for index in 0..16 {
+            std::fs::write(src_root.join(format!("payload-{index:02}.bin")), &content)
+                .expect("write fixture");
+        }
+        let open = tcp_open(initiator_role, ComparisonMode::SizeMtime);
+        let (source_endpoint, dest_endpoint, source_host, dest_host) = match initiator_role {
+            TransferRole::Source => (
+                SessionEndpoint::initiator(open),
+                SessionEndpoint::Responder,
+                Some("127.0.0.1".to_string()),
+                None,
+            ),
+            TransferRole::Destination => (
+                SessionEndpoint::Responder,
+                SessionEndpoint::initiator(open),
+                None,
+                Some("127.0.0.1".to_string()),
+            ),
+            TransferRole::Unspecified => unreachable!(),
+        };
+        let events: Arc<StdMutex<Vec<crate::remote::transfer::session_phase::SessionPhaseEvent>>> =
+            Arc::default();
+        let captured_events = Arc::clone(&events);
+        let phase_trace = SessionPhaseTrace::capture("resize-pending-fault", move |event| {
+            captured_events.lock().unwrap().push(event);
+        });
+        let (sample_tx, sample_rx) = mpsc::unbounded_channel();
+        let payload_gate = PayloadGate::new();
+        let late = PayloadGate::new();
+        let source: Arc<dyn TransferSource> = Arc::new(LateFaultSource {
+            inner: FsTransferSource::new(src_root),
+            gate: Arc::clone(&payload_gate),
+            late: Arc::clone(&late),
+            late_name: LATE,
+        });
+        let source_cfg = SourceSessionConfig {
+            hello: HelloConfig::default(),
+            endpoint: source_endpoint,
+            plan_options: PlanOptions::default(),
+            data_plane_host: source_host,
+            instruments: SourceInstruments {
+                session_phase_trace: phase_trace.clone(),
+                dial_test_samples: Some(Arc::new(StdMutex::new(Some(sample_rx)))),
+                ..Default::default()
+            },
+        };
+        let dest_cfg = DestinationSessionConfig {
+            hello: HelloConfig::default(),
+            endpoint: dest_endpoint,
+            data_plane_host: dest_host,
+            receiver_capacity: Some(constrained_profile(17)),
+            instruments: DestinationInstruments {
+                session_phase_trace: phase_trace,
+                ..Default::default()
+            },
+            local_apply: None,
+        };
+        // The acknowledgement is held for good: the resize stays pending.
+        let ack_gate = ResizeAckGate::new();
+        let (source_transport, destination_transport) = loopback_pair();
+        let (destination_tx, destination_rx) = destination_transport.split();
+        let destination_transport = FrameTransport::new(
+            Box::new(ResizeAckGateTx {
+                inner: destination_tx,
+                gate: Arc::clone(&ack_gate),
+            }),
+            destination_rx,
+        )
+        .with_local_addr(loopback());
+        let session = tokio::spawn(async move {
+            tokio::join!(
+                run_source(source_cfg, source_transport, source),
+                run_destination(
+                    dest_cfg,
+                    destination_transport,
+                    DestinationTarget::Fixed(dst_root)
+                ),
+            )
+        });
+
+        payload_gate.wait_for_entered(4).await;
+        for _ in 0..3 {
+            let observed = submit_dial_sample(&sample_tx, 1024, 0.0).await;
+            assert_eq!(observed.proposal, None);
+        }
+        let (reply, _pending_reply) = tokio::sync::oneshot::channel();
+        sample_tx
+            .send(DialTestSample {
+                delta_bytes: 1024,
+                blocked_ratio: 0.0,
+                reply,
+            })
+            .expect("test tuner remains alive");
+        ack_gate.wait_until_entered().await;
+        payload_gate.release(64);
+        wait_for_captured_phase(&events, SessionPhaseRole::Source, "membership_sealed").await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), late.wait_for_entered(1))
+            .await
+            .expect("the late payload is being prepared");
+        let failed_at = std::time::Instant::now();
+        late.release(1);
+
+        let (source_result, destination_result) =
+            tokio::time::timeout(SHORT_STALL_LIMIT * 10, session)
+                .await
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "session timed out under {initiator_role:?}: the source waited for the \
+                         resize's acknowledgement after its send worker failed"
+                    )
+                })
+                .expect("resize-pending session task panicked");
+        assert!(
+            failed_at.elapsed() < SHORT_STALL_LIMIT * 5,
+            "the source did not wait for the acknowledgement: {:?}",
+            failed_at.elapsed()
+        );
+        assert_both_ends_name_the_source_worker(source_result, destination_result, initiator_role);
+        drop(sample_tx);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_send_worker_that_fails_while_a_resize_settles_ends_the_session_in_both_layouts() {
+        for role in [TransferRole::Source, TransferRole::Destination] {
+            run_resize_pending_when_a_send_worker_fails(role).await;
         }
     }
 

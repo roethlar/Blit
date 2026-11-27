@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- A transfer could still hang after one of its data connections had failed,
+  when it was waiting on something other than the next message — a change
+  in the number of connections not yet acknowledged, a message it could not
+  send because the other end had stopped reading. A failed connection now
+  ends every such wait, at either end.
 - **One symbolic link at the destination that pointed outside it ended the
   whole run** (`PROTOCOL_VIOLATION: … escapes the destination root`), and
   nothing else was copied. The link is still never written through; the
