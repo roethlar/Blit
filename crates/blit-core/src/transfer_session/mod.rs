@@ -2211,8 +2211,17 @@ async fn source_send_half(
         // cr-uv5-2: a move's account is written from what the walk SEES of
         // each file — cr-uv6-4: THIS scan's walk, whose record comes back
         // with it and is nobody else's.
-        let moving = negotiated.open.source_removed_after
-            && negotiated.open.initiator_role() == TransferRole::Destination;
+        //
+        // local-move-loses-uncarried: for every move, whichever end began
+        // it. It was kept only when the OTHER end began the session (a
+        // move from a daemon); a move whose source is the initiator's own
+        // — to this machine, or to a daemon — kept none, and its removal
+        // took the whole source.
+        let moving = negotiated.open.source_removed_after;
+        // Who asks for the removal: the other end, which is handed the
+        // ticket on the wire — or this end's own caller, handed it with
+        // the summary this returns.
+        let removed_by_peer = negotiated.open.initiator_role() == TransferRole::Destination;
         let (mut header_rx, mut scan) = if moving {
             scan_source.scan_seeing(None, Arc::clone(&unreadable), true)
         } else {
@@ -2447,7 +2456,14 @@ async fn source_send_half(
             scan_complete,
             scan_failures,
             scan_failures_dropped,
-            sent_ticket,
+            // A ticket answers in this process only: it goes to the other
+            // end when that end will ask this one to remove, and nowhere
+            // when this end's own caller will.
+            sent_ticket: if removed_by_peer {
+                sent_ticket
+            } else {
+                Vec::new()
+            },
         })))
         .await?;
         if let Some(trace) = &phase_trace {
@@ -2763,6 +2779,14 @@ async fn source_send_half(
                     }
                 }
                 finish_small_file_probe(small_file_probe.as_ref()).await;
+                // local-move-loses-uncarried: the end that began the
+                // session holds the source, and its caller removes it:
+                // the ticket for this end's account goes back with the
+                // summary — this end's own, never what a peer said.
+                let mut summary = summary;
+                if !removed_by_peer {
+                    summary.source_ticket = move_ticket;
+                }
                 Ok(summary)
             }
             Some(SourceEvent::Fault(fault)) => Err(eyre::Report::new(fault)),

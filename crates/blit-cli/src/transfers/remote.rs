@@ -517,6 +517,9 @@ async fn run_remote_push_transfer_inner(
         // the unreadable accumulator fails the call, and the deferred
         // print + source-delete gate never fire.
         require_complete_scan: mirror_mode,
+        // local-move-loses-uncarried: and a move removes what it sent, by
+        // the account this end keeps of it.
+        source_removed_after: move_verb,
         drop_windows_metadata: args.drop_windows_metadata,
         resume: args.resume,
         resume_block_size: 0, // destination default (1 MiB)

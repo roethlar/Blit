@@ -312,14 +312,18 @@ pub enum Content {
 pub enum MetKind {
     File,
     Link,
+    Directory,
     Other,
 }
 
-/// Asked of each entry that is no directory before it is removed, with
-/// its path below the operand (empty for the operand itself): `Some` is
-/// why it STAYS — it is left where it is and reported with that reason —
-/// and `None` lets it go (cr-uv3-1). Directories are not asked about:
-/// one goes when what was removed below it leaves it empty.
+/// Asked of each entry before it is removed, with its path below the
+/// operand (empty for the operand itself): `Some` is why it STAYS — it is
+/// left where it is and reported with that reason, and the directories
+/// above it stay with it — and `None` lets it go (cr-uv3-1). An entry
+/// that is no directory is asked about before it goes; a directory
+/// (local-move-loses-uncarried) once what was removed below it has left
+/// it empty, just before it is removed by itself — never with anything
+/// in it — and only if nothing below it stayed.
 pub type Keep<'a> = &'a dyn Fn(&Path, &Met) -> Option<std::io::Error>;
 
 /// How [`remove_as_rm`] treats one operand: `rm`'s own two options.
@@ -595,9 +599,10 @@ pub fn remove_as_rm_reporting(
 }
 
 /// [`remove_as_rm_reporting`], asking `keep` of each entry that is no
-/// directory before it goes (cr-uv3-1). What `keep` holds back is told to
-/// `failed` like any entry that could not be removed, and the directories
-/// above it stay with it.
+/// directory before it goes (cr-uv3-1), and of each directory once it is
+/// empty, before it is removed by itself (local-move-loses-uncarried; see
+/// [`Keep`]). What `keep` holds back is told to `failed` like any entry
+/// that could not be removed, and the directories above it stay with it.
 pub fn remove_what_may_go(
     target: &Path,
     as_directory: bool,
@@ -764,9 +769,12 @@ fn remove_operand(
         // It cannot be read, so it cannot be emptied — and it may be
         // empty: `rm` finds out by removing it (cr-uv2-4).
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            match above.remove(&name, true) {
-                Ok(()) => removal.removed += 1,
-                Err(_) => removal.fail(PathBuf::new(), error),
+            match directory_stays(keep, &above, &name, Path::new("")) {
+                Some(stays) => removal.fail(PathBuf::new(), stays),
+                None => match above.remove(&name, true) {
+                    Ok(()) => removal.removed += 1,
+                    Err(_) => removal.fail(PathBuf::new(), error),
+                },
             }
             return Ok(());
         }
@@ -791,12 +799,18 @@ fn remove_operand(
             } = frames.pop().expect("the frame just read");
             drop(dir);
             if !kept {
-                // By its name, in the directory that listed it.
+                // By its name, in the directory that listed it — and, for
+                // a move (local-move-loses-uncarried), only a directory
+                // its walk read.
                 let within: &dyn anchored::ByName = match frames.last() {
                     Some(frame) => &frame.dir,
                     None => &above,
                 };
-                match within.remove(&name, true) {
+                let removed = match directory_stays(keep, within, &name, &relative_path) {
+                    Some(stays) => Err(stays),
+                    None => within.remove(&name, true),
+                };
+                match removed {
                     Ok(()) => removal.removed += 1,
                     Err(error) => {
                         removal.fail(relative_path, error);
@@ -846,12 +860,18 @@ fn remove_operand(
                     // Not to be read: removed if it is empty, as `rm`
                     // removes it, and reported if it is not (cr-uv2-4).
                     Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                        match frame.dir.remove(&name, true) {
-                            Ok(()) => removal.removed += 1,
-                            Err(_) => {
+                        match directory_stays(keep, &frame.dir, &name, &relative_path) {
+                            Some(stays) => {
                                 frame.kept = true;
-                                removal.fail(relative_path, error);
+                                removal.fail(relative_path, stays);
                             }
+                            None => match frame.dir.remove(&name, true) {
+                                Ok(()) => removal.removed += 1,
+                                Err(_) => {
+                                    frame.kept = true;
+                                    removal.fail(relative_path, error);
+                                }
+                            },
                         }
                         continue;
                     }
@@ -881,6 +901,25 @@ fn remove_operand(
         }
     }
     Ok(())
+}
+
+/// local-move-loses-uncarried: why the directory called `name` in
+/// `within` — empty, or as empty as it will get — stays, when there is a
+/// `keep` to ask: it as it stands by that name now, the entry itself and
+/// never what a link there points to. `None` lets it go. With no `keep`,
+/// `None`.
+#[cfg(unix)]
+fn directory_stays(
+    keep: Option<Keep<'_>>,
+    within: &dyn anchored::ByName,
+    name: &std::ffi::CStr,
+    relative_path: &Path,
+) -> Option<std::io::Error> {
+    let keep = keep?;
+    match within.met(name) {
+        Ok(met) => keep(relative_path, &met),
+        Err(error) => Some(error),
+    }
 }
 
 /// The files one removal has taken a name of while they had others
@@ -1082,6 +1121,8 @@ fn met_by_path(metadata: &std::fs::Metadata) -> Met {
         MetKind::File
     } else if metadata.file_type().is_symlink() {
         MetKind::Link
+    } else if metadata.file_type().is_dir() {
+        MetKind::Directory
     } else {
         MetKind::Other
     };
@@ -1144,6 +1185,17 @@ fn remove_tree_asking(
             .to_path_buf();
         if entry.file_type().is_dir() {
             if holding.contains(path) {
+                continue;
+            }
+            // local-move-loses-uncarried: a directory is asked about too,
+            // before it goes — one the move did not read stays.
+            let stays = match std::fs::symlink_metadata(path) {
+                Ok(metadata) => keep(&relative_path, &met_by_path(&metadata)),
+                Err(error) => Some(error),
+            };
+            if let Some(error) = stays {
+                stayed(&mut holding, path);
+                removal.fail(relative_path, error);
                 continue;
             }
             match std::fs::remove_dir(path) {
@@ -1336,6 +1388,7 @@ mod anchored {
             let kind = match found.st_mode & libc::S_IFMT {
                 libc::S_IFREG => super::MetKind::File,
                 libc::S_IFLNK => super::MetKind::Link,
+                libc::S_IFDIR => super::MetKind::Directory,
                 _ => super::MetKind::Other,
             };
             #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
@@ -2184,6 +2237,10 @@ mod rm_tests {
     #[cfg(unix)]
     fn removed_for_a_move(root: &Path, operand: &str, held: &[Held]) -> Vec<String> {
         let keep = |path: &Path, met: &Met| {
+            // Every directory here is one the walk read.
+            if met.kind == MetKind::Directory {
+                return None;
+            }
             let holds = met.kind == MetKind::File
                 && held.iter().any(|(name, version, content)| {
                     name == path

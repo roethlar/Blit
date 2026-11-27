@@ -807,3 +807,67 @@ where
         join: Some(join),
     }
 }
+
+// ---------------------------------------------------------------
+// local-move-loses-uncarried: the finding's tree, for every route.
+// ---------------------------------------------------------------
+
+/// A symbolic link at `link` holding `target`, made as a link to a
+/// directory when `to_directory`. `false` where none can be made: Windows
+/// makes one only for a privileged user, or in developer mode — and only
+/// what needs links is then left out of a test.
+pub fn symlink(target: &str, link: &Path, to_directory: bool) -> bool {
+    #[cfg(unix)]
+    {
+        let _ = to_directory;
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        if to_directory {
+            std::os::windows::fs::symlink_dir(target, link).is_ok()
+        } else {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, link, to_directory);
+        false
+    }
+}
+
+/// The finding's tree (local-move-loses-uncarried), under `root`: one
+/// file, `a.txt`; a link to it, a link to a directory, a link out of the
+/// tree and one to nothing; an empty directory, `sub/empty`; and a
+/// directory holding only a link, `onlylinks`. Returns the source and
+/// the links made, each with the text it holds — none where no link can
+/// be made.
+pub fn finding_tree(root: &Path) -> (PathBuf, Vec<(&'static str, &'static str)>) {
+    let src = root.join("src");
+    fs::create_dir_all(src.join("sub/empty")).unwrap();
+    fs::create_dir_all(src.join("onlylinks")).unwrap();
+    fs::create_dir_all(root.join("elsewhere")).unwrap();
+    fs::write(root.join("elsewhere/target.txt"), b"out of the tree").unwrap();
+    fs::write(src.join("a.txt"), b"hello").unwrap();
+    let mut links = Vec::new();
+    for (name, target, to_directory) in [
+        ("link-to-file", "a.txt", false),
+        ("link-to-dir", "sub", true),
+        ("onlylinks/out", "../../elsewhere/target.txt", false),
+        ("dangling", "nowhere", false),
+    ] {
+        if symlink(target, &src.join(name), to_directory) {
+            links.push((name, target));
+        }
+    }
+    (src, links)
+}
+
+/// Where a move names an entry NAME (written with a slash between its
+/// names) below a source typed as TYPED: the typed path with the
+/// entry's names after it, as this system joins them.
+pub fn entry_below(typed: &str, name: &str) -> PathBuf {
+    name.split('/')
+        .fold(PathBuf::from(typed), |at, part| at.join(part))
+}

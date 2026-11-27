@@ -3,7 +3,7 @@ use std::process::Command;
 use std::time::Duration;
 
 mod common;
-use common::{run_with_timeout, TestContext};
+use common::{entry_below, finding_tree, run_with_timeout, symlink, TestContext};
 
 #[test]
 fn test_remote_move_local_to_remote() {
@@ -570,6 +570,121 @@ fn a_move_removes_what_it_sent_and_leaves_what_it_did_not() {
         whole.join("sub/inner.txt").exists() && !incoming.exists(),
         "{said}"
     );
+}
+
+/// local-move-loses-uncarried: a move FROM this machine to a daemon is
+/// held to the rule a move from a daemon follows. Its source end is this
+/// process, and it removed the source whole (`remove_dir_all`) once the
+/// copy ended well: the finding's tree — one file; links to it, to a
+/// directory, out of the tree and to nothing; an empty directory; a
+/// directory holding only a link — went whole, every link with it, and
+/// the move exited 0. It now removes what its sessions sent and the
+/// directories their walk read that are left empty; every link stays
+/// where it was, holding what it held, the command names each in the
+/// same words, and it does not end well.
+///
+/// Ungated: where no link can be made (Windows without the privilege)
+/// the tree is a file and directories alone, and goes whole.
+#[test]
+fn a_move_to_a_daemon_removes_what_it_sent_and_leaves_what_it_did_not() {
+    let ctx = TestContext::new();
+    let (src, links) = finding_tree(&ctx.workspace);
+    let typed = format!("{}/", src.display());
+    let to = format!("127.0.0.1:{}:/test/landing/", ctx.daemon_port);
+
+    let (code, said) = blit(&ctx, &["move", "-y", &typed, &to]);
+    let what = format!("move {typed} -> {to}\nexit {code:?}\n{said}");
+    let lands = ctx.module_dir.join("landing");
+    assert_eq!(
+        fs::read_to_string(lands.join("a.txt")).expect("moved"),
+        "hello",
+        "{what}"
+    );
+    assert!(!src.join("a.txt").exists(), "what was sent is gone\n{what}");
+    assert!(
+        !src.join("sub").exists(),
+        "and the directories its walk read, left empty\n{what}"
+    );
+    if links.is_empty() {
+        assert_eq!(code, Some(0), "{what}");
+        assert!(!src.exists(), "nothing was left\n{what}");
+        return;
+    }
+    assert_eq!(code, Some(1), "the move is not complete\n{what}");
+    for (name, target) in &links {
+        assert!(
+            said.contains(&format!(
+                "cannot remove '{}': it is a symbolic link, which a move does not carry",
+                entry_below(&typed, name).display()
+            )),
+            "{name} is named, and why it stays\n{what}"
+        );
+        assert_eq!(
+            fs::read_link(src.join(name)).expect("the link stays"),
+            std::path::Path::new(target),
+            "{name} holds what it held\n{what}"
+        );
+        assert!(
+            fs::symlink_metadata(lands.join(name)).is_err(),
+            "no transfer carried {name}\n{what}"
+        );
+    }
+    assert!(
+        src.join("onlylinks").is_dir(),
+        "a directory holding a link stays\n{what}"
+    );
+    assert_eq!(
+        fs::read_to_string(ctx.workspace.join("elsewhere/target.txt")).unwrap(),
+        "out of the tree",
+        "nothing is removed through a link\n{what}"
+    );
+}
+
+/// A move to a daemon whose delivery of one file fails removes nothing
+/// at all (pfc-5 / Q1(b), every route's gate): the file that failed, the
+/// file that landed, and what no transfer carries all stay where they
+/// were, and the move says why and does not end well. Re-run to converge,
+/// then move.
+#[test]
+fn a_move_to_a_daemon_with_a_failed_delivery_removes_nothing() {
+    let ctx = TestContext::new();
+    let src = ctx.workspace.join("outgoing");
+    fs::create_dir_all(src.join("deep")).expect("tree");
+    fs::write(src.join("landed.txt"), "lands").expect("file");
+    fs::write(src.join("deep/blocked.txt"), "never lands").expect("file");
+    let linked = symlink("landed.txt", &src.join("link"), false);
+    // A directory where the one file is to land: its write fails.
+    fs::create_dir_all(ctx.module_dir.join("landing/deep/blocked.txt/in-the-way")).unwrap();
+    let typed = format!("{}/", src.display());
+    let to = format!("127.0.0.1:{}:/test/landing/", ctx.daemon_port);
+
+    let (code, said) = blit(&ctx, &["move", "-y", &typed, &to]);
+    let what = format!("move {typed} -> {to}\nexit {code:?}\n{said}");
+    assert_ne!(code, Some(0), "{what}");
+    assert!(said.contains("refusing to remove source"), "{what}");
+    assert!(said.contains("blocked.txt"), "{what}");
+    assert_eq!(
+        fs::read_to_string(src.join("deep/blocked.txt")).unwrap(),
+        "never lands",
+        "{what}"
+    );
+    assert_eq!(
+        fs::read_to_string(src.join("landed.txt")).unwrap(),
+        "lands",
+        "the whole source stays while anything failed\n{what}"
+    );
+    assert_eq!(
+        fs::read_to_string(ctx.module_dir.join("landing/landed.txt")).unwrap(),
+        "lands",
+        "{what}"
+    );
+    if linked {
+        assert_eq!(
+            fs::read_link(src.join("link")).unwrap(),
+            std::path::Path::new("landed.txt"),
+            "{what}"
+        );
+    }
 }
 
 /// A move from a daemon removes EVERY file it delivered, however many.

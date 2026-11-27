@@ -364,11 +364,7 @@ async fn refuse_source_not_as_typed(
     if removed_after && is_a_link {
         return Err(SessionFault::refusal(
             Code::ProtocolViolation,
-            format!(
-                "source '{wire_path}' is a symbolic link to a directory: a move removes its \
-                 source, and nothing is removed through a link. Name the directory itself, or \
-                 the link without the '/' after it"
-            ),
+            blit_core::moved::a_link_typed_as_a_directory(wire_path),
         ));
     }
     Ok(())

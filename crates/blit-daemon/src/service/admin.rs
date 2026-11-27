@@ -31,8 +31,7 @@ pub(crate) struct TypedOperand {
 const THE_MODULE_ROOT: &str = "refusing to remove the module's root; name a path inside it";
 
 /// A move's removal of a path no ticket it presents is for (cr-uv4-1).
-const NOT_THE_PATH_THAT_WAS_SENT: &str =
-    "the account of what was sent is of another path: nothing here was sent by that transfer";
+use blit_core::moved::NOT_THE_PATH_THAT_WAS_SENT;
 
 /// `rm`'s own words for an operand whose last name is `.` or `..`.
 const DOT_OR_DOT_DOT: &str = "refusing to remove '.' or '..' directory";
@@ -349,35 +348,10 @@ fn remove_each(
         // the account was written (cr-uv4-1: its size, its time to the
         // nanosecond, when it was last changed, which file it is);
         // anything else stays and is told, in words that say which it is.
+        // The rule is the one a move from this machine is held to too
+        // (`blit_core::moved::why_it_stays`).
         let unsent = |relative_path: &Path, met: &blit_core::deletion::Met| {
-            use blit_core::deletion::MetKind;
-            let accounts = here.as_ref()?;
-            let why = match met.kind {
-                MetKind::Link => "it is a symbolic link, which a move does not carry",
-                MetKind::Other => "it is not a regular file, and a move carries only those",
-                // cr-uv7-1: and where the version cannot answer for what
-                // the file holds — a later name of one with several — the
-                // account must hold what it holds.
-                MetKind::File
-                    if accounts.iter().any(|account| {
-                        let path = sent_path(relative_path);
-                        account.holds(&path, &met.version)
-                            && match &met.content {
-                                blit_core::deletion::Content::NotAsked => true,
-                                blit_core::deletion::Content::Digest(digest) => {
-                                    account.holds_content(&path, digest)
-                                }
-                                blit_core::deletion::Content::Unreadable => false,
-                            }
-                    }) =>
-                {
-                    return None;
-                }
-                MetKind::File => {
-                    "it is not a file the move sent: it is new, or has changed since it was read"
-                }
-            };
-            Some(std::io::Error::other(why))
+            blit_core::moved::why_it_stays(here.as_ref()?, relative_path, met)
         };
         let keep: Option<blit_core::deletion::Keep<'_>> = here.is_some().then_some(&unsent);
         let removed = blit_core::deletion::remove_what_may_go(
@@ -407,21 +381,6 @@ fn remove_each(
         }
     }
     Ok(entries_removed)
-}
-
-/// An entry's path below its operand as a transfer's manifest writes it
-/// (cr-uv3-1): `/` between names, and the exact bytes of a name that is
-/// not text — what a move's account holds a file by.
-fn sent_path(relative_path: &Path) -> Vec<u8> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt as _;
-        relative_path.as_os_str().as_bytes().to_vec()
-    }
-    #[cfg(not(unix))]
-    {
-        wire_path(relative_path).into_bytes()
-    }
 }
 
 /// Failures on their way to the asker, sent when what is held is large
@@ -992,7 +951,7 @@ impl Deleting {
             let kind = seen.kind.map(|kind| match kind {
                 blit_core::find::Kind::File => blit_core::deletion::MetKind::File,
                 blit_core::find::Kind::Link => blit_core::deletion::MetKind::Link,
-                blit_core::find::Kind::Directory => blit_core::deletion::MetKind::Other,
+                blit_core::find::Kind::Directory => blit_core::deletion::MetKind::Directory,
             });
             (seen.within, seen.entry, kind)
         });
@@ -1240,6 +1199,12 @@ mod rm_tests {
         for name in ["a.txt", "sub/c.txt", "same.txt"] {
             first.record(name.as_bytes(), &as_it_is(name));
         }
+        // local-move-loses-uncarried: and every directory the walk read,
+        // the source itself among them.
+        first.record_directory(b"", &as_it_is("."));
+        for name in ["sub", "sub/deep", "late", "empty", "empty/nested"] {
+            first.record_directory(name.as_bytes(), &as_it_is(name));
+        }
         // Sent five bytes shorter than it now is.
         let grown = as_it_is("grown.txt");
         first.record(
@@ -1261,6 +1226,14 @@ mod rm_tests {
         );
         let later = filetime::FileTime::from_unix_time(1_800_000_000, 900_000_000);
         filetime::set_file_mtime(src.join("same.txt"), later).unwrap();
+        // local-move-loses-uncarried: an empty directory put at the source
+        // after it was read, and one put in place of one that was read.
+        fs::create_dir(src.join("arrived")).unwrap();
+        // (Made before the one it replaces goes: another directory, whatever
+        // number the system would give a new one.)
+        fs::create_dir(root.join("replacement")).unwrap();
+        fs::remove_dir(src.join("empty/nested")).unwrap();
+        fs::rename(root.join("replacement"), src.join("empty/nested")).unwrap();
 
         let remove = |sent: Option<&[std::sync::Arc<blit_core::moved::Closed>]>| {
             let operands = read_operands(vec!["src".to_string()], Vec::new()).expect("operands");
@@ -1285,11 +1258,15 @@ mod rm_tests {
             (removed, failures)
         };
         let (removed, failures) = remove(Some(&accounts));
-        // a.txt, sub/c.txt, sub/deep/d.txt; then deep, sub, nested, empty.
-        assert_eq!(removed, 7, "{failures:?}");
+        // a.txt, sub/c.txt, sub/deep/d.txt; then deep and sub. (`empty`
+        // stays with the directory put in place of `empty/nested`.)
+        assert_eq!(removed, 5, "{failures:?}");
         let unsent = "it is not a file the move sent: it is new, or has changed since it was read";
+        let unread = blit_core::moved::NOT_READ_DIRECTORY_STAYS;
         let mut expected = vec![
+            ("arrived".to_string(), unread.to_string()),
             ("b.txt".to_string(), unsent.to_string()),
+            ("empty/nested".to_string(), unread.to_string()),
             ("grown.txt".to_string(), unsent.to_string()),
             ("late/new.txt".to_string(), unsent.to_string()),
             (
@@ -1305,8 +1282,11 @@ mod rm_tests {
         }
         expected.push(("same.txt".to_string(), unsent.to_string()));
         assert_eq!(failures, expected);
-        for gone in ["a.txt", "sub", "empty"] {
+        for gone in ["a.txt", "sub"] {
             assert!(!src.join(gone).exists(), "{gone}");
+        }
+        for stays in ["arrived", "empty/nested"] {
+            assert!(src.join(stays).is_dir(), "{stays}");
         }
         for stays in ["b.txt", "grown.txt", "late/new.txt", "same.txt"] {
             assert!(src.join(stays).is_file(), "{stays}");

@@ -38,6 +38,16 @@
 //! An account is a sorted list of 128-bit digests, held in this process: a
 //! daemon that restarts forgets them, and the removal is then refused
 //! whole, with the source as it was.
+//!
+//! local-move-loses-uncarried: and a move whose source is ON THIS MACHINE
+//! — to this machine, or to a daemon — is held to the same account. Its
+//! source end is this process: the session it runs keeps the account
+//! here, hands the ticket back with the summary it returns, and the
+//! removal ([`crate::admin::rm::delete_local_path`]) takes what the
+//! account holds and nothing else, by [`why_it_stays`] — the rule, and
+//! the words, a daemon's removal uses. It was a recursive removal of the
+//! whole source: every link, special file and empty directory in it went
+//! with the files that were copied, and the move ended well.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -208,6 +218,19 @@ fn content_digest(path: &[u8], content: &[u8; 32]) -> u128 {
     first_sixteen(&hasher)
 }
 
+/// A directory by its path and WHICH directory it is (Unix: its device
+/// and its number there; 0 and 0 elsewhere, where the path alone answers).
+/// Not its size or its times: taking what is in a directory changes both.
+fn directory_digest(path: &[u8], version: &Version) -> u128 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"directory");
+    hasher.update(&(path.len() as u64).to_le_bytes());
+    hasher.update(path);
+    hasher.update(&version.device.to_le_bytes());
+    hasher.update(&version.inode.to_le_bytes());
+    first_sixteen(&hasher)
+}
+
 fn digest(path: &[u8], version: &Version) -> u128 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(&(path.len() as u64).to_le_bytes());
@@ -236,6 +259,10 @@ pub struct Account {
     /// cr-uv7-1: and for a file with several names, its path's digest and
     /// the digest of the path with the file's CONTENT, as the walk read it.
     contents: Vec<(u128, u128)>,
+    /// local-move-loses-uncarried: each directory the walk read, by its
+    /// path and which directory it is ([`directory_sighting`]). The
+    /// removal empties no other: one put at the source since stays.
+    directories: Vec<u128>,
 }
 
 impl Account {
@@ -246,7 +273,20 @@ impl Account {
             root: place(root),
             sent: Vec::new(),
             contents: Vec::new(),
+            directories: Vec::new(),
         }
+    }
+
+    /// local-move-loses-uncarried: a directory the session's walk read —
+    /// its path below the source, as [`Account::record`] takes one (empty
+    /// for the source itself), as it stood.
+    pub fn record_directory(&mut self, path: &[u8], version: &Version) {
+        self.directories.push(directory_digest(path, version));
+    }
+
+    /// What is held, files and directories: what the bounds count.
+    fn weight(&self) -> usize {
+        self.sent.len() + self.directories.len()
     }
 
     /// cr-uv7-1: what a file the session put on its manifest held, read
@@ -298,9 +338,21 @@ pub struct Sightings {
     /// cr-uv7-1: by a name's digest, the digest of the name with what the
     /// file held — for a file with several names.
     contents: Mutex<HashMap<u128, u128>>,
+    /// local-move-loses-uncarried: every directory the walk read, each as
+    /// [`directory_sighting`] makes one. No manifest lists a directory,
+    /// so an account holds every one of them.
+    directories: Mutex<Vec<u128>>,
 }
 
 impl Sightings {
+    /// local-move-loses-uncarried: the directories a walk read.
+    pub fn publish_directories(&self, directories: Vec<u128>) {
+        self.directories
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(directories);
+    }
+
     /// What a walk saw, each as [`sighting`] makes one.
     pub fn publish(&self, seen: Vec<(u128, u128)>) {
         self.seen
@@ -333,6 +385,11 @@ impl Sightings {
             root: place(root),
             sent: held(&seen),
             contents: held(&contents),
+            directories: self
+                .directories
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone(),
         }
     }
 
@@ -344,6 +401,14 @@ impl Sightings {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(contents);
     }
+}
+
+/// local-move-loses-uncarried: one directory as a walk read it, for
+/// [`Sightings::publish_directories`]: its path below the source, as
+/// [`Account::record`] takes one (empty for the source itself), and the
+/// directory — which one it is, not its size or its times.
+pub fn directory_sighting(path: &[u8], version: &Version) -> u128 {
+    directory_digest(path, version)
 }
 
 /// cr-uv7-1: what a walk read of one file with several names, for
@@ -371,9 +436,19 @@ pub struct Closed {
     root: PathBuf,
     sent: Vec<u128>,
     contents: Vec<u128>,
+    directories: Vec<u128>,
 }
 
 impl Closed {
+    /// local-move-loses-uncarried: whether the session's walk read this
+    /// directory: this path, as this directory. One put there since — new,
+    /// or in place of the one that was read — is another.
+    pub fn holds_directory(&self, path: &[u8], version: &Version) -> bool {
+        self.directories
+            .binary_search(&directory_digest(path, version))
+            .is_ok()
+    }
+
     /// The place this account is of: the path its session read.
     pub fn is_of(&self, root: &Path) -> bool {
         self.root == place(root)
@@ -412,8 +487,8 @@ enum State {
 impl State {
     fn len(&self) -> usize {
         match self {
-            Self::Open(account) => account.len(),
-            Self::Confirmed(account) => account.len(),
+            Self::Open(account) => account.weight(),
+            Self::Confirmed(account) => account.len() + account.directories.len(),
         }
     }
 }
@@ -486,11 +561,11 @@ fn keep_within(
     account: Account,
     bounds: Bounds,
 ) -> Option<[u8; TICKET_BYTES]> {
-    if account.len() > bounds.files {
+    if account.weight() > bounds.files {
         log::warn!(
-            "a move's account of {} files is more than this daemon keeps ({}): no ticket is \
-             given for it, and the move will remove nothing",
-            account.len(),
+            "a move's account of {} files and directories is more than this process keeps ({}): \
+             no ticket is given for it, and the move will remove nothing",
+            account.weight(),
             bounds.files
         );
         return None;
@@ -498,7 +573,7 @@ fn keep_within(
     kept.retain(|_, held| held.since.elapsed() < KEPT_FOR);
     let mut files: usize = kept.values().map(|held| held.state.len()).sum();
     while !kept.is_empty()
-        && (files + account.len() > bounds.files || kept.len() >= bounds.accounts)
+        && (files + account.weight() > bounds.files || kept.len() >= bounds.accounts)
     {
         let oldest = *kept
             .iter()
@@ -553,10 +628,15 @@ pub fn confirm(ticket: &[u8], not_landed: &[Vec<u8>]) {
     };
     let sent = landed(std::mem::take(&mut account.sent));
     let contents = landed(std::mem::take(&mut account.contents));
+    // No directory is sent, and none lands: each the walk read is held.
+    let mut directories = std::mem::take(&mut account.directories);
+    directories.sort_unstable();
+    directories.dedup();
     held.state = State::Confirmed(Arc::new(Closed {
         root: std::mem::take(&mut account.root),
         sent,
         contents,
+        directories,
     }));
 }
 
@@ -612,6 +692,129 @@ pub fn held(tickets: &[Vec<u8>]) -> Option<Vec<Arc<Closed>>> {
             }
         })
         .collect()
+}
+
+/// Why a move's removal leaves a symbolic link where it is.
+pub const A_LINK_STAYS: &str = "it is a symbolic link, which a move does not carry";
+/// Why it leaves what is neither a file, a directory nor a link: a FIFO,
+/// a socket, a device.
+pub const NOT_A_FILE_STAYS: &str = "it is not a regular file, and a move carries only those";
+/// Why it leaves a file no account holds as it now stands.
+pub const NOT_SENT_STAYS: &str =
+    "it is not a file the move sent: it is new, or has changed since it was read";
+/// local-move-loses-uncarried: why it leaves a directory, empty by then,
+/// that the move's walk did not read.
+pub const NOT_READ_DIRECTORY_STAYS: &str =
+    "it is not a directory the move read: it is new, or was put in place of one, since the \
+     source was read";
+/// A move's removal of a path no account it is given is of (cr-uv4-1).
+pub const NOT_THE_PATH_THAT_WAS_SENT: &str =
+    "the account of what was sent is of another path: nothing here was sent by that transfer";
+
+/// Why an entry a move's removal meets STAYS — `None` lets it go
+/// (cr-uv3-1). `accounts` are the confirmed accounts of the move's
+/// sessions, each of the path being removed; `relative_path` is the entry
+/// below that path (empty for the path itself), and `met` the entry as
+/// the removal found it, the entry itself and never what a link points
+/// to.
+///
+/// An entry goes only if it is a regular file one of the accounts holds:
+/// this path, as the file it was when the walk saw it (cr-uv4-1, cr-uv5-2)
+/// — and, where its version cannot answer for what it holds, a later
+/// name of a file with several, holding what the walk read of it
+/// (cr-uv7-1). A link, of whatever kind, stays; so does what is no
+/// regular file, and a file no account holds as it now stands. Each is
+/// told in the words for what it is.
+///
+/// A directory is asked about once what was removed below it has left it
+/// empty, and goes only if the walk read it: this path, as this directory
+/// (local-move-loses-uncarried). One put at the source since — empty or
+/// not — stays, and so does everything above it. A directory the walk
+/// read goes when it is empty, whether or not anything was in it: no
+/// transfer carries a directory, empty or not.
+///
+/// One rule for a daemon's removal (`rm` with tickets) and for this
+/// machine's (`admin::rm::delete_local_path`), so that a move removes
+/// the same things, and says the same things of what it leaves, whatever
+/// its route.
+pub fn why_it_stays(
+    accounts: &[&Closed],
+    relative_path: &Path,
+    met: &crate::deletion::Met,
+) -> Option<std::io::Error> {
+    use crate::deletion::{Content, MetKind};
+    let why = match met.kind {
+        MetKind::Directory
+            if accounts.iter().any(|account| {
+                account.holds_directory(&sent_path(relative_path), &met.version)
+            }) =>
+        {
+            return None;
+        }
+        MetKind::Directory => NOT_READ_DIRECTORY_STAYS,
+        MetKind::Link => A_LINK_STAYS,
+        MetKind::Other => NOT_A_FILE_STAYS,
+        MetKind::File
+            if accounts.iter().any(|account| {
+                let path = sent_path(relative_path);
+                account.holds(&path, &met.version)
+                    && match &met.content {
+                        Content::NotAsked => true,
+                        Content::Digest(digest) => account.holds_content(&path, digest),
+                        Content::Unreadable => false,
+                    }
+            }) =>
+        {
+            return None;
+        }
+        MetKind::File => NOT_SENT_STAYS,
+    };
+    Some(std::io::Error::other(why))
+}
+
+/// cr-uv2-1: why a move refuses its source, before anything is copied,
+/// when it was typed as a directory (`link/`) and is a symbolic link to
+/// one. To the transfer it is that directory; to the removal it is a link
+/// that is never gone through — everything would be copied and nothing
+/// removed. `mv` refuses the same operand.
+pub fn a_link_typed_as_a_directory(typed: &str) -> String {
+    format!(
+        "source '{typed}' is a symbolic link to a directory: a move removes its source, and \
+         nothing is removed through a link. Name the directory itself, or the link without the \
+         '/' after it"
+    )
+}
+
+/// [`a_link_typed_as_a_directory`], asked of a source on this machine:
+/// `Err` when `source` is typed as a directory and stands as a link to
+/// one. Asked by the entry itself — the name with nothing after it, so
+/// that the system does not resolve the link for the look.
+pub fn refuse_local_link_typed_as_a_directory(source: &Path) -> eyre::Result<()> {
+    let typed = crate::admin::operand::word_bytes(source.as_os_str())?;
+    if !crate::admin::operand::names_a_directory(typed) {
+        return Ok(());
+    }
+    let itself: PathBuf = source.components().collect();
+    let is_a_link = std::fs::symlink_metadata(&itself).is_ok_and(|entry| entry.is_symlink());
+    if is_a_link && std::fs::metadata(source).is_ok_and(|found| found.is_dir()) {
+        eyre::bail!(a_link_typed_as_a_directory(&source.to_string_lossy()));
+    }
+    Ok(())
+}
+
+/// An entry's path below the removed path as a transfer's manifest writes
+/// it (cr-uv3-1): `/` between names, and the exact bytes of a name that
+/// is not text — what an account holds a file by.
+pub fn sent_path(relative_path: &Path) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        relative_path.as_os_str().as_bytes().to_vec()
+    }
+    #[cfg(not(unix))]
+    {
+        crate::path_posix::relative_path_to_posix(relative_path).into_bytes()
+    }
 }
 
 #[cfg(test)]

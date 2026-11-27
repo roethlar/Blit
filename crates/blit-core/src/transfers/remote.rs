@@ -95,6 +95,11 @@ pub struct PushExecution {
     pub force_grpc: bool,
     pub trace_data_plane: bool,
     pub require_complete_scan: bool,
+    /// local-move-loses-uncarried: the caller will remove `source` when
+    /// the session ends well (`blit move`): the session keeps the account
+    /// of what it sent, and the summary carries its ticket for the
+    /// removal (`admin::rm::delete_local_path`).
+    pub source_removed_after: bool,
     /// Explicitly discard Windows attributes and named data streams at the
     /// source before manifest emission.
     pub drop_windows_metadata: bool,
@@ -254,6 +259,7 @@ pub async fn run_remote_push(
         compare_mode: execution.compare_mode,
         ignore_existing: execution.ignore_existing,
         require_complete_scan: execution.require_complete_scan,
+        source_removed_after: execution.source_removed_after,
         drop_windows_metadata: execution.drop_windows_metadata,
         // `--force-grpc`: the session's in-stream byte carrier is the
         // gRPC-fallback lane (otp-8).

@@ -45,7 +45,7 @@ the destination daemon fetches the files from the source daemon itself.
 - `copy` sends the files of SOURCE to DESTINATION. It deletes nothing.
 - `mirror` does what `copy` does, then deletes what the destination holds
   and the source does not. See FILTERS for what is in reach of the deletion.
-- `move` does what `copy` does, then removes SOURCE.
+- `move` does what `copy` does, then removes from SOURCE what it carried.
 - `check` compares two trees on this machine and changes nothing.
 - `scan`, `list-modules`, `ls`, `du`, `df`, `rm` and `find` work on daemons
   and the files they hold.
@@ -106,8 +106,10 @@ DESTINATION is the exact target. For a remote DESTINATION only the slash
 counts: the daemon is not asked whether a directory is there. On Windows
 `\` and `\.` count as a slash.
 
-`move` removes SOURCE as typed, the directory itself included, also when it
-ends in `/`.
+`move` removes what it carried from SOURCE as typed — the directory itself
+included once it is empty, also when SOURCE ends in `/`. A SOURCE that is a
+symbolic link typed with a `/` after it is refused before anything is
+copied.
 
 A source and destination that are the same path are refused, and so is a
 destination that holds the source. `copy` and `mirror` into a directory
@@ -132,10 +134,13 @@ EXIT STATUS for how the question is answered.
 
 `move` asks before it starts, unless `-y` is given. It sends every file
 whatever the destination holds; with `--checksum` it leaves out the files
-whose contents are already there. It removes the source only when every
-file landed; otherwise it keeps the source and fails. The source is removed
-whole: empty directories and symbolic links in it, which a transfer does
-not carry, are lost.
+whose contents are already there. It removes anything from the source only when every
+file landed; otherwise it keeps the whole source and fails. It then removes
+what it carried and nothing else: each file while it is still the file
+that was read, and each directory once it is empty. A symbolic link or a
+special file, which a transfer does not carry, stays where it was, is
+named, and makes the exit status 1; so does a file or directory that
+changed or arrived after the source was read.
 
 `move` refuses `--dry-run`, `--detach`, `--null`, `--ignore-existing`,
 `--force`, `--ignore-times`, `--size-only`, `--ignore-case`, `--match-case`
@@ -635,8 +640,9 @@ Between two local paths, to a daemon and from one:
 - An empty directory is not carried.
 - A symbolic link is not carried: neither the link nor what it points to,
   for a link to a file or to a directory. Nothing is said about it.
-- `move` removes its whole source, and so loses the empty directories and
-  symbolic links it did not carry.
+- `move` leaves at its source the symbolic links and special files it did
+  not carry, names them, and exits 1. An empty directory is removed though
+  it was not carried: after a move it is at neither end.
 
 At the destination:
 
@@ -788,9 +794,10 @@ they run):
 - `130` — Ctrl-C during the retry passes or their waits. The files listed
   did not land.
 
-`move`: `0` when every file landed and the source is removed; `1`
-otherwise, and then the source is kept whenever a file did not land; `130`
-as above.
+`move`: `0` when every file landed and all of the source is removed; `1`
+otherwise — a file did not land, and then nothing is removed from the
+source; or something the move does not carry, or that changed after it was
+read, was left there and is named; `130` as above.
 
 `check`: `0` the trees match; `1` differences were found, or a path does
 not exist; `2` a file could not be compared.

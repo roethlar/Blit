@@ -10,12 +10,324 @@
 //! data-loss bug.
 
 use std::fs;
+use std::path::Path;
+use std::process::Output;
 use std::time::Duration;
 
 use tempfile::tempdir;
 
 mod common;
-use common::{cli_command, run_with_timeout};
+use common::{cli_command, entry_below, finding_tree, run_with_timeout, symlink};
+
+/// `blit move -y <source> <destination>`, as typed, with `extra` options
+/// first.
+fn run_move(extra: &[&str], source: &str, destination: &str) -> Output {
+    let mut cmd = cli_command();
+    cmd.arg("move").arg("--yes").args(extra);
+    cmd.arg(source).arg(destination);
+    run_with_timeout(cmd, Duration::from_secs(60))
+}
+
+/// Its exit status and everything it said, for an assertion's message.
+fn said(output: &Output) -> String {
+    format!(
+        "exit {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// local-move-loses-uncarried: a local move removes what it carried and
+/// nothing else. The finding's tree — one file, four links of every kind,
+/// an empty directory and a directory holding only a link — was moved
+/// whole: `Copied: 1 file(s)`, exit 0, the one file at the destination
+/// and the source gone, every link with it. A link is data (the text it
+/// holds), and no transfer carries one.
+///
+/// Now the file goes, as it does from a daemon; every link stays where it
+/// was, holding what it held, and so does the directory that holds one;
+/// each is named, in the words a move from a daemon uses, and the move
+/// does not end well. The empty directory goes once nothing is in it, as
+/// a daemon's removal takes it: no transfer carries one either (the rule
+/// both routes follow until TREE_FIDELITY carries them).
+///
+/// Ungated: where no link can be made (Windows without the privilege)
+/// the tree is a file and directories alone, and moves whole.
+#[test]
+fn a_local_move_removes_what_it_carried_and_leaves_what_it_did_not() {
+    let tmp = tempdir().expect("tempdir");
+    let (src, links) = finding_tree(tmp.path());
+    let dst = tmp.path().join("dst");
+    let typed = format!("{}/", src.display());
+    let output = run_move(&[], &typed, &format!("{}/", dst.display()));
+    let what = said(&output);
+
+    // What was carried is at the destination and gone from the source.
+    assert_eq!(
+        fs::read(dst.join("a.txt")).expect("moved"),
+        b"hello",
+        "{what}"
+    );
+    assert!(!src.join("a.txt").exists(), "the file it carried\n{what}");
+    assert!(
+        !src.join("sub").exists(),
+        "a directory left empty goes, as from a daemon\n{what}"
+    );
+    if links.is_empty() {
+        assert_eq!(output.status.code(), Some(0), "{what}");
+        assert!(!src.exists(), "nothing was left\n{what}");
+        return;
+    }
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "the move is not complete\n{what}"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for (name, target) in &links {
+        let link = src.join(name);
+        assert!(
+            fs::symlink_metadata(&link).is_ok_and(|entry| entry.file_type().is_symlink()),
+            "{name} stays where it was\n{what}"
+        );
+        assert_eq!(
+            fs::read_link(&link).expect("a link"),
+            Path::new(target),
+            "{name} holds what it held\n{what}"
+        );
+        let entry = entry_below(&typed, name);
+        assert!(
+            stderr.contains(&format!(
+                "cannot remove '{}': it is a symbolic link, which a move does not carry",
+                entry.display()
+            )),
+            "{name} is named, and why it stays\n{what}"
+        );
+        assert!(
+            fs::symlink_metadata(dst.join(name)).is_err(),
+            "no transfer carried {name}\n{what}"
+        );
+    }
+    assert!(
+        src.join("onlylinks").is_dir(),
+        "a directory that holds a link stays\n{what}"
+    );
+    assert_eq!(
+        fs::read(tmp.path().join("elsewhere/target.txt")).unwrap(),
+        b"out of the tree",
+        "nothing is removed through a link\n{what}"
+    );
+    // No success-looking summary before the refusal (R49-F3).
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains("Copy complete"),
+        "{what}"
+    );
+}
+
+/// A tree of files and directories alone still moves whole: everything
+/// lands, the source is gone, and the move ends well — typed as its
+/// contents (`src/`) or as itself (`src`).
+#[test]
+fn a_local_move_of_files_alone_removes_the_whole_source() {
+    for contents in [true, false] {
+        let tmp = tempdir().expect("tempdir");
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        fs::create_dir_all(src.join("nested/deeper")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        fs::write(src.join("nested/b.txt"), b"bravo").unwrap();
+        fs::write(src.join("nested/deeper/c.txt"), b"charlie").unwrap();
+        fs::write(src.join("empty.bin"), b"").unwrap();
+        let typed = if contents {
+            format!("{}/", src.display())
+        } else {
+            src.display().to_string()
+        };
+        let output = run_move(&[], &typed, &format!("{}/", dst.display()));
+        let what = format!("move {typed}\n{}", said(&output));
+        assert_eq!(output.status.code(), Some(0), "{what}");
+        let landed = if contents {
+            dst.clone()
+        } else {
+            dst.join("src")
+        };
+        for (name, body) in [
+            ("a.txt", &b"alpha"[..]),
+            ("nested/b.txt", b"bravo"),
+            ("nested/deeper/c.txt", b"charlie"),
+            ("empty.bin", b""),
+        ] {
+            assert_eq!(fs::read(landed.join(name)).expect(name), body, "{what}");
+        }
+        assert!(!src.exists(), "the source is gone\n{what}");
+    }
+}
+
+/// `move --dry-run` removes nothing: it is refused before anything is
+/// read, copied or removed.
+#[test]
+fn a_local_move_dry_run_removes_nothing() {
+    let tmp = tempdir().expect("tempdir");
+    let (src, links) = finding_tree(tmp.path());
+    let dst = tmp.path().join("dst");
+    let output = run_move(
+        &["--dry-run"],
+        &format!("{}/", src.display()),
+        &format!("{}/", dst.display()),
+    );
+    let what = said(&output);
+    assert_ne!(output.status.code(), Some(0), "{what}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("move does not support --dry-run"),
+        "{what}"
+    );
+    assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"hello", "{what}");
+    assert!(src.join("sub/empty").is_dir(), "{what}");
+    for (name, _) in links {
+        assert!(
+            fs::symlink_metadata(src.join(name)).is_ok(),
+            "{name}\n{what}"
+        );
+    }
+    assert!(!dst.exists(), "nothing was copied\n{what}");
+}
+
+/// A source that is one file: it is moved, and nothing beside it is
+/// touched. A source that is a link to a file is not carried — the walk
+/// keeps regular files only — and the removal took it all the same
+/// (`remove_file` of what `is_file` said, through the link, was a file).
+/// Now it stays with the file it points to, as from a daemon, and the
+/// move says so and does not end well.
+#[test]
+fn a_local_move_of_one_file_takes_that_file_and_nothing_else() {
+    let tmp = tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir_all(&src).unwrap();
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(src.join("a.txt"), b"one file").unwrap();
+    fs::write(src.join("beside.txt"), b"not moved").unwrap();
+    let output = run_move(
+        &[],
+        &src.join("a.txt").display().to_string(),
+        &format!("{}/", dst.display()),
+    );
+    let what = said(&output);
+    assert_eq!(output.status.code(), Some(0), "{what}");
+    assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"one file", "{what}");
+    assert!(!src.join("a.txt").exists(), "the file was moved\n{what}");
+    assert_eq!(fs::read(src.join("beside.txt")).unwrap(), b"not moved");
+
+    if !symlink("beside.txt", &src.join("link.txt"), false) {
+        return;
+    }
+    let link = src.join("link.txt");
+    let output = run_move(
+        &[],
+        &link.display().to_string(),
+        &format!("{}/", dst.display()),
+    );
+    let what = said(&output);
+    assert_eq!(output.status.code(), Some(1), "{what}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(&format!(
+            "cannot remove '{}': it is a symbolic link, which a move does not carry",
+            link.display()
+        )),
+        "{what}"
+    );
+    assert_eq!(
+        fs::read_link(&link).unwrap(),
+        Path::new("beside.txt"),
+        "{what}"
+    );
+    assert_eq!(fs::read(src.join("beside.txt")).unwrap(), b"not moved");
+    assert!(
+        fs::symlink_metadata(dst.join("link.txt")).is_err(),
+        "no transfer carries a link, at the root or below it\n{what}"
+    );
+}
+
+/// cr-uv2-1, on this machine as from a daemon: a source typed as a
+/// directory (`link/`) that is a link to one is refused before anything
+/// is copied. To the transfer it is the directory, and to the removal a
+/// link that is never gone through — everything would be copied and
+/// nothing removed.
+#[test]
+fn a_local_move_through_a_link_typed_as_a_directory_is_refused_before_copying() {
+    let tmp = tempdir().expect("tempdir");
+    let real = tmp.path().join("real");
+    fs::create_dir_all(&real).unwrap();
+    fs::write(real.join("inner.txt"), b"inner").unwrap();
+    let link = tmp.path().join("link");
+    if !symlink("real", &link, true) {
+        return;
+    }
+    let dst = tmp.path().join("dst");
+    let typed = format!("{}/", link.display());
+    let output = run_move(&[], &typed, &format!("{}/", dst.display()));
+    let what = said(&output);
+    assert_ne!(output.status.code(), Some(0), "{what}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(&format!(
+            "source '{typed}' is a symbolic link to a directory"
+        )),
+        "{what}"
+    );
+    assert!(
+        !dst.join("inner.txt").exists(),
+        "nothing was copied\n{what}"
+    );
+    assert!(
+        real.join("inner.txt").exists()
+            && fs::symlink_metadata(&link).is_ok_and(|entry| entry.file_type().is_symlink()),
+        "the source stays whole\n{what}"
+    );
+}
+
+/// What is neither a file, a directory nor a link — a FIFO here — is not
+/// carried, and stays, said in a daemon's words. Unix: `mkfifo`.
+#[cfg(unix)]
+#[test]
+fn a_local_move_leaves_a_special_file_where_it_was() {
+    let tmp = tempdir().expect("tempdir");
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), b"carried").unwrap();
+    let pipe = src.join("pipe");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .is_ok_and(|status| status.success());
+    if !made {
+        eprintln!("no mkfifo here: nothing to leave");
+        return;
+    }
+    let typed = format!("{}/", src.display());
+    let output = run_move(&[], &typed, &format!("{}/", dst.display()));
+    let what = said(&output);
+    assert_eq!(output.status.code(), Some(1), "{what}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(&format!(
+            "cannot remove '{}': it is not a regular file, and a move carries only those",
+            entry_below(&typed, "pipe").display()
+        )),
+        "{what}"
+    );
+    assert!(
+        fs::symlink_metadata(&pipe).is_ok_and(|entry| {
+            use std::os::unix::fs::FileTypeExt as _;
+            entry.file_type().is_fifo()
+        }),
+        "the FIFO stays\n{what}"
+    );
+    assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"carried", "{what}");
+    assert!(!src.join("a.txt").exists(), "{what}");
+}
 
 #[test]
 fn local_move_preserves_unrelated_destination_entries() {

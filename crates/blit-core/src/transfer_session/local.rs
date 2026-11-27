@@ -224,6 +224,12 @@ pub struct LocalMirrorOptions {
     /// program can work out for itself must not become user-facing surface
     /// (FAST, SIMPLE, RELIABLE — see `.agents/repo-guidance.md`).
     pub checkers: usize,
+    /// local-move-loses-uncarried: the caller will remove the source when
+    /// the session ends well (`blit move`) — `SessionOpen`'s own word for
+    /// it (cr-uv3-6). The session's source end then keeps the account of
+    /// what it put on its manifest, as a daemon's does, and the summary
+    /// carries its ticket ([`LocalMirrorSummary::source_ticket`]).
+    pub source_removed_after: bool,
     /// Test-injection seam for the write backend — see [`SinkOverride`].
     /// Absent from production builds entirely.
     #[cfg(test)]
@@ -318,6 +324,7 @@ impl Default for LocalMirrorOptions {
             resume: false,
             null_sink: false,
             checkers: 0,
+            source_removed_after: false,
             #[cfg(test)]
             sink_override: None,
             #[cfg(test)]
@@ -410,6 +417,12 @@ pub struct LocalMirrorSummary {
     /// destination end, so a remote session repairs the same way without
     /// an initiator-visible count — the wire summary is not extended.
     pub files_repaired: u64,
+    /// local-move-loses-uncarried: the ticket for the account this
+    /// session's source end kept of what it sent, when it was opened as
+    /// one whose source will be removed
+    /// ([`LocalMirrorOptions::source_removed_after`]); empty otherwise.
+    /// What a move's removal presents (`admin::rm::delete_local_path`).
+    pub source_ticket: Vec<u8>,
 }
 
 /// Process-local destination extension: apply needed files in-process
@@ -812,6 +825,7 @@ pub async fn run_local_session(
         in_stream_bytes: true,
         mirror_enabled: options.mirror,
         mirror_kind: mirror_kind as i32,
+        source_removed_after: options.source_removed_after,
         ..Default::default()
     };
 
@@ -1000,11 +1014,10 @@ pub async fn run_local_session(
     // The destination is the scorer and holds the primary fault
     // (refusals, apply failures, delete failures); a source-only
     // failure (scan abort) surfaces when the destination succeeded.
-    let outcome = match dest_result {
-        Ok(outcome) => {
-            source_result?;
-            outcome
-        }
+    // local-move-loses-uncarried: the source end's summary carries the
+    // ticket for its account of what it sent (a move's, or none).
+    let (outcome, source_ticket) = match dest_result {
+        Ok(outcome) => (outcome, source_result?.source_ticket),
         Err(err) => return Err(err),
     };
 
@@ -1069,6 +1082,7 @@ pub async fn run_local_session(
         // pfc-6: destination-local, so it comes off the outcome rather
         // than the wire summary the carriers exchange.
         files_repaired: outcome.files_repaired,
+        source_ticket,
     };
 
     record_local_history(&summary, &options, dst_root, checker_pool.settled_limit());

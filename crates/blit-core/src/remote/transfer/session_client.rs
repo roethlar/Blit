@@ -54,6 +54,11 @@ pub struct PushSessionOptions {
     pub compare_mode: ComparisonMode,
     pub ignore_existing: bool,
     pub require_complete_scan: bool,
+    /// local-move-loses-uncarried: this end will remove its source when
+    /// the session ends well (`blit move` to a daemon) — said in the open
+    /// as a pull says it (cr-uv3-6). This SOURCE then keeps the account
+    /// of what it sent, and the returned summary carries its ticket.
+    pub source_removed_after: bool,
     /// Explicitly discard Windows attributes and named data streams at the
     /// SOURCE. False preserves strictly and may reject a non-Windows target.
     pub drop_windows_metadata: bool,
@@ -111,6 +116,7 @@ impl Default for PushSessionOptions {
             compare_mode: ComparisonMode::SizeMtime,
             ignore_existing: false,
             require_complete_scan: false,
+            source_removed_after: false,
             drop_windows_metadata: false,
             plan_options: PlanOptions::default(),
             in_stream_bytes: false,
@@ -160,6 +166,7 @@ pub async fn run_push_session(
         compare_mode: options.compare_mode as i32,
         ignore_existing: options.ignore_existing,
         require_complete_scan: options.require_complete_scan,
+        source_removed_after: options.source_removed_after,
         drop_windows_metadata: options.drop_windows_metadata,
         // otp-4b: default to the TCP data plane; the responder grants it
         // in SessionAccept unless this asks for the in-stream fallback.

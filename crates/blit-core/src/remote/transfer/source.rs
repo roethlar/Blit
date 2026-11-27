@@ -809,12 +809,39 @@ fn spawn_manifest_task_with(
         let mut seen: Vec<(u128, u128)> = Vec::new();
         // cr-uv7-1: and what a file with several names holds.
         let mut seen_contents: Vec<(u128, u128)> = Vec::new();
+        // local-move-loses-uncarried: and each directory this walk read,
+        // the source itself among them, as the directory it is — so that
+        // the removal empties no directory but one the walk read, and one
+        // put at the source since stays.
+        let mut seen_directories: Vec<u128> = Vec::new();
+        if sightings.is_some() {
+            if let Ok(found) = std::fs::symlink_metadata(&root) {
+                if found.is_dir() {
+                    seen_directories.push(crate::moved::directory_sighting(
+                        b"",
+                        &crate::moved::Version::of(&found),
+                    ));
+                }
+            }
+        }
         let unreadable = unreadable;
         // ls-1: the walk's own wall clock. The bounded send below is measured
         // separately and subtracted, so this reads as enumeration work rather
         // than as whatever the destination is doing downstream.
         let walk_started = phase_probe.is_enabled().then(std::time::Instant::now);
         let scan_outcome = enumerator.enumerate_local_streaming_capturing(&root, |entry| {
+            if matches!(entry.kind, EntryKind::Directory) && sightings.is_some() {
+                let rel = crate::path_posix::relative_path_to_posix(&entry.relative_path);
+                let raw = crate::raw_name::raw_relative_bytes(&entry.relative_path);
+                let name = match raw.as_deref() {
+                    Some(raw) if !raw.is_empty() => raw,
+                    _ => rel.as_bytes(),
+                };
+                seen_directories.push(crate::moved::directory_sighting(
+                    name,
+                    &crate::moved::Version::of(&entry.metadata),
+                ));
+            }
             if let EntryKind::File { size } = entry.kind {
                 let rel = crate::path_posix::relative_path_to_posix(&entry.relative_path);
                 // Contract v7 (D-F): a name with a non-UTF-8 component also
@@ -946,6 +973,7 @@ fn spawn_manifest_task_with(
         if let Some(sightings) = &sightings {
             sightings.publish(std::mem::take(&mut seen));
             sightings.publish_contents(std::mem::take(&mut seen_contents));
+            sightings.publish_directories(std::mem::take(&mut seen_directories));
         }
         let scan_outcome = scan_outcome?;
         for suppressed in &scan_outcome.suppressed_errors {

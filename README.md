@@ -164,7 +164,7 @@ blit mirror ./local server:/module/ --yes --save nightly
 blit jobs run nightly
 ```
 
-`blit move` (copy, then delete the source), `blit check` and
+`blit move` (copy, then remove from the source what was carried), `blit check` and
 `blit diagnostics` round out the verbs; `blit --help` lists them all.
 
 ### Running the Daemon

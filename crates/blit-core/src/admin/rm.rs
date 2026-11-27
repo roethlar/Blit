@@ -6,13 +6,15 @@
 //! could not remove, as it meets it, and says when it is done. The
 //! question before deleting, the messages and the exit status are the
 //! front end's. The CLI's `move` verb uses
-//! [`delete_remote_path`] for its source-side removal step.
+//! [`delete_remote_path`] for its source-side removal step, and
+//! [`delete_local_path`] — the same rule, on this machine — when its
+//! source is here.
 
 use crate::admin::du::EntryPath;
 use crate::generated::{rm_reply, RmRequest};
 use crate::remote::endpoint::{RemoteEndpoint, RemotePath};
 use eyre::{bail, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub use crate::deletion::RmOptions;
 
@@ -178,22 +180,19 @@ fn refused_before_acting(code: tonic::Code) -> bool {
 /// arrived after the source had been read, went with the files that were
 /// copied. The daemon now removes a file only if one of those sessions
 /// sent it as it still is, and a directory when that leaves it empty;
-/// every other entry stays, is named here, and the source is not reported
-/// removed. With no ticket nothing is asked for at all.
+/// every other entry stays, is named here ([`LeftBehind`]), and the
+/// source is not reported removed. With no ticket nothing is asked for at
+/// all.
 pub async fn delete_remote_path(
     remote: &RemoteEndpoint,
     sent_tickets: Vec<Vec<u8>>,
 ) -> Result<u64> {
     if sent_tickets.is_empty() || sent_tickets.iter().any(Vec::is_empty) {
-        bail!(
-            "the source was not removed: the daemon gave no account of what it sent, so there \
-             is nothing to say what may be removed"
-        );
+        bail!(no_account("the daemon"));
     }
     let (module, source) = crate::remote::transfer::session_client::source_module_path(remote)?;
     let rel_path = source.as_str();
-    // The first entry left behind, and how many more: a move names one.
-    let (mut first, mut more): (Option<RmFailure>, u64) = (None, 0);
+    let mut left = LeftBehind::default();
     let removed = remove(
         remote,
         module,
@@ -203,30 +202,156 @@ pub async fn delete_remote_path(
             force: true,
         },
         sent_tickets,
-        |failure| match first {
-            None => first = Some(failure),
-            Some(_) => more += 1,
+        |failure| {
+            let entry = if failure.path.is_start() {
+                rel_path.to_string()
+            } else {
+                let below = String::from_utf8_lossy(failure.path.bytes());
+                format!("{}/{below}", rel_path.trim_end_matches('/'))
+            };
+            left.add(entry, failure.reason);
         },
     )
     .await;
-    if let Some(first) = first {
-        let below = String::from_utf8_lossy(first.path.bytes());
-        let entry = if first.path.is_start() {
-            rel_path.to_string()
+    if !left.is_empty() {
+        return Err(left.refusal(removed.map_err(|error| error.to_string())));
+    }
+    Ok(removed?)
+}
+
+/// local-move-loses-uncarried: [`delete_remote_path`] for a move whose
+/// source is on THIS machine — to this machine, or to a daemon. The
+/// source end of each of the move's sessions was this process, and kept
+/// the account of what it sent; `sent_tickets` are theirs, one a session,
+/// and what is removed is what those accounts hold: a file only if one of
+/// them holds it as it still stands, and a directory when that leaves it
+/// empty — by the rule, and in the words, a daemon's removal uses
+/// ([`crate::moved::why_it_stays`]). Nothing is removed through a link:
+/// a link at the source or below it is never followed and stays, as
+/// does every other entry no account holds. Each is named, and `Err`
+/// says the source was not removed whole.
+///
+/// It was `remove_dir_all` of the source: every symbolic link in it (the
+/// text a link holds is its data), every FIFO, socket and device, and
+/// every directory that held only those or nothing went with the files
+/// that were copied, and the move ended well.
+///
+/// The removal is the system's work, done here and now: call it off the
+/// runtime's own threads.
+pub fn delete_local_path(source: &Path, sent_tickets: &[Vec<u8>]) -> Result<u64> {
+    if sent_tickets.is_empty() || sent_tickets.iter().any(Vec::is_empty) {
+        bail!(no_account("the transfer"));
+    }
+    let Some(accounts) = crate::moved::held(sent_tickets) else {
+        bail!(
+            "the source was not removed: the transfer gave no account of what it sent that may \
+             be acted on (the transfer did not end well, or it is more than a day old); nothing \
+             was removed"
+        );
+    };
+    // cr-uv4-1: an account is of the path its session read, and answers
+    // for that path alone.
+    let here: Vec<&crate::moved::Closed> = accounts
+        .iter()
+        .map(std::sync::Arc::as_ref)
+        .filter(|account| account.is_of(source))
+        .collect();
+    if here.is_empty() {
+        bail!(
+            "cannot remove '{}': {}",
+            source.display(),
+            crate::moved::NOT_THE_PATH_THAT_WAS_SENT
+        );
+    }
+    let typed = crate::admin::operand::word_bytes(source.as_os_str())?;
+    let keep = |relative_path: &Path, met: &crate::deletion::Met| {
+        crate::moved::why_it_stays(&here, relative_path, met)
+    };
+    let mut left = LeftBehind::default();
+    let removed = crate::deletion::remove_what_may_go(
+        source,
+        crate::admin::operand::names_a_directory(typed),
+        None,
+        RmOptions {
+            recursive: true,
+            force: true,
+        },
+        None,
+        Some(&keep),
+        &mut |failure| {
+            let entry = if failure.relative_path.as_os_str().is_empty() {
+                source.display().to_string()
+            } else {
+                source.join(&failure.relative_path).display().to_string()
+            };
+            left.add(entry, crate::disk_usage::os_reason(&failure.error));
+            Ok(())
+        },
+    );
+    if !left.is_empty() {
+        return Err(left.refusal(removed.map_err(|error| error.to_string())));
+    }
+    Ok(removed?)
+}
+
+/// Why a move's removal asked for nothing: no account of what was sent,
+/// from `who` kept it — the daemon, or this machine's transfer.
+fn no_account(who: &str) -> String {
+    format!(
+        "the source was not removed: {who} gave no account of what it sent, so there is nothing \
+         to say what may be removed"
+    )
+}
+
+/// The most entries a move's removal names of those it left; the rest
+/// are counted. The bound the per-file failure report names.
+const NAMED_LEFT: usize = crate::remote::transfer::MAX_REPORTED_FILE_FAILURES;
+
+/// What a move's removal left where it was, as it is told — one rule for
+/// every route: each entry, by the path the source was named by and its
+/// place below it, with why it stayed, in `rm`'s words (`cannot remove
+/// 'ENTRY': REASON`), one to a line; past [`NAMED_LEFT`] the rest are
+/// counted. It named the first and counted the rest.
+#[derive(Debug, Default)]
+struct LeftBehind {
+    named: Vec<(String, String)>,
+    more: u64,
+}
+
+impl LeftBehind {
+    fn add(&mut self, entry: String, reason: String) {
+        if self.named.len() < NAMED_LEFT {
+            self.named.push((entry, reason));
         } else {
-            format!("{}/{below}", rel_path.trim_end_matches('/'))
-        };
-        let more = match more {
+            self.more += 1;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.named.is_empty()
+    }
+
+    /// The source was not removed whole: every entry named, the count of
+    /// those past the bound, and what was removed — or why that is not
+    /// known.
+    fn refusal(self, removed: std::result::Result<u64, String>) -> eyre::Report {
+        let mut lines: Vec<String> = self
+            .named
+            .into_iter()
+            .map(|(entry, reason)| format!("cannot remove '{entry}': {reason}"))
+            .collect();
+        let more = match self.more {
             0 => String::new(),
             n => format!(" (and {n} more)"),
         };
         let removed = match removed {
             Ok(removed) => format!("{removed} entries were removed"),
-            Err(error) => format!("{error}"),
+            Err(error) => error,
         };
-        bail!("cannot remove '{entry}': {}{more}; {removed}", first.reason);
+        let last = lines.pop().unwrap_or_default();
+        lines.push(format!("{last}{more}; {removed}"));
+        eyre::eyre!(lines.join("\n"))
     }
-    Ok(removed?)
 }
 
 /// Pull the (module, rel_path) pair out of a `RemoteEndpoint`,
@@ -275,6 +400,291 @@ mod tests {
                     .contains("the daemon gave no account of what it sent"),
                 "{error:#}"
             );
+        }
+    }
+
+    /// local-move-loses-uncarried: a move's removal on this machine takes
+    /// what its account holds — a file sent and landed, a directory the
+    /// walk read once nothing is left in it — and nothing else, on a tree
+    /// prepared as a walk would have seen it and then changed:
+    ///
+    /// - (a) a file the receiving end said did not land stays, and so does
+    ///   every directory above it;
+    /// - (b) a link — carried by nothing — stays, retargeted since or not,
+    ///   holding what it holds now;
+    /// - (c) an empty directory put at the source after the walk stays, and
+    ///   so does one put in place of a directory the walk read;
+    /// - a file that came after the walk, or was written to since, stays.
+    ///
+    /// Each is named in a daemon's words, and the removal does not end
+    /// well. Without an account, or with one of another path, nothing at
+    /// all is removed.
+    #[test]
+    fn a_local_moves_removal_takes_what_was_sent_and_nothing_else() {
+        use crate::moved::{confirm, keep, Account, Version};
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        fs_tree(&src);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("sent.txt", src.join("link")).unwrap();
+        let seen = |name: &str| Version::of(&std::fs::symlink_metadata(src.join(name)).unwrap());
+        // As the walk records them: every file it listed, every directory
+        // it read, the source itself among them.
+        let mut account = Account::of(&src);
+        for name in FILES {
+            account.record(name.as_bytes(), &seen(name));
+        }
+        account.record_directory(b"", &seen("."));
+        for name in DIRECTORIES {
+            account.record_directory(name.as_bytes(), &seen(name));
+        }
+        let ticket = keep(account);
+        // Without the word that the session ended well, nothing.
+        let early = delete_local_path(&src, std::slice::from_ref(&ticket))
+            .expect_err("an account that answers nothing yet");
+        assert!(
+            early.to_string().contains("nothing was removed"),
+            "{early:#}"
+        );
+        assert!(src.join("sent.txt").exists());
+        // (a) Two deliveries failed: one at the top, one two directories down.
+        confirm(
+            &ticket,
+            &[b"failed.txt".to_vec(), b"deep/er/failed.txt".to_vec()],
+        );
+        // After the walk: a file came, one was written to, (b) the link was
+        // pointed elsewhere, (c) an empty directory came and another was
+        // put in place of one the walk read (made before that one goes, so
+        // that it is another directory whatever number a new one gets).
+        std::fs::write(src.join("late.txt"), b"after the walk").unwrap();
+        std::fs::write(src.join("grown.txt"), b"written to since it was seen").unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(src.join("link")).unwrap();
+            std::os::unix::fs::symlink("sub/inner.txt", src.join("link")).unwrap();
+        }
+        std::fs::create_dir(src.join("arrived")).unwrap();
+        std::fs::create_dir(tmp.path().join("replacement")).unwrap();
+        std::fs::remove_dir(src.join("other/empty")).unwrap();
+        std::fs::rename(tmp.path().join("replacement"), src.join("other/empty")).unwrap();
+
+        // No ticket, an empty one, or an account of another path.
+        for tickets in [Vec::new(), vec![Vec::new()]] {
+            let error = delete_local_path(&src, &tickets).expect_err("nothing to go by");
+            assert!(
+                error
+                    .to_string()
+                    .contains("gave no account of what it sent"),
+                "{error:#}"
+            );
+        }
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let error = delete_local_path(&elsewhere, std::slice::from_ref(&ticket))
+            .expect_err("of another path");
+        assert!(
+            error
+                .to_string()
+                .contains(crate::moved::NOT_THE_PATH_THAT_WAS_SENT),
+            "{error:#}"
+        );
+        assert!(src.join("sent.txt").exists(), "nothing went");
+
+        let error = delete_local_path(&src, &[ticket]).expect_err("not all of it went");
+        let message = error.to_string();
+        let named =
+            |name: &str, why: &str| format!("cannot remove '{}': {why}", src.join(name).display());
+        for name in ["failed.txt", "deep/er/failed.txt", "late.txt", "grown.txt"] {
+            let name = &native(name);
+            assert!(
+                message.contains(&named(name, crate::moved::NOT_SENT_STAYS)),
+                "{name}: {message}"
+            );
+            assert!(src.join(name).is_file(), "{name} stays");
+        }
+        // (a) What is above a file that stayed stays, untold.
+        assert!(src.join("deep/er").is_dir() && src.join("deep").is_dir());
+        assert!(!message.contains(&format!("'{}'", src.join("deep").display())));
+        // (c)
+        for name in ["arrived", "other/empty"] {
+            let name = &native(name);
+            assert!(
+                message.contains(&named(name, crate::moved::NOT_READ_DIRECTORY_STAYS)),
+                "{name}: {message}"
+            );
+            assert!(src.join(name).is_dir(), "{name} stays");
+        }
+        // (b)
+        #[cfg(unix)]
+        {
+            assert!(
+                message.contains(&named("link", crate::moved::A_LINK_STAYS)),
+                "{message}"
+            );
+            assert_eq!(
+                std::fs::read_link(src.join("link")).unwrap(),
+                Path::new("sub/inner.txt"),
+                "it holds what it holds now"
+            );
+        }
+        // sent.txt, sub/inner.txt and deep/er/sent.txt; sub/empty, then sub.
+        assert!(message.ends_with("; 5 entries were removed"), "{message}");
+        for gone in ["sent.txt", "sub", "deep/er/sent.txt"] {
+            assert!(!src.join(gone).exists(), "{gone}");
+        }
+    }
+
+    /// local-move-loses-uncarried (d): the same, through the sessions
+    /// themselves — a first one whose delivery of one file fails, then a
+    /// retry that lands it, each opened as a move's — with the source
+    /// changed only once both have ended: after every walk. The removal
+    /// presents both tickets, as a move does, and takes what the two of
+    /// them sent and the directories their walks read, emptied; a link
+    /// retargeted, an empty directory and a file put there since, all
+    /// stay. Between the two, presenting only the first ticket, the file
+    /// that did not land stays with every directory above it.
+    #[tokio::test]
+    async fn a_local_moves_removal_after_a_retry_takes_only_what_its_sessions_sent() {
+        use crate::transfer_session::local::run_local_session;
+        use crate::transfer_session::{LocalCompareMode, LocalMirrorOptions};
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(src.join("sub/empty")).unwrap();
+        std::fs::create_dir_all(src.join("deep/er")).unwrap();
+        for name in ["a.txt", "sub/b.txt", "deep/er/blocked.txt"] {
+            std::fs::write(src.join(name), name.as_bytes()).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.txt", src.join("link")).unwrap();
+        // A directory where one file is to land: its delivery fails.
+        std::fs::create_dir_all(dst.join("deep/er/blocked.txt/in-the-way")).unwrap();
+        let moving = |filter: crate::fs_enum::FileFilter| LocalMirrorOptions {
+            source_removed_after: true,
+            compare_mode: LocalCompareMode::IgnoreTimes,
+            perf_history: false,
+            filter,
+            ..LocalMirrorOptions::default()
+        };
+
+        let first = run_local_session(&src, &dst, moving(Default::default()))
+            .await
+            .expect("the first session");
+        assert_eq!(first.files_failed, 1, "{:?}", first.failures);
+        assert!(
+            !first.source_ticket.is_empty(),
+            "a move's session keeps an account"
+        );
+
+        // The retry: the way cleared, the one file asked for again.
+        std::fs::remove_dir_all(dst.join("deep/er/blocked.txt")).unwrap();
+        let mut retry_filter = crate::fs_enum::FileFilter::default();
+        retry_filter.files_from =
+            Some([PathBuf::from("deep/er/blocked.txt")].into_iter().collect());
+        retry_filter.files_from_exact = true;
+        let retry = run_local_session(&src, &dst, moving(retry_filter))
+            .await
+            .expect("the retry");
+        assert_eq!(retry.files_failed, 0, "{:?}", retry.failures);
+        assert_eq!(retry.copied_files, 1);
+        assert_eq!(
+            std::fs::read(dst.join("deep/er/blocked.txt")).unwrap(),
+            b"deep/er/blocked.txt"
+        );
+
+        // After every walk: (b) the link pointed elsewhere, (c) an empty
+        // directory put there, and a file.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(src.join("link")).unwrap();
+            std::os::unix::fs::symlink("sub/b.txt", src.join("link")).unwrap();
+        }
+        std::fs::create_dir(src.join("sub/arrived")).unwrap();
+        std::fs::write(src.join("late.txt"), b"after every walk").unwrap();
+
+        // (a) The first account alone: the file it did not land stays, and
+        // every directory above it.
+        let error = delete_local_path(&src, std::slice::from_ref(&first.source_ticket))
+            .expect_err("not all of it went");
+        let message = error.to_string();
+        let named =
+            |name: &str, why: &str| format!("cannot remove '{}': {why}", src.join(name).display());
+        assert!(
+            message.contains(&named(
+                &native("deep/er/blocked.txt"),
+                crate::moved::NOT_SENT_STAYS
+            )),
+            "{message}"
+        );
+        assert!(src.join("deep/er/blocked.txt").is_file() && src.join("deep/er").is_dir());
+        assert!(!src.join("a.txt").exists(), "what landed went: {message}");
+
+        // (d) Both accounts: what the retry landed goes too, with the
+        // directories its going leaves empty; nothing uncarried goes.
+        let error = delete_local_path(&src, &[first.source_ticket, retry.source_ticket])
+            .expect_err("what was not carried stays");
+        let message = error.to_string();
+        assert!(!src.join("deep").exists(), "{message}");
+        assert!(
+            message.contains(&named(
+                &native("sub/arrived"),
+                crate::moved::NOT_READ_DIRECTORY_STAYS
+            )),
+            "{message}"
+        );
+        assert!(src.join("sub/arrived").is_dir(), "{message}");
+        assert!(
+            message.contains(&named("late.txt", crate::moved::NOT_SENT_STAYS)),
+            "{message}"
+        );
+        assert!(src.join("late.txt").is_file(), "{message}");
+        #[cfg(unix)]
+        {
+            assert!(
+                message.contains(&named("link", crate::moved::A_LINK_STAYS)),
+                "{message}"
+            );
+            assert_eq!(
+                std::fs::read_link(src.join("link")).unwrap(),
+                Path::new("sub/b.txt"),
+                "{message}"
+            );
+        }
+        assert!(!src.join("sub/b.txt").exists() && !src.join("sub/empty").exists());
+    }
+
+    /// A relative path written with `/`, as this system writes it.
+    fn native(name: &str) -> String {
+        name.split('/')
+            .collect::<PathBuf>()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    const FILES: [&str; 6] = [
+        "sent.txt",
+        "failed.txt",
+        "grown.txt",
+        "sub/inner.txt",
+        "deep/er/failed.txt",
+        "deep/er/sent.txt",
+    ];
+    const DIRECTORIES: [&str; 6] = [
+        "sub",
+        "sub/empty",
+        "deep",
+        "deep/er",
+        "other",
+        "other/empty",
+    ];
+
+    /// [`FILES`] and [`DIRECTORIES`] below `src`.
+    fn fs_tree(src: &Path) {
+        for name in DIRECTORIES {
+            std::fs::create_dir_all(src.join(name)).unwrap();
+        }
+        for name in FILES {
+            std::fs::write(src.join(name), name.as_bytes()).unwrap();
         }
     }
 

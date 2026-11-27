@@ -39,7 +39,6 @@ use blit_core::endpoints::{format_remote_endpoint, parse_transfer_endpoint, Endp
 use crate::cli::TransferArgs;
 use crate::context::AppContext;
 use eyre::{bail, Context, Result};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -1085,6 +1084,10 @@ async fn run_move_inner(
             if !src_path.exists() {
                 bail!("source path does not exist: {}", src_path.display());
             }
+            // cr-uv2-1, as a move from a daemon refuses it: `link/` is the
+            // directory to the transfer and a link to the removal, which
+            // never goes through one.
+            blit_core::moved::refuse_local_link_typed_as_a_directory(&src_path)?;
             // R46-F1 (data-loss): pass `mirror=false` here. `move`
             // means "copy + delete source," NOT "purge unrelated
             // destination entries."
@@ -1101,6 +1104,10 @@ async fn run_move_inner(
             let operation_started = std::time::Instant::now();
             let mut summary =
                 local::run_local_transfer_deferred(ctx, args, &src_path, &dst_path, false).await?;
+            // local-move-loses-uncarried: each session's ticket for what it
+            // sent, as from a daemon (cr-uv3-1); the removal below presents
+            // them all.
+            let sent_tickets = std::sync::Mutex::new(vec![summary.source_ticket.clone()]);
             // ssc-6: retry the failed files before the source-delete
             // decision, so a file that lands on retry is moved and only a
             // persistent failure refuses the verb.
@@ -1110,10 +1117,15 @@ async fn run_move_inner(
                 |pass_args| {
                     let src = src_path.clone();
                     let dst = dst_path.clone();
+                    let sent_tickets = &sent_tickets;
                     async move {
                         let pass =
                             local::run_local_transfer_deferred(ctx, &pass_args, &src, &dst, false)
                                 .await?;
+                        sent_tickets
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(pass.source_ticket.clone());
                         Ok(retry::PassResult {
                             files_transferred: pass.copied_files as u64,
                             bytes_transferred: pass.total_bytes,
@@ -1147,7 +1159,9 @@ async fn run_move_inner(
             // fires when `mirror=true`, but move uses mirror=false,
             // so unreadable source files would be silently skipped
             // during the copy and then permanently removed from
-            // the source by the `remove_dir_all` below.
+            // the source by what was a `remove_dir_all` below. (The
+            // removal takes only what was sent now; the refusal stands,
+            // as on every route.)
             if !summary.unreadable_paths.is_empty() {
                 let preview = summary
                     .unreadable_paths
@@ -1184,13 +1198,13 @@ async fn run_move_inner(
                 &summary.failures,
             )?;
 
-            if src_path.is_dir() {
-                fs::remove_dir_all(&src_path)
-                    .with_context(|| format!("removing {}", src_path.display()))?;
-            } else if src_path.is_file() {
-                fs::remove_file(&src_path)
-                    .with_context(|| format!("removing {}", src_path.display()))?;
-            }
+            // local-move-loses-uncarried: of what stands at the source,
+            // only what the sessions sent — by the account they kept, and
+            // the rule a daemon's removal follows. It was `remove_dir_all`
+            // of the whole source: links, special files and empty
+            // directories went with the files that were copied, and the
+            // move ended well.
+            remove_local_source(&src_path, sent_tickets).await?;
             note_source_removed(args, &src_path.display().to_string());
 
             // R49-F3: source-delete succeeded, emit the deferred
@@ -1311,6 +1325,9 @@ async fn run_move_inner(
             if !src_path.exists() {
                 bail!("source path does not exist: {}", src_path.display());
             }
+            // cr-uv2-1, as on every route: `link/` is not a source a move
+            // can remove.
+            blit_core::moved::refuse_local_link_typed_as_a_directory(&src_path)?;
             // Push uses local-source scanning on the CLI side,
             // which routes through spawn_manifest_task's unreadable
             // accumulator and surfaces failures pre-transfer.
@@ -1327,12 +1344,17 @@ async fn run_move_inner(
                 lifecycle_trace,
             )
             .await?;
+            // local-move-loses-uncarried: this end is the source of every
+            // session, and keeps the account of what each sent; the
+            // removal below presents their tickets.
+            let sent_tickets = std::sync::Mutex::new(vec![state.summary.source_ticket.clone()]);
             let retry = retry::run_retry_passes(
                 args,
                 retry::PassFailures::from_summary(&state.summary),
                 |pass_args| {
                     let src = src_path.clone();
                     let remote = remote.clone();
+                    let sent_tickets = &sent_tickets;
                     async move {
                         let pass = remote::run_remote_push_transfer_deferred(
                             &pass_args,
@@ -1344,6 +1366,10 @@ async fn run_move_inner(
                             lifecycle_trace,
                         )
                         .await?;
+                        sent_tickets
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push(pass.summary.source_ticket.clone());
                         Ok(retry::PassResult {
                             files_transferred: pass.summary.files_transferred,
                             bytes_transferred: pass.summary.bytes_transferred,
@@ -1374,14 +1400,10 @@ async fn run_move_inner(
                 &failures::failures_of(&state.summary),
             )?;
 
-            // Delete local source
-            if src_path.is_dir() {
-                fs::remove_dir_all(&src_path)
-                    .with_context(|| format!("removing {}", src_path.display()))?;
-            } else if src_path.is_file() {
-                fs::remove_file(&src_path)
-                    .with_context(|| format!("removing {}", src_path.display()))?;
-            }
+            // Delete the local source: what the sessions sent, and nothing
+            // else (local-move-loses-uncarried — it was `remove_dir_all`,
+            // as on the local route).
+            remove_local_source(&src_path, sent_tickets).await?;
             note_source_removed(args, &src_path.display().to_string());
             render_result(lifecycle_trace, || {
                 remote::print_deferred_push_result(args, &state, retry.final_failures.unretried);
@@ -1558,6 +1580,25 @@ fn log_run_end(args: &TransferArgs, totals: blit_core::run_log::RunTotals, inter
             run.note_interrupted(retry::INTERRUPTED_NOTE.to_string());
         }
     }
+}
+
+/// local-move-loses-uncarried: a move's removal of its source on this
+/// machine — what the move's sessions sent, by their tickets, and nothing
+/// else (`blit_core::admin::rm::delete_local_path`). Off the runtime's
+/// own threads: the removal walks the source.
+async fn remove_local_source(
+    source: &Path,
+    sent_tickets: std::sync::Mutex<Vec<Vec<u8>>>,
+) -> Result<u64> {
+    let sent_tickets = sent_tickets
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let source = source.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        blit_core::admin::rm::delete_local_path(&source, &sent_tickets)
+    })
+    .await
+    .map_err(|join| eyre::eyre!("removing the source: {join}"))?
 }
 
 /// JOB_LOGS jl-2: a move removed its source, for the run's log.

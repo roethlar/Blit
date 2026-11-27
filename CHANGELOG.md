@@ -410,8 +410,11 @@ asks before it deletes.
   where it is and is named (`cannot remove 'incoming/link': it is a
   symbolic link, which a move does not carry`), and the move exits 1.
   A daemon restarted between the copy and the removal refuses the
-  removal, and the source stays whole. A move whose source is on this
-  machine is unchanged. (As first built on the development branch, the
+  removal, and the source stays whole. **A move whose source is on this
+  machine follows the same rule** — locally and when pushing to a daemon it
+  used to remove the whole source, the links and special files it never
+  carried with it, and exit 0. On every route a directory now goes only if
+  the move read it: one that arrived meanwhile stays and is named. (As first built on the development branch, the
   account missed every file the destination had asked for before the
   listing was complete: a move of more than 128 files delivered all of
   them, left part of the source in place and exited 1. And it held each

@@ -912,6 +912,9 @@ fn build_local_options(
         // comparison concurrency at runtime. Non-zero comes only from the
         // hidden diagnostic pin.
         checkers: args.checkers,
+        // local-move-loses-uncarried: a move removes what this session
+        // sent, by the account its source end keeps of it.
+        source_removed_after: move_verb,
         filter: super::build_filter(args)?,
         ..LocalMirrorOptions::default()
     };
