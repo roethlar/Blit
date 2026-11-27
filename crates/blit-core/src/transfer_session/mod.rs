@@ -4920,6 +4920,7 @@ fn mirror_delete_pass(
     source_files: &HashSet<String>,
     raw_entries: &[crate::mirror_planner::RawNamedEntry],
     shielded: &HashSet<String>,
+    shielded_raw: &[crate::mirror_planner::RawNamedEntry],
     filter: &crate::fs_enum::FileFilter,
     pruned: &[String],
     tolerate_nonempty_dirs: bool,
@@ -4929,11 +4930,12 @@ fn mirror_delete_pass(
     removed: &mut dyn FnMut(&Path, bool),
 ) -> Result<(u64, u64)> {
     let filter = crate::transfers::filter::destination_scope(filter, dst_root, pruned);
-    let plan = crate::mirror_planner::MirrorPlanner::new(false).plan_session_deletions(
+    let plan = crate::mirror_planner::MirrorPlanner::new(false).plan_session_deletions_shielding(
         dst_root,
         source_files,
         raw_entries,
         shielded,
+        shielded_raw,
         crate::raw_name::destination_can_store_raw_names(),
         &filter,
     )?;
@@ -5553,6 +5555,20 @@ async fn destination_session_inner(
                          deleting now could remove files the source still has",
                         unread_entries(&complete)
                     );
+                } else if mirror_enabled && complete.scan_failures_dropped > 0 {
+                    // cr-r50-1: a scan complete without an entry that failed
+                    // (its time could not be read) leaves that entry's
+                    // destination alone by the entry's name — and a report
+                    // past its bound names not every one. One it does not
+                    // name cannot be shielded, so the mirror deletes nothing
+                    // (it deleted the one the report dropped).
+                    deletions_withheld = true;
+                    log::warn!(
+                        "mirror deletes nothing: {} of the entries that failed could \
+                         not be named ({}) — deleting now could remove one of them",
+                        complete.scan_failures_dropped,
+                        unread_entries(&complete)
+                    );
                 }
                 // D-2026-11-27-1: from here the source owes every need
                 // asked for in full (before it, it may still be scanning,
@@ -6164,7 +6180,9 @@ async fn destination_session_inner(
                     // source-side skip or retraction, destination-side
                     // containment — shields its destination subtree from
                     // the delete pass; the set is exact and uncapped.
-                    let shielded = contained_failures.failed_paths().clone();
+                    // cr-r50-1: each by the identity it failed with — its
+                    // exact bytes where its name is not text.
+                    let (shielded, shielded_raw) = contained_failures.deletion_shield();
                     let pruned = std::mem::take(&mut pruned_paths);
                     let filter = mirror_filter.clone_without_cache();
                     let tolerate_nonempty = mirror_kind == MirrorMode::FilteredSubset;
@@ -6220,6 +6238,7 @@ async fn destination_session_inner(
                                 &files,
                                 &raw_files,
                                 &shielded,
+                                &shielded_raw,
                                 &filter,
                                 &pruned,
                                 tolerate_nonempty,
@@ -11007,6 +11026,7 @@ mod tests {
             &source_files,
             &[],
             &HashSet::new(),
+            &[],
             &filter,
             &[],
             false,
@@ -11032,6 +11052,7 @@ mod tests {
             &source_files,
             &[],
             &HashSet::new(),
+            &[],
             &filter,
             &[],
             false,
@@ -11043,6 +11064,158 @@ mod tests {
         .expect("in-root deletion proceeds");
         assert_eq!(deleted, (1, 0));
         assert!(!dst.join("extraneous.txt").exists());
+    }
+
+    /// cr-r50-1: a source whose scan also could not read the time of
+    /// `filler` — entries that stand nowhere, there to spend the scan
+    /// report's budget.
+    struct FilledReportSource {
+        inner: FsTransferSource,
+        filler: Vec<crate::remote::transfer::source::Unreadable>,
+    }
+
+    #[async_trait::async_trait]
+    impl TransferSource for FilledReportSource {
+        fn scan(
+            &self,
+            filter: Option<crate::fs_enum::FileFilter>,
+            unreadable_paths: Arc<StdMutex<Vec<crate::remote::transfer::source::Unreadable>>>,
+        ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
+            unreadable_paths
+                .lock()
+                .expect("unreadable list")
+                .extend(self.filler.iter().cloned());
+            self.inner.scan(filter, unreadable_paths)
+        }
+
+        async fn prepare_payload(&self, payload: TransferPayload) -> Result<PreparedPayload> {
+            self.inner.prepare_payload(payload).await
+        }
+
+        async fn open_file(&self, header: &FileHeader) -> Result<OpenedSourceFile> {
+            self.inner.open_file(header).await
+        }
+
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+    }
+
+    /// cr-r50-1: where the scan's report of the entries that failed does not
+    /// name every one — past its bound — a mirror deletes nothing, on the
+    /// wire as locally: an entry it does not name cannot be shielded. Two
+    /// entries' times cannot be read; the report has room for the first
+    /// alone. The mirror deleted the second's destination file (and the
+    /// extraneous file); it now leaves all three, and still copies.
+    #[tokio::test]
+    async fn a_mirror_whose_failures_are_not_all_named_deletes_nothing() {
+        use crate::remote::transfer::source::{
+            time_unreadable_at, Unreadable, UnreadableKind, TIME_UNREADABLE_REASON,
+        };
+        let reason_len = format!("source: {TIME_UNREADABLE_REASON}").len();
+        // `ScanFailureReport`'s measure of one entry named by its text.
+        let cost = |path: &str| path.len() + reason_len + 8;
+        let budget = crate::remote::transfer::sink::MAX_WIRE_FAILED_PATHS_ENCODED_BYTES;
+        // Filler that sorts first and leaves room for `z1.txt` alone.
+        let mut room = budget - cost("z1.txt");
+        let mut filler = Vec::new();
+        while room > 0 {
+            let len = if room >= 2 * 4096 { 4096 } else { room };
+            let index = filler.len();
+            let mut path = format!("a/{index:06}/");
+            let pad = len - reason_len - 8 - path.len();
+            path.push_str(&"x".repeat(pad));
+            assert_eq!(cost(&path), len);
+            room -= len;
+            filler.push(Unreadable {
+                path,
+                raw: None,
+                reason: TIME_UNREADABLE_REASON.to_string(),
+                kind: UnreadableKind::TimeUnread,
+            });
+        }
+        let fillers = filler.len() as u64;
+
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = tmp.path().canonicalize().expect("canonical tempdir");
+            let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+            std::fs::create_dir_all(&src_root).unwrap();
+            std::fs::create_dir_all(&dst_root).unwrap();
+            std::fs::write(src_root.join("good.txt"), b"good").unwrap();
+            for name in ["z1.txt", "z2.txt"] {
+                std::fs::write(src_root.join(name), b"source").unwrap();
+                std::fs::write(dst_root.join(name), b"theirs").unwrap();
+            }
+            std::fs::write(dst_root.join("extra.txt"), b"extraneous").unwrap();
+            let _z1 = time_unreadable_at(src_root.join("z1.txt"));
+            let _z2 = time_unreadable_at(src_root.join("z2.txt"));
+
+            let open = SessionOpen {
+                initiator_role: initiator_role as i32,
+                compare_mode: ComparisonMode::SizeMtime as i32,
+                in_stream_bytes: true,
+                mirror_enabled: true,
+                mirror_kind: MirrorMode::All as i32,
+                ..Default::default()
+            };
+            let (source_endpoint, dest_endpoint) = match initiator_role {
+                TransferRole::Source => {
+                    (SessionEndpoint::initiator(open), SessionEndpoint::Responder)
+                }
+                _ => (SessionEndpoint::Responder, SessionEndpoint::initiator(open)),
+            };
+            let source_cfg = SourceSessionConfig {
+                instruments: Default::default(),
+                hello: HelloConfig::default(),
+                endpoint: source_endpoint,
+                plan_options: PlanOptions::default(),
+                data_plane_host: None,
+            };
+            let destination_cfg = DestinationSessionConfig {
+                hello: HelloConfig::default(),
+                endpoint: dest_endpoint,
+                data_plane_host: None,
+                receiver_capacity: None,
+                instruments: Default::default(),
+                local_apply: None,
+            };
+            let source: Arc<dyn TransferSource> = Arc::new(FilledReportSource {
+                inner: FsTransferSource::new(src_root.clone()),
+                filler: filler.clone(),
+            });
+            let (source_transport, destination_transport) = transport::in_process_pair();
+            let (source_result, destination_result) = tokio::join!(
+                run_source(source_cfg, source_transport, source),
+                run_destination(
+                    destination_cfg,
+                    destination_transport,
+                    DestinationTarget::Fixed(dst_root.clone())
+                )
+            );
+            source_result.unwrap_or_else(|e| panic!("{initiator_role:?}: source: {e:#}"));
+            let destination = destination_result
+                .unwrap_or_else(|e| panic!("{initiator_role:?}: destination: {e:#}"));
+            assert_eq!(
+                destination.summary.files_failed,
+                fillers + 2,
+                "{initiator_role:?}: every entry that failed is counted"
+            );
+            assert_eq!(destination.summary.entries_deleted, 0, "{initiator_role:?}");
+            assert_eq!(std::fs::read(dst_root.join("good.txt")).unwrap(), b"good");
+            for name in ["z1.txt", "z2.txt"] {
+                assert_eq!(
+                    std::fs::read(dst_root.join(name))
+                        .unwrap_or_else(|e| panic!("{initiator_role:?}: {name}: {e}")),
+                    b"theirs",
+                    "{initiator_role:?}: {name}"
+                );
+            }
+            assert!(
+                dst_root.join("extra.txt").exists(),
+                "{initiator_role:?}: a mirror that cannot name a failure deletes nothing"
+            );
+        }
     }
 
     /// otp-11b: plan-only mode (the local carrier's dry-run) counts
@@ -11061,6 +11234,7 @@ mod tests {
             &source_files,
             &[],
             &HashSet::new(),
+            &[],
             &filter,
             &[],
             false,
@@ -11091,6 +11265,7 @@ mod tests {
             &source_files,
             &[],
             &HashSet::new(),
+            &[],
             &filter,
             &[],
             false,
@@ -11142,6 +11317,7 @@ mod tests {
             &HashSet::new(),
             &[],
             &HashSet::new(),
+            &[],
             &filter,
             &[],
             true,
@@ -11206,6 +11382,7 @@ mod tests {
             &HashSet::new(),
             &[],
             &HashSet::new(),
+            &[],
             &filter,
             &[],
             true,
@@ -11252,6 +11429,7 @@ mod tests {
                 &HashSet::new(),
                 &[],
                 &HashSet::new(),
+                &[],
                 &filter,
                 &[],
                 true,
@@ -11314,6 +11492,7 @@ mod tests {
                 &HashSet::new(),
                 &[],
                 &HashSet::new(),
+                &[],
                 &filter,
                 &[],
                 true,
@@ -11384,6 +11563,7 @@ mod tests {
                     &HashSet::new(),
                     &[],
                     &HashSet::new(),
+                    &[],
                     &filter,
                     pruned,
                     true,
@@ -11864,6 +12044,7 @@ mod tests {
             &source_files,
             &[],
             &HashSet::new(),
+            &[],
             &filter,
             &[],
             false,
@@ -11885,6 +12066,7 @@ mod tests {
             &source_files,
             &[],
             &HashSet::new(),
+            &[],
             &filter,
             &[],
             false,

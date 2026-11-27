@@ -3449,4 +3449,108 @@ mod tests {
         assert_eq!((again.copied_files, again.files_failed), (0, 1));
         assert_ne!(again.outcome, TransferOutcome::UpToDate, "{again:?}");
     }
+
+    /// cr-r50-1: a failed entry whose name is not UTF-8 is shielded from a
+    /// mirror's deletions by its own bytes. Its time could not be read, so
+    /// it is on no manifest, and it was shielded by its lossy text — which
+    /// names no destination entry: the dry run counted its destination file
+    /// as removed, and the run removed it. The extraneous neighbour still
+    /// goes. (Linux only: the one platform that holds such names.)
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn a_mirror_leaves_a_failed_raw_named_entry_by_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+        std::fs::create_dir_all(&src_root).expect("mkdir src");
+        std::fs::create_dir_all(&dst_root).expect("mkdir dst");
+        let raw_name = std::ffi::OsStr::from_bytes(b"untimed\xff.txt");
+        std::fs::write(src_root.join("good.txt"), b"good").expect("write");
+        std::fs::write(src_root.join(raw_name), b"source").expect("write");
+        std::fs::write(dst_root.join(raw_name), b"theirs").expect("write");
+        std::fs::write(dst_root.join("extra.txt"), b"extraneous").expect("write");
+        let _unread = crate::remote::transfer::source::time_unreadable_at(src_root.join(raw_name));
+
+        for dry_run in [true, false] {
+            let summary = run_local_session(
+                &src_root,
+                &dst_root,
+                LocalMirrorOptions {
+                    mirror: true,
+                    dry_run,
+                    perf_history: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the run completes; the entry fails alone");
+            assert_eq!(summary.files_failed, 1, "dry run {dry_run}: {summary:?}");
+            assert_eq!(
+                (summary.deleted_files, summary.deleted_dirs),
+                (1, 0),
+                "dry run {dry_run}: the extraneous file alone is removed: {summary:?}"
+            );
+            assert_eq!(
+                std::fs::read(dst_root.join(raw_name)).expect("the failed entry's file stays"),
+                b"theirs",
+                "dry run {dry_run}"
+            );
+        }
+        assert!(
+            !dst_root.join("extra.txt").exists(),
+            "the extraneous file goes"
+        );
+    }
+
+    /// cr-r50-1: every directory above a failed entry is kept. The entry
+    /// is on no manifest, so nothing else kept its parent, which the plan
+    /// took for extraneous: with `--delete-scope all` its removal, not
+    /// empty, ended the mirror; a dry run counted it removed. What else in
+    /// it is extraneous still goes.
+    #[tokio::test]
+    async fn a_mirror_keeps_the_directories_above_a_failed_entry() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+        std::fs::create_dir_all(src_root.join("d/e")).expect("mkdir src");
+        std::fs::create_dir_all(dst_root.join("d/e")).expect("mkdir dst");
+        std::fs::write(src_root.join("good.txt"), b"good").expect("write");
+        std::fs::write(src_root.join("d/e/untimed.txt"), b"source").expect("write");
+        std::fs::write(dst_root.join("d/e/untimed.txt"), b"theirs").expect("write");
+        std::fs::write(dst_root.join("d/extra.txt"), b"extraneous").expect("write");
+        let _unread =
+            crate::remote::transfer::source::time_unreadable_at(src_root.join("d/e/untimed.txt"));
+
+        for dry_run in [true, false] {
+            let summary = run_local_session(
+                &src_root,
+                &dst_root,
+                LocalMirrorOptions {
+                    mirror: true,
+                    delete_scope: LocalMirrorDeleteScope::All,
+                    dry_run,
+                    perf_history: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("dry run {dry_run}: the mirror completes: {e:#}"));
+            assert_eq!(summary.files_failed, 1, "dry run {dry_run}: {summary:?}");
+            assert_eq!(
+                (summary.deleted_files, summary.deleted_dirs),
+                (1, 0),
+                "dry run {dry_run}: the extraneous file alone is removed: {summary:?}"
+            );
+            assert_eq!(
+                std::fs::read(dst_root.join("d/e/untimed.txt")).expect("the failed entry stays"),
+                b"theirs",
+                "dry run {dry_run}"
+            );
+        }
+        assert!(
+            !dst_root.join("d/extra.txt").exists(),
+            "the extraneous file goes"
+        );
+    }
 }

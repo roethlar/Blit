@@ -249,6 +249,9 @@ impl MirrorPlanner {
     /// `source_files` holds the text names of the REPRESENTABLE source
     /// entries; every raw-named entry comes through `raw_entries` and is
     /// kept under exactly one identity (cr-ssc5-5).
+    /// cr-r50-1: every directory above a shielded path is kept as well — a
+    /// failed file's parent, which the source may hold nothing else in, is
+    /// not extraneous.
     pub fn plan_session_deletions(
         &self,
         dest_root: &Path,
@@ -258,11 +261,40 @@ impl MirrorPlanner {
         raw_names_storable: bool,
         filter: &FileFilter,
     ) -> Result<MirrorDeletionPlan> {
+        self.plan_session_deletions_shielding(
+            dest_root,
+            source_files,
+            raw_entries,
+            shielded,
+            &[],
+            raw_names_storable,
+            filter,
+        )
+    }
+
+    /// cr-r50-1: [`Self::plan_session_deletions`], with the failed entries
+    /// known by their exact bytes besides (`shielded_raw`): each shields the
+    /// one destination entry those bytes name — decoded where this host can
+    /// store them, by its text where it cannot — with every directory above
+    /// it. Such an entry need be on no manifest: one whose time could not be
+    /// read is on none, and its text names another entry, or nothing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn plan_session_deletions_shielding(
+        &self,
+        dest_root: &Path,
+        source_files: &HashSet<String>,
+        raw_entries: &[RawNamedEntry],
+        shielded: &HashSet<String>,
+        shielded_raw: &[RawNamedEntry],
+        raw_names_storable: bool,
+        filter: &FileFilter,
+    ) -> Result<MirrorDeletionPlan> {
         self.plan_session_deletions_with_probe(
             dest_root,
             source_files,
             raw_entries,
             shielded,
+            shielded_raw,
             raw_names_storable,
             filter,
             &mut |path| {
@@ -274,12 +306,14 @@ impl MirrorPlanner {
     /// `plan_session_deletions` with the destination filesystem's identity
     /// lookup (`pair_unmatched_by_identity`'s `probe`) injected, so tests
     /// count the probes and model a filesystem's pairing on any platform.
+    #[allow(clippy::too_many_arguments)]
     fn plan_session_deletions_with_probe<F>(
         &self,
         dest_root: &Path,
         source_files: &HashSet<String>,
         raw_entries: &[RawNamedEntry],
         shielded: &HashSet<String>,
+        shielded_raw: &[RawNamedEntry],
         raw_names_storable: bool,
         filter: &FileFilter,
         probe: &mut F,
@@ -364,6 +398,29 @@ impl MirrorPlanner {
             }
             if !raw_names_storable || !claimed_by_raw || source_files.contains(rel) {
                 add_shield(Path::new(rel));
+            }
+        }
+        // cr-r50-1: a failed entry known by its exact bytes is shielded by
+        // them alone — the one destination entry they name. Its text is no
+        // identity of it where the bytes can be stored (a name that is not
+        // UTF-8 was shielded by its lossy text, and its own destination file
+        // was deleted).
+        for entry in shielded_raw {
+            match crate::raw_name::path_from_received_raw(&entry.raw, raw_names_storable) {
+                Some(path) => add_shield(&path),
+                None => add_shield(Path::new(&entry.text)),
+            }
+        }
+        // cr-r50-1: and every directory above a shielded path is kept. A
+        // failed entry need be on no manifest (one whose time could not be
+        // read is on none), so nothing kept its parent: the parent was
+        // planned as extraneous — not empty, its removal failed and ended
+        // the mirror, or counted as removed in a dry run.
+        for path in &shield_paths {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                keep_with_ancestors(&mut source_set, parent, |kept| {
+                    kept_paths.push(kept.to_path_buf())
+                });
             }
         }
 
@@ -1075,6 +1132,7 @@ mod identity_pairing_tests {
                 &source_files,
                 &[],
                 &shielded,
+                &[],
                 true,
                 &filter,
                 &mut |path| {

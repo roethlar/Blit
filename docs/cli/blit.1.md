@@ -590,7 +590,9 @@ directories the source does not have are deleted.
 
 `mirror` deletes nothing when the source could not be read completely (a
 directory it was refused): it copies what it could read, names what it
-could not, and exits 2.
+could not, and exits 2. It never deletes a file that was not sent because
+of a failure, nor a directory that holds one; and when more files failed
+than the run can name, it deletes nothing.
 
 ## HOW A FILE IS JUDGED UP TO DATE
 A source file is sent when the destination has no file of its name. When

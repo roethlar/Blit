@@ -765,6 +765,35 @@ impl SinkOutcome {
         &self.failed_paths
     }
 
+    /// cr-r50-1: what a mirror's deletions leave alone, each failed entry by
+    /// the identity it was recorded with — `(texts, raw)`: the entries
+    /// known by their text, and those a write site gave by its text alone
+    /// (the deletion plan names those from the manifest); and apart, those
+    /// known by their exact bytes, each shielded by its bytes and not by its
+    /// text, which is another name. Uncapped, as [`Self::failed_paths`].
+    pub(crate) fn deletion_shield(
+        &self,
+    ) -> (
+        std::collections::HashSet<String>,
+        Vec<crate::mirror_planner::RawNamedEntry>,
+    ) {
+        let mut texts: std::collections::HashSet<String> = self.unnamed_texts.clone();
+        let mut raw: Vec<crate::mirror_planner::RawNamedEntry> = Vec::new();
+        for (text, bytes) in &self.failed_identities {
+            match bytes {
+                Some(bytes) => raw.push(crate::mirror_planner::RawNamedEntry {
+                    text: text.clone(),
+                    raw: bytes.clone(),
+                }),
+                None => {
+                    texts.insert(text.clone());
+                }
+            }
+        }
+        raw.sort_by(|a, b| (&a.raw, &a.text).cmp(&(&b.raw, &b.text)));
+        (texts, raw)
+    }
+
     /// This report's carried details in wire form, bounded by BOTH the
     /// entry count ([`MAX_REPORTED_FILE_FAILURES`]) and the encoded
     /// bytes the closing summary frame can afford

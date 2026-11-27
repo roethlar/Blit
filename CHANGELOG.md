@@ -672,6 +672,12 @@ holding one entry.
 
 ### Fixes
 
+- `mirror` could delete, at the destination, a file whose source had failed
+  to be sent — when its name was not valid text, or when more files failed
+  than the run's report names — and could stop while removing the directory
+  such a file was in. A failed file is now kept by its exact name, with the
+  directories above it; where the failures cannot all be named, nothing is
+  deleted.
 - A local `move` kept its source, exit 1, over a directory or a file that
   its own retry pass had then read and delivered. It now goes by what is
   still undelivered when the retries are done, as a move to a daemon does,
