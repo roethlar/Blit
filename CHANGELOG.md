@@ -672,6 +672,12 @@ holding one entry.
 
 ### Fixes
 
+- A transfer's data connections are made to the address the command is
+  already connected to, not to the host's name looked up again — a name
+  with several addresses could lead them to one the daemon was not
+  listening on. (For programs built on `blit-core`: a responder opens its
+  data connections where its transport says its connection arrived, and
+  uses none when the transport gives no address.)
 - A daemon started on a configuration whose section was written as a list
   or a value (`jobs = [7]`), reading it by position or not at all. A
   section that is not a table, and a `[[module]]` that is not one, now stop

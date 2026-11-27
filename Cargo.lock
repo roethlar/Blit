@@ -229,6 +229,7 @@ dependencies = [
  "hostname",
  "http-body",
  "hyper",
+ "hyper-util",
  "libc",
  "log",
  "md5",

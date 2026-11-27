@@ -213,6 +213,7 @@ pub async fn run_push_session(
         }
     };
     let transport = grpc_client_transport(out_tx, inbound);
+    let data_plane_host = client.data_plane_host(endpoint);
 
     // ph-5: seed the sender-owned stream dial from what a previous run
     // on this exact route settled at, and capture what THIS run settles
@@ -238,9 +239,10 @@ pub async fn run_push_session(
         hello: HelloConfig::default(),
         endpoint: SessionEndpoint::initiator(open),
         plan_options: options.plan_options,
-        // The initiator dials the data plane on the same host it reached
-        // the control plane on (contract §Transport: initiator dials).
-        data_plane_host: Some(endpoint.host.clone()),
+        // The initiator dials the data plane at the address its control
+        // connection is connected to (contract §Transport: initiator
+        // dials; cr-r47-5: not at the name, looked up again).
+        data_plane_host: Some(data_plane_host),
         instruments: SourceInstruments {
             progress: options.progress,
             // unreadable-dir-exit-0: what the scan could not read is in the
@@ -429,7 +431,7 @@ pub async fn run_pull_session(
 /// its own error phase (`ConnectSource`) structurally, without string
 /// matching on the session error.
 pub async fn run_pull_session_with_client(
-    mut client: BlitClient<BlitChannel>,
+    mut client: TransferClient,
     endpoint: &RemoteEndpoint,
     dest_root: PathBuf,
     mut options: PullSessionOptions,
@@ -496,13 +498,15 @@ pub async fn run_pull_session_with_client(
         }
     };
     let transport = grpc_client_transport(out_tx, inbound);
+    let data_plane_host = client.data_plane_host(endpoint);
 
     let cfg = DestinationSessionConfig {
         hello: HelloConfig::default(),
         endpoint: SessionEndpoint::initiator(open),
-        // The initiator dials the data plane on the same host it reached
-        // the control plane on (contract §Transport: initiator dials).
-        data_plane_host: Some(endpoint.host.clone()),
+        // The initiator dials the data plane at the address its control
+        // connection is connected to (contract §Transport: initiator
+        // dials; cr-r47-5: not at the name, looked up again).
+        data_plane_host: Some(data_plane_host),
         receiver_capacity: None,
         instruments: DestinationInstruments {
             progress: options.progress,
@@ -864,7 +868,10 @@ mod mirror_list_tests {
                 let channel = crate::client::endpoint(endpoint.control_plane_uri())
                     .unwrap()
                     .connect_lazy();
-                let client = BlitClient::new(crate::client::bounded(channel));
+                let client = TransferClient::new(
+                    BlitClient::new(crate::client::bounded(channel)),
+                    Default::default(),
+                );
                 let pull = run_pull_session_with_client(
                     client,
                     &endpoint,
@@ -1100,12 +1107,61 @@ fn rpc_status_outcome(status: &tonic::Status) -> TransferLifecycleOutcome {
     }
 }
 
-/// Build a `BlitClient` over `endpoint`'s control-plane URI with a
+/// A control-plane client for a transfer session, with where its
+/// connection is connected (cr-r47-5). A session over it dials its data
+/// plane, the first socket and every one added, at that address — never
+/// at the name the endpoint gave looked up again, which may give another
+/// address of the same daemon than the control connection reached, where
+/// no data plane listens. Derefs to the [`BlitClient`] for every other
+/// call.
+#[derive(Debug, Clone)]
+pub struct TransferClient {
+    client: BlitClient<BlitChannel>,
+    peer: crate::client::ConnectedPeer,
+}
+
+impl TransferClient {
+    pub(crate) fn new(client: BlitClient<BlitChannel>, peer: crate::client::ConnectedPeer) -> Self {
+        Self { client, peer }
+    }
+
+    /// The address the control connection is connected to, if it has
+    /// connected.
+    pub fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+        self.peer.get()
+    }
+
+    /// Where a session's data plane is dialed: the address the control
+    /// connection is connected to — read once its RPC is open, so it is
+    /// the connection that RPC rides — or, for a client whose connection
+    /// recorded none, the endpoint's host as it was given.
+    pub fn data_plane_host(&self, endpoint: &RemoteEndpoint) -> String {
+        match self.peer.get() {
+            Some(addr) => crate::remote::endpoint::host_of(addr),
+            None => endpoint.host.clone(),
+        }
+    }
+}
+
+impl std::ops::Deref for TransferClient {
+    type Target = BlitClient<BlitChannel>;
+    fn deref(&self) -> &Self::Target {
+        &self.client
+    }
+}
+
+impl std::ops::DerefMut for TransferClient {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.client
+    }
+}
+
+/// Build a [`TransferClient`] over `endpoint`'s control-plane URI with a
 /// bounded connect (audit-2's 30 s policy, inherited from the old
 /// drivers' connect path).
 /// `pub` since otp-9b: the delegated dst daemon connects separately
 /// from running the session so connect failures keep their own phase.
-pub async fn connect_transfer_client(endpoint: &RemoteEndpoint) -> Result<BlitClient<BlitChannel>> {
+pub async fn connect_transfer_client(endpoint: &RemoteEndpoint) -> Result<TransferClient> {
     connect_transfer_client_with_trace(endpoint, &TransferLifecycleTrace::disabled()).await
 }
 
@@ -1114,7 +1170,7 @@ pub async fn connect_transfer_client(endpoint: &RemoteEndpoint) -> Result<BlitCl
 pub async fn connect_transfer_client_with_trace(
     endpoint: &RemoteEndpoint,
     lifecycle_trace: &TransferLifecycleTrace,
-) -> Result<BlitClient<BlitChannel>> {
+) -> Result<TransferClient> {
     let uri = endpoint.control_plane_uri();
     lifecycle_trace.record("control_connect_begin", None);
     // h2-small-frames: through the one client endpoint, for its HTTP/2
@@ -1130,8 +1186,11 @@ pub async fn connect_transfer_client_with_trace(
     // I/O kind beneath it (refused, reset, unreachable) is what `--retry`
     // decides by. It was written into this message and dropped, and a
     // refused connection was never tried again.
-    let channel = match tokio::time::timeout(Duration::from_secs(30), conn.connect()).await {
-        Ok(Ok(channel)) => channel,
+    // cr-r47-5: through tonic's own connector, recording where the
+    // connection is connected — where the session's data plane is dialed.
+    let connecting = crate::client::connect_recording_peer(&conn);
+    let (channel, peer) = match tokio::time::timeout(Duration::from_secs(30), connecting).await {
+        Ok(Ok(connected)) => connected,
         Ok(Err(err)) => {
             lifecycle_trace.record("control_connect_end", Some(TransferLifecycleOutcome::Error));
             return Err(eyre::Report::new(err).wrap_err(format!("connecting to {uri}")));
@@ -1150,5 +1209,8 @@ pub async fn connect_transfer_client_with_trace(
         Some(TransferLifecycleOutcome::Success),
     );
     // cr-ecm8-4: behind the bound on what one connection holds unread.
-    Ok(BlitClient::new(crate::client::bounded(channel)))
+    Ok(TransferClient::new(
+        BlitClient::new(crate::client::bounded(channel)),
+        peer,
+    ))
 }

@@ -21,7 +21,7 @@ use blit_core::generated::{
 };
 
 mod common;
-use common::TestContext;
+use common::{run_with_timeout, TestContext};
 
 /// An IPv4 address of this machine that is not a loopback: the one the
 /// system would send from toward TEST-NET-1 (RFC 5737). A UDP connect sends
@@ -133,5 +133,63 @@ fn a_daemon_bound_to_loopback_opens_each_data_plane_on_loopback_only() {
             drop(held);
         }
     });
+    ctx.daemon.terminate();
+}
+
+/// cr-r47-5, with the real binaries: a client that reached its daemon by a
+/// name dials each data-plane socket at the address its control connection
+/// is connected to — the harness's daemon listens on 127.0.0.1 alone, and
+/// the client names it `localhost` — never at the name, looked up again,
+/// which may give another address of the same daemon where no data plane
+/// listens. Read from the client's data-plane trace, a push and a pull.
+/// Skipped, loudly, where `localhost` does not name 127.0.0.1.
+#[test]
+fn a_transfer_dials_its_data_plane_where_its_control_connection_is_connected() {
+    use std::net::ToSocketAddrs;
+    let names_it = ("localhost", 9)
+        .to_socket_addrs()
+        .map(|mut found| found.any(|addr| addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST)))
+        .unwrap_or(false);
+    if !names_it {
+        eprintln!("SKIPPED: `localhost` does not name 127.0.0.1 here");
+        return;
+    }
+    let mut ctx = TestContext::new();
+    let src = ctx.workspace.join("src");
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::write(src.join("a.txt"), b"alpha").unwrap();
+    std::fs::write(src.join("sub/b.txt"), b"beta beta").unwrap();
+    let remote = format!("localhost:{}:/test/in/", ctx.daemon_port);
+    let back = ctx.workspace.join("back");
+    for (what, from, to) in [
+        ("push", format!("{}/", src.display()), remote.clone()),
+        ("pull", remote.clone(), format!("{}/", back.display())),
+    ] {
+        let mut cmd = std::process::Command::new(&ctx.cli_bin);
+        cmd.arg("--config-dir")
+            .arg(&ctx.config_dir)
+            .args(["copy", "--retries", "0", "--trace-data-plane"])
+            .arg(&from)
+            .arg(&to);
+        let output = run_with_timeout(cmd, Duration::from_secs(60));
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{what}: {output:?}");
+        let dials: Vec<&str> = stderr
+            .lines()
+            .filter(|line| line.starts_with("[data-plane-client] connecting to "))
+            .collect();
+        assert!(
+            !dials.is_empty(),
+            "{what}: the data plane is dialed:\n{stderr}"
+        );
+        for dial in dials {
+            assert!(
+                dial.starts_with("[data-plane-client] connecting to 127.0.0.1:"),
+                "{what}: dialed at the address the control connection reached, not the \
+                 name: {dial}"
+            );
+        }
+    }
+    assert_eq!(std::fs::read(back.join("sub/b.txt")).unwrap(), b"beta beta");
     ctx.daemon.terminate();
 }

@@ -263,7 +263,7 @@ async fn run_with(
         instruments: Default::default(),
         local_apply: None,
     };
-    let (a, b) = in_process_pair();
+    let (a, b) = loopback_pair();
     tokio::time::timeout(SUITE_TIMEOUT, async {
         tokio::join!(
             run_source(source_cfg, a, source),
@@ -945,7 +945,7 @@ async fn scripted_source_with_one_grant(
         instruments: Default::default(),
         local_apply: None,
     };
-    let (mut peer, dest_transport) = in_process_pair();
+    let (mut peer, dest_transport) = loopback_pair();
     let dest = tokio::spawn(run_destination(
         dest_cfg,
         dest_transport,
@@ -1039,7 +1039,7 @@ async fn manifest_pruned_is_refused_outside_a_filtered_mirror_or_after_the_manif
             instruments: Default::default(),
             local_apply: None,
         };
-        let (mut peer, dest_transport) = in_process_pair();
+        let (mut peer, dest_transport) = loopback_pair();
         let dest = tokio::spawn(run_destination(
             dest_cfg,
             dest_transport,
@@ -2892,4 +2892,20 @@ async fn mirror_of_a_raw_named_file_deletes_the_distinct_lossy_text_neighbour() 
         );
         assert_eq!(summary.entries_deleted, 1);
     }
+}
+
+/// An in-process pair standing for a connection on the loopback: a
+/// responder over either end opens its data plane there, as a daemon
+/// reached on the loopback does (cr-r47-5: a bare pair has no address,
+/// and a responder over it grants none).
+fn loopback_pair() -> (
+    blit_core::transfer_session::transport::FrameTransport,
+    blit_core::transfer_session::transport::FrameTransport,
+) {
+    let loopback = Some(std::net::SocketAddr::from((
+        std::net::Ipv4Addr::LOCALHOST,
+        0,
+    )));
+    let (a, b) = in_process_pair();
+    (a.with_local_addr(loopback), b.with_local_addr(loopback))
 }

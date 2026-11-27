@@ -1067,9 +1067,10 @@ impl Drop for AbortFlagOnDrop {
 }
 
 /// Operator policy a serving responder applies to every session it
-/// accepts (otp-10a F3 / otp-10b-1), plus where the session it is
-/// serving arrived. The daemon fills it per session from its runtime
-/// config and the session's control connection.
+/// accepts (otp-10a F3 / otp-10b-1). The daemon fills it per session from
+/// its runtime config. Where the session arrived is its transport's
+/// ([`transport::FrameTransport::local_addr`], cr-r47-5): every responder
+/// reads it there, the daemon's and an embedder's alike.
 #[derive(Clone, Copy, Default)]
 pub struct ResponderPolicy {
     /// `--force-grpc-data`: never grant a TCP data plane — every
@@ -1080,16 +1081,6 @@ pub struct ResponderPolicy {
     /// opens with `CHECKSUM_DISABLED` instead of hashing (or silently
     /// degrading the compare).
     pub refuse_checksum_compare: bool,
-    /// The local address of the connection this session's control
-    /// stream arrived on (the daemon passes tonic's
-    /// `Request::local_addr()`). The session's data-plane listener binds
-    /// that same IP on a port the system picks — so a daemon bound to
-    /// one address serves the data plane on that address only, and a
-    /// daemon bound to every address serves it on the one its client
-    /// reached — never on every address. `None` (no address known: a
-    /// transport that is not TCP) grants no data plane; the session
-    /// rides the in-stream carrier.
-    pub data_plane_addr: Option<std::net::SocketAddr>,
 }
 
 /// Outcome of the HELLO + OPEN phases.
@@ -1320,10 +1311,16 @@ async fn responder_finish(
     // otp-5b). The bound listener travels in `Negotiated.responder_data_plane`
     // and is consumed by whichever role's driver runs.
     //
-    // The listener binds the address this session's control connection
-    // arrived on (`ResponderPolicy::data_plane_addr`), never every
-    // address; with no such address the session rides the in-stream
-    // carrier.
+    // The listener binds the local address of the connection this
+    // session's frames arrived on (`FrameTransport::local_addr`: the daemon
+    // passes tonic's `Request::local_addr()`) on a port the system picks —
+    // so a daemon bound to one address serves the data plane on that
+    // address only, and one bound to every address serves it on the one
+    // its client reached — never on every address. With no such address
+    // (a transport that rides no connection, or one whose address is not
+    // known) it grants none and the session rides the in-stream carrier
+    // (cr-r47-5: the direct responder bound the loopback whatever its
+    // peer was, and granted a port a remote peer could not reach).
     //
     // otp-7b: resume sessions ride the data plane too — block records
     // travel as binary BLOCK/BLOCK_COMPLETE records on the sockets (the
@@ -1336,7 +1333,7 @@ async fn responder_finish(
     };
     let responder_data_plane = if open.in_stream_bytes || policy.force_in_stream {
         None
-    } else if let Some(control_local) = policy.data_plane_addr {
+    } else if let Some(control_local) = transport.local_addr() {
         data_plane::prepare_responder_data_plane(control_local, receiver_capacity).await
     } else {
         log::warn!(
@@ -1417,25 +1414,20 @@ async fn establish(
                     .await)
                 }
             };
-            // Direct-responder establish (the in-process role suite):
-            // no daemon config in scope — permissive policy. Both ends
-            // run in this process and no control connection exists, so
-            // the data plane opens on the loopback only, never on every
-            // address. (A local session never reaches the bind: it asks
-            // for the in-stream carrier.)
+            // Direct-responder establish (an embedder's served session,
+            // the in-process role suite): no daemon config in scope —
+            // permissive policy. The data plane opens where the
+            // transport's connection arrived, as the daemon's does, and
+            // not at all where the transport knows no address (cr-r47-5).
+            // (A local session never reaches the bind: it asks for the
+            // in-stream carrier, over a pair that has no address.)
             responder_finish(
                 transport,
                 open,
                 local_role,
                 validate_open,
                 resolve_open,
-                &ResponderPolicy {
-                    data_plane_addr: Some(std::net::SocketAddr::from((
-                        std::net::Ipv4Addr::LOCALHOST,
-                        0,
-                    ))),
-                    ..ResponderPolicy::default()
-                },
+                &ResponderPolicy::default(),
                 local_receiver_capacity,
             )
             .await
@@ -8164,6 +8156,23 @@ async fn receive_tar_record(
 mod tests {
     use super::*;
 
+    /// An in-process pair standing for a connection on the loopback: a
+    /// responder over either end opens its data plane there, as a daemon
+    /// reached on the loopback does (cr-r47-5: a bare pair has no address,
+    /// and a responder over it grants none).
+    fn loopback_pair() -> (transport::FrameTransport, transport::FrameTransport) {
+        let (a, b) = transport::in_process_pair();
+        (a.with_local_addr(loopback()), b.with_local_addr(loopback()))
+    }
+
+    /// The loopback, as the local address of a transport's connection.
+    fn loopback() -> Option<std::net::SocketAddr> {
+        Some(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            0,
+        )))
+    }
+
     /// The lists a mirror is refused with: a list of names, one holding no
     /// name (only the marker says it was given), a list of lines that name
     /// nothing, a retry's exact paths, and a retry of a source that is one
@@ -8280,7 +8289,7 @@ mod tests {
         for (what, list) in every_kind_of_list() {
             for kind in [MirrorMode::All, MirrorMode::FilteredSubset] {
                 // SOURCE initiator.
-                let (ours, mut theirs) = transport::in_process_pair();
+                let (ours, mut theirs) = loopback_pair();
                 let cfg = SourceSessionConfig {
                     hello: HelloConfig::default(),
                     endpoint: SessionEndpoint::initiator(mirror_open(
@@ -8310,7 +8319,7 @@ mod tests {
                 );
 
                 // DESTINATION initiator.
-                let (ours, mut theirs) = transport::in_process_pair();
+                let (ours, mut theirs) = loopback_pair();
                 let cfg = DestinationSessionConfig {
                     hello: HelloConfig::default(),
                     endpoint: SessionEndpoint::initiator(mirror_open(
@@ -9147,7 +9156,7 @@ mod tests {
         let source: Arc<dyn TransferSource> = Arc::new(WindowsMetadataInjectingSource {
             inner: FsTransferSource::new(src_root.to_path_buf()),
         });
-        let (source_transport, destination_transport) = transport::in_process_pair();
+        let (source_transport, destination_transport) = loopback_pair();
         tokio::join!(
             run_source(source_cfg, source_transport, source),
             run_destination(
@@ -10055,7 +10064,7 @@ mod tests {
             gate: Arc::clone(&gate),
         });
         let captured: Arc<StdMutex<Vec<DataPlaneResize>>> = Arc::default();
-        let (source_transport, dest_transport) = transport::in_process_pair();
+        let (source_transport, dest_transport) = loopback_pair();
         let (source_tx, source_rx) = source_transport.split();
         let source_transport = FrameTransport::new(
             Box::new(ResizeCaptureTx {
@@ -10063,7 +10072,8 @@ mod tests {
                 frames: Arc::clone(&captured),
             }),
             source_rx,
-        );
+        )
+        .with_local_addr(loopback());
 
         let destination_root = dst_root.clone();
         let session = tokio::spawn(async move {
@@ -10386,7 +10396,7 @@ mod tests {
             local_apply: None,
         };
         let resize_frames: Arc<StdMutex<Vec<DataPlaneResize>>> = Arc::default();
-        let (source_transport, dest_transport) = transport::in_process_pair();
+        let (source_transport, dest_transport) = loopback_pair();
         let (source_tx, source_rx) = source_transport.split();
         let source_transport = FrameTransport::new(
             Box::new(ResizeCaptureTx {
@@ -10394,7 +10404,8 @@ mod tests {
                 frames: Arc::clone(&resize_frames),
             }),
             source_rx,
-        );
+        )
+        .with_local_addr(loopback());
         let source: Arc<dyn TransferSource> = Arc::new(FsTransferSource::new(src_root));
         let session = tokio::spawn(async move {
             tokio::join!(
@@ -10508,7 +10519,7 @@ mod tests {
             instruments: Default::default(),
             local_apply: None,
         };
-        let (source_transport, destination_transport) = transport::in_process_pair();
+        let (source_transport, destination_transport) = loopback_pair();
         let session = tokio::spawn(async move {
             tokio::join!(
                 run_source(source_cfg, source_transport, source),
@@ -10624,7 +10635,7 @@ mod tests {
 
         let source_resizes: Arc<StdMutex<Vec<DataPlaneResize>>> = Arc::default();
         let ack_gate = ResizeAckGate::new();
-        let (source_transport, destination_transport) = transport::in_process_pair();
+        let (source_transport, destination_transport) = loopback_pair();
         let (source_tx, source_rx) = source_transport.split();
         let source_transport = FrameTransport::new(
             Box::new(ResizeCaptureTx {
@@ -10632,7 +10643,8 @@ mod tests {
                 frames: Arc::clone(&source_resizes),
             }),
             source_rx,
-        );
+        )
+        .with_local_addr(loopback());
         let (destination_tx, destination_rx) = destination_transport.split();
         let destination_transport = FrameTransport::new(
             Box::new(ResizeAckGateTx {
@@ -10640,7 +10652,8 @@ mod tests {
                 gate: Arc::clone(&ack_gate),
             }),
             destination_rx,
-        );
+        )
+        .with_local_addr(loopback());
         let destination_root = dst_root.clone();
         let session = tokio::spawn(async move {
             tokio::join!(
@@ -10840,7 +10853,7 @@ mod tests {
                 inner: FsTransferSource::new(src_root),
                 fault_gate: Arc::clone(&fault_gate),
             });
-            let (source_transport, destination_transport) = transport::in_process_pair();
+            let (source_transport, destination_transport) = loopback_pair();
             let session = tokio::spawn(async move {
                 tokio::join!(
                     run_source(source_cfg, source_transport, source),
@@ -10958,7 +10971,7 @@ mod tests {
             };
             let resize_frames: Arc<StdMutex<Vec<DataPlaneResize>>> = Arc::default();
             let cancellation_fired = Arc::new(AtomicBool::new(false));
-            let (source_transport, destination_transport) = transport::in_process_pair();
+            let (source_transport, destination_transport) = loopback_pair();
             let (source_tx, source_rx) = source_transport.split();
             let source_transport = FrameTransport::new(
                 Box::new(ResizeCaptureTx {
@@ -10966,7 +10979,8 @@ mod tests {
                     frames: Arc::clone(&resize_frames),
                 }),
                 source_rx,
-            );
+            )
+            .with_local_addr(loopback());
             let (destination_tx, destination_rx) = destination_transport.split();
             let destination_transport = FrameTransport::new(
                 Box::new(CancelOnResizeAckTx {
@@ -10974,7 +10988,8 @@ mod tests {
                     fired: Arc::clone(&cancellation_fired),
                 }),
                 destination_rx,
-            );
+            )
+            .with_local_addr(loopback());
             let session = tokio::spawn(async move {
                 tokio::join!(
                     run_source(source_cfg, source_transport, source),
@@ -12180,7 +12195,7 @@ mod tests {
     /// with the source's fault.
     #[tokio::test(start_paused = true)]
     async fn prefer_peer_error_waits_for_the_sources_reason_when_it_closed_the_connection() {
-        let (mut source, mut destination) = transport::in_process_pair();
+        let (mut source, mut destination) = loopback_pair();
         let aborting = tokio::spawn(async move {
             source
                 .send(frame(Frame::ManifestEntry(FileHeader {
@@ -12221,7 +12236,7 @@ mod tests {
     async fn prefer_peer_error_keeps_the_workers_error_when_the_source_frames_none() {
         use std::io::ErrorKind::UnexpectedEof;
 
-        let (mut source, mut destination) = transport::in_process_pair();
+        let (mut source, mut destination) = loopback_pair();
         source
             .send(frame(Frame::SourceDone(SourceDone {})))
             .await
@@ -12237,7 +12252,7 @@ mod tests {
             "after SourceDone: {chosen:#}"
         );
 
-        let (source, mut destination) = transport::in_process_pair();
+        let (source, mut destination) = loopback_pair();
         drop(source);
         let chosen = prefer_peer_error(
             &mut destination,
@@ -12250,7 +12265,7 @@ mod tests {
             "after the close: {chosen:#}"
         );
 
-        let (_silent, mut destination) = transport::in_process_pair();
+        let (_silent, mut destination) = loopback_pair();
         let started = tokio::time::Instant::now();
         let chosen = tokio::time::timeout(
             TRANSFER_STALL_TIMEOUT * 4,
@@ -12277,14 +12292,14 @@ mod tests {
     async fn prefer_peer_error_reports_its_own_break_at_once() {
         use std::io::ErrorKind::TimedOut;
 
-        let (_silent, mut destination) = transport::in_process_pair();
+        let (_silent, mut destination) = loopback_pair();
         let started = tokio::time::Instant::now();
         let chosen =
             prefer_peer_error(&mut destination, io_break(TimedOut), TRANSFER_STALL_TIMEOUT).await;
         assert!(is_io_break(&chosen, TimedOut), "{chosen:#}");
         assert_eq!(started.elapsed(), std::time::Duration::ZERO, "no window");
 
-        let (mut source, mut destination) = transport::in_process_pair();
+        let (mut source, mut destination) = loopback_pair();
         source
             .send(error_frame(&SessionFault::refusal(
                 session_error::Code::Cancelled,
@@ -12817,7 +12832,7 @@ mod tests {
             },
             local_apply: None,
         };
-        let (source_transport, dest_transport) = transport::in_process_pair();
+        let (source_transport, dest_transport) = loopback_pair();
         let dest_transport = match hold_first_need_batch {
             Some(hold) => {
                 let (tx, rx) = dest_transport.split();
@@ -12828,6 +12843,7 @@ mod tests {
                     }),
                     rx,
                 )
+                .with_local_addr(loopback())
             }
             None => dest_transport,
         };
@@ -12960,13 +12976,15 @@ mod tests {
     }
 
     /// One served session over the in-process transport: `run_responder`
-    /// under `policy` against an initiator of `initiator_role`, which dials
-    /// the loopback when granted a data plane. Data direction is fixed,
-    /// `src_root` → `dst_root`. Returns the session's summary, which both
-    /// ends must agree on.
+    /// under `policy`, its transport's connection arriving on
+    /// `responder_local` (`None`: no address known), against an initiator
+    /// of `initiator_role`, which dials the loopback when granted a data
+    /// plane. Data direction is fixed, `src_root` → `dst_root`. Returns the
+    /// session's summary, which both ends must agree on.
     async fn run_served_session(
         initiator_role: TransferRole,
         policy: ResponderPolicy,
+        responder_local: Option<std::net::SocketAddr>,
         src_root: &Path,
         dst_root: &Path,
     ) -> TransferSummary {
@@ -12976,6 +12994,7 @@ mod tests {
             ..Default::default()
         };
         let (initiator_transport, responder_transport) = transport::in_process_pair();
+        let responder_transport = responder_transport.with_local_addr(responder_local);
         let source: Arc<dyn TransferSource> =
             Arc::new(FsTransferSource::new(src_root.to_path_buf()));
         let responder = run_responder(
@@ -13079,12 +13098,14 @@ mod tests {
                 std::fs::write(src.path().join("a.txt"), b"alpha").unwrap();
                 std::fs::create_dir_all(src.path().join("sub")).unwrap();
                 std::fs::write(src.path().join("sub/b.txt"), b"beta beta").unwrap();
-                let policy = ResponderPolicy {
+                let summary = run_served_session(
+                    initiator_role,
+                    ResponderPolicy::default(),
                     data_plane_addr,
-                    ..ResponderPolicy::default()
-                };
-                let summary =
-                    run_served_session(initiator_role, policy, src.path(), dst.path()).await;
+                    src.path(),
+                    dst.path(),
+                )
+                .await;
                 assert_eq!(
                     summary.in_stream_carrier_used, expect_in_stream,
                     "{label}, initiator {initiator_role:?}: carrier"

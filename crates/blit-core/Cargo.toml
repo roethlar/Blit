@@ -57,6 +57,11 @@ http-body = "1"
 # uses.
 hyper = "1"
 h2 = "0.4"
+# cr-r47-5: the transfer client connects through tonic's own connector,
+# wrapped to record the address each connection is connected to — where
+# the session's data plane is dialed. The version and features tonic
+# already uses.
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
 tonic-prost = "0.14"
 prost = "0.14"
 tokio = { version = "1", features = ["full"] }

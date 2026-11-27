@@ -456,15 +456,16 @@ impl Blit for BlitService {
         // Operator policy applies to served sessions exactly as it did
         // to the old handlers: --force-grpc-data grants no TCP data
         // plane (review otp-10a F3); --no-server-checksums refuses
-        // Checksum opens (otp-10b-1). The session's data plane listens
-        // where this request's connection arrived — the address of this
-        // daemon its client reached, within what `--bind` lets it serve
-        // on — never on every address.
+        // Checksum opens (otp-10b-1).
         let policy = blit_core::transfer_session::ResponderPolicy {
             force_in_stream: self.force_grpc_data,
             refuse_checksum_compare: !self.server_checksums_enabled,
-            data_plane_addr: request.local_addr(),
         };
+        // The session's data plane listens where this request's connection
+        // arrived — the address of this daemon its client reached, within
+        // what `--bind` lets it serve on — never on every address. The
+        // transport carries it to the session (cr-r47-5).
+        let local_addr = request.local_addr();
         let (tx, rx) = mpsc::channel(32);
         let inbound = request.into_inner();
         let metrics = Arc::clone(&self.metrics);
@@ -537,6 +538,7 @@ impl Blit for BlitService {
                     modules,
                     default_root,
                     inbound,
+                    local_addr,
                     tx.clone(),
                     policy,
                     byte_progress,

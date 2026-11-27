@@ -2978,3 +2978,45 @@ async fn sessions_ride_the_data_plane_whatever_the_daemon_is_bound_to() {
         daemon.stop().await;
     }
 }
+
+/// cr-r47-5: the client dials its data plane at the address its control
+/// connection is connected to, never at the name it was given looked up
+/// again — which may give another address of the same daemon, where no
+/// data plane listens. Reached as `localhost`, a daemon on one loopback is
+/// dialed at that loopback's address. Skipped, loudly, where `localhost`
+/// does not name the loopback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_transfer_client_dials_where_its_connection_is_connected_not_the_name() {
+    let mut binds = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    if has_v6_loopback() {
+        binds.push(IpAddr::V6(Ipv6Addr::LOCALHOST));
+    } else {
+        eprintln!("SKIPPED (IPv6 case only): this machine cannot listen on ::1");
+    }
+    for bind in binds {
+        let names_it = tokio::net::lookup_host(("localhost", 9))
+            .await
+            .map(|mut found| found.any(|addr| addr.ip() == bind))
+            .unwrap_or(false);
+        if !names_it {
+            eprintln!("SKIPPED ({bind}): `localhost` does not name {bind} here");
+            continue;
+        }
+        let daemon = Daemon::start_bound(bind, "localhost").await;
+        let client =
+            blit_core::remote::transfer::session_client::connect_transfer_client(&daemon.endpoint)
+                .await
+                .expect("connect the daemon as localhost");
+        assert_eq!(
+            client.peer_addr(),
+            Some(std::net::SocketAddr::new(bind, daemon.endpoint.port)),
+            "the connection reached the daemon on {bind}"
+        );
+        assert_eq!(
+            client.data_plane_host(&daemon.endpoint),
+            bind.to_string(),
+            "the data plane is dialed at {bind}, not at `localhost`"
+        );
+        daemon.stop().await;
+    }
+}

@@ -158,7 +158,7 @@ async fn run_session_with_open(
         instruments: Default::default(),
         local_apply: None,
     };
-    let (a, b) = in_process_pair();
+    let (a, b) = loopback_pair();
     let source = Arc::new(FsTransferSource::new(src_root.to_path_buf()));
     tokio::time::timeout(SUITE_TIMEOUT, async {
         tokio::join!(
@@ -500,7 +500,7 @@ async fn assert_resume_data_plane_invariant_across_roles(
             instruments: Default::default(),
             local_apply: None,
         };
-        let (a, b) = in_process_pair();
+        let (a, b) = loopback_pair();
         let source = Arc::new(FsTransferSource::new(src_root.clone()));
         let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
             tokio::join!(
@@ -862,7 +862,7 @@ async fn file_record_for_resume_flagged_path_is_protocol_violation() {
         instruments: Default::default(),
         local_apply: None,
     };
-    let (mut peer, dest_transport) = in_process_pair();
+    let (mut peer, dest_transport) = loopback_pair();
     let dest = tokio::spawn(run_destination(
         dest_cfg,
         dest_transport,
@@ -1051,7 +1051,7 @@ async fn mid_resume_source_fault_is_contained_and_reported_at_both_ends() {
             instruments: Default::default(),
             local_apply: None,
         };
-        let (a, b) = in_process_pair();
+        let (a, b) = loopback_pair();
         let source: Arc<dyn TransferSource> = Arc::new(TruncatedReadSource {
             inner: FsTransferSource::new(src_root.clone()),
             fail_path: "partial.bin",
@@ -1130,7 +1130,7 @@ async fn block_hashes_without_a_held_resume_need_fault_the_source() {
         plan_options: PlanOptions::default(),
         data_plane_host: None,
     };
-    let (source_transport, mut peer) = in_process_pair();
+    let (source_transport, mut peer) = loopback_pair();
     let source = Arc::new(FsTransferSource::new(src_root));
     let source_task = tokio::spawn(run_source(source_cfg, source_transport, source));
 
@@ -1299,7 +1299,7 @@ async fn tcp_payload_overlaps_open_manifest_under_either_initiator() {
             gate_reached: Arc::clone(&gate_reached),
             gate_release: Arc::clone(&gate_release),
         });
-        let (source_transport, dest_transport) = in_process_pair();
+        let (source_transport, dest_transport) = loopback_pair();
         let session = tokio::spawn({
             let dst_root = dst_root.clone();
             async move {
@@ -1384,7 +1384,7 @@ async fn many_tiny_files_transfer_with_live_workers_when_source_initiates() {
         instruments: Default::default(),
         local_apply: None,
     };
-    let (a, b) = in_process_pair();
+    let (a, b) = loopback_pair();
     let source = Arc::new(FsTransferSource::new(src_root.clone()));
     let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
         tokio::join!(
@@ -1471,7 +1471,7 @@ async fn payload_completion_does_not_wait_for_a_tuner_decision_under_either_init
             local_apply: None,
         };
 
-        let (source_transport, dest_transport) = in_process_pair();
+        let (source_transport, dest_transport) = loopback_pair();
         let source = Arc::new(FsTransferSource::new(src_root.clone()));
         let session = tokio::spawn({
             let dst_root = dst_root.clone();
@@ -1582,7 +1582,7 @@ async fn run_phase_trace_case(initiator_role: TransferRole, trace_enabled: bool)
         },
         local_apply: None,
     };
-    let (source_transport, dest_transport) = in_process_pair();
+    let (source_transport, dest_transport) = loopback_pair();
     let source = Arc::new(FsTransferSource::new(src_root.clone()));
     let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
         tokio::join!(
@@ -2057,7 +2057,7 @@ async fn run_small_file_probe_case(
         },
         local_apply: None,
     };
-    let (source_transport, dest_transport) = in_process_pair();
+    let (source_transport, dest_transport) = loopback_pair();
     let source = Arc::new(FsTransferSource::new(src_root.clone()));
     let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
         tokio::join!(
@@ -2431,7 +2431,7 @@ async fn pull_data_plane_lands_bytes() {
         instruments: Default::default(),
         local_apply: None,
     };
-    let (a, b) = in_process_pair();
+    let (a, b) = loopback_pair();
     let source = Arc::new(FsTransferSource::new(src_root.clone()));
     let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
         tokio::join!(
@@ -2503,7 +2503,7 @@ async fn many_tiny_files_transfer_with_live_workers_when_destination_initiates()
         instruments: Default::default(),
         local_apply: None,
     };
-    let (a, b) = in_process_pair();
+    let (a, b) = loopback_pair();
     let source = Arc::new(FsTransferSource::new(src_root.clone()));
     let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
         tokio::join!(
@@ -2609,7 +2609,7 @@ async fn differing_build_ids_open_when_contract_matches() {
             instruments: Default::default(),
             local_apply: None,
         };
-        let (a, b) = in_process_pair();
+        let (a, b) = loopback_pair();
         let source = Arc::new(FsTransferSource::new(src_root.clone()));
         let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
             tokio::join!(
@@ -2668,7 +2668,7 @@ async fn contract_mismatch_refused_under_both_initiators() {
             instruments: Default::default(),
             local_apply: None,
         };
-        let (a, b) = in_process_pair();
+        let (a, b) = loopback_pair();
         let source = Arc::new(FsTransferSource::new(src_root.clone()));
         let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
             tokio::join!(
@@ -2737,7 +2737,7 @@ async fn contract_version_mismatch_is_refused() {
         instruments: Default::default(),
         local_apply: None,
     };
-    let (a, b) = in_process_pair();
+    let (a, b) = loopback_pair();
     let source = Arc::new(FsTransferSource::new(src_root));
     let (source_result, dest_result) = tokio::join!(
         run_source(source_cfg, a, source),
@@ -2795,7 +2795,7 @@ async fn a_peer_of_the_comparison_before_contract_35_is_refused() {
             instruments: Default::default(),
             local_apply: None,
         };
-        let (a, b) = in_process_pair();
+        let (a, b) = loopback_pair();
         let source = Arc::new(FsTransferSource::new(src_root.clone()));
         let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
             tokio::join!(
@@ -2865,7 +2865,7 @@ async fn mirror_enabled_without_scope_is_refused() {
         instruments: Default::default(),
         local_apply: None,
     };
-    let (a, b) = in_process_pair();
+    let (a, b) = loopback_pair();
     let source = Arc::new(FsTransferSource::new(src_root));
     let (source_result, dest_result) = tokio::join!(
         run_source(source_cfg, a, source),
@@ -3114,7 +3114,7 @@ async fn run_contained_failure_session(
         instruments: Default::default(),
         local_apply: None,
     };
-    let (a, b) = in_process_pair();
+    let (a, b) = loopback_pair();
     let source = Arc::new(FsTransferSource::new(src_root.clone()));
     let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
         tokio::join!(
@@ -3273,7 +3273,7 @@ async fn mirror_over_an_incomplete_scan_deletes_nothing() {
         instruments: Default::default(),
         local_apply: None,
     };
-    let (mut peer, dest_transport) = in_process_pair();
+    let (mut peer, dest_transport) = loopback_pair();
     let dest = tokio::spawn(run_destination(
         dest_cfg,
         dest_transport,
@@ -3353,7 +3353,7 @@ async fn cancel_frame_during_mirror_purge_aborts_the_deletions() {
         instruments: Default::default(),
         local_apply: None,
     };
-    let (mut peer, dest_transport) = in_process_pair();
+    let (mut peer, dest_transport) = loopback_pair();
     let dest = tokio::spawn(run_destination(
         dest_cfg,
         dest_transport,
@@ -3432,7 +3432,7 @@ async fn cancel_mid_file_record_surfaces_the_peers_fault() {
         instruments: Default::default(),
         local_apply: None,
     };
-    let (mut peer, dest_transport) = in_process_pair();
+    let (mut peer, dest_transport) = loopback_pair();
     let dest = tokio::spawn(run_destination(
         dest_cfg,
         dest_transport,
@@ -3542,7 +3542,7 @@ async fn incomplete_scan_refused_when_completeness_required() {
         instruments: Default::default(),
         local_apply: None,
     };
-    let (mut peer, dest_transport) = in_process_pair();
+    let (mut peer, dest_transport) = loopback_pair();
     let dest = tokio::spawn(run_destination(
         dest_cfg,
         dest_transport,
@@ -3728,7 +3728,7 @@ async fn session_filters_via_chokepoint_not_scan_arg() {
         instruments: Default::default(),
         local_apply: None,
     };
-    let (a, b) = in_process_pair();
+    let (a, b) = loopback_pair();
     let source = Arc::new(FilterIgnoringSource {
         inner: FsTransferSource::new(src_root.clone()),
     });
@@ -3791,7 +3791,7 @@ async fn in_stream_payload_before_manifest_complete_is_protocol_violation() {
         instruments: Default::default(),
         local_apply: None,
     };
-    let (mut peer, dest_transport) = in_process_pair();
+    let (mut peer, dest_transport) = loopback_pair();
     let dest = tokio::spawn(run_destination(
         dest_cfg,
         dest_transport,
@@ -3973,7 +3973,7 @@ async fn a_sender_names_a_file_by_the_header_asked_for() {
             plan_options: PlanOptions::default(),
             data_plane_host: None,
         };
-        let (source_transport, mut peer) = in_process_pair();
+        let (source_transport, mut peer) = loopback_pair();
         let source = Arc::new(ScriptedManifestSource {
             inner: FsTransferSource::new(src_root),
             first: "dup\u{fffd}".as_bytes().to_vec(),
@@ -4057,7 +4057,7 @@ async fn need_for_unknown_path_faults_the_source() {
         plan_options: PlanOptions::default(),
         data_plane_host: None,
     };
-    let (source_transport, mut peer) = in_process_pair();
+    let (source_transport, mut peer) = loopback_pair();
     let source = Arc::new(FsTransferSource::new(src_root));
     let source_task = tokio::spawn(run_source(source_cfg, source_transport, source));
 
@@ -4112,7 +4112,7 @@ async fn resume_flagged_need_is_refused_in_non_resume_session() {
         plan_options: PlanOptions::default(),
         data_plane_host: None,
     };
-    let (source_transport, mut peer) = in_process_pair();
+    let (source_transport, mut peer) = loopback_pair();
     let source = Arc::new(FsTransferSource::new(src_root));
     let source_task = tokio::spawn(run_source(source_cfg, source_transport, source));
 
@@ -4172,7 +4172,7 @@ async fn need_complete_before_manifest_complete_faults_the_source() {
         plan_options: PlanOptions::default(),
         data_plane_host: None,
     };
-    let (source_transport, mut peer) = in_process_pair();
+    let (source_transport, mut peer) = loopback_pair();
     let source = Arc::new(FsTransferSource::new(src_root));
     let mut source_task = tokio::spawn(run_source(source_cfg, source_transport, source));
 
@@ -4246,7 +4246,7 @@ async fn manifest_entry_after_manifest_complete_is_protocol_violation() {
         instruments: Default::default(),
         local_apply: None,
     };
-    let (mut peer, dest_transport) = in_process_pair();
+    let (mut peer, dest_transport) = loopback_pair();
     let dest = tokio::spawn(run_destination(
         dest_cfg,
         dest_transport,
@@ -4511,5 +4511,196 @@ async fn attributes_only_divergence_repairs_without_sending_bytes_under_both_ini
              a size/mtime-matched file (initiator {initiator_role:?})"
         );
         assert_trees_identical(&src_root, &dst_root);
+    }
+}
+
+/// An in-process pair standing for a connection on the loopback: a
+/// responder over either end opens its data plane there, as a daemon
+/// reached on the loopback does (cr-r47-5: a bare pair has no address,
+/// and a responder over it grants none).
+fn loopback_pair() -> (
+    blit_core::transfer_session::transport::FrameTransport,
+    blit_core::transfer_session::transport::FrameTransport,
+) {
+    let loopback = Some(std::net::SocketAddr::from((
+        std::net::Ipv4Addr::LOCALHOST,
+        0,
+    )));
+    let (a, b) = in_process_pair();
+    (a.with_local_addr(loopback), b.with_local_addr(loopback))
+}
+// ---------------------------------------------------------------------------
+// cr-r47-5: a direct responder (an embedder serving a peer over its own
+// connection) bound the loopback whatever its peer was, and granted a port a
+// remote peer could not reach. It opens its data plane where its transport's
+// connection arrived, and grants none where its transport knows no address.
+// ---------------------------------------------------------------------------
+
+/// A non-loopback IPv4 address of this machine: the one the system would
+/// send from toward TEST-NET-1 (RFC 5737). A UDP connect sends nothing.
+fn non_loopback_v4() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket
+        .connect((std::net::Ipv4Addr::new(192, 0, 2, 1), 9))
+        .ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_loopback() && !ip.is_unspecified()).then_some(ip)
+}
+
+/// One session over a bare in-process pair whose RESPONDER end says its
+/// connection arrived on `responder_local` (`None`: it knows no address),
+/// the initiator of `initiator_role` dialing a granted data plane at
+/// `dial_host`. Data direction is fixed, `src_root` → `dst_root`.
+async fn run_direct_responder_session(
+    initiator_role: TransferRole,
+    responder_local: Option<std::net::SocketAddr>,
+    dial_host: &str,
+    src_root: &Path,
+    dst_root: &Path,
+) -> (
+    eyre::Result<TransferSummary>,
+    eyre::Result<DestinationOutcome>,
+) {
+    let open = SessionOpen {
+        initiator_role: initiator_role as i32,
+        compare_mode: ComparisonMode::SizeMtime as i32,
+        in_stream_bytes: false,
+        ..Default::default()
+    };
+    let (source_endpoint, dest_endpoint, source_host, dest_host) = match initiator_role {
+        TransferRole::Source => (
+            SessionEndpoint::initiator(open),
+            SessionEndpoint::Responder,
+            Some(dial_host.to_string()),
+            None,
+        ),
+        TransferRole::Destination => (
+            SessionEndpoint::Responder,
+            SessionEndpoint::initiator(open),
+            None,
+            Some(dial_host.to_string()),
+        ),
+        TransferRole::Unspecified => panic!("fixture must pick a role"),
+    };
+    let source_cfg = SourceSessionConfig {
+        instruments: Default::default(),
+        hello: HelloConfig::default(),
+        endpoint: source_endpoint,
+        plan_options: PlanOptions::default(),
+        data_plane_host: source_host,
+    };
+    let dest_cfg = DestinationSessionConfig {
+        hello: HelloConfig::default(),
+        endpoint: dest_endpoint,
+        data_plane_host: dest_host,
+        receiver_capacity: None,
+        instruments: Default::default(),
+        local_apply: None,
+    };
+    let (source_transport, dest_transport) = in_process_pair();
+    let (source_transport, dest_transport) = match initiator_role {
+        TransferRole::Source => (
+            source_transport,
+            dest_transport.with_local_addr(responder_local),
+        ),
+        _ => (
+            source_transport.with_local_addr(responder_local),
+            dest_transport,
+        ),
+    };
+    let source = Arc::new(FsTransferSource::new(src_root.to_path_buf()));
+    tokio::time::timeout(SUITE_TIMEOUT, async {
+        tokio::join!(
+            run_source(source_cfg, source_transport, source),
+            run_destination(
+                dest_cfg,
+                dest_transport,
+                DestinationTarget::Fixed(dst_root.to_path_buf())
+            ),
+        )
+    })
+    .await
+    .expect("session run timed out")
+}
+
+fn direct_responder_tree() -> Vec<FileSpec> {
+    vec![
+        ("a.txt", b"alpha".to_vec(), 1_600_000_001),
+        ("dir/b.log", b"beta beta beta".to_vec(), 1_600_000_002),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_responder_whose_transport_has_no_address_grants_no_data_plane() {
+    for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_root = tmp.path().join("src");
+        let dst_root = tmp.path().join("dst");
+        std::fs::create_dir_all(&src_root).unwrap();
+        std::fs::create_dir_all(&dst_root).unwrap();
+        write_tree(&src_root, &direct_responder_tree());
+        let (source, destination) =
+            run_direct_responder_session(initiator_role, None, "127.0.0.1", &src_root, &dst_root)
+                .await;
+        let (summary, outcome) =
+            expect_session_success(source, destination, &format!("{initiator_role:?}"));
+        assert!(
+            summary.in_stream_carrier_used,
+            "initiator {initiator_role:?}: a responder that knows no address of its \
+             connection grants no data plane; the bytes ride the control stream"
+        );
+        assert_eq!(outcome.summary.files_transferred, 2);
+        assert_trees_identical(&src_root, &dst_root);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_direct_responder_opens_its_data_plane_where_its_transport_arrived() {
+    let mut arrivals: Vec<std::net::IpAddr> = Vec::new();
+    match non_loopback_v4() {
+        Some(ip) => arrivals.push(ip),
+        None => eprintln!(
+            "SKIPPED (non-loopback case only): this machine has no non-loopback IPv4 \
+             address with a route out"
+        ),
+    }
+    if std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)).is_ok() {
+        arrivals.push(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+    } else {
+        eprintln!("SKIPPED (IPv6 case only): this machine cannot bind ::1");
+    }
+    if arrivals.is_empty() {
+        eprintln!("SKIPPED: no address but the IPv4 loopback to arrive on");
+    }
+    for ip in arrivals {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src_root = tmp.path().join("src");
+            let dst_root = tmp.path().join("dst");
+            std::fs::create_dir_all(&src_root).unwrap();
+            std::fs::create_dir_all(&dst_root).unwrap();
+            write_tree(&src_root, &direct_responder_tree());
+            // The peer reached this end at `ip` and dials it there; a data
+            // plane on the loopback would refuse it.
+            let (source, destination) = run_direct_responder_session(
+                initiator_role,
+                Some(std::net::SocketAddr::new(ip, 9031)),
+                &ip.to_string(),
+                &src_root,
+                &dst_root,
+            )
+            .await;
+            let (summary, outcome) = expect_session_success(
+                source,
+                destination,
+                &format!("{ip}, initiator {initiator_role:?}"),
+            );
+            assert!(
+                !summary.in_stream_carrier_used,
+                "{ip}, initiator {initiator_role:?}: the data plane is granted and reached"
+            );
+            assert!(outcome.data_plane_streams.is_some(), "{ip}");
+            assert_trees_identical(&src_root, &dst_root);
+        }
     }
 }

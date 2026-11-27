@@ -228,18 +228,37 @@ pub fn control_plane_uri(host: &str, port: u16) -> String {
 
 /// What a socket dials for `host` and `port` (`TcpStream::connect` takes
 /// the text): an address the text names exactly where it can — an IPv6
-/// address in brackets — and a name the system resolves otherwise. An
-/// IPv6 address with a zone stays bare: no address text holds a zone's
-/// name, and the system's resolver reads it. Data-plane dials wrote
-/// `{host}:{port}` — a bare IPv6 address reached its socket only through
-/// the resolver's reading of the whole text as a name, and a bracketed
-/// one as an address; this is one rule for both.
+/// address in brackets, with its zone when the zone is a number — and a
+/// name the system resolves otherwise. An IPv6 address with a zone's NAME
+/// stays bare: no address text holds a zone's name, and the system's
+/// resolver reads it. Data-plane dials wrote `{host}:{port}` — a bare IPv6
+/// address reached its socket only through the resolver's reading of the
+/// whole text as a name, and a bracketed one as an address; this is one
+/// rule for both.
 pub fn dial_target(host: &str, port: impl std::fmt::Display) -> String {
     let bare = bare_host(host);
-    if bare.contains(':') && !bare.contains('%') {
+    let named_zone = bare
+        .split_once('%')
+        .is_some_and(|(_, zone)| zone.is_empty() || !zone.bytes().all(|b| b.is_ascii_digit()));
+    if bare.contains(':') && !named_zone {
         format!("[{bare}]:{port}")
     } else {
         format!("{bare}:{port}")
+    }
+}
+
+/// The host text that names exactly `addr`'s address (cr-r47-5): an IPv4
+/// address, or an IPv6 address with its zone's number when it has one —
+/// so [`dial_target`] of it, with any port, is an address `SocketAddr`
+/// parses as it is, and no resolver is asked. What the initiator dials its
+/// data plane at: the address its control connection is connected to.
+pub fn host_of(addr: std::net::SocketAddr) -> String {
+    match addr {
+        std::net::SocketAddr::V4(v4) => v4.ip().to_string(),
+        std::net::SocketAddr::V6(v6) if v6.scope_id() != 0 => {
+            format!("{}%{}", v6.ip(), v6.scope_id())
+        }
+        std::net::SocketAddr::V6(v6) => v6.ip().to_string(),
     }
 }
 
@@ -575,6 +594,9 @@ mod tests {
                 "http://[fe80::1%eth0]:9031",
                 "fe80::1%eth0:9031",
             ),
+            // A zone's number: an address the text names exactly.
+            ("fe80::1%2", "http://[fe80::1%2]:9031", "[fe80::1%2]:9031"),
+            ("[fe80::1%2]", "http://[fe80::1%2]:9031", "[fe80::1%2]:9031"),
         ];
         for (host, uri, dial) in cases {
             assert_eq!(control_plane_uri(host, 9031), uri, "{host}");
@@ -598,6 +620,34 @@ mod tests {
             path: RemotePath::Discovery,
         };
         assert_eq!(bracketed.control_plane_uri(), "http://[::1]:4567");
+    }
+
+    /// cr-r47-5: the address a connection is connected to, written as a
+    /// host and dialed, is that address exactly — the zone of a link-local
+    /// one included — and asks no resolver: the text parses as the address.
+    #[test]
+    fn the_host_of_an_address_dials_that_address_exactly() {
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
+        let addrs = [
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 9031)),
+            SocketAddr::from((Ipv4Addr::new(10, 1, 2, 3), 9031)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 9031)),
+            SocketAddr::from(("2001:db8::1".parse::<Ipv6Addr>().unwrap(), 9031)),
+            SocketAddr::V6(SocketAddrV6::new("fe80::1".parse().unwrap(), 9031, 0, 2)),
+            SocketAddr::from(("::ffff:10.1.2.3".parse::<Ipv6Addr>().unwrap(), 9031)),
+        ];
+        for addr in addrs {
+            let target = dial_target(&host_of(addr), 4242u32);
+            let dialed: SocketAddr = target
+                .parse()
+                .unwrap_or_else(|e| panic!("{addr} as {target}: {e}"));
+            let mut expected = addr;
+            expected.set_port(4242);
+            assert_eq!(dialed, expected, "{addr} as {target}");
+            if let (SocketAddr::V6(dialed), SocketAddr::V6(addr)) = (dialed, addr) {
+                assert_eq!(dialed.scope_id(), addr.scope_id(), "the zone, {target}");
+            }
+        }
     }
 
     /// The dial target reaches an IPv6 socket, bare or bracketed — and,

@@ -125,7 +125,7 @@ fn a_local_mirror_session_fits_the_stack_budget() {
 /// served from another thread, on both byte carriers.
 fn pull_shaped(in_stream: bool) {
     let (_tmp, src, dst) = fixture();
-    let (source_transport, dest_transport) = in_process_pair();
+    let (source_transport, dest_transport) = loopback_pair();
     let source_root = src.clone();
     let source = std::thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -183,4 +183,20 @@ fn a_pull_shaped_destination_session_fits_the_stack_budget_in_stream() {
 #[test]
 fn a_pull_shaped_destination_session_fits_the_stack_budget_on_the_data_plane() {
     pull_shaped(false);
+}
+
+/// An in-process pair standing for a connection on the loopback: a
+/// responder over either end opens its data plane there, as a daemon
+/// reached on the loopback does (cr-r47-5: a bare pair has no address,
+/// and a responder over it grants none).
+fn loopback_pair() -> (
+    blit_core::transfer_session::transport::FrameTransport,
+    blit_core::transfer_session::transport::FrameTransport,
+) {
+    let loopback = Some(std::net::SocketAddr::from((
+        std::net::Ipv4Addr::LOCALHOST,
+        0,
+    )));
+    let (a, b) = in_process_pair();
+    (a.with_local_addr(loopback), b.with_local_addr(loopback))
 }

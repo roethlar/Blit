@@ -8,6 +8,8 @@
 //! docs/TRANSFER_SESSION.md); otp-11 reuses the in-process pair for
 //! local transfers.
 
+use std::net::SocketAddr;
+
 use async_trait::async_trait;
 use eyre::{eyre, Result};
 use tokio::sync::mpsc;
@@ -38,11 +40,36 @@ pub trait FrameRx: Send {
 pub struct FrameTransport {
     tx: Box<dyn FrameTx>,
     rx: Box<dyn FrameRx>,
+    /// The local address of the connection these frames ride, when they
+    /// ride one and it is known (cr-r47-5). A responder opens its data
+    /// plane on this address and on no other; without one it grants none,
+    /// and the session's bytes ride these frames.
+    local_addr: Option<SocketAddr>,
 }
 
 impl FrameTransport {
+    /// A transport whose frames ride no connection this end knows the
+    /// address of: a responder over it grants no data plane.
     pub fn new(tx: Box<dyn FrameTx>, rx: Box<dyn FrameRx>) -> Self {
-        Self { tx, rx }
+        Self {
+            tx,
+            rx,
+            local_addr: None,
+        }
+    }
+
+    /// This transport, its frames riding a connection whose local address
+    /// at this end is `local_addr` (`None`: not known). What an embedder
+    /// serving a peer over its own connection gives a responder, so the
+    /// data plane it grants is one the peer can reach.
+    pub fn with_local_addr(mut self, local_addr: Option<SocketAddr>) -> Self {
+        self.local_addr = local_addr;
+        self
+    }
+
+    /// The local address of the connection these frames ride, if known.
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.local_addr
     }
 
     pub async fn send(&mut self, frame: TransferFrame) -> Result<()> {
@@ -91,7 +118,9 @@ impl FrameRx for MpscFrameRx {
 
 /// Two connected in-process endpoints: what one sends, the other
 /// receives. Both roles of a local transfer (otp-11) — and every
-/// otp-3 test — run over this pair.
+/// otp-3 test — run over this pair. No connection carries it, so it has
+/// no address: a responder over it grants no data plane unless it is
+/// given one ([`FrameTransport::with_local_addr`]).
 pub fn in_process_pair() -> (FrameTransport, FrameTransport) {
     let (a_tx, b_rx) = mpsc::channel(IN_PROCESS_CHANNEL_FRAMES);
     let (b_tx, a_rx) = mpsc::channel(IN_PROCESS_CHANNEL_FRAMES);
@@ -211,15 +240,19 @@ pub fn grpc_client_transport(
 
 /// Assemble the DAEMON end's transport: `out_tx` feeds the RPC response
 /// `ReceiverStream`, `inbound` is the request stream
-/// (`request.into_inner()`).
+/// (`request.into_inner()`), and `local_addr` the local address of the
+/// connection the request arrived on (`Request::local_addr()`), where the
+/// session's data plane opens (cr-r47-5).
 pub fn grpc_daemon_transport(
     out_tx: mpsc::Sender<Result<TransferFrame, Status>>,
     inbound: Streaming<TransferFrame>,
+    local_addr: Option<SocketAddr>,
 ) -> FrameTransport {
     FrameTransport::new(
         Box::new(GrpcDaemonFrameTx { tx: out_tx }),
         Box::new(GrpcFrameRx { stream: inbound }),
     )
+    .with_local_addr(local_addr)
 }
 
 #[cfg(test)]

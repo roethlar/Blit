@@ -158,6 +158,92 @@ impl http_body::Body for Held {
     }
 }
 
+/// The address a channel's connection is connected to (cr-r47-5): the
+/// peer of the last connection [`connect_recording_peer`]'s channel made,
+/// as the system connected it — never the name the client was given
+/// looked up again, which may give another address of the same daemon,
+/// where no data plane listens. Shared by the channel's clones.
+#[derive(Debug, Clone, Default)]
+pub struct ConnectedPeer(Arc<std::sync::Mutex<Option<std::net::SocketAddr>>>);
+
+impl ConnectedPeer {
+    /// The address the channel's connection is connected to; `None` before
+    /// it has connected, or for a channel not made through
+    /// [`connect_recording_peer`].
+    pub fn get(&self) -> Option<std::net::SocketAddr> {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set(&self, addr: std::net::SocketAddr) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(addr);
+    }
+}
+
+/// tonic's own connector — the connector a channel is made with when none
+/// is given, set as tonic sets it — that records where each connection it
+/// makes is connected.
+#[derive(Clone)]
+struct PeerRecordingConnector {
+    http: hyper_util::client::legacy::connect::HttpConnector,
+    peer: ConnectedPeer,
+}
+
+impl PeerRecordingConnector {
+    fn new(peer: ConnectedPeer) -> Self {
+        let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+        // As tonic's `Endpoint::connect` sets its connector.
+        http.enforce_http(false);
+        http.set_nodelay(true);
+        http.set_connect_timeout(Some(CONNECT_TIMEOUT));
+        Self { http, peer }
+    }
+}
+
+impl Service<http::Uri> for PeerRecordingConnector {
+    type Response = hyper_util::rt::TokioIo<tokio::net::TcpStream>;
+    type Error = <hyper_util::client::legacy::connect::HttpConnector as Service<http::Uri>>::Error;
+    type Future =
+        Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::result::Result<(), Self::Error>> {
+        self.http.poll_ready(cx)
+    }
+
+    fn call(&mut self, uri: http::Uri) -> Self::Future {
+        let connecting = self.http.call(uri);
+        let peer = self.peer.clone();
+        Box::pin(async move {
+            let io = connecting.await?;
+            if let Ok(addr) = io.inner().peer_addr() {
+                peer.set(addr);
+            }
+            Ok(io)
+        })
+    }
+}
+
+/// Connect `endpoint` through tonic's own connector, recording where its
+/// connection is connected ([`ConnectedPeer`]). The endpoint's
+/// `connect_timeout` applies as it does to `Endpoint::connect`.
+pub async fn connect_recording_peer(
+    endpoint: &Endpoint,
+) -> std::result::Result<(Channel, ConnectedPeer), tonic::transport::Error> {
+    let peer = ConnectedPeer::default();
+    let channel = endpoint
+        .connect_with_connector(PeerRecordingConnector::new(peer.clone()))
+        .await?;
+    Ok((channel, peer))
+}
+
 /// Connect a [`BlitClient`] to `uri` with a bounded connect deadline.
 /// Drop-in replacement for `BlitClient::connect(uri)` (which connects
 /// with no deadline). Errors carry the URI for context.
