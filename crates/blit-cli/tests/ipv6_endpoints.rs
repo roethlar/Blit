@@ -2,9 +2,12 @@
 //! binaries — it starts when told `--bind ::1`, and a push to it and a pull
 //! from it, written `[::1]:PORT:/module/path`, land. (The daemon-to-daemon
 //! route from an IPv6 source is guarded in the daemon's own delegated
-//! session tests, which stand both daemons up in one process.)
+//! session tests, which stand both daemons up in one process.) cr-r49-6:
+//! and daemon to daemon from a source on a link-local address, named by its
+//! interface, through the real binaries.
 //!
-//! Skipped, loudly, where this machine has no IPv6 loopback.
+//! Skipped, loudly, where this machine has no IPv6 loopback, or no
+//! link-local address.
 
 use std::fs;
 use std::net::{TcpListener, TcpStream};
@@ -12,7 +15,10 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod common;
-use common::{cli_command, daemon_bin, ensure_daemon_built, run_with_timeout};
+use common::{
+    cli_command, daemon_bin, ensure_daemon_built, run_with_timeout, spawn_daemon_with_config,
+    DaemonConfig, DaemonSection, DelegationSection, ModuleSection,
+};
 
 struct Daemon(Child);
 
@@ -98,4 +104,162 @@ fn a_daemon_on_an_ipv6_address_serves_a_push_and_a_pull() {
     let output = run_with_timeout(pull, Duration::from_secs(60));
     assert!(output.status.success(), "pull: {output:?}");
     assert_eq!(fs::read(back.join("sub/f")).unwrap(), b"over IPv6");
+}
+
+/// A link-local IPv6 address of this machine that can be listened on, with
+/// its interface's index as its zone, and the interface's name — or why
+/// there is none. Read from Linux's table of addresses; elsewhere there is
+/// none to read.
+fn link_local_v6() -> Result<(std::net::SocketAddrV6, String), String> {
+    let table = fs::read_to_string("/proc/net/if_inet6").map_err(|err| {
+        format!("no /proc/net/if_inet6 to look in ({err}): this guard runs on Linux")
+    })?;
+    for line in table.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let [addr, index, _prefix, scope, flags, name] = fields[..] else {
+            continue;
+        };
+        let (Ok(addr), Ok(index), Ok(scope), Ok(flags)) = (
+            u128::from_str_radix(addr, 16),
+            u32::from_str_radix(index, 16),
+            u32::from_str_radix(scope, 16),
+            u32::from_str_radix(flags, 16),
+        ) else {
+            continue;
+        };
+        // Link scope; not tentative (0x40), not a failed duplicate (0x08).
+        if scope != 0x20 || flags & (0x40 | 0x08) != 0 {
+            continue;
+        }
+        let candidate = std::net::SocketAddrV6::new(addr.into(), 0, 0, index);
+        if TcpListener::bind(candidate).is_ok() {
+            return Ok((candidate, name.to_string()));
+        }
+    }
+    Err("no link-local IPv6 address this machine can listen on".to_string())
+}
+
+/// cr-r49-6: daemon to daemon from a source daemon listening on a
+/// link-local address of this machine, and named, as the command line
+/// writes it, by that address and its interface's name. The destination
+/// daemon's check of the source resolves it to the address with the
+/// interface's index as its zone, and that address — zone and all — is the
+/// one it dials, its data plane too: the file lands, over the data plane.
+/// The check's answer lost the zone, and no link-local source could be
+/// reached. Skipped, loudly, where this machine has no such address.
+#[test]
+fn a_daemon_to_daemon_transfer_reaches_a_link_local_source_by_its_interface() {
+    let (link_local, interface) = match link_local_v6() {
+        Ok(found) => found,
+        Err(why) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+    };
+    let probe = TcpListener::bind(link_local).expect("listen on the link-local address");
+    let src_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let src_addr =
+        std::net::SocketAddrV6::new(*link_local.ip(), src_port, 0, link_local.scope_id());
+    ensure_daemon_built();
+
+    let work = tempfile::tempdir().unwrap();
+    // The source daemon, listening on the link-local address alone — its
+    // zone by number, as an address to listen on is written.
+    let src_module = work.path().join("src-module");
+    fs::create_dir_all(src_module.join("sub")).unwrap();
+    fs::write(src_module.join("sub/f"), b"over the link").unwrap();
+    let bind = format!("{}%{}", link_local.ip(), link_local.scope_id());
+    let config = work.path().join("src.toml");
+    fs::write(
+        &config,
+        format!(
+            "[daemon]\nbind = \"{bind}\"\nport = {src_port}\nno_mdns = true\n\n\
+             [[module]]\nname = \"test\"\npath = {:?}\nread_only = false\n",
+            src_module.display().to_string()
+        ),
+    )
+    .unwrap();
+    let mut source = Daemon(
+        Command::new(daemon_bin())
+            .arg("--config")
+            .arg(&config)
+            .args(["--bind", &bind, "--port", &src_port.to_string()])
+            .env("STATE_DIRECTORY", work.path().join("src-state"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the source daemon"),
+    );
+    let started = Instant::now();
+    while TcpStream::connect(src_addr).is_err() {
+        if let Some(status) = source.0.try_wait().unwrap() {
+            let mut said = String::new();
+            use std::io::Read as _;
+            source
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut said)
+                .ok();
+            panic!("the source daemon did not start on {src_addr} ({status}):\n{said}");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "no daemon on {src_addr}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The destination daemon, on the loopback, delegating from link-local
+    // sources: an address of that range is allowed by an address entry.
+    let dst_module = work.path().join("dst-module");
+    let destination = spawn_daemon_with_config(work.path(), "dst", &dst_module, &[], |port| {
+        toml::to_string(&DaemonConfig {
+            daemon: DaemonSection {
+                bind: "127.0.0.1".into(),
+                port,
+                no_mdns: true,
+            },
+            modules: vec![ModuleSection {
+                name: "test".into(),
+                path: dst_module.clone(),
+                comment: None,
+                read_only: false,
+                delegation_allowed: true,
+            }],
+            delegation: Some(DelegationSection {
+                allow_delegated_pull: true,
+                allowed_source_hosts: vec!["fe80::/10".into()],
+            }),
+        })
+        .expect("destination config")
+    });
+
+    let mut copy = cli_command();
+    copy.args(["copy", "--retries", "0", "--json"])
+        .arg(format!(
+            "[{}%{interface}]:{src_port}:/test/",
+            link_local.ip()
+        ))
+        .arg(format!("127.0.0.1:{}:/test/in/", destination.port));
+    let output = run_with_timeout(copy, Duration::from_secs(60));
+    assert!(
+        output.status.success(),
+        "from [{}%{interface}]: {output:?}",
+        link_local.ip()
+    );
+    assert_eq!(
+        fs::read(dst_module.join("in/sub/f")).unwrap(),
+        b"over the link"
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("the run's JSON report");
+    assert_eq!(report["files_transferred"], 1, "{report}");
+    assert_eq!(
+        report["tcp_fallback"], false,
+        "the transfer rode the data plane, dialled at the source's link-local address: {report}"
+    );
 }

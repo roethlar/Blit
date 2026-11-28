@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- A daemon-to-daemon transfer from a link-local IPv6 source
+  (`[fe80::…%eth0]`) could not start: the destination daemon lost the
+  interface between checking the source and connecting to it.
 - `--retry` did nothing for a daemon-to-daemon transfer whose destination
   daemon could not reach the source: the reason crossed as words. It now
   crosses as a fact, and a source that refuses, resets or cannot be

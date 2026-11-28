@@ -268,14 +268,19 @@ pub(crate) struct LocatorView<'a> {
 
 /// Resolver trait so tests can simulate DNS rebinding (resolver
 /// returns A on the first call, B on the second).
+///
+/// cr-r49-6: it answers with socket addresses, as the system's resolver
+/// does — an IPv6 address with its zone (`fe80::1%lo` is `[fe80::1%1]`).
+/// It answered with bare IPs, and the zone a link-local source is reached
+/// by was gone before the gate had looked at it.
 #[async_trait::async_trait]
 pub(crate) trait HostResolver: Send + Sync {
-    async fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<IpAddr>>;
+    async fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>>;
 }
 
 /// Production resolver — uses tokio's stdlib-backed lookup. The port
 /// is folded in only because `lookup_host` requires a `host:port`
-/// string; the returned IPs are what the gate validates.
+/// string; the returned addresses are what the gate validates.
 pub(crate) struct StdResolver;
 
 /// audit-1: bound DNS resolution in the delegation gate. A
@@ -286,7 +291,7 @@ const DNS_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 
 #[async_trait::async_trait]
 impl HostResolver for StdResolver {
-    async fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<IpAddr>> {
+    async fn resolve(&self, host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
         let lookup = tokio::net::lookup_host((host, port));
         let addrs = crate::net_timeout::within(DNS_RESOLVE_TIMEOUT, lookup)
             .await
@@ -296,14 +301,33 @@ impl HostResolver for StdResolver {
                     format!("DNS resolution of '{host}' timed out after {DNS_RESOLVE_TIMEOUT:?}"),
                 )
             })??;
-        Ok(addrs.map(|sa| sa.ip()).collect())
+        Ok(addrs.collect())
+    }
+}
+
+/// A resolved address as the gate keeps it: an IPv4-mapped IPv6 address
+/// as its IPv4 form (§4.3.3 rule 6), and an IPv6 address with its zone
+/// (cr-r49-6) — at the locator's port.
+fn normalize_addr(addr: SocketAddr, port: u16) -> SocketAddr {
+    match addr {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), port),
+            None => SocketAddr::V6(std::net::SocketAddrV6::new(
+                *v6.ip(),
+                port,
+                v6.flowinfo(),
+                v6.scope_id(),
+            )),
+        },
+        SocketAddr::V4(v4) => SocketAddr::new(IpAddr::V4(*v4.ip()), port),
     }
 }
 
 /// Validate the locator against the gate config, resolving the host
-/// once and binding the outbound connection to the chosen IP. Returns
-/// the `SocketAddr` the handler should connect to (resolved-IP +
-/// port), or a `GateDenial` describing why delegation was refused.
+/// once and binding the outbound connection to the chosen address.
+/// Returns the `SocketAddr` the handler connects to — the resolved
+/// address, an IPv6 address's zone with it (cr-r49-6), at the locator's
+/// port — or a `GateDenial` describing why delegation was refused.
 pub(crate) async fn validate_source<R: HostResolver + ?Sized>(
     config: &DelegationConfig,
     locator: &LocatorView<'_>,
@@ -344,15 +368,20 @@ pub(crate) async fn validate_source<R: HostResolver + ?Sized>(
             }
         };
 
-    // Resolution. For a literal IP we skip DNS entirely.
-    let resolved: Vec<IpAddr> = if let Some(ip) = literal_ip {
-        vec![ip]
+    // Resolution. For a literal IP we skip DNS entirely. (A literal with a
+    // zone, `fe80::1%eth0`, is no `IpAddr`: the system's resolver reads
+    // it, and answers with the zone.)
+    let resolved: Vec<SocketAddr> = if let Some(ip) = literal_ip {
+        vec![SocketAddr::new(ip, locator.port)]
     } else {
         let host = normalized_hostname
             .as_deref()
             .expect("hostname or IP must be set");
         match resolver.resolve(host, locator.port).await {
-            Ok(addrs) if !addrs.is_empty() => addrs.into_iter().map(normalize_ip).collect(),
+            Ok(addrs) if !addrs.is_empty() => addrs
+                .into_iter()
+                .map(|addr| normalize_addr(addr, locator.port))
+                .collect(),
             Ok(_) => return Err(GateDenial::unresolvable(host)),
             Err(err) => {
                 return Err(GateDenial::UnresolvableHost {
@@ -367,11 +396,10 @@ pub(crate) async fn validate_source<R: HostResolver + ?Sized>(
     // operator has explicitly opted into "any host" — accept the
     // first resolved address.
     if config.allowed_source_hosts.is_empty() {
-        let first = resolved
+        return resolved
             .into_iter()
             .next()
-            .ok_or_else(|| GateDenial::unresolvable(unbracketed))?;
-        return Ok(SocketAddr::new(first, locator.port));
+            .ok_or_else(|| GateDenial::unresolvable(unbracketed));
     }
 
     // For each resolved address, decide whether the allowlist
@@ -387,10 +415,14 @@ pub(crate) async fn validate_source<R: HostResolver + ?Sized>(
         None => false,
     };
 
-    let mut chosen: Option<IpAddr> = None;
-    for ip in &resolved {
-        let by_ip = matched_by_ip_form(*ip, &config.allowed_source_hosts);
-        if is_special_range(*ip) && !by_ip {
+    // cr-r49-6: an address is matched against the allowlist without its
+    // zone — an entry names an address, never the interface it is reached
+    // on (`fe80::1` allows `fe80::1%eth0`). The zone is kept for the dial.
+    let mut chosen: Option<SocketAddr> = None;
+    for addr in &resolved {
+        let ip = addr.ip();
+        let by_ip = matched_by_ip_form(ip, &config.allowed_source_hosts);
+        if is_special_range(ip) && !by_ip {
             return Err(GateDenial::SpecialRangeNeedsIpAuth(format!(
                 "{} resolved to {} which is in a special range and was not \
                  authorized by an IP/CIDR entry (hostname entries do not \
@@ -407,12 +439,11 @@ pub(crate) async fn validate_source<R: HostResolver + ?Sized>(
             )));
         }
         if chosen.is_none() {
-            chosen = Some(*ip);
+            chosen = Some(*addr);
         }
     }
 
-    let ip = chosen.ok_or_else(|| GateDenial::unresolvable(unbracketed))?;
-    Ok(SocketAddr::new(ip, locator.port))
+    chosen.ok_or_else(|| GateDenial::unresolvable(unbracketed))
 }
 
 #[cfg(test)]
@@ -437,12 +468,26 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HostResolver for ScriptedResolver {
-        async fn resolve(&self, _host: &str, _port: u16) -> std::io::Result<Vec<IpAddr>> {
+        async fn resolve(&self, _host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
             let mut s = self.script.lock().unwrap();
             if s.is_empty() {
                 return Err(std::io::Error::other("ScriptedResolver exhausted"));
             }
-            Ok(s.remove(0))
+            Ok(s.remove(0)
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, port))
+                .collect())
+        }
+    }
+
+    /// A resolver that answers every lookup with the addresses it holds,
+    /// exactly — an IPv6 address with its zone among them, at any port.
+    struct AnswersWith(Vec<SocketAddr>);
+
+    #[async_trait::async_trait]
+    impl HostResolver for AnswersWith {
+        async fn resolve(&self, _host: &str, _port: u16) -> std::io::Result<Vec<SocketAddr>> {
+            Ok(self.0.clone())
         }
     }
 
@@ -619,7 +664,7 @@ mod tests {
         let leftover = resolver.resolve("rebind.test", 9031).await.unwrap();
         assert_eq!(
             leftover,
-            vec![rebind],
+            vec![SocketAddr::new(rebind, 9031)],
             "the second (malicious) resolution must remain unconsumed by the gate"
         );
     }
@@ -653,7 +698,110 @@ mod tests {
         );
         // The benign second answer was never consulted.
         let leftover = resolver.resolve("rebind.test", 9031).await.unwrap();
-        assert_eq!(leftover, vec![benign_second]);
+        assert_eq!(leftover, vec![SocketAddr::new(benign_second, 9031)]);
+    }
+
+    /// cr-r49-6: the address the gate approves is the address it answers
+    /// with, its zone with it — whether the allowlist is open, names the
+    /// address's range, or names the address itself, which it matches
+    /// without the zone. It answered with `[fe80::1]`, the interface gone.
+    #[tokio::test]
+    async fn the_gate_answers_with_the_zone_of_the_address_it_approved() {
+        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            0,
+            0,
+            7,
+        ));
+        let resolver = AnswersWith(vec![scoped]);
+        let locator = LocatorView {
+            host: "fe80::1%eth7",
+            port: 9031,
+        };
+        for allowed in [
+            vec![],
+            vec!["fe80::/10"],
+            vec!["fe80::1"],
+            vec!["[fe80::1]"],
+        ] {
+            let cfg = DelegationConfig {
+                allow_delegated_pull: true,
+                allowed_source_hosts: allowed
+                    .iter()
+                    .map(|entry| parse_allow_entry(entry).unwrap())
+                    .collect(),
+            };
+            let approved = validate_source(&cfg, &locator, &resolver)
+                .await
+                .unwrap_or_else(|denial| panic!("{allowed:?}: {denial:?}"));
+            let SocketAddr::V6(approved) = approved else {
+                panic!("{allowed:?}: {approved}");
+            };
+            assert_eq!(IpAddr::V6(*approved.ip()), scoped.ip(), "{allowed:?}");
+            assert_eq!(approved.port(), 9031, "{allowed:?}");
+            assert_eq!(approved.scope_id(), 7, "{allowed:?}: the zone is kept");
+        }
+        // Another address is not allowed by this one's entry, zone or not.
+        let cfg = DelegationConfig {
+            allow_delegated_pull: true,
+            allowed_source_hosts: vec![parse_allow_entry("fe80::2").unwrap()],
+        };
+        assert!(matches!(
+            validate_source(&cfg, &locator, &resolver).await,
+            Err(GateDenial::SpecialRangeNeedsIpAuth(_))
+        ));
+        // An IPv4-mapped answer is still kept as its IPv4 form.
+        let mapped = AnswersWith(vec!["[::ffff:10.1.2.3]:0".parse().unwrap()]);
+        let cfg = DelegationConfig {
+            allow_delegated_pull: true,
+            allowed_source_hosts: vec![parse_allow_entry("10.0.0.0/8").unwrap()],
+        };
+        let locator = LocatorView {
+            host: "host.lan",
+            port: 9031,
+        };
+        assert_eq!(
+            validate_source(&cfg, &locator, &mapped).await.unwrap(),
+            "10.1.2.3:9031".parse::<SocketAddr>().unwrap()
+        );
+    }
+
+    /// cr-r49-6, as the review found it: on Linux the system's resolver
+    /// reads `fe80::1%lo` as `[fe80::1%<lo's index>]`, and the gate's
+    /// answer keeps that index. Said aloud, and not run, elsewhere.
+    #[tokio::test]
+    async fn a_link_local_source_named_with_its_interface_is_answered_with_it() {
+        let Some(lo) = std::fs::read_to_string("/sys/class/net/lo/ifindex")
+            .ok()
+            .and_then(|index| index.trim().parse::<u32>().ok())
+        else {
+            eprintln!(
+                "SKIPPED: no /sys/class/net/lo/ifindex here, so no loopback interface \
+                 index to name a link-local address by (this guard runs on Linux)"
+            );
+            return;
+        };
+        let cfg = DelegationConfig {
+            allow_delegated_pull: true,
+            allowed_source_hosts: vec![parse_allow_entry("fe80::/10").unwrap()],
+        };
+        let locator = LocatorView {
+            host: "fe80::1%lo",
+            port: 9031,
+        };
+        let approved = validate_source(&cfg, &locator, &StdResolver)
+            .await
+            .expect("a link-local address on the loopback is allowed");
+        assert_eq!(
+            approved,
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                9031,
+                0,
+                lo
+            )),
+            "the address, with the loopback's index as its zone"
+        );
     }
 
     /// A resolver whose every lookup fails with `kind`.
@@ -661,7 +809,7 @@ mod tests {
 
     #[async_trait::async_trait]
     impl HostResolver for FailingResolver {
-        async fn resolve(&self, _host: &str, _port: u16) -> std::io::Result<Vec<IpAddr>> {
+        async fn resolve(&self, _host: &str, _port: u16) -> std::io::Result<Vec<SocketAddr>> {
             Err(std::io::Error::new(self.0, "lookup failed"))
         }
     }

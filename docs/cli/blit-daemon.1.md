@@ -141,6 +141,8 @@ daemon at the destination must allow it:
   `"[::1]"`). Empty means any source. Every address a source name resolves
   to must be allowed. A loopback, link-local, unique-local or unspecified
   address is allowed only by an IP or CIDR entry, never by a host name. An
+  address is matched without its interface: `"fe80::1"` allows a source
+  written `fe80::1%eth0`, and the daemon reaches it on that interface. An
   entry that cannot be read stops the daemon at start.
 - `delegation_allowed = false` on a module keeps that module from being
   the destination of such a transfer. It cannot allow what the daemon-wide

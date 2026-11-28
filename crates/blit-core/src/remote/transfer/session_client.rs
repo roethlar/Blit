@@ -1171,7 +1171,29 @@ pub async fn connect_transfer_client_with_trace(
     endpoint: &RemoteEndpoint,
     lifecycle_trace: &TransferLifecycleTrace,
 ) -> Result<TransferClient> {
-    let uri = endpoint.control_plane_uri();
+    connect_transfer_client_to(endpoint.control_plane_uri(), None, lifecycle_trace).await
+}
+
+/// cr-r49-6: [`connect_transfer_client_with_trace`] to `addr` exactly — an
+/// IPv6 address's zone with it. The address a delegation's check approved
+/// is the address dialled: it was made into a host's text, its zone left
+/// out, and a link-local source could not be reached. The connection's URI
+/// names the address, without its zone, as its authority alone.
+pub async fn connect_transfer_client_at(
+    addr: std::net::SocketAddr,
+    lifecycle_trace: &TransferLifecycleTrace,
+) -> Result<TransferClient> {
+    let uri = crate::remote::endpoint::control_plane_uri(&addr.ip().to_string(), addr.port());
+    connect_transfer_client_to(uri, Some(addr), lifecycle_trace).await
+}
+
+/// The one connect of a transfer client: to `uri`'s host as it names it,
+/// or, given `addr`, to that address and nowhere else.
+async fn connect_transfer_client_to(
+    uri: String,
+    addr: Option<std::net::SocketAddr>,
+    lifecycle_trace: &TransferLifecycleTrace,
+) -> Result<TransferClient> {
     lifecycle_trace.record("control_connect_begin", None);
     // h2-small-frames: through the one client endpoint, for its HTTP/2
     // windows — a transfer's stream is made of small frames.
@@ -1188,7 +1210,12 @@ pub async fn connect_transfer_client_with_trace(
     // refused connection was never tried again.
     // cr-r47-5: through tonic's own connector, recording where the
     // connection is connected — where the session's data plane is dialed.
-    let connecting = crate::client::connect_recording_peer(&conn);
+    let connecting = async {
+        match addr {
+            Some(addr) => crate::client::connect_to_address(&conn, addr).await,
+            None => crate::client::connect_recording_peer(&conn).await,
+        }
+    };
     let (channel, peer) = match tokio::time::timeout(Duration::from_secs(30), connecting).await {
         Ok(Ok(connected)) => connected,
         Ok(Err(err)) => {

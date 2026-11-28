@@ -28,7 +28,7 @@ use blit_core::remote::endpoint::{RemoteEndpoint, RemotePath};
 use blit_core::remote::retry::{transport_failure_in, transport_failure_kind};
 use blit_core::remote::transfer::operation_spec::NormalizedTransferOperation;
 use blit_core::remote::transfer::session_client::{
-    connect_transfer_client_with_trace, run_pull_session_with_client, PullSessionOptions,
+    connect_transfer_client_at, run_pull_session_with_client, PullSessionOptions,
     TransferOpenRefusal,
 };
 use blit_core::remote::transfer::{
@@ -406,16 +406,20 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
     // D-2026-07-05-2). Nothing capability-shaped from the CLI's spec
     // is consulted.
 
-    // Step 9: outbound connect. The endpoint host is the validated
-    // IP literal — no further DNS resolution between check and
-    // connect. The session client's connect policy bounds it (30s,
-    // the audit-1 posture — a black-holed source cannot pin this
-    // handler for the OS SYN timeout).
-    // delegated-ipv6-source-uri: the host as every endpoint stores it,
-    // bare; the one builder brackets it where a URI or a dial needs that.
-    // It was bracketed here and again in the URI.
+    // Step 9: outbound connect — to the validated address itself, no
+    // further DNS resolution between check and connect. The session
+    // client's connect policy bounds it (30s, the audit-1 posture — a
+    // black-holed source cannot pin this handler for the OS SYN timeout).
+    // cr-r49-6: the `SocketAddr` the gate approved is what is dialled, an
+    // IPv6 address's zone with it. A host's text was made from its IP and
+    // read again for the dial, the zone left out: a link-local source
+    // could not be reached.
+    // delegated-ipv6-source-uri: the endpoint's host as every endpoint
+    // stores it, bare — here the address exactly, its zone's number
+    // included (`host_of`); it names the source to the session, and is no
+    // longer where the connection is dialled.
     let endpoint = RemoteEndpoint {
-        host: resolved.ip().to_string(),
+        host: blit_core::remote::endpoint::host_of(resolved),
         port: resolved.port(),
         // The spec is authoritative for module + source path (R25-F1);
         // the session client derives `SessionOpen.module/path` from
@@ -425,16 +429,13 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
             rel_path: source_rel_path(&spec.source_path),
         },
     };
-    let client = connect_transfer_client_with_trace(&endpoint, lifecycle_trace)
+    let client = connect_transfer_client_at(resolved, lifecycle_trace)
         .await
         .map_err(|err| {
             phased_error_from(
                 Phase::ConnectSource as i32,
-                format!(
-                    "connecting to source {}:{}: {err:#}",
-                    resolved.ip(),
-                    resolved.port()
-                ),
+                // The address dialled, its zone with it.
+                format!("connecting to source {resolved}: {err:#}"),
                 &err,
             )
         })?;
@@ -447,7 +448,7 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
     let _ = tx
         .send(Ok(DelegatedPullProgress {
             payload: Some(ProgressPayload::Started(DelegatedPullStarted {
-                source_data_plane_endpoint: format!("tcp:{}:{}", resolved.ip(), resolved.port()),
+                source_data_plane_endpoint: format!("tcp:{resolved}"),
                 stream_count: 0,
                 transfer_id: transfer_id.clone(),
             })),
@@ -1006,7 +1007,7 @@ mod tests {
                 &self,
                 _host: &str,
                 _port: u16,
-            ) -> std::io::Result<Vec<std::net::IpAddr>> {
+            ) -> std::io::Result<Vec<std::net::SocketAddr>> {
                 match self.0 {
                     Some(kind) => Err(std::io::Error::new(kind, "lookup failed")),
                     None => Ok(Vec::new()),

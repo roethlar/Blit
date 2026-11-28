@@ -244,6 +244,69 @@ pub async fn connect_recording_peer(
     Ok((channel, peer))
 }
 
+/// cr-r49-6: a connector that dials one address, exactly — an IPv6
+/// address's zone with it — whatever the URI it is asked for names. The
+/// URI is never read for where to dial: no text is made from the address
+/// and read again, and no resolver is asked. Set as tonic sets its own
+/// connector: no delay, and [`CONNECT_TIMEOUT`] on the dial; the I/O error
+/// of a dial that fails is the connection's error, its kind intact.
+#[derive(Clone)]
+struct AddressConnector {
+    addr: std::net::SocketAddr,
+    peer: ConnectedPeer,
+}
+
+impl Service<http::Uri> for AddressConnector {
+    type Response = hyper_util::rt::TokioIo<tokio::net::TcpStream>;
+    type Error = std::io::Error;
+    type Future =
+        Pin<Box<dyn Future<Output = std::result::Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        _cx: &mut TaskContext<'_>,
+    ) -> Poll<std::result::Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, _uri: http::Uri) -> Self::Future {
+        let addr = self.addr;
+        let peer = self.peer.clone();
+        Box::pin(async move {
+            let stream =
+                tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::TcpStream::connect(addr))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!("no connection to {addr} within {CONNECT_TIMEOUT:?}"),
+                        )
+                    })??;
+            stream.set_nodelay(true)?;
+            peer.set(stream.peer_addr().unwrap_or(addr));
+            Ok(hyper_util::rt::TokioIo::new(stream))
+        })
+    }
+}
+
+/// Connect `endpoint` to `addr` exactly ([`AddressConnector`]), recording
+/// where the connection is connected ([`ConnectedPeer`]) as
+/// [`connect_recording_peer`] does. `endpoint`'s URI names the connection's
+/// authority only; it is not where the connection goes.
+pub async fn connect_to_address(
+    endpoint: &Endpoint,
+    addr: std::net::SocketAddr,
+) -> std::result::Result<(Channel, ConnectedPeer), tonic::transport::Error> {
+    let peer = ConnectedPeer::default();
+    let channel = endpoint
+        .connect_with_connector(AddressConnector {
+            addr,
+            peer: peer.clone(),
+        })
+        .await?;
+    Ok((channel, peer))
+}
+
 /// Connect a [`BlitClient`] to `uri` with a bounded connect deadline.
 /// Drop-in replacement for `BlitClient::connect(uri)` (which connects
 /// with no deadline). Errors carry the URI for context.
@@ -384,6 +447,88 @@ mod tests {
         assert!(next_frame(read.body_mut()).await.is_none());
         soon(&mut tenth).await.expect("read to its end").unwrap();
         drop(read);
+    }
+
+    /// A link-local IPv6 address of this machine, with its interface's index
+    /// as its zone, that can be listened on — or why there is none. Read
+    /// from Linux's table of addresses; elsewhere there is none to read.
+    pub(crate) fn link_local_v6() -> std::result::Result<std::net::SocketAddrV6, String> {
+        let table = std::fs::read_to_string("/proc/net/if_inet6").map_err(|err| {
+            format!("no /proc/net/if_inet6 to look in ({err}): this guard runs on Linux")
+        })?;
+        for line in table.lines() {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let [addr, index, _prefix, scope, flags, _name] = fields[..] else {
+                continue;
+            };
+            let (Ok(addr), Ok(index), Ok(scope), Ok(flags)) = (
+                u128::from_str_radix(addr, 16),
+                u32::from_str_radix(index, 16),
+                u32::from_str_radix(scope, 16),
+                u32::from_str_radix(flags, 16),
+            ) else {
+                continue;
+            };
+            // Link scope; not tentative (0x40), not a failed duplicate (0x08).
+            if scope != 0x20 || flags & (0x40 | 0x08) != 0 {
+                continue;
+            }
+            let candidate = std::net::SocketAddrV6::new(addr.into(), 0, 0, index);
+            if std::net::TcpListener::bind(candidate).is_ok() {
+                return Ok(candidate);
+            }
+        }
+        Err("no link-local IPv6 address this machine can listen on".to_string())
+    }
+
+    /// cr-r49-6: a connection made to an address goes to that address —
+    /// never to where its URI names, which is not read for the dial — and,
+    /// for a link-local address, by the interface its zone names.
+    /// The link-local half is said aloud, and not run, where this machine
+    /// has no such address.
+    #[tokio::test]
+    async fn a_connection_to_an_address_dials_that_address_and_its_zone() {
+        // The URI names a port of the loopback where nothing listens: the
+        // dial never goes there.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let nowhere = {
+            let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            gone.local_addr().unwrap()
+        };
+        let elsewhere = endpoint(format!("http://{nowhere}")).unwrap();
+        let (_channel, peer) = connect_to_address(&elsewhere, addr)
+            .await
+            .expect("the address is dialled, not the URI's host");
+        assert_eq!(peer.get(), Some(addr));
+        listener.accept().await.expect("the connection arrived");
+
+        let scoped = match link_local_v6() {
+            Ok(scoped) => scoped,
+            Err(why) => {
+                eprintln!("SKIPPED (link-local half): {why}");
+                return;
+            }
+        };
+        let listener = tokio::net::TcpListener::bind(scoped).await.unwrap();
+        let std::net::SocketAddr::V6(listening) = listener.local_addr().unwrap() else {
+            unreachable!("bound to an IPv6 address");
+        };
+        let client = crate::remote::transfer::session_client::connect_transfer_client_at(
+            std::net::SocketAddr::V6(listening),
+            &crate::remote::transfer::TransferLifecycleTrace::disabled(),
+        )
+        .await
+        .unwrap_or_else(|err| panic!("dial {listening}: {err:#}"));
+        let Some(std::net::SocketAddr::V6(reached)) = client.peer_addr() else {
+            panic!("no address recorded: {:?}", client.peer_addr());
+        };
+        assert_eq!(
+            (reached.ip(), reached.port(), reached.scope_id()),
+            (listening.ip(), listening.port(), listening.scope_id()),
+            "the address and its interface"
+        );
+        listener.accept().await.expect("the connection arrived");
     }
 
     #[tokio::test]
