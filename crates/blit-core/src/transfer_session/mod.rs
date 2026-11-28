@@ -5035,6 +5035,9 @@ fn tag_path(report: eyre::Report, path: &str) -> eyre::Report {
 /// exclude named it, as the source spells it (`ManifestPruned`); the scope
 /// also leaves out the entry the destination's filesystem pairs with each
 /// one, whatever the exclude's text reads as here.
+/// [`mirror_delete_pass_keeping`] with no claims — the pass's own guards.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 fn mirror_delete_pass(
     dst_root: &Path,
     source_files: &HashSet<String>,
@@ -5049,16 +5052,81 @@ fn mirror_delete_pass(
     execute: bool,
     removed: &mut dyn FnMut(&Path, bool),
 ) -> Result<(u64, u64)> {
-    let filter = crate::transfers::filter::destination_scope(filter, dst_root, pruned);
-    let plan = crate::mirror_planner::MirrorPlanner::new(false).plan_session_deletions_shielding(
+    mirror_delete_pass_keeping(
         dst_root,
         source_files,
         raw_entries,
         shielded,
         shielded_raw,
-        crate::raw_name::destination_can_store_raw_names(),
-        &filter,
-    )?;
+        filter,
+        pruned,
+        tolerate_nonempty_dirs,
+        canonical_dst_root,
+        abort,
+        execute,
+        removed,
+        &crate::claims::DestinationClaims::new(),
+    )
+}
+
+/// TRANSFER_RULINGS T2: [`mirror_delete_pass`], deleting nothing the run
+/// claimed — a file this run wrote through a link at another name (`report
+/// -> backing`: `backing` stays), or vouched for under another name. Each
+/// file kept so is said, with the name it was vouched for under. A
+/// directory is removed only when empty, so one that holds such a file, and
+/// so every directory on the way to it, stays.
+#[allow(clippy::too_many_arguments)]
+fn mirror_delete_pass_keeping(
+    dst_root: &Path,
+    source_files: &HashSet<String>,
+    raw_entries: &[crate::mirror_planner::RawNamedEntry],
+    shielded: &HashSet<String>,
+    shielded_raw: &[crate::mirror_planner::RawNamedEntry],
+    filter: &crate::fs_enum::FileFilter,
+    pruned: &[String],
+    tolerate_nonempty_dirs: bool,
+    canonical_dst_root: Option<&Path>,
+    abort: &AtomicBool,
+    execute: bool,
+    removed: &mut dyn FnMut(&Path, bool),
+    claims: &crate::claims::DestinationClaims,
+) -> Result<(u64, u64)> {
+    let filter = crate::transfers::filter::destination_scope(filter, dst_root, pruned);
+    // cr-r50-1: a failed entry is shielded by its exact name (`shielded`, or
+    // its bytes in `shielded_raw`) with the directories above it; and
+    // TRANSFER_RULINGS T2: of what remains, a file the run claimed stays.
+    let mut plan = crate::mirror_planner::MirrorPlanner::new(false)
+        .plan_session_deletions_shielding(
+            dst_root,
+            source_files,
+            raw_entries,
+            shielded,
+            shielded_raw,
+            crate::raw_name::destination_can_store_raw_names(),
+            &filter,
+        )?;
+    // TRANSFER_RULINGS T2: one look at each file to be deleted — itself,
+    // never through a link — for which file it is; one the run claimed stays.
+    if !claims.is_empty() {
+        plan.files.retain(|candidate| {
+            let held = std::fs::symlink_metadata(candidate)
+                .ok()
+                .filter(std::fs::Metadata::is_file)
+                .and_then(|found| crate::claims::identity_of(&found))
+                .and_then(|identity| claims.holder(identity));
+            match held {
+                Some(holder) => {
+                    log::warn!(
+                        "kept {}: this run vouched for it as {}; a mirror deletes nothing it claimed",
+                        candidate.display(),
+                        holder.shown()
+                    );
+                    false
+                }
+                None => true,
+            }
+        });
+    }
     // review otp-9b F2: a dropped session future (client disconnect,
     // CancelJob) cannot abort a running blocking task — the shared executor
     // checks this drop-guard before every filesystem operation.
@@ -5167,6 +5235,34 @@ fn claims_of_run(run_id: &str, dst_root: &Path) -> Arc<crate::claims::Destinatio
     };
     claims.touch();
     claims
+}
+
+#[cfg(test)]
+mod run_claims_tests {
+    use super::*;
+
+    /// TRANSFER_RULINGS T2: a run's passes meet one set of claims on one
+    /// destination; another run, another destination, or a session of no
+    /// run, meets its own.
+    #[test]
+    fn the_claims_are_the_runs() {
+        let root = Path::new("/the/destination");
+        let first = claims_of_run("run-of-the-test-a", root);
+        let again = claims_of_run("run-of-the-test-a", root);
+        assert!(Arc::ptr_eq(&first, &again), "one run, one set");
+        assert!(!Arc::ptr_eq(
+            &first,
+            &claims_of_run("run-of-the-test-b", root)
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &claims_of_run("run-of-the-test-a", Path::new("/another"))
+        ));
+        assert!(!Arc::ptr_eq(
+            &claims_of_run("", root),
+            &claims_of_run("", root)
+        ));
+    }
 }
 
 async fn destination_session_inner(
@@ -6423,6 +6519,7 @@ async fn destination_session_inner(
                     // jl-1b: name each removal on the progress lane, as the
                     // wire-relative path (a directory's ends in `/`).
                     let deleted_progress = progress.clone();
+                    let delete_claims = Arc::clone(&claims);
                     let mut pass = tokio::task::spawn_blocking(move || {
                         let mut removed = |target: &Path, is_dir: bool| {
                             if let Some(p) = &deleted_progress {
@@ -6440,7 +6537,7 @@ async fn destination_session_inner(
                             }
                         };
                         delete_probe.measure(LocalPhase::Delete, || {
-                            mirror_delete_pass(
+                            mirror_delete_pass_keeping(
                                 &dst,
                                 &files,
                                 &raw_files,
@@ -6453,6 +6550,7 @@ async fn destination_session_inner(
                                 &abort,
                                 execute,
                                 &mut removed,
+                                &delete_claims,
                             )
                         })
                     });

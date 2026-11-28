@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- `mirror` deleted the file it had just written when the destination's name
+  for it was a symbolic link to a file of another name (`report ->
+  backing`: `backing` was not in the source, so it went). Nothing a run
+  wrote or vouched for is deleted by it.
 - **Two source names that are one file at the destination no longer
   overwrite each other.** `A` and `a` copied to a disk that ignores case,
   or two files copied onto two names that are hard links to one file, were

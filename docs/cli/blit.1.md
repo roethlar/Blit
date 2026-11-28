@@ -706,7 +706,8 @@ At the destination:
   other name shows the new contents too.
 - A symbolic link at the destination that points to a place inside the
   destination is written through: the place it points to gets the file,
-  and the link stays.
+  and the link stays. `mirror` deletes nothing the run wrote or vouched
+  for: a file written through such a link is kept, and the run says so.
 - A symbolic link at the destination that points outside the destination —
   at a file's name, or at a directory on the way to it — is not written
   through: that file fails, by its name, with words that name the link;
@@ -889,7 +890,9 @@ they run):
 `move`: `0` when every file landed and all of the source is removed; `1`
 otherwise — a file did not land, and then nothing is removed from the
 source; or something the move does not carry, or that changed after it was
-read, was left there and is named; `130` as above.
+read, was left there and is named; `2` when a name was not copied because
+it is the same file at the destination as another source name — nothing
+is removed from the source, and every such name is named; `130` as above.
 
 `check`: `0` the trees match; `1` differences were found, a path does not
 exist, or a directory was given with a file; `2` something could not be compared — a file, or a directory or

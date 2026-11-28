@@ -49,7 +49,16 @@ async fn main() -> Result<ExitCode> {
     // "Windows fixes"). `tests/main_thread_stack_budget.rs` holds the
     // budget on every platform.
     let result = Box::pin(run_cli(&lifecycle_trace)).await;
-    finish_command_lifecycle(&lifecycle_trace, result).await
+    match finish_command_lifecycle(&lifecycle_trace, result).await {
+        // TRANSFER_RULINGS T2: a move that kept its source because a name was
+        // the same file as another at the destination exits 2 — said as every
+        // error is, and known by its type.
+        Err(error) if blit_core::transfers::failures::source_kept(&error) => {
+            eprintln!("Error: {error:?}");
+            Ok(ExitCode::from(2))
+        }
+        other => other,
+    }
 }
 
 async fn run_cli(lifecycle_trace: &TransferLifecycleTrace) -> Result<ExitCode> {

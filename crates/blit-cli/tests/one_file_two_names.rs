@@ -678,3 +678,160 @@ fn the_case_pair_to_a_folding_destination_pulled() {
 fn the_case_pair_to_a_folding_destination_daemon_to_daemon() {
     the_case_pair_on(Route::DaemonToDaemon);
 }
+
+// ---------------------------------------------------------------------
+// TRANSFER_RULINGS T2 (AC-3): the claims are the run's, not the session's.
+// ---------------------------------------------------------------------
+
+/// `win` lands; `lose` fails on the main pass for a reason of its own (a
+/// directory stands where it goes). While the run waits to retry, `lose` is
+/// made a hard link to `win`'s file. The run's own retry pass opens a new
+/// session under the same run and meets the claim `win` made: `lose` is not
+/// written through it — the winner's bytes stand, `lose` is reported, exit 2.
+fn a_retry_meets_the_runs_claims_on(route: Route) {
+    let rig = Rig::new(route);
+    source(&rig, "win.txt", b"the winner's bytes");
+    source(
+        &rig,
+        "lose.txt",
+        b"the other name's bytes, which must not land",
+    );
+    fs::create_dir_all(rig.dst_dir.join("lose.txt/inside")).unwrap();
+    let counters = rig.config_dir.join("counters.txt");
+    let mut cmd = Command::new(common::cli_bin());
+    cmd.arg("--config-dir")
+        .arg(&rig.config_dir)
+        .arg("--diagnostics-counter-file")
+        .arg(&counters)
+        .args([
+            "copy",
+            "--yes",
+            "--json",
+            "--retries",
+            "1",
+            "--retry-wait",
+            "4",
+        ])
+        .arg(&rig.src_arg)
+        .arg(&rig.dst_arg)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let child = cmd.spawn().expect("spawn blit");
+    let started = std::time::Instant::now();
+    while !fs::read_to_string(&counters)
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line.starts_with("retry_wait_seconds "))
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "{route:?}: no retry wait"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    fs::remove_dir_all(rig.dst_dir.join("lose.txt")).unwrap();
+    fs::hard_link(rig.dst_dir.join("win.txt"), rig.dst_dir.join("lose.txt")).unwrap();
+    let output = child.wait_with_output().expect("wait for blit");
+    assert_eq!(output.status.code(), Some(2), "{}", rig.said(&output));
+    let doc: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        clashes_of(&doc),
+        vec![("lose.txt".to_string(), "win.txt".to_string())],
+        "{route:?}: {doc}"
+    );
+    assert_eq!(
+        fs::read(rig.dst_dir.join("win.txt")).unwrap(),
+        b"the winner's bytes",
+        "{route:?}: the winner's bytes stand"
+    );
+}
+
+#[test]
+fn a_retry_pass_meets_the_claims_of_its_run_locally() {
+    a_retry_meets_the_runs_claims_on(Route::Local);
+}
+
+#[test]
+fn a_retry_pass_meets_the_claims_of_its_run_pushed() {
+    a_retry_meets_the_runs_claims_on(Route::Push);
+}
+
+#[test]
+fn a_retry_pass_meets_the_claims_of_its_run_pulled() {
+    a_retry_meets_the_runs_claims_on(Route::Pull);
+}
+/// `move` with a clash: nothing is removed from the source, exit 2, and every
+/// clash is named in full — both names.
+#[test]
+fn a_move_with_clashes_removes_nothing_and_names_every_clash() {
+    for route in [
+        Route::Local,
+        Route::Push,
+        Route::Pull,
+        Route::DaemonToDaemon,
+    ] {
+        let rig = Rig::new(route);
+        for i in 0..5 {
+            source(
+                &rig,
+                &format!("p{i}-a.txt"),
+                format!("pair {i}, a").as_bytes(),
+            );
+            source(
+                &rig,
+                &format!("p{i}-b.txt"),
+                format!("pair {i}, b").as_bytes(),
+            );
+            linked(&rig, &format!("p{i}-a.txt"), &format!("p{i}-b.txt"), b"old");
+        }
+        let mut args = vec!["move", "--yes", "--retries", "0"];
+        args.push(&rig.src_arg);
+        args.push(&rig.dst_arg);
+        let output = rig.blit(&args);
+        assert_eq!(output.status.code(), Some(2), "{}", rig.said(&output));
+        let said = String::from_utf8_lossy(&output.stderr);
+        for i in 0..5 {
+            let (a, b) = (format!("p{i}-a.txt"), format!("p{i}-b.txt"));
+            assert!(
+                said.contains(&format!("{a} (the same file as {b})"))
+                    || said.contains(&format!("{b} (the same file as {a})")),
+                "{route:?}: pair {i} named in full:\n{said}"
+            );
+            assert!(
+                rig.src_dir.join(&a).exists() && rig.src_dir.join(&b).exists(),
+                "{route:?}"
+            );
+        }
+    }
+}
+/// A `mirror` that wrote `report` through a destination link `report ->
+/// backing` deletes nothing the run claimed: `backing` stays, holding what
+/// was written, and the run says it kept it. A dry run claims by looking,
+/// and says the same of what it would keep.
+#[test]
+fn a_mirror_keeps_the_file_it_wrote_through_a_link() {
+    for route in [Route::Local, Route::Push] {
+        let rig = Rig::new(route);
+        source(&rig, "report", b"this month's report");
+        fs::write(rig.dst_dir.join("backing"), b"last month's").unwrap();
+        std::os::unix::fs::symlink("backing", rig.dst_dir.join("report")).unwrap();
+        if route == Route::Local {
+            let output = rig.blit(&["mirror", "--yes", "--dry-run", &rig.src_arg, &rig.dst_arg]);
+            assert!(output.status.success(), "{}", rig.said(&output));
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("kept")
+                    && String::from_utf8_lossy(&output.stderr).contains("backing"),
+                "{route:?}: the dry run says it would keep backing\n{}",
+                rig.said(&output)
+            );
+        }
+        let output = rig.blit(&["mirror", "--yes", &rig.src_arg, &rig.dst_arg]);
+        assert!(output.status.success(), "{}", rig.said(&output));
+        assert_eq!(
+            fs::read(rig.dst_dir.join("backing")).unwrap(),
+            b"this month's report",
+            "{route:?}: backing stays, with what was written through report\n{}",
+            rig.said(&output)
+        );
+    }
+}

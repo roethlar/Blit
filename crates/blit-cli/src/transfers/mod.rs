@@ -1201,6 +1201,7 @@ async fn run_move_inner(
                 &src_path.display().to_string(),
                 summary.files_failed,
                 &summary.failures,
+                &summary.clashes,
             )?;
 
             // local-move-loses-uncarried: of what stands at the source,
@@ -1306,6 +1307,7 @@ async fn run_move_inner(
                 &format_remote_endpoint(&remote),
                 state.summary.files_failed,
                 &failures::failures_of(&state.summary),
+                &blit_core::remote::transfer::sink::clashes_from_wire(&state.summary.clashes),
             )?;
 
             // Delete remote source: the path the session read (cr-uv2-1),
@@ -1403,6 +1405,7 @@ async fn run_move_inner(
                 &src_path.display().to_string(),
                 state.summary.files_failed,
                 &failures::failures_of(&state.summary),
+                &blit_core::remote::transfer::sink::clashes_from_wire(&state.summary.clashes),
             )?;
 
             // Delete the local source: what the sessions sent, and nothing
@@ -1495,6 +1498,7 @@ async fn run_move_inner(
                 &format_remote_endpoint(&src),
                 state.files_failed(),
                 &state.contained_failures(),
+                &blit_core::remote::transfer::sink::clashes_from_wire(&state.summary.clashes),
             )?;
 
             // Delete remote source: the path the session read (cr-uv2-1),

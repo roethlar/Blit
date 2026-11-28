@@ -11,7 +11,7 @@
 //! the consuming crate, per this crate's no-presentation charter.
 
 use crate::remote::transfer::FileFailure;
-use eyre::{bail, Result};
+use eyre::Result;
 
 /// How one failed file is named. `""` is the single-file destination
 /// convention (the destination root IS the file), named as such rather
@@ -67,27 +67,77 @@ const REFUSAL_NAMED_FAILURES: usize = 3;
 /// scan not read whole closes it by what no pass read. A route asks it
 /// with the count left once its retries are done (cr-r50-6: the local
 /// route asked a scan gate of its own beside it, of its first pass).
+///
+/// TRANSFER_RULINGS T2: and every clash — a name not copied because its
+/// destination file is one the run vouched for under another — is named in
+/// full, both names, however many there are. A refusal with a clash is a
+/// [`SourceKept`], by which the front end exits 2, read by its type.
 pub fn refuse_source_delete_on_failures(
     source: &str,
     files_failed: u64,
     failures: &[FileFailure],
+    clashes: &[crate::claims::SameFile],
 ) -> Result<()> {
-    if files_failed == 0 {
+    if files_failed == 0 && clashes.is_empty() {
         return Ok(());
     }
     let named = failures
         .iter()
+        .filter(|failure| failure.same_file_as.is_none())
         .take(REFUSAL_NAMED_FAILURES)
         .map(|failure| format!("{}: {}", shown_path(&failure.relative_path), failure.reason))
-        .collect::<Vec<_>>()
-        .join("; ");
-    bail!(
-        "refusing to remove source {source}: {files_failed} file(s) did not land \
-         at the destination — deleting the \
-         source now would destroy their only copy; first {}: {named}. Re-run \
-         to converge, then move.",
-        failures.len().min(REFUSAL_NAMED_FAILURES),
+        .collect::<Vec<_>>();
+    let mut said = format!(
+        "refusing to remove source {source}: {} file(s) did not land at the destination — \
+         deleting the source now would destroy their only copy",
+        files_failed.max(clashes.len() as u64),
     );
+    if !named.is_empty() {
+        said.push_str(&format!("; first {}: {}", named.len(), named.join("; ")));
+    }
+    if !clashes.is_empty() {
+        let every = clashes
+            .iter()
+            .map(|clash| {
+                format!(
+                    "{} (the same file as {})",
+                    clash.name.shown(),
+                    clash.other.shown()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        said.push_str(&format!(
+            "; not copied, each the same file at the destination as another source name, {}: {every}",
+            clashes.len()
+        ));
+    }
+    said.push_str(". Re-run to converge, then move.");
+    // The plan rules exit 2 for a move kept by a clash; a move kept by any
+    // other failure exits as it did (1) until the owner rules otherwise.
+    if clashes.is_empty() {
+        return Err(eyre::eyre!(said));
+    }
+    Err(eyre::Report::new(SourceKept(said)))
+}
+
+/// TRANSFER_RULINGS T2: a move's refusal to remove its source because a
+/// name was not copied as the same file as another — carried as its type,
+/// by which the front end exits 2; its words are for people.
+#[derive(Debug)]
+pub struct SourceKept(pub String);
+
+impl std::fmt::Display for SourceKept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for SourceKept {}
+
+/// Whether `error` is a move's [`SourceKept`] refusal.
+pub fn source_kept(error: &eyre::Report) -> bool {
+    error.chain().any(|cause| cause.is::<SourceKept>())
 }
 
 #[cfg(test)]
@@ -112,13 +162,14 @@ mod tests {
     /// with any failure, naming what did not land.
     #[test]
     fn the_source_delete_gate_refuses_only_when_a_file_failed() {
-        refuse_source_delete_on_failures("/src", 0, &[])
+        refuse_source_delete_on_failures("/src", 0, &[], &[])
             .expect("a clean run may delete its source");
 
         let err = refuse_source_delete_on_failures(
             "/src",
             1,
             &[failure("blocked.bin", "Is a directory (os error 21)")],
+            &[],
         )
         .expect_err("a failed file must block the source delete");
         let message = format!("{err:#}");
@@ -141,7 +192,7 @@ mod tests {
         let failures = (0..10)
             .map(|i| failure(&format!("f{i}.bin"), "boom"))
             .collect::<Vec<_>>();
-        let err = refuse_source_delete_on_failures("/src", 70, &failures)
+        let err = refuse_source_delete_on_failures("/src", 70, &failures, &[])
             .expect_err("a capped report still refuses");
         let message = format!("{err:#}");
         assert!(message.contains("70 file(s) did not land"), "{message}");
@@ -154,6 +205,44 @@ mod tests {
 
     /// The single-file destination convention: an empty relative path
     /// is the transfer root, not an unnamed file.
+    /// TRANSFER_RULINGS T2: a move with clashes removes nothing, and its
+    /// refusal names every clash in full — both names, past the three
+    /// failures it names — as the type the front end exits 2 by.
+    #[test]
+    fn a_moves_refusal_names_every_clash_in_full() {
+        let name = |text: &str| crate::claims::EntryName::of(text, None);
+        let clashes: Vec<crate::claims::SameFile> = (0..5)
+            .map(|i| crate::claims::SameFile {
+                name: name(&format!("a{i}.txt")),
+                other: name(&format!("A{i}.txt")),
+            })
+            .collect();
+        let err = refuse_source_delete_on_failures("/src", 5, &[], &clashes)
+            .expect_err("a clash keeps the source");
+        assert!(source_kept(&err));
+        let message = format!("{err:#}");
+        for i in 0..5 {
+            assert!(
+                message.contains(&format!("a{i}.txt (the same file as A{i}.txt)")),
+                "{message}"
+            );
+        }
+        assert!(
+            !source_kept(&eyre::eyre!("{message}")),
+            "never by its words"
+        );
+        // A refusal with no clash is not the typed one: a move kept by
+        // another failure exits as it did.
+        let other = refuse_source_delete_on_failures(
+            "/src",
+            1,
+            &[failure("blocked.bin", "Is a directory (os error 21)")],
+            &[],
+        )
+        .expect_err("a failed file keeps the source");
+        assert!(!source_kept(&other), "only a clash is a SourceKept");
+    }
+
     #[test]
     fn the_transfer_root_file_is_named_not_blank() {
         assert_eq!(shown_path(""), "<the transfer root file>");

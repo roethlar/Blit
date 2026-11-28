@@ -1901,6 +1901,7 @@ mod tests {
                 "src",
                 out.final_failures.files_failed,
                 &out.final_failures.failures,
+                &out.final_failures.clashes,
             )
             .is_err(),
             "a move must refuse while unretried failures remain"
@@ -2081,6 +2082,7 @@ mod cr_fix2_2_tests {
                 "src",
                 out.final_failures.files_failed,
                 &out.final_failures.failures,
+                &out.final_failures.clashes,
             )
             .is_err(),
             "a move must refuse while unretried failures remain"

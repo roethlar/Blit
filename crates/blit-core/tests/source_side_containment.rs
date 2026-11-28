@@ -340,6 +340,7 @@ async fn assert_skip_contained(carrier: Carrier, fault: Fault, reason_prefix: &s
             "src",
             summary.files_failed,
             &failures_from_wire(&summary.failures),
+            &[],
         );
         assert!(gate.is_err(), "move must refuse source deletion on a skip");
     }
@@ -1736,6 +1737,7 @@ async fn assert_retraction_contained(carrier: Carrier, fault: Fault, reason_pref
             "src",
             summary.files_failed,
             &failures_from_wire(&summary.failures),
+            &[],
         );
         assert!(
             gate.is_err(),
@@ -1970,6 +1972,7 @@ async fn assert_resume_pre_diff_skip(carrier: Carrier, fault: Fault, reason_pref
                 "src",
                 summary.files_failed,
                 &failures_from_wire(&summary.failures),
+                &[],
             )
             .is_err(),
             "move must refuse source deletion ({carrier:?})"
@@ -2100,6 +2103,7 @@ async fn assert_resume_growth_during_diff_contained(carrier: Carrier) {
                 "src",
                 summary.files_failed,
                 &failures_from_wire(&summary.failures),
+                &[],
             )
             .is_err(),
             "move --resume must refuse source deletion ({carrier:?})"
@@ -2589,6 +2593,7 @@ async fn assert_scoped_scan_reports_unscanned_requests(carrier: Carrier) {
             "src",
             summary.files_failed,
             &failures_from_wire(&summary.failures),
+            &[],
         );
         assert!(
             gate.is_err(),
