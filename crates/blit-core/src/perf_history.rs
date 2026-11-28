@@ -904,6 +904,14 @@ fn default_perf_history_enabled() -> bool {
 /// Read the settings file at `path`, tolerantly: a missing or empty file is
 /// the default settings, a malformed one is an error (silently resetting an
 /// operator's explicit opt-out would be worse than failing loudly).
+///
+/// perf-settings-truncated-in-place: no build writes an empty or a
+/// half-written file now ([`store_settings_at`] replaces the file whole).
+/// One left by an older build — killed between emptying the file and
+/// writing it, or two setters at once — cannot say which choice it was
+/// written for: an empty file is read as the default, recording on, as it
+/// always was; a half-written one stays an error, which the history append
+/// refuses on, and the next `--enable` or `--disable` replaces either.
 fn load_settings_at(path: &Path) -> Result<Settings> {
     if !path.exists() {
         return Ok(Settings::default());
@@ -921,20 +929,24 @@ fn load_settings_at(path: &Path) -> Result<Settings> {
 }
 
 /// Persist `settings` to `path`, creating the containing directory.
+///
+/// perf-settings-truncated-in-place: written whole to a temp file of this
+/// write's own, synced, and renamed over the old settings, as the run
+/// records are ([`crate::job_record::write_document`]), so a reader sees
+/// the old settings or the new, never none. The file was emptied in place
+/// and then written: a reader at that moment saw an empty file and took
+/// the defaults — recording on, for an operator who had turned it off —
+/// or half a document, and two setters at once could tear it. Two setters
+/// at once now each put a whole file in place, the later one standing; on
+/// Windows a rename refused while another replaces the file fails whole.
 fn store_settings_at(path: &Path, settings: &Settings) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create settings directory {}", parent.display()))?;
     }
 
-    let mut file = File::create(path)
-        .with_context(|| format!("failed to write perf history settings {}", path.display()))?;
-    let json =
-        serde_json::to_vec_pretty(settings).context("failed to serialize perf history settings")?;
-    file.write_all(&json)
-        .context("failed to persist perf history settings")?;
-    file.write_all(b"\n")?;
-    Ok(())
+    crate::job_record::write_document(path, settings)
+        .with_context(|| format!("failed to write perf history settings {}", path.display()))
 }
 
 /// Returns whether performance history is currently enabled for the user
@@ -1883,6 +1895,80 @@ mod tests {
         assert!(
             load_settings_at(&path).is_err(),
             "malformed settings must surface as an error"
+        );
+    }
+
+    /// perf-settings-truncated-in-place: an operator has turned recording
+    /// off, and setters write that choice again while readers read it —
+    /// threads stand in for commands, and share no lock. Every read is the
+    /// operator's choice, recording off; no temp file is left. Truncated in
+    /// place and then written, the file stood empty for a moment, and a
+    /// reader took that for the defaults — recording on — and two setters at
+    /// once could tear it.
+    #[test]
+    fn readers_never_see_the_settings_missing_while_they_are_written() {
+        const SETTERS: usize = 4;
+        const READERS: usize = 4;
+        const ROUNDS: usize = 300;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(SETTINGS_FILE);
+        let off = Settings {
+            perf_history_enabled: false,
+        };
+        store_settings_at(&path, &off).expect("the operator turns recording off");
+        let failures = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..SETTERS {
+                let (path, off, failures) = (&path, &off, &failures);
+                scope.spawn(move || {
+                    for _ in 0..ROUNDS {
+                        if let Err(error) = store_settings_at(path, off) {
+                            failures.lock().unwrap().push(format!("write: {error:#}"));
+                        }
+                    }
+                });
+            }
+            for _ in 0..READERS {
+                let (path, failures) = (&path, &failures);
+                scope.spawn(move || {
+                    for _ in 0..ROUNDS {
+                        match load_settings_at(path) {
+                            Ok(settings) if !settings.perf_history_enabled => {}
+                            Ok(_) => failures.lock().unwrap().push("read: recording on".into()),
+                            Err(error) => failures.lock().unwrap().push(format!("read: {error:#}")),
+                        }
+                    }
+                });
+            }
+        });
+        let failures = failures.into_inner().unwrap();
+        // On Windows a rename may be refused while another replaces the
+        // same file; such a write fails whole, its temp file removed, and
+        // the settings stay the other's. Anywhere, every read is the choice.
+        let failed: Vec<_> = failures
+            .iter()
+            .filter(|failure| cfg!(unix) || !failure.starts_with("write: "))
+            .collect();
+        assert!(
+            failed.is_empty(),
+            "{} of {} reads and writes went wrong ({} read recording on), the first: {}",
+            failed.len(),
+            (SETTERS + READERS) * ROUNDS,
+            failed
+                .iter()
+                .filter(|f| f.as_str() == "read: recording on")
+                .count(),
+            failed[0]
+        );
+        assert!(
+            !load_settings_at(&path)
+                .expect("read back")
+                .perf_history_enabled
+        );
+        assert_eq!(
+            entries_of(dir.path()),
+            [SETTINGS_FILE],
+            "no temp file is left"
         );
     }
 
