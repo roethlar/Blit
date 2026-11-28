@@ -418,7 +418,7 @@ The third pass is made (Intake 4). Owed before the sweep is called made: Windows
 | C71 | the guard of the destination session's stack (`stack_budget`, the in-stream pull-shaped case) passes at 256 KiB and overflows at 254 on master (Linux, a debug build): any growth of that session's frame trips it | a watch item: where it trips, what grew is moved off the frame; the budget is not raised |
 | C72 | the walks disagree on two corners, as before: the copy's refuses a link that climbs above its root and comes back in by name (`../module/x`), which the listing, `rm` and `find -delete` follow; a link to the root by another path through a link outside it is taken by the listing and the copy and refused by `rm` and `find -delete` | noted |
 | C73 | a `mirror` whose delete pass is refused (its destination's path given to something else during the run) ends with the words of an internal session error before the reason | noted: it is said, and nothing is deleted; the words are not a person's |
-| F83 | the plan `mirror` deletes by is made by a walk by path: a path exchanged during that walk and put back has a plan of something else applied beneath the held root (never outside it) | with the walk at the source (`TREE_FIDELITY` slice 2) |
+| F83 | the plan `mirror` deletes by is made by a walk by path: a path exchanged during that walk and put back has a plan of something else applied beneath the held root (never outside it) | landed 2026-11-29: the plan's walk by descriptor (`tf-2k`) and from the directory the run holds (`tf-2l`) |
 
 ### Met while the cancel and stall faults were fixed (2026-11-29)
 

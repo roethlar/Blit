@@ -60,7 +60,7 @@ impl Looked {
 }
 
 #[cfg(unix)]
-pub(crate) use imp::{directory_unlinked, search_in, Stat, TO_SEARCH};
+pub(crate) use imp::{directory_unlinked, search_in, stat_in, Stat, TO_SEARCH};
 pub(crate) use imp::{Directory, Listed, Start};
 #[cfg(all(test, unix))]
 pub(crate) use imp::{LISTING_FAILS_IN, NO_KIND_LISTED};
@@ -375,6 +375,12 @@ mod imp {
             }
             buffer.resize(buffer.len() * 2, 0);
         }
+    }
+
+    /// TREE_FIDELITY D10 (slice 2): what the entry called `name` in the
+    /// directory `at` holds is — itself, a link being a link.
+    pub(crate) fn stat_in(at: RawFd, name: &OsStr) -> io::Result<Stat> {
+        stat_at(at, &c_name(name)?, false)
     }
 
     /// TREE_FIDELITY D2 (slice 2): the directory called `name` in the

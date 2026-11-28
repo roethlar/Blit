@@ -105,6 +105,29 @@ impl SourceRoot {
         }
     }
 
+    /// TREE_FIDELITY D10 (slice 2): the root at `path` as the directory
+    /// `held` holds it at `place` beneath it — `held` itself, a copy of its
+    /// descriptor, when `place` is empty; otherwise reached from it a name
+    /// at a time, none of them followed. A walk of this root lists what lies
+    /// beneath that directory, whatever `path` names since. `NotFound`
+    /// where `place` is not there.
+    #[cfg(unix)]
+    pub(crate) fn held_beneath(
+        path: impl Into<PathBuf>,
+        held: &std::os::unix::io::OwnedFd,
+        place: &Path,
+    ) -> io::Result<Self> {
+        use std::os::unix::io::AsRawFd as _;
+        let mut here = held.try_clone()?;
+        for component in place.components() {
+            let std::path::Component::Normal(name) = component else {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            };
+            here = crate::held::search_in(here.as_raw_fd(), name)?;
+        }
+        Ok(Self::held(path, here))
+    }
+
     /// TREE_FIDELITY D12 (slice 2): the source root at `path`, reached by a
     /// resolver that keeps it inside `within` — a daemon's module root,
     /// canonical. Where it leads, through every link, must lie in `within`;
@@ -320,6 +343,65 @@ impl SourceRoot {
     }
 }
 
+/// TREE_FIDELITY D10 (slice 2): looks at entries beneath a held root by
+/// their names — each directory on the way opened in the one before, never
+/// through a link, and the entry looked at in the last, itself — keeping
+/// the directory last reached for the next look in it. What it finds is
+/// what lies beneath the held directory, whatever a path to it names.
+#[cfg(unix)]
+pub(crate) struct LooksBeneath<'a> {
+    root: &'a SourceRoot,
+    /// The directory last looked in, by its place below the root, held —
+    /// none held for the root itself.
+    parent: Option<(PathBuf, Option<std::os::unix::io::OwnedFd>)>,
+}
+
+#[cfg(unix)]
+impl<'a> LooksBeneath<'a> {
+    pub(crate) fn of(root: &'a SourceRoot) -> Self {
+        Self { root, parent: None }
+    }
+
+    /// The entry at `relative` beneath the root, itself.
+    pub(crate) fn look(
+        &mut self,
+        relative: &Path,
+    ) -> io::Result<crate::enumeration::EntryMetadata> {
+        use std::os::unix::io::AsRawFd as _;
+        let (Some(name), Some(parent)) = (relative.file_name(), relative.parent()) else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        let root = self.root.held_directory()?;
+        if self
+            .parent
+            .as_ref()
+            .is_none_or(|(place, _)| place.as_path() != parent)
+        {
+            self.parent = None;
+            let mut here: Option<std::os::unix::io::OwnedFd> = None;
+            for component in parent.components() {
+                let std::path::Component::Normal(step) = component else {
+                    return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                };
+                let at = here.as_ref().map_or(root, |fd| fd.as_raw_fd());
+                here = Some(crate::held::search_in(at, step)?);
+            }
+            self.parent = Some((parent.to_path_buf(), here));
+        }
+        let (_, held) = self.parent.as_ref().expect("reached just above");
+        let at = held.as_ref().map_or(root, |fd| fd.as_raw_fd());
+        crate::held::stat_in(at, name)
+            .map(|found| crate::enumeration::EntryMetadata::of_stat(&found))
+    }
+
+    /// Which file the entry at `relative` is, where it can be looked at.
+    pub(crate) fn identity(&mut self, relative: &Path) -> Option<(u64, u64)> {
+        self.look(relative)
+            .ok()
+            .map(|found| (found.dev(), found.ino()))
+    }
+}
+
 #[cfg(test)]
 type BeforeARootedRead = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
 
@@ -506,6 +588,59 @@ mod unix {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    /// TREE_FIDELITY D10 (slice 2): a root taken from a hold, and a look
+    /// beneath one, reach each directory by its name in the one before and
+    /// never through a link standing at that name. A directory on the way
+    /// that is a link to one OUTSIDE the hold — holding an entry of the same
+    /// name — is refused: nothing outside is taken for the root, or looked
+    /// at. Reached through the link, the root was the directory outside and
+    /// the look answered with the file outside — and no other guard said so.
+    #[test]
+    fn a_way_beneath_a_hold_goes_through_no_link() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let (held_at, outside) = (top.join("held"), top.join("outside"));
+        std::fs::create_dir_all(held_at.join("real/sub")).unwrap();
+        std::fs::write(held_at.join("real/sub/file"), b"inside").unwrap();
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        std::fs::write(outside.join("sub/file"), b"outside, and longer").unwrap();
+        symlink(&outside, held_at.join("away")).unwrap();
+        let hold = std::os::unix::io::OwnedFd::from(std::fs::File::open(&held_at).unwrap());
+
+        // A root beneath the hold.
+        assert!(
+            SourceRoot::held_beneath(held_at.join("real/sub"), &hold, Path::new("real/sub"))
+                .is_ok(),
+            "a place with no link on its way is reached"
+        );
+        for place in ["away/sub", "away"] {
+            assert!(
+                SourceRoot::held_beneath(held_at.join(place), &hold, Path::new(place)).is_err(),
+                "{place}: a root is not reached through a link, nor is a link taken for it"
+            );
+        }
+
+        // A look beneath it.
+        let root = SourceRoot::held_beneath(&held_at, &hold, Path::new("")).unwrap();
+        let mut looks = LooksBeneath::of(&root);
+        assert_eq!(
+            looks
+                .look(Path::new("real/sub/file"))
+                .expect("looked at")
+                .len(),
+            6
+        );
+        let through = looks
+            .look(Path::new("away/sub/file"))
+            .map(|found| found.len());
+        assert!(
+            through.is_err(),
+            "nothing is looked at through a link: {through:?}"
+        );
+        assert_eq!(looks.identity(Path::new("away/sub/file")), None);
+    }
     use std::os::unix::fs::symlink;
 
     /// A source root `src` holding `d/f.txt`, and outside it `outside/`

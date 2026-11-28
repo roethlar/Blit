@@ -382,6 +382,31 @@ pub(crate) fn the_root_is_the_one_held(
     Ok(())
 }
 
+/// TREE_FIDELITY D10 (slice 2): the root a `mirror` pass's plan is walked
+/// beneath — the directory `within` holds, at `named_root`'s place in it:
+/// the very directory the pass's removals start from
+/// ([`execute_deletion_plan_held`]), so that the plan and the removals are of
+/// one directory, whatever `named_root`'s path names at any moment of the
+/// pass. `None` where nothing is held — `within` `None`, a destination that
+/// is one file, a path beneath neither of its names, and off Unix: the plan
+/// is then walked from the path, as it always was. `NotFound` where the
+/// place is not there.
+pub(crate) fn the_root_held_to_plan(
+    named_root: &Path,
+    within: Option<&crate::copy::Within>,
+) -> Option<std::io::Result<crate::rooted::SourceRoot>> {
+    #[cfg(unix)]
+    if let Some(held) = within.and_then(|within| HeldRoot::of(within, named_root)) {
+        return Some(crate::rooted::SourceRoot::held_beneath(
+            named_root,
+            held.directory,
+            &held.place,
+        ));
+    }
+    let _ = (named_root, within);
+    None
+}
+
 #[cfg(unix)]
 impl HeldRoot<'_> {
     /// `Ok` when `named_root`'s path leads now to the root reached from the

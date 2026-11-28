@@ -640,8 +640,10 @@ error, and nothing the link points to is touched. The deleting starts
 from the destination's directory as the run took hold of it — on a daemon,
 where the request was found to name it — never from its path again: if
 that path has been given to another directory or to a link since,
-`mirror` deletes nothing and ends with an error. (On Windows an entry is
-still checked and deleted by its path.)
+`mirror` deletes nothing and ends with an error. What is to be deleted is
+found by reading that same directory, by name in each directory below it
+and never through a symbolic link. (On Windows an entry is still found,
+checked and deleted by its path.)
 
 `mirror` does not take `--files-from`: a list chooses files, and a mirror
 would delete what it does not name. It is refused before anything is read

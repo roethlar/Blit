@@ -288,6 +288,7 @@ impl MirrorPlanner {
             &[],
             raw_names_storable,
             filter,
+            None,
         )
     }
 
@@ -297,6 +298,13 @@ impl MirrorPlanner {
     /// store them, by its text where it cannot — with every directory above
     /// it. Such an entry need be on no manifest: one whose time could not be
     /// read is on none, and its text names another entry, or nothing.
+    ///
+    /// TREE_FIDELITY D10 (slice 2): with `held`, the destination's root as
+    /// the pass holds it ([`crate::deletion::the_root_held_to_plan`]), the
+    /// plan is made of THAT directory: it is walked beneath the descriptor
+    /// held, and each identity the pairing asks for is read beneath it by
+    /// name — never from `dest_root`'s path, which names what it names now.
+    /// Without one, from the path, as before.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn plan_session_deletions_shielding(
         &self,
@@ -307,7 +315,23 @@ impl MirrorPlanner {
         shielded_raw: &[RawNamedEntry],
         raw_names_storable: bool,
         filter: &FileFilter,
+        held: Option<&crate::rooted::SourceRoot>,
     ) -> Result<MirrorDeletionPlan> {
+        #[cfg(unix)]
+        if let Some(held) = held {
+            let mut looks = crate::rooted::LooksBeneath::of(held);
+            return self.plan_session_deletions_with_probe(
+                dest_root,
+                source_files,
+                raw_entries,
+                shielded,
+                shielded_raw,
+                raw_names_storable,
+                filter,
+                Some(held),
+                &mut |path| looks.identity(path.strip_prefix(dest_root).ok()?),
+            );
+        }
         self.plan_session_deletions_with_probe(
             dest_root,
             source_files,
@@ -316,6 +340,7 @@ impl MirrorPlanner {
             shielded_raw,
             raw_names_storable,
             filter,
+            held,
             &mut |path| {
                 crate::transfers::filter::entry_identity(path).map(|(identity, _)| identity)
             },
@@ -335,13 +360,20 @@ impl MirrorPlanner {
         shielded_raw: &[RawNamedEntry],
         raw_names_storable: bool,
         filter: &FileFilter,
+        held: Option<&crate::rooted::SourceRoot>,
         probe: &mut F,
     ) -> Result<MirrorDeletionPlan>
     where
         F: FnMut(&Path) -> Option<(u64, u64)>,
     {
+        // TREE_FIDELITY D10 (slice 2): beneath the root held, where there is
+        // one — on Unix by descriptor in any case (`crate::enumeration`).
         let enumerator = FileEnumerator::new(filter.clone_without_cache());
-        let dest_entries = enumerator.enumerate_local(dest_root)?;
+        let mut dest_entries = Vec::new();
+        enumerator.walk(dest_root, held, |entry, _| {
+            dest_entries.push(entry);
+            Ok(())
+        })?;
 
         // Kept set = every source file plus each of its ancestor dirs, so a
         // directory holding a kept file is itself kept (never deleted).
@@ -1207,6 +1239,7 @@ mod identity_pairing_tests {
                 &[],
                 true,
                 &filter,
+                None,
                 &mut |path| {
                     probes += 1;
                     fs.probe(path)

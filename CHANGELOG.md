@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- What `mirror` deletes was found by reading the destination from its
+  path again, though the deleting started from the directory the run
+  holds: a path given to another directory in between had that one's
+  contents decide what was deleted. Both are of the directory the run
+  holds.
 - A directory of the source replaced by a symbolic link while the source
   was being read was walked through: what the link pointed to, anywhere on
   the machine, was listed as the source's, and each such file failed. The

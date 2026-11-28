@@ -5561,6 +5561,59 @@ fn mirror_delete_pass(
     )
 }
 
+#[cfg(test)]
+type BeforeAPlanIsWalked = Arc<dyn Fn(&Path) + Send + Sync>;
+
+/// Test seam: hooks run in a `mirror` pass after its root was found to be
+/// the one held and before its plan is walked, each keyed by a path the
+/// root's starts with — for a guard to give the root's path away then, on
+/// whatever thread the pass runs. Production never sets it.
+#[cfg(test)]
+static BEFORE_A_PLAN_IS_WALKED: std::sync::Mutex<Vec<(PathBuf, BeforeAPlanIsWalked)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn before_a_plan_is_walked(_dst_root: &Path) {
+    #[cfg(test)]
+    {
+        let hooks: Vec<BeforeAPlanIsWalked> = BEFORE_A_PLAN_IS_WALKED
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(under, _)| _dst_root.starts_with(under))
+                    .map(|(_, hook)| Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(_dst_root);
+        }
+    }
+}
+
+/// Run `hook` once, before the plan of a pass beneath `under` is walked.
+#[cfg(all(test, unix))]
+fn once_before_a_plan_is_walked(under: &Path, hook: impl FnOnce() + Send + 'static) -> impl Drop {
+    struct Cleared(PathBuf);
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            if let Ok(mut hooks) = BEFORE_A_PLAN_IS_WALKED.lock() {
+                hooks.retain(|(under, _)| under != &self.0);
+            }
+        }
+    }
+    let hook = std::sync::Mutex::new(Some(hook));
+    BEFORE_A_PLAN_IS_WALKED.lock().expect("plan seams").push((
+        under.to_path_buf(),
+        Arc::new(move |_: &Path| {
+            if let Some(hook) = hook.lock().expect("plan seam").take() {
+                hook();
+            }
+        }),
+    ));
+    Cleared(under.to_path_buf())
+}
+
 /// TRANSFER_RULINGS T2: [`mirror_delete_pass`], deleting nothing the run
 /// claimed — a file this run wrote through a link at another name (`report
 /// -> backing`: `backing` stays), or vouched for under another name. Each
@@ -5595,6 +5648,29 @@ fn mirror_delete_pass_keeping(
     // walked for a plan — what it names is not the destination held.
     crate::deletion::the_root_is_the_one_held(dst_root, held, "mirror delete")
         .map_err(eyre::Report::new)?;
+    before_a_plan_is_walked(dst_root);
+    // TREE_FIDELITY D10 (slice 2): and the plan is made of the root held —
+    // walked beneath the very directory the removals start from, never from
+    // its path again — so that whatever the path names at any moment of the
+    // pass, the plan and the removals are of one directory. Where nothing is
+    // held, from the path, as before.
+    let plan_root = match crate::deletion::the_root_held_to_plan(dst_root, held) {
+        None => None,
+        Some(Ok(root)) => Some(root),
+        Some(Err(gone)) if gone.kind() == std::io::ErrorKind::NotFound => {
+            eyre::bail!("enumeration root does not exist: {}", dst_root.display())
+        }
+        Some(Err(error)) => {
+            return Err(eyre::Report::new(
+                crate::deletion::DeletionError::Filesystem {
+                    operation: "mirror delete",
+                    action: "hold the root",
+                    target: dst_root.to_path_buf(),
+                    source: error,
+                },
+            ))
+        }
+    };
     let filter = crate::transfers::filter::destination_scope(filter, dst_root, pruned);
     // cr-r50-1: a failed entry is shielded by its exact name (`shielded`, or
     // its bytes in `shielded_raw`) with the directories above it; and
@@ -5608,16 +5684,37 @@ fn mirror_delete_pass_keeping(
             shielded_raw,
             crate::raw_name::destination_can_store_raw_names(),
             &filter,
+            plan_root.as_ref(),
         )?;
     // TRANSFER_RULINGS T2: one look at each file to be deleted — itself,
     // never through a link — for which file it is; one the run claimed stays.
+    // TREE_FIDELITY D10 (slice 2): looked at beneath the root held, by name,
+    // where there is one: the file the removal would take, never what the
+    // path leads to now.
     if !claims.is_empty() {
+        #[cfg(unix)]
+        let mut looks = plan_root.as_ref().map(crate::rooted::LooksBeneath::of);
         plan.files.retain(|candidate| {
-            let held = std::fs::symlink_metadata(candidate)
+            #[cfg(unix)]
+            let identity = match looks.as_mut() {
+                Some(looks) => candidate.strip_prefix(dst_root).ok().and_then(|relative| {
+                    looks
+                        .look(relative)
+                        .ok()
+                        .filter(crate::enumeration::EntryMetadata::is_file)
+                        .map(|found| (found.dev(), found.ino()))
+                }),
+                None => std::fs::symlink_metadata(candidate)
+                    .ok()
+                    .filter(std::fs::Metadata::is_file)
+                    .and_then(|found| crate::claims::identity_of(&found)),
+            };
+            #[cfg(not(unix))]
+            let identity = std::fs::symlink_metadata(candidate)
                 .ok()
                 .filter(std::fs::Metadata::is_file)
-                .and_then(|found| crate::claims::identity_of(&found))
-                .and_then(|identity| claims.holder(identity));
+                .and_then(|found| crate::claims::identity_of(&found));
+            let held = identity.and_then(|identity| claims.holder(identity));
             match held {
                 // TRANSFER_RULINGS T2 (a dry run): a dry run says what a run
                 // would do — it claims by looking, as a run would.
@@ -16243,6 +16340,489 @@ mod tests {
             b"keep",
             "nothing is deleted in the directory put at its path"
         );
+    }
+
+    /// TREE_FIDELITY D10 (slice 2): `dst_root`'s path given away — the root
+    /// held moved aside to `<root>.held`, and a link to `outside` or another
+    /// directory put at the path, each holding an `intruder.txt` (and the
+    /// other directory a `sub/intruder.txt`) that no plan of the root held
+    /// names.
+    #[cfg(unix)]
+    fn give_the_path_away_after_the_check(dst_root: &Path, outside: &Path, a_link: bool) {
+        let mut held = dst_root.as_os_str().to_owned();
+        held.push(".held");
+        std::fs::rename(dst_root, held).expect("move the root aside");
+        std::fs::write(outside.join("intruder.txt"), b"outside").unwrap();
+        if a_link {
+            std::os::unix::fs::symlink(outside, dst_root).expect("a link in its place");
+        } else {
+            std::fs::create_dir_all(dst_root.join("sub")).expect("another directory");
+            std::fs::write(dst_root.join("intruder.txt"), b"other").unwrap();
+            std::fs::write(dst_root.join("sub/intruder.txt"), b"other").unwrap();
+        }
+    }
+
+    /// What a `mirror` pass made of the root it held, its path given away
+    /// after the check ([`give_the_path_away_after_the_check`]): the root
+    /// held lost its own extraneous `extra.txt` and kept `kept` — the plan
+    /// was of THAT directory — and nothing in the directory put at its path,
+    /// nor outside, was deleted.
+    #[cfg(unix)]
+    fn assert_the_plan_was_of_the_root_held(
+        case: &str,
+        dst_root: &Path,
+        outside: &Path,
+        a_link: bool,
+        kept: &str,
+    ) {
+        let held = PathBuf::from(format!("{}.held", dst_root.display()));
+        assert!(held.is_dir(), "{case}: the seam ran");
+        assert!(
+            !held.join("extra.txt").exists(),
+            "{case}: the root held's own extraneous file is deleted — the plan was of it"
+        );
+        assert!(held.join(kept).exists(), "{case}: {kept} is kept");
+        assert_eq!(
+            std::fs::read(outside.join("intruder.txt")).ok().as_deref(),
+            Some(&b"outside"[..]),
+            "{case}: nothing outside the destination is deleted"
+        );
+        if !a_link {
+            for name in ["intruder.txt", "sub/intruder.txt"] {
+                assert_eq!(
+                    std::fs::read(dst_root.join(name)).ok().as_deref(),
+                    Some(&b"other"[..]),
+                    "{case}: nothing in the directory put at its path is planned or deleted"
+                );
+            }
+        }
+    }
+
+    /// TREE_FIDELITY D10 (slice 2): a pass whose root is found to be the one
+    /// held, its path then given away BEFORE ITS PLAN IS WALKED — to another
+    /// directory, and to a link out — makes its plan of the root held: it
+    /// walks beneath the very directory its removals start from. The root
+    /// held loses its extraneous files and directory and keeps what the
+    /// source has; nothing in what took the path is planned or deleted, nor
+    /// anything outside. Walked from the path again, the plan was of the
+    /// other directory (or of what the link led to), and the root held kept
+    /// its extraneous files.
+    #[cfg(unix)]
+    #[test]
+    fn a_mirror_plan_is_made_of_the_root_held_whatever_its_path_names_after_the_check() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            for a_link in [false, true] {
+                let case = format!("{way}, a link {a_link}");
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let root = tmp.path().canonicalize().expect("canonical tempdir");
+                let _switched = crate::copy::kernel_walk_switched(&root, off);
+                let (dst_root, outside) = (root.join("dst"), root.join("outside"));
+                std::fs::create_dir_all(dst_root.join("sub")).unwrap();
+                std::fs::create_dir_all(&outside).unwrap();
+                std::fs::write(dst_root.join("keep.txt"), b"kept").unwrap();
+                std::fs::write(dst_root.join("extra.txt"), b"extraneous").unwrap();
+                std::fs::write(dst_root.join("sub/extra.txt"), b"extraneous").unwrap();
+                let canonical = crate::path_safety::canonical_dest_root(&dst_root).unwrap();
+                let within = crate::copy::Within::hold(canonical.clone());
+                let _seam = {
+                    let (dst_root, outside) = (dst_root.clone(), outside.clone());
+                    once_before_a_plan_is_walked(&dst_root.clone(), move || {
+                        give_the_path_away_after_the_check(&dst_root, &outside, a_link)
+                    })
+                };
+                let deleted = mirror_delete_pass_keeping(
+                    &dst_root,
+                    &HashSet::from(["keep.txt".to_string()]),
+                    &[],
+                    &HashSet::new(),
+                    &[],
+                    &crate::fs_enum::FileFilter::default(),
+                    &[],
+                    false,
+                    Some(&canonical),
+                    Some(&within),
+                    &AtomicBool::new(false),
+                    true,
+                    &mut |_, _| {},
+                    &crate::claims::DestinationClaims::new(),
+                )
+                .unwrap_or_else(|error| panic!("{case}: the pass runs: {error:#}"));
+                assert_eq!(deleted, (2, 1), "{case}: extra.txt, sub/extra.txt and sub");
+                assert_the_plan_was_of_the_root_held(
+                    &case, &dst_root, &outside, a_link, "keep.txt",
+                );
+                assert!(
+                    !root.join("dst.held/sub").exists(),
+                    "{case}: the root held's extraneous directory goes"
+                );
+            }
+        }
+    }
+
+    /// TREE_FIDELITY D10 (slice 2): the same with the root's path given to
+    /// another directory IN THE MIDDLE of the plan's walk — as it is about to
+    /// enter `sub` — and put back after: the walk goes on beneath the
+    /// directories it holds, so the plan is all of the root held, and
+    /// nothing of what was at the path meanwhile. Walked by path, the walk
+    /// entered the other directory's `sub` and planned its file there.
+    #[cfg(unix)]
+    #[test]
+    fn a_mirror_plan_walked_while_its_roots_path_is_given_away_is_of_the_root_held() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (dst_root, other) = (root.join("dst"), root.join("other"));
+        std::fs::create_dir_all(dst_root.join("sub")).unwrap();
+        std::fs::write(dst_root.join("keep.txt"), b"kept").unwrap();
+        std::fs::write(dst_root.join("extra.txt"), b"extraneous").unwrap();
+        std::fs::write(dst_root.join("sub/extra.txt"), b"extraneous").unwrap();
+        std::fs::create_dir_all(other.join("sub")).unwrap();
+        std::fs::write(other.join("sub/intruder.txt"), b"other").unwrap();
+        let canonical = crate::path_safety::canonical_dest_root(&dst_root).unwrap();
+        let within = crate::copy::Within::hold(canonical.clone());
+        let saved = root.join("dst.held");
+        let _given = {
+            let (dst_root, other, saved) = (dst_root.clone(), other.clone(), saved.clone());
+            let once = std::sync::Once::new();
+            crate::held::before_entering_under(&dst_root.clone(), move |entering| {
+                if entering == dst_root.join("sub") {
+                    once.call_once(|| {
+                        std::fs::rename(&dst_root, &saved).unwrap();
+                        std::fs::rename(&other, &dst_root).unwrap();
+                    });
+                }
+            })
+        };
+        let mut removed = Vec::new();
+        let deleted = mirror_delete_pass_keeping(
+            &dst_root,
+            &HashSet::from(["keep.txt".to_string()]),
+            &[],
+            &HashSet::new(),
+            &[],
+            &crate::fs_enum::FileFilter::default(),
+            &[],
+            false,
+            Some(&canonical),
+            Some(&within),
+            &AtomicBool::new(false),
+            true,
+            &mut |target, _| removed.push(target.to_path_buf()),
+            &crate::claims::DestinationClaims::new(),
+        )
+        .expect("the pass runs");
+        assert!(saved.is_dir(), "the seam ran");
+        removed.sort();
+        assert_eq!(
+            removed,
+            [
+                dst_root.join("extra.txt"),
+                dst_root.join("sub"),
+                dst_root.join("sub/extra.txt")
+            ],
+            "the plan is of the root held, whole"
+        );
+        assert_eq!(deleted, (2, 1));
+        assert!(!saved.join("extra.txt").exists() && !saved.join("sub").exists());
+        assert!(saved.join("keep.txt").exists());
+        assert_eq!(
+            std::fs::read(dst_root.join("sub/intruder.txt")).unwrap(),
+            b"other",
+            "nothing of what was at the path is planned or deleted"
+        );
+    }
+
+    /// TREE_FIDELITY D10 and TRANSFER_RULINGS T2 (slice 2): the look that
+    /// keeps a file the run claimed is taken beneath the root held, of the
+    /// file the removal would take. The root held has `report.txt`, which
+    /// the source does not name but the run claimed (it vouched for it under
+    /// another name); after the check its path is given to another directory
+    /// holding a `report.txt` of its own, unclaimed. The claimed file stays,
+    /// and the root held's other extraneous file goes. Looked at by its
+    /// path, the other directory's file answered, and the claimed file was
+    /// deleted.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_the_run_claimed_is_looked_at_beneath_the_root_held() {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (dst_root, outside) = (root.join("dst"), root.join("outside"));
+        std::fs::create_dir_all(&dst_root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(dst_root.join("report.txt"), b"vouched for").unwrap();
+        std::fs::write(dst_root.join("extra.txt"), b"extraneous").unwrap();
+        let claims = crate::claims::DestinationClaims::new();
+        let found = std::fs::symlink_metadata(dst_root.join("report.txt")).unwrap();
+        claims
+            .claim(
+                Some((found.dev(), found.ino())),
+                &crate::entry_name::EntryName::text("Report.txt"),
+            )
+            .unwrap();
+        let canonical = crate::path_safety::canonical_dest_root(&dst_root).unwrap();
+        let within = crate::copy::Within::hold(canonical.clone());
+        let _seam = {
+            let (dst_root, outside) = (dst_root.clone(), outside.clone());
+            once_before_a_plan_is_walked(&dst_root.clone(), move || {
+                give_the_path_away_after_the_check(&dst_root, &outside, false);
+                std::fs::write(dst_root.join("report.txt"), b"unclaimed").unwrap();
+            })
+        };
+        let deleted = mirror_delete_pass_keeping(
+            &dst_root,
+            &HashSet::new(),
+            &[],
+            &HashSet::new(),
+            &[],
+            &crate::fs_enum::FileFilter::default(),
+            &[],
+            false,
+            Some(&canonical),
+            Some(&within),
+            &AtomicBool::new(false),
+            true,
+            &mut |_, _| {},
+            &claims,
+        )
+        .expect("the pass runs");
+        let held = root.join("dst.held");
+        assert!(held.is_dir(), "the seam ran");
+        assert_eq!(
+            std::fs::read(held.join("report.txt")).ok().as_deref(),
+            Some(&b"vouched for"[..]),
+            "a file the run claimed is not deleted"
+        );
+        assert!(!held.join("extra.txt").exists(), "the extraneous file goes");
+        assert_eq!(deleted, (1, 0));
+        assert_eq!(
+            std::fs::read(dst_root.join("report.txt")).unwrap(),
+            b"unclaimed"
+        );
+    }
+
+    /// TREE_FIDELITY D10 (slice 2): the pairing a filesystem makes of a
+    /// source name with a destination entry of another spelling asks the
+    /// root held — beneath it, by name — never what took its path. The
+    /// source keeps `dir/é.txt`, which the root held does not have, and the
+    /// root held has an extraneous `dir/other.txt`; after the check the path
+    /// is given to a directory where `dir/é.txt` and `dir/other.txt` are one
+    /// file (two names of it). `dir/other.txt` of the root held is deleted:
+    /// nothing in the root held pairs with the source's name. Asked of the
+    /// path, the other directory paired them, and the extraneous file was
+    /// kept.
+    #[cfg(unix)]
+    #[test]
+    fn a_mirror_pairs_names_by_what_the_root_held_holds() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (dst_root, outside) = (root.join("dst"), root.join("outside"));
+        std::fs::create_dir_all(dst_root.join("dir")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(dst_root.join("dir/other.txt"), b"extraneous").unwrap();
+        let canonical = crate::path_safety::canonical_dest_root(&dst_root).unwrap();
+        let within = crate::copy::Within::hold(canonical.clone());
+        let _seam = {
+            let (dst_root, outside) = (dst_root.clone(), outside.clone());
+            once_before_a_plan_is_walked(&dst_root.clone(), move || {
+                give_the_path_away_after_the_check(&dst_root, &outside, false);
+                std::fs::create_dir_all(dst_root.join("dir")).unwrap();
+                std::fs::write(dst_root.join("dir/\u{e9}.txt"), b"one file").unwrap();
+                std::fs::hard_link(
+                    dst_root.join("dir/\u{e9}.txt"),
+                    dst_root.join("dir/other.txt"),
+                )
+                .unwrap();
+            })
+        };
+        let deleted = mirror_delete_pass_keeping(
+            &dst_root,
+            &HashSet::from(["dir/\u{e9}.txt".to_string()]),
+            &[],
+            &HashSet::new(),
+            &[],
+            &crate::fs_enum::FileFilter::default(),
+            &[],
+            false,
+            Some(&canonical),
+            Some(&within),
+            &AtomicBool::new(false),
+            true,
+            &mut |_, _| {},
+            &crate::claims::DestinationClaims::new(),
+        )
+        .expect("the pass runs");
+        let held = root.join("dst.held");
+        assert!(held.is_dir(), "the seam ran");
+        assert!(
+            !held.join("dir/other.txt").exists(),
+            "nothing in the root held pairs with the source's name: its extraneous file goes"
+        );
+        assert_eq!(deleted.0, 1);
+        assert!(dst_root.join("dir/other.txt").exists());
+    }
+
+    /// TREE_FIDELITY D10 (slice 2), each way a destination reaches a place —
+    /// a push to a fixed root and a pull (both initiator roles), a served
+    /// push (its resolver's hold), a destination given its caller's hold (a
+    /// daemon pulling from another) and a local `mirror` — each way a path
+    /// is given away (another directory, a link out): the root's path given
+    /// away after the pass found it to be the root held and before its plan
+    /// is walked. The run's file lands in the root held, its plan is of that
+    /// root — its own extraneous file goes — and nothing in what took the
+    /// path, nor outside, is deleted; the run is a mirror made. Walked from
+    /// the path again, the plan was of the other directory or of what the
+    /// link led to, and the root held kept its extraneous file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn every_route_plans_its_mirror_of_the_root_it_holds() {
+        for route in ["push", "pull", "served", "held", "local"] {
+            for a_link in [false, true] {
+                let case = format!("{route}, a link {a_link}");
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let root = tmp.path().canonicalize().expect("canonical tempdir");
+                let (src_root, module, outside) =
+                    (root.join("src"), root.join("module"), root.join("outside"));
+                let dst_root = module.join("dst");
+                std::fs::create_dir_all(&src_root).unwrap();
+                std::fs::create_dir_all(&dst_root).unwrap();
+                std::fs::create_dir_all(&outside).unwrap();
+                std::fs::write(src_root.join("f.txt"), b"inside").unwrap();
+                std::fs::write(dst_root.join("extra.txt"), b"extraneous").unwrap();
+                let _seam = {
+                    let (dst_root, outside) = (dst_root.clone(), outside.clone());
+                    once_before_a_plan_is_walked(&dst_root.clone(), move || {
+                        give_the_path_away_after_the_check(&dst_root, &outside, a_link)
+                    })
+                };
+                let open = |initiator_role: TransferRole| SessionOpen {
+                    initiator_role: initiator_role as i32,
+                    compare_mode: ComparisonMode::SizeMtime as i32,
+                    in_stream_bytes: true,
+                    mirror_enabled: true,
+                    mirror_kind: MirrorMode::All as i32,
+                    ..Default::default()
+                };
+                let made: Result<(), String> = match route {
+                    "push" | "pull" => {
+                        let role = if route == "push" {
+                            TransferRole::Source
+                        } else {
+                            TransferRole::Destination
+                        };
+                        let (source, destination) = run_in_stream_session(
+                            open(role),
+                            Arc::new(FsTransferSource::new(src_root.clone())),
+                            &dst_root,
+                        )
+                        .await;
+                        source
+                            .map(drop)
+                            .and(destination.map(drop))
+                            .map_err(|error| format!("{error:#}"))
+                    }
+                    "served" => {
+                        let resolver: Box<OpenResolver> = {
+                            let (dst_root, module) = (dst_root.clone(), module.clone());
+                            Box::new(move |_open: &SessionOpen| {
+                                let (dst_root, module) = (dst_root.clone(), module.clone());
+                                Box::pin(async move {
+                                    let held =
+                                        crate::copy::Within::reach_within(&dst_root, &module)
+                                            .expect("held");
+                                    Ok(ResolvedEndpoint {
+                                        root: dst_root,
+                                        read_only: false,
+                                        source_root: None,
+                                        destination_root: Some(Arc::new(held)),
+                                    })
+                                })
+                            })
+                        };
+                        let (initiator_transport, responder_transport) =
+                            transport::in_process_pair();
+                        let responder = run_responder(
+                            HelloConfig::default(),
+                            responder_transport,
+                            SourceResponderTarget::Fixed(Arc::new(FsTransferSource::new(
+                                PathBuf::new(),
+                            ))),
+                            DestinationTarget::Resolve(resolver),
+                            ResponderInstruments::default(),
+                            ResponderPolicy::default(),
+                        );
+                        let cfg = SourceSessionConfig {
+                            hello: HelloConfig::default(),
+                            endpoint: SessionEndpoint::initiator(open(TransferRole::Source)),
+                            plan_options: PlanOptions::default(),
+                            data_plane_host: None,
+                            instruments: SourceInstruments::default(),
+                        };
+                        let (source, responder) = tokio::join!(
+                            run_source(
+                                cfg,
+                                initiator_transport,
+                                Arc::new(FsTransferSource::new(src_root.clone())),
+                            ),
+                            responder
+                        );
+                        source
+                            .map(drop)
+                            .and(responder.map(drop))
+                            .map_err(|error| format!("{error:#}"))
+                    }
+                    "held" => {
+                        let held =
+                            crate::copy::Within::reach_within(&dst_root, &module).expect("held");
+                        let (initiator_transport, responder_transport) =
+                            transport::in_process_pair();
+                        let responder = run_responder(
+                            HelloConfig::default(),
+                            responder_transport,
+                            SourceResponderTarget::Fixed(Arc::new(FsTransferSource::new(
+                                src_root.clone(),
+                            ))),
+                            DestinationTarget::Fixed(PathBuf::new()),
+                            ResponderInstruments::default(),
+                            ResponderPolicy::default(),
+                        );
+                        let cfg = DestinationSessionConfig {
+                            hello: HelloConfig::default(),
+                            endpoint: SessionEndpoint::initiator(open(TransferRole::Destination)),
+                            data_plane_host: None,
+                            receiver_capacity: None,
+                            instruments: Default::default(),
+                            local_apply: None,
+                        };
+                        let (destination, responder) = tokio::join!(
+                            run_destination(
+                                cfg,
+                                initiator_transport,
+                                DestinationTarget::Held(dst_root.clone(), Arc::new(held)),
+                            ),
+                            responder
+                        );
+                        destination
+                            .map(drop)
+                            .and(responder.map(drop))
+                            .map_err(|error| format!("{error:#}"))
+                    }
+                    _ => local::run_local_session(
+                        &src_root,
+                        &dst_root,
+                        local::LocalMirrorOptions {
+                            mirror: true,
+                            perf_history: false,
+                            ..local::LocalMirrorOptions::default()
+                        },
+                    )
+                    .await
+                    .map(drop)
+                    .map_err(|error| format!("{error:#}")),
+                };
+                made.unwrap_or_else(|error| panic!("{case}: a mirror made: {error}"));
+                assert_the_plan_was_of_the_root_held(&case, &dst_root, &outside, a_link, "f.txt");
+            }
+        }
     }
 
     /// TREE_FIDELITY D12 (slice 2): a DESTINATION initiator given a root its
