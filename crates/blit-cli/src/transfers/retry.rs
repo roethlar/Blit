@@ -25,7 +25,9 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use blit_core::generated::TransferSummary;
+use std::collections::HashMap;
+
+use blit_core::generated::{FailedPlace, TransferSummary};
 use blit_core::remote::transfer::FileFailure;
 use blit_core::transfer_session::local::LocalMirrorSummary;
 use blit_core::transfers::remote::DelegatedPullOutcome;
@@ -206,6 +208,55 @@ pub(crate) struct PassFailures {
     /// that won), carried to the end with their failures, both names exact.
     pub clashes: Vec<blit_core::claims::SameFile>,
     pub clashes_truncated: bool,
+    /// TRANSFER_RULINGS T2 (a later retry): what stood at each failed
+    /// entry's place at the destination as the pass that last tried it
+    /// ended, by its identity (text, and bytes — empty for a text name); an
+    /// entry not here is not known. Carried to the end with its failure, for
+    /// the run's record and a later retry.
+    pub places: HashMap<(String, Vec<u8>), FailedPlace>,
+}
+
+/// TRANSFER_RULINGS T2 (a later retry): `place` at the places of `paths`
+/// (with `raw` at theirs), by identity.
+fn places_by_identity(
+    paths: &[String],
+    raw: &[Vec<u8>],
+    place: &[FailedPlace],
+) -> HashMap<(String, Vec<u8>), FailedPlace> {
+    paths
+        .iter()
+        .enumerate()
+        .filter_map(|(at, path)| {
+            let place = place.get(at)?;
+            let bytes = raw.get(at).cloned().unwrap_or_default();
+            Some(((path.clone(), bytes), place.clone()))
+        })
+        .collect()
+}
+
+/// The places as a summary carries them, at the places of `paths` (with
+/// `raw` at theirs): none at all when none is known.
+fn places_at(
+    places: &HashMap<(String, Vec<u8>), FailedPlace>,
+    paths: &[String],
+    raw: &[Vec<u8>],
+) -> Vec<FailedPlace> {
+    let listed: Vec<FailedPlace> = paths
+        .iter()
+        .enumerate()
+        .map(|(at, path)| {
+            let bytes = raw.get(at).cloned().unwrap_or_default();
+            places
+                .get(&(path.clone(), bytes))
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    if listed.iter().all(|place| *place == FailedPlace::default()) {
+        Vec::new()
+    } else {
+        listed
+    }
 }
 
 impl PassFailures {
@@ -231,6 +282,11 @@ impl PassFailures {
             withheld_paths: Vec::new(),
             clashes: blit_core::remote::transfer::sink::clashes_from_wire(&summary.clashes),
             clashes_truncated: summary.clashes_truncated,
+            places: places_by_identity(
+                &summary.failed_paths,
+                &at_their_places(&summary.failed_paths, &summary.failed_paths_raw),
+                &summary.failed_paths_place,
+            ),
         }
     }
 
@@ -256,6 +312,11 @@ impl PassFailures {
             withheld_paths: Vec::new(),
             clashes: summary.clashes.clone(),
             clashes_truncated: summary.clashes_truncated,
+            places: places_by_identity(
+                &summary.failed_paths,
+                &at_their_places(&summary.failed_paths, &summary.failed_paths_raw),
+                &summary.failed_paths_place,
+            ),
         }
     }
 
@@ -281,6 +342,45 @@ impl PassFailures {
             withheld_paths: Vec::new(),
             clashes: blit_core::remote::transfer::sink::clashes_from_wire(&outcome.summary.clashes),
             clashes_truncated: outcome.summary.clashes_truncated,
+            places: places_by_identity(
+                paths,
+                &at_their_places(paths, outcome.failed_paths_raw()),
+                &outcome.summary.failed_paths_place,
+            ),
+        }
+    }
+
+    /// TRANSFER_RULINGS T2 (a later retry): the clashes the run this one
+    /// retries recorded — names a retry does not send, for sent again each
+    /// would be written over the file that won — carried as this run's
+    /// failures from its start, both names exact, the place each holds
+    /// another name's file.
+    fn carry_clashes(&mut self, clashes: &[blit_core::claims::SameFile]) {
+        for clash in clashes {
+            let raw = clash.name.raw.clone().unwrap_or_default();
+            self.failures.push(FileFailure {
+                relative_path: clash.name.text.clone(),
+                reason: clash.to_string(),
+                raw_relative_path: clash.name.raw.clone(),
+                identity_known: true,
+                same_file_as: Some(clash.other.clone()),
+                ..FileFailure::default()
+            });
+            self.failed_paths_raw
+                .resize(self.failed_paths.len(), Vec::new());
+            self.failed_paths_unread
+                .resize(self.failed_paths.len(), false);
+            self.failed_paths.push(clash.name.text.clone());
+            self.failed_paths_raw.push(raw.clone());
+            self.failed_paths_unread.push(false);
+            self.places.insert(
+                (clash.name.text.clone(), raw),
+                blit_core::claims::place_to_wire(Some(&blit_core::claims::Place::OtherName(
+                    clash.other.clone(),
+                ))),
+            );
+            self.files_failed = self.files_failed.saturating_add(1);
+            self.clashes.push(clash.clone());
         }
     }
 
@@ -479,6 +579,7 @@ impl PassFailures {
         self.withheld_paths.extend(other.withheld_paths);
         self.clashes.extend(other.clashes);
         self.clashes_truncated |= other.clashes_truncated;
+        self.places.extend(other.places);
     }
 
     /// Mark every remaining failure as one that survived a retry — once:
@@ -588,6 +689,12 @@ impl PassFailures {
         // their reasons, beside the anonymous remainder.
         next.withheld = self.withheld.clone();
         next.withheld_paths = self.withheld_paths.clone();
+        // TRANSFER_RULINGS T2 (a later retry): each entry's place as the pass
+        // that last tried it found it — a carried clash's and a withheld
+        // entry's from before, a retried one's from this pass.
+        let mut places = self.places.clone();
+        places.extend(std::mem::take(&mut next.places));
+        next.places = places;
         if truncated {
             let was_given = |path: &str, bytes: &[u8]| {
                 if bytes.is_empty() {
@@ -693,6 +800,7 @@ impl PassFailures {
         let (clashes, cut) = blit_core::remote::transfer::sink::clashes_to_wire(&self.clashes);
         summary.clashes = clashes;
         summary.clashes_truncated = self.clashes_truncated || cut;
+        summary.failed_paths_place = places_at(&self.places, &summary.failed_paths, &raw);
     }
 
     /// Write the final state back onto a local summary.
@@ -712,6 +820,7 @@ impl PassFailures {
         summary.removed_incomplete_truncated = self.removed_incomplete_truncated;
         summary.clashes = self.clashes.clone();
         summary.clashes_truncated = self.clashes_truncated;
+        summary.failed_paths_place = places_at(&self.places, &summary.failed_paths, &raw);
     }
 }
 
@@ -779,6 +888,10 @@ pub(crate) struct RetryOutcome {
     /// wait or a retry pass. The retries stopped; `final_failures` is the
     /// state before the pass that was cut short.
     pub interrupted: bool,
+    /// TRANSFER_RULINGS T2 (a later retry): the run carried the clashes of
+    /// the run it retries into its report (`TransferArgs::retry_clashes`),
+    /// so the final state is not the main pass's, whatever passes ran.
+    pub carried: bool,
 }
 
 /// 2026-10-07 defect (b): what a run interrupted during its retries says
@@ -795,7 +908,7 @@ impl RetryOutcome {
     /// retries landed are added once, and the failure report becomes the
     /// final state.
     pub(crate) fn fold_into_summary(&self, summary: &mut TransferSummary) {
-        if self.passes_run == 0 {
+        if self.passes_run == 0 && !self.carried {
             return;
         }
         summary.files_transferred = summary.files_transferred.saturating_add(self.added_files);
@@ -810,7 +923,7 @@ impl RetryOutcome {
         &self,
         summary: &mut blit_core::generated::DelegatedPullSummary,
     ) {
-        if self.passes_run == 0 {
+        if self.passes_run == 0 && !self.carried {
             return;
         }
         summary.files_transferred = summary.files_transferred.saturating_add(self.added_files);
@@ -842,6 +955,8 @@ impl RetryOutcome {
             blit_core::remote::transfer::sink::clashes_to_wire(&self.final_failures.clashes);
         summary.clashes = clashes;
         summary.clashes_truncated = self.final_failures.clashes_truncated || cut;
+        summary.failed_paths_place =
+            places_at(&self.final_failures.places, &summary.failed_paths, &raw);
     }
 }
 
@@ -901,6 +1016,16 @@ where
     let mut interrupt = std::pin::pin!(interrupt);
     let mut interrupted = false;
     let mut current = main;
+    // TRANSFER_RULINGS T2 (a later retry): a retry does not send the names
+    // its run recorded as clashes; they are this run's failures from its
+    // start, carried, never given to a pass.
+    let carried = match &args.retry_clashes {
+        Some(clashes) if !clashes.is_empty() => {
+            current.carry_clashes(clashes);
+            true
+        }
+        _ => false,
+    };
     let mut added_files = 0u64;
     let mut added_bytes = 0u64;
     let mut passes_run = 0u32;
@@ -1032,6 +1157,7 @@ where
         in_stream_carrier_used,
         files_resumed,
         interrupted,
+        carried,
     })
 }
 
@@ -1097,6 +1223,7 @@ mod tests {
     fn a_delegated_retry_links_its_report() {
         let long = format!("{}/name.bin", "d".repeat(4500));
         let out = RetryOutcome {
+            carried: false,
             added_files: 0,
             added_bytes: 0,
             final_failures: PassFailures {
@@ -1242,6 +1369,7 @@ mod tests {
             failed_paths_unread: Vec::new(),
             clashes: Vec::new(),
             clashes_truncated: false,
+            places: HashMap::new(),
         }
     }
 
@@ -1290,6 +1418,82 @@ mod tests {
             })
             .await
             .expect("loop");
+        }
+    }
+
+    /// TRANSFER_RULINGS T2 (a later retry): the clashes a `jobs retry`'s run
+    /// recorded are this run's failures from its start — never given to a
+    /// pass, carried with both names, its place another name's — whether or
+    /// not a pass runs; and every failed entry keeps the place the pass that
+    /// last tried it found, into the summary at its path's place.
+    #[tokio::test]
+    async fn a_later_retry_carries_its_clashes_and_every_place() {
+        use blit_core::claims::{place_from_wire, place_to_wire, EntryName, Place, SameFile};
+        let clash = SameFile {
+            name: EntryName::of("y.txt", None),
+            other: EntryName::of("x.txt", None),
+        };
+        for retries in [0, 1] {
+            let mut a = args(retries);
+            a.retry_clashes = Some(vec![clash.clone()]);
+            let mut main = failures(&["b"]);
+            main.places
+                .insert(("b".into(), Vec::new()), place_to_wire(Some(&Place::Empty)));
+            let out = run_retry_passes(&a, main, |pass_args| {
+                assert_eq!(
+                    pass_args.retry_only,
+                    Some([PathBuf::from("b")].into()),
+                    "the clash is never given to a pass"
+                );
+                async move {
+                    let mut next = failures(&["b"]);
+                    next.places.insert(
+                        ("b".into(), Vec::new()),
+                        place_to_wire(Some(&Place::Own(Some((1, 2))))),
+                    );
+                    Ok(PassResult {
+                        files_transferred: 0,
+                        bytes_transferred: 0,
+                        failures: next,
+                        in_stream_carrier_used: false,
+                        files_resumed: 0,
+                    })
+                }
+            })
+            .await
+            .expect("loop");
+            let finals = &out.final_failures;
+            assert_eq!(finals.files_failed, 2, "retries {retries}");
+            assert_eq!(finals.clashes, vec![clash.clone()], "retries {retries}");
+            assert!(finals
+                .failures
+                .iter()
+                .any(|failure| failure.relative_path == "y.txt"
+                    && failure.same_file_as == Some(EntryName::of("x.txt", None))));
+            let mut summary = TransferSummary::default();
+            out.fold_into_summary(&mut summary);
+            assert_eq!(summary.files_failed, 2, "folded with no pass run too");
+            let place_of = |path: &str| {
+                let at = summary
+                    .failed_paths
+                    .iter()
+                    .position(|failed| failed == path)
+                    .unwrap_or_else(|| panic!("{path} in {:?}", summary.failed_paths));
+                summary.failed_paths_place.get(at).and_then(place_from_wire)
+            };
+            assert_eq!(
+                place_of("y.txt"),
+                Some(Place::OtherName(EntryName::of("x.txt", None)))
+            );
+            assert_eq!(
+                place_of("b"),
+                Some(if retries == 0 {
+                    Place::Empty
+                } else {
+                    Place::Own(Some((1, 2)))
+                }),
+                "retries {retries}: as the pass that last tried it found it"
+            );
         }
     }
 
@@ -2045,6 +2249,7 @@ mod cr_fix2_2_tests {
             failed_paths_unread: Vec::new(),
             clashes: Vec::new(),
             clashes_truncated: false,
+            places: HashMap::new(),
         };
         let mut args = TransferArgs::for_tests("src", "dst");
         args.retries = 2;

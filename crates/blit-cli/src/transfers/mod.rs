@@ -16,7 +16,7 @@ fn fold_local_retry(
     retry: &retry::RetryOutcome,
     operation_started: std::time::Instant,
 ) {
-    if retry.passes_run == 0 {
+    if retry.passes_run == 0 && !retry.carried {
         return;
     }
     summary.copied_files = summary
@@ -136,7 +136,13 @@ pub(crate) fn build_filter(args: &TransferArgs) -> Result<FileFilter> {
 /// spec is built, so the peer receives the relative form (audit-19).
 pub(crate) fn build_filter_spec(args: &TransferArgs) -> Result<blit_core::generated::FilterSpec> {
     let source_root = local_source_root(args);
-    filter::build_spec(&filter_inputs(args, source_root.as_deref()))
+    let mut spec = filter::build_spec(&filter_inputs(args, source_root.as_deref()))?;
+    // TRANSFER_RULINGS T2 (a later retry): and, for the end that writes,
+    // what the run this one retries left of each retried entry's place.
+    if let Some(places) = &args.retry_places {
+        spec.retry_places = places.to_wire();
+    }
+    Ok(spec)
 }
 
 /// EXCLUDE_CASE_MATCHING slice 1b (AC-10): refuse a filter that cannot be
@@ -1944,6 +1950,8 @@ mod tests {
             export: None,
             note: None,
             retry_left: false,
+            retry_places: None,
+            retry_clashes: None,
             retry_only_raw: None,
             retry_left_in_place_raw: None,
             retry_unread: None,
@@ -2024,6 +2032,8 @@ mod tests {
             export: None,
             note: None,
             retry_left: false,
+            retry_places: None,
+            retry_clashes: None,
             retry_only_raw: None,
             retry_left_in_place_raw: None,
             retry_unread: None,
@@ -2110,6 +2120,8 @@ mod tests {
             export: None,
             note: None,
             retry_left: false,
+            retry_places: None,
+            retry_clashes: None,
             retry_only_raw: None,
             retry_left_in_place_raw: None,
             retry_unread: None,

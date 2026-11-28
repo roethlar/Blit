@@ -214,10 +214,13 @@ fn open_resume_partial_with(
     after_a_destination_is_looked_at(dst);
     // TRANSFER_RULINGS T2: a file there is claimed before anything of it is
     // changed; held by another name, it is left as it is.
+    // TRANSFER_RULINGS T2 (a later retry): and held first to the rule a
+    // retry set — the file found there is written only if it is the entry's
+    // own.
     if let Some(found) = &seen {
         if is_regular(found.mode) {
             claim
-                .claim(Some(found.identity))
+                .claim_found(Some(found.identity))
                 .map_err(eyre::Report::new)?;
         }
     }
@@ -302,7 +305,9 @@ fn open_resume_partial_with(
     // TRANSFER_RULINGS T2: and what was opened is claimed, as it is, before
     // it is made private or replaced.
     if found.is_file() {
-        claim.claim_looked(&found).map_err(eyre::Report::new)?;
+        claim
+            .claim_found_looked(&found)
+            .map_err(eyre::Report::new)?;
     }
     // cr-ecm26-5: and what was opened is a regular file, or it is replaced.
     if !found.is_file() {

@@ -568,6 +568,17 @@ pub struct TransferArgs {
     /// there, and keeps and reports a file that does. Never a flag.
     #[arg(skip)]
     pub retry_left: bool,
+    /// TRANSFER_RULINGS T2 (a later retry) internal: what the run a `jobs
+    /// retry` retries left of each failed entry's place at the destination,
+    /// handed to the end that writes, which holds each entry to it. Kept by
+    /// every pass of the retry. Never a flag.
+    #[arg(skip)]
+    pub retry_places: Option<std::sync::Arc<blit_core::claims::RetryPlaces>>,
+    /// TRANSFER_RULINGS T2 (a later retry) internal: the names that run
+    /// recorded as clashes, which a retry of a copy does not send — carried
+    /// as this run's failures from its start. Never a flag.
+    #[arg(skip)]
+    pub retry_clashes: Option<Vec<blit_core::claims::SameFile>>,
     /// cr-ecm13-2 internal: where the run this one retries put its source —
     /// under the destination by its name, or not. Given, it is not asked
     /// of the filesystem again. Never a flag.

@@ -430,6 +430,10 @@ fn retry_parts(args: &TransferArgs) -> Vec<TransferArgs> {
     others.retry_only_raw = Some(rest_raw);
     others.retry_left_in_place = None;
     others.retry_left_in_place_raw = None;
+    // TRANSFER_RULINGS T2 (a later retry): the clashes the run recorded are
+    // the retry's failures once — carried by its first part, whose account
+    // the parts add up to.
+    others.retry_clashes = None;
     vec![own, others]
 }
 
@@ -526,6 +530,8 @@ mod retry_parts_tests {
                 PathBuf::from("rest.txt"),
             ])),
             retry_left: false,
+            retry_places: None,
+            retry_clashes: None,
             retry_only_raw: Some(HashSet::from([b"own\xff".to_vec(), b"rest\xff".to_vec()])),
             retry_left_in_place: Some(HashSet::from([PathBuf::from("own.txt")])),
             retry_left_in_place_raw: Some(HashSet::from([b"own\xff".to_vec()])),
@@ -552,5 +558,30 @@ mod retry_parts_tests {
             parts[1].retry_only_raw,
             Some(HashSet::from([b"rest\xff".to_vec()]))
         );
+    }
+
+    /// TRANSFER_RULINGS T2 (a later retry): a retry run in two parts carries
+    /// the clashes its run recorded once — in its first part — for the parts'
+    /// accounts add up to the run's.
+    #[test]
+    fn a_retry_in_two_parts_carries_its_clashes_once() {
+        let clash = blit_core::claims::SameFile {
+            name: blit_core::claims::EntryName::of("y.txt", None),
+            other: blit_core::claims::EntryName::of("x.txt", None),
+        };
+        let args = TransferArgs {
+            ignore_existing: true,
+            retry_only: Some(HashSet::from([
+                PathBuf::from("own.txt"),
+                PathBuf::from("rest.txt"),
+            ])),
+            retry_clashes: Some(vec![clash.clone()]),
+            retry_left_in_place: Some(HashSet::from([PathBuf::from("own.txt")])),
+            ..TransferArgs::default()
+        };
+        let parts = retry_parts(&args);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].retry_clashes, Some(vec![clash]));
+        assert_eq!(parts[1].retry_clashes, None);
     }
 }

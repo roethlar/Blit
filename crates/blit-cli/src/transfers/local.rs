@@ -926,6 +926,9 @@ fn build_local_options(
         // TRANSFER_RULINGS T2: the claims are the run's — every pass of
         // this command meets those its earlier passes made.
         claims: Some(run_claims()),
+        // TRANSFER_RULINGS T2 (a later retry): what the run this one retries
+        // left of each retried entry's place, for the destination to obey.
+        retry_places: args.retry_places.clone(),
         ..LocalMirrorOptions::default()
     };
     if let Some(workers) = args.workers {

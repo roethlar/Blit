@@ -718,9 +718,10 @@ Between two local paths, to a daemon and from one:
   there — are written once: one is copied, the other is not, and is
   reported as `not copied: NAME is the same file as OTHER at the
   destination`; the exit status is 2. Which of the two is copied is not
-  promised. A retry pass does not send such a name again. (`blit jobs
-  retry` does not yet know of it, and a Windows destination does not yet
-  tell: there the second is written over the first, as before.)
+  promised. Neither a retry pass nor `blit jobs retry` sends such a name
+  again: it is reported again the same way, exit 2. (A Windows
+  destination does not yet tell: there the second is written over the
+  first, as before.)
 
 At the destination:
 
@@ -881,6 +882,17 @@ itself: nothing in it is sent, and it fails again — run the transfer again
 to read it. A run that failed no files is said so, and nothing is
 done. A job file must hold a run (one written by `--export` or by `blit
 jobs export JOB_ID`).
+
+A run records, for each file it failed, what stood at that file's place
+at the destination as the run ended, and its retry holds the file to
+that. A name that was reported as the same file as another name is not
+sent, and is reported again; the exit status is 2. A place that was empty
+is made only if nothing has come to it since. A file that stood there is
+written only while it is still that file. Otherwise the file is reported
+as not copied and stays failed: run the transfer itself again to replace
+what stands there. A run recorded by an earlier blit says nothing of
+this, so its retry writes no file that stands at the destination. Under
+`--ignore-existing` a file standing there is kept, as in any run.
 
 ## EXIT STATUS
 Every command:

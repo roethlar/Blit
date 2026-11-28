@@ -468,6 +468,20 @@ pub(crate) async fn job_to_retry(target: &str) -> Result<Option<JobToRun>> {
         }
     }
     let verb = if spec.verb == "move" {
+        // TRANSFER_RULINGS T2 (a later retry): a move's retry reads the whole
+        // source again, and each file the run failed is held to what that
+        // run found at its place — a clash still unsettled stays the clash,
+        // and closes the gate on removing the source.
+        let mut places = blit_core::claims::RetryPlaces::new();
+        for failure in &record.failures {
+            places.insert(
+                record_name(&failure.path, failure.raw.as_deref()),
+                failure.place.as_ref().and_then(job_log::PlaceAtEnd::place),
+            );
+        }
+        if !places.is_empty() {
+            args.retry_places = Some(std::sync::Arc::new(places));
+        }
         "move"
     } else {
         let older = spec.options.ignore_existing && !record.dispositions_exact;
@@ -493,12 +507,31 @@ pub(crate) async fn job_to_retry(target: &str) -> Result<Option<JobToRun>> {
                 args.retry_left_in_place_raw = Some(own_raw);
             }
         }
-        let (names, raw_names) = retry_names(failed.iter());
+        // TRANSFER_RULINGS T2 (a later retry): each failed file with what
+        // the run found at its place; a clash is not sent again.
+        let (sent, places, clashes) = split_by_place(&record, &logged_left, &failed);
+        if let Some(own) = args.retry_left_in_place.as_mut() {
+            own.retain(|path| {
+                !clashes
+                    .iter()
+                    .any(|clash| clash.name.raw.is_none() && Path::new(&clash.name.text) == path)
+            });
+        }
+        if let Some(own) = args.retry_left_in_place_raw.as_mut() {
+            own.retain(|raw| {
+                !clashes
+                    .iter()
+                    .any(|clash| clash.name.raw.as_ref() == Some(raw))
+            });
+        }
+        let (names, raw_names) = retry_names(sent.iter());
         // cr-ecm11-1: as they failed. A source that is one file failed
         // under the empty path, and that is what its retry asks for —
         // the source itself, not whatever now bears its name.
         args.retry_only = Some(names);
         args.retry_only_raw = Some(raw_names);
+        args.retry_places = Some(std::sync::Arc::new(places));
+        args.retry_clashes = (!clashes.is_empty()).then_some(clashes);
         "copy"
     };
     Ok(Some(JobToRun {
@@ -543,6 +576,10 @@ struct LoggedLeftovers {
     /// whether they left their copy, by identity: for those, `left` is not
     /// the answer.
     left_unknown: HashSet<(String, Option<String>)>,
+    /// TRANSFER_RULINGS T2 (a later retry): what stood at each failed file's
+    /// place as the run ended, as the log said it (`file-place`), by
+    /// identity — for a file the record does not say it of.
+    places: HashMap<(String, Option<String>), job_log::PlaceAtEnd>,
     /// cr-ecm40-2: the files whose events SAY what their failure left — a
     /// failure with its disposition, a copy that landed it, a removal — by
     /// identity. A file the log never mentions is not among them: absent
@@ -761,8 +798,13 @@ fn failed_identities(
                     // A copy landed the file; a send only sent it — whether it
                     // landed is the destination's to say, so a send clears no
                     // leftover.
+                    // TRANSFER_RULINGS T2 (a later retry): the latest said.
+                    job_log::EventBody::FilePlace { path, raw, place } => {
+                        logged.places.insert((path, raw), place);
+                    }
                     job_log::EventBody::FileCopied { path, raw, .. } => {
                         let identity = (path, raw);
+                        logged.places.remove(&identity);
                         // cr-ecm41-5: the evidence kept only for a file a
                         // failure is pending on — every copied name kept,
                         // a retry's reading grew with the run.
@@ -882,6 +924,60 @@ fn retry_names<'a>(
         }
     }
     (names, raw_names)
+}
+
+/// TRANSFER_RULINGS T2 (a later retry): the failed files a retry of a copy
+/// sends again, each with what the run found at its place — the record's
+/// word, else its log's; nothing known, where neither says — and the clashes
+/// it does not send: a file whose place held one the run vouched for under
+/// another name is not sent again (sent, it would be written over the file
+/// that won), and is the retry's failure from its start, the clash it is.
+type FailedIdentities = HashSet<(String, Option<String>)>;
+fn split_by_place(
+    record: &RunRecord,
+    logged: &LoggedLeftovers,
+    failed: &FailedIdentities,
+) -> (
+    FailedIdentities,
+    blit_core::claims::RetryPlaces,
+    Vec<blit_core::claims::SameFile>,
+) {
+    let place_of = |identity: &(String, Option<String>)| {
+        record
+            .failures
+            .iter()
+            .find(|failure| failure.path == identity.0 && failure.raw == identity.1)
+            .and_then(|failure| failure.place.clone())
+            .or_else(|| logged.places.get(identity).cloned())
+            .and_then(|place| place.place())
+    };
+    let mut places = blit_core::claims::RetryPlaces::new();
+    let mut clashes = Vec::new();
+    let mut sent = HashSet::new();
+    for identity in failed {
+        let name = record_name(&identity.0, identity.1.as_deref());
+        match place_of(identity) {
+            Some(blit_core::claims::Place::OtherName(other)) => {
+                clashes.push(blit_core::claims::SameFile { name, other });
+            }
+            place => {
+                places.insert(name, place);
+                sent.insert(identity.clone());
+            }
+        }
+    }
+    clashes.sort_by(|a, b| (&a.name.text, &a.name.raw).cmp(&(&b.name.text, &b.name.raw)));
+    (sent, places, clashes)
+}
+
+/// TRANSFER_RULINGS T2 (a later retry): a record's name of a failed file as
+/// the exact name a transfer gives it — its text, and its bytes where the
+/// record keeps them escaped (and they read back).
+fn record_name(path: &str, raw: Option<&str>) -> blit_core::claims::EntryName {
+    blit_core::claims::EntryName {
+        text: path.to_string(),
+        raw: raw.and_then(blit_core::raw_name::unescape_raw),
+    }
 }
 
 /// R4: a job runs only on the machine it was made on; refused, naming
@@ -2446,6 +2542,94 @@ fn age_ms_since(start_unix_ms: u64) -> u64 {
 mod retry_name_tests {
     use super::*;
 
+    /// TRANSFER_RULINGS T2 (a later retry): a retry of a copy sends each
+    /// failed file with what its run found at its place — the record's word
+    /// first, else the log's, else nothing known — and does not send a file
+    /// whose place held another name's: that one is carried as the clash.
+    #[test]
+    fn a_retry_sends_no_clash_and_each_other_file_with_its_place() {
+        use blit_core::claims::{EntryName, Place};
+        use job_log::PlaceAtEnd;
+        let spec = JobSpec::new(
+            "m1",
+            "copy",
+            "/".into(),
+            blit_core::job_record::SpecEndpoint::Local { path: "/a/".into() },
+            blit_core::job_record::SpecEndpoint::Local { path: "/b/".into() },
+            blit_core::job_record::SpecOptions::default(),
+            None,
+        );
+        let mut record = RunRecord::starting("0123456789abcdef0123456789abcdef", &spec);
+        let failure = |path: &str, raw: Option<&str>, place: Option<PlaceAtEnd>| {
+            blit_core::job_record::Failure {
+                path: path.into(),
+                reason: "denied".into(),
+                raw: raw.map(str::to_string),
+                place,
+            }
+        };
+        record.failures = vec![
+            failure(
+                "y.txt",
+                None,
+                Some(PlaceAtEnd::OtherName {
+                    path: "x.txt".into(),
+                    raw: None,
+                }),
+            ),
+            failure("e.txt", None, Some(PlaceAtEnd::Empty)),
+            failure("old.txt", None, None),
+            failure("caf\u{fffd}", Some("caf\\xe9"), Some(PlaceAtEnd::Empty)),
+        ];
+        let mut logged = LoggedLeftovers::default();
+        logged.places.insert(
+            ("logged.txt".into(), None),
+            PlaceAtEnd::Own {
+                device: Some(1),
+                file: Some(2),
+            },
+        );
+        let failed: HashSet<(String, Option<String>)> = [
+            ("y.txt".to_string(), None),
+            ("e.txt".to_string(), None),
+            ("old.txt".to_string(), None),
+            ("logged.txt".to_string(), None),
+            ("caf\u{fffd}".to_string(), Some("caf\\xe9".to_string())),
+        ]
+        .into();
+        let (sent, places, clashes) = split_by_place(&record, &logged, &failed);
+        assert_eq!(
+            clashes,
+            vec![blit_core::claims::SameFile {
+                name: EntryName::of("y.txt", None),
+                other: EntryName::of("x.txt", None),
+            }],
+            "the clash, not sent"
+        );
+        assert!(!sent.contains(&("y.txt".to_string(), None)));
+        assert_eq!(sent.len(), 4);
+        assert_eq!(places.get(&EntryName::of("y.txt", None)), None);
+        assert_eq!(
+            places.get(&EntryName::of("e.txt", None)),
+            Some(Some(&Place::Empty))
+        );
+        assert_eq!(
+            places.get(&EntryName::of("old.txt", None)),
+            Some(None),
+            "a record that says nothing of the place: nothing known"
+        );
+        assert_eq!(
+            places.get(&EntryName::of("logged.txt", None)),
+            Some(Some(&Place::Own(Some((1, 2))))),
+            "the log's word where the record has none"
+        );
+        assert_eq!(
+            places.get(&EntryName::of("caf\u{fffd}", Some(b"caf\xe9"))),
+            Some(Some(&Place::Empty)),
+            "by its bytes"
+        );
+    }
+
     /// EXCLUDE_CASE_MATCHING: a job run again from its spec gets the case
     /// mode the spec holds — `jobs run` and `jobs retry` read every pattern
     /// as the first run did.
@@ -2629,6 +2813,7 @@ mod retry_name_tests {
             left: [(text.clone(), raw.clone())].into(),
             left_unknown: HashSet::new(),
             settled: HashSet::new(),
+            places: HashMap::new(),
         };
         assert_eq!(
             own_leftovers(&record, &failed, &names_it).unwrap(),
@@ -2642,6 +2827,7 @@ mod retry_name_tests {
             left: HashSet::new(),
             left_unknown: HashSet::new(),
             settled: HashSet::new(),
+            places: HashMap::new(),
         };
         assert!(own_leftovers(&record, &failed, &complete_without)
             .unwrap()
@@ -2652,6 +2838,7 @@ mod retry_name_tests {
             left: HashSet::new(),
             left_unknown: HashSet::new(),
             settled: HashSet::new(),
+            places: HashMap::new(),
         };
         assert!(own_leftovers(&record, &failed, &incomplete_without).is_err());
         // cr-ecm34-6: a complete log whose events do not say — written
@@ -2663,6 +2850,7 @@ mod retry_name_tests {
             left: HashSet::new(),
             left_unknown: [(text.clone(), raw.clone())].into(),
             settled: HashSet::new(),
+            places: HashMap::new(),
         };
         assert!(own_leftovers(&record, &failed, &complete_unsaid).is_err());
         // cr-ecm35-5: an unknown is its own file's: one for another file
@@ -2673,6 +2861,7 @@ mod retry_name_tests {
             left: HashSet::new(),
             left_unknown: [("other.txt".to_string(), None)].into(),
             settled: HashSet::new(),
+            places: HashMap::new(),
         };
         assert!(own_leftovers(&record, &failed, &unsaid_elsewhere)
             .unwrap()
@@ -2747,6 +2936,7 @@ mod retry_name_tests {
             path: text.clone(),
             reason: "write failed".into(),
             raw: raw.clone(),
+            place: None,
         }];
         record.left_in_place = vec![text.clone()];
         record.left_in_place_exact = false;
@@ -2788,6 +2978,7 @@ mod retry_name_tests {
                 path: "(not retried)".into(),
                 reason: "1 file(s) were not retried".into(),
                 raw: None,
+                place: None,
             }];
             record
         };
@@ -2877,6 +3068,7 @@ mod retry_name_tests {
                 path: "p.bin".into(),
                 reason: "source: read error".into(),
                 raw: None,
+                place: None,
             }];
             record.left_in_place_exact = true;
             record.dispositions_exact = false;
@@ -3040,6 +3232,7 @@ mod retry_name_tests {
                 path: "a.txt".into(),
                 reason: "denied".into(),
                 raw: None,
+                place: None,
             }];
             record
         };
@@ -3352,6 +3545,7 @@ mod retry_name_tests {
             path: "a.txt".into(),
             reason: "denied".into(),
             raw: None,
+            place: None,
         }];
         let (failed, logged) =
             failed_identities(dir.path(), &record, true).expect("the record's own list");
@@ -3448,11 +3642,13 @@ mod retry_name_tests {
                 path: long.clone(),
                 reason: "source: missing".into(),
                 raw: None,
+                place: None,
             },
             blit_core::job_record::Failure {
                 path: format!("[truncated]…{}", &long[long.len() - 4000..]),
                 reason: "source: missing".into(),
                 raw: None,
+                place: None,
             },
         ];
         assert!(failed_identities(dir.path(), &record, false).is_err());
@@ -3487,6 +3683,7 @@ mod retry_name_tests {
             path: "(not retried)".into(),
             reason: "denied".into(),
             raw: None,
+            place: None,
         }];
         let (failed, logged) =
             failed_identities(dir.path(), &record, false).expect("a whole record");
@@ -3603,6 +3800,7 @@ mod retry_name_tests {
             path: text.clone(),
             reason: "write failed".into(),
             raw: raw.clone(),
+            place: None,
         }];
         record.left_in_place = vec![text.clone()];
         record.left_in_place_exact = false;

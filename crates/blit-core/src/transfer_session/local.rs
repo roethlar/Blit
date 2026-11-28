@@ -259,6 +259,11 @@ pub struct LocalMirrorOptions {
     /// the file an earlier pass vouched for under another; `None`, the
     /// session keeps its own.
     pub claims: Option<Arc<crate::claims::DestinationClaims>>,
+    /// TRANSFER_RULINGS T2 (a later retry): when this run retries another,
+    /// what that run left of each retried entry's place at the destination;
+    /// the destination holds each to it (`claims::place_verdict`). `None`
+    /// for a run that retries none.
+    pub retry_places: Option<Arc<crate::claims::RetryPlaces>>,
 }
 
 impl LocalMirrorOptions {
@@ -337,6 +342,7 @@ impl Default for LocalMirrorOptions {
             checker_pool: None,
             phase_probe: LocalPhaseProbe::default(),
             claims: None,
+            retry_places: None,
         }
     }
 }
@@ -441,6 +447,11 @@ pub struct LocalMirrorSummary {
     pub clashes: Vec<crate::claims::SameFile>,
     /// The clash list could not carry them all (`files_failed` is exact).
     pub clashes_truncated: bool,
+    /// TRANSFER_RULINGS T2 (a later retry): what stood at each failed
+    /// entry's place at the destination as the session ended, at the place
+    /// of each of `failed_paths` (`TransferSummary.failed_paths_place`); a
+    /// shorter list leaves the rest not known.
+    pub failed_paths_place: Vec<crate::generated::FailedPlace>,
 }
 
 /// Process-local destination extension: apply needed files in-process
@@ -496,6 +507,8 @@ pub struct LocalApply {
     /// TRANSFER_RULINGS T2: the run's claims on its destination's files,
     /// shared by the diff and the sink's writers.
     pub(super) claims: Arc<crate::claims::DestinationClaims>,
+    /// TRANSFER_RULINGS T2 (a later retry): [`LocalMirrorOptions::retry_places`].
+    pub(super) retry_places: Option<Arc<crate::claims::RetryPlaces>>,
 }
 
 /// Destination-side counters for the local summary. Atomics because
@@ -975,6 +988,7 @@ pub async fn run_local_session(
         checker_pool: checker_pool.clone(),
         dir_stats,
         claims,
+        retry_places: options.retry_places.clone(),
     };
 
     let source_cfg = SourceSessionConfig {
@@ -1129,6 +1143,9 @@ pub async fn run_local_session(
         removed_incomplete_truncated: outcome.summary.removed_incomplete_truncated,
         clashes: crate::remote::transfer::sink::clashes_from_wire(&outcome.summary.clashes),
         clashes_truncated: outcome.summary.clashes_truncated,
+        // TRANSFER_RULINGS T2 (a later retry): what stood at each failed
+        // entry's place as the session ended.
+        failed_paths_place: outcome.summary.failed_paths_place.clone(),
         // pfc-6: destination-local, so it comes off the outcome rather
         // than the wire summary the carriers exchange.
         files_repaired: outcome.files_repaired,
@@ -1420,6 +1437,7 @@ mod tests {
             checker_pool: CheckerPool::new(1).expect("checker pool"),
             dir_stats: Arc::default(),
             claims: Arc::default(),
+            retry_places: None,
         };
         let source_cfg = SourceSessionConfig {
             hello: HelloConfig::default(),
@@ -1551,6 +1569,7 @@ mod tests {
             checker_pool: CheckerPool::new(1).expect("checker pool"),
             dir_stats: Arc::default(),
             claims: Arc::default(),
+            retry_places: None,
         };
         let source_cfg = SourceSessionConfig {
             hello: HelloConfig::default(),
@@ -1681,6 +1700,7 @@ mod tests {
             checker_pool: CheckerPool::new(1).expect("checker pool"),
             dir_stats: Arc::default(),
             claims: Arc::default(),
+            retry_places: None,
         };
         let source_cfg = SourceSessionConfig {
             hello: HelloConfig::default(),
@@ -1855,6 +1875,7 @@ mod tests {
             checker_pool: CheckerPool::new(1).expect("checker pool"),
             dir_stats: Arc::default(),
             claims: Arc::default(),
+            retry_places: None,
         };
         let source_cfg = SourceSessionConfig {
             hello: HelloConfig::default(),
@@ -2396,6 +2417,7 @@ mod tests {
             checker_pool: CheckerPool::new(1).expect("checker pool"),
             dir_stats: Arc::default(),
             claims: Arc::default(),
+            retry_places: None,
         };
         let open = SessionOpen {
             initiator_role: TransferRole::Source as i32,
@@ -3458,6 +3480,7 @@ mod tests {
             checker_pool: CheckerPool::new(1).expect("checker pool"),
             dir_stats: Arc::default(),
             claims: Arc::default(),
+            retry_places: None,
         };
         let open = SessionOpen {
             initiator_role: TransferRole::Source as i32,

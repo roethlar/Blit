@@ -395,6 +395,44 @@ pub fn clashes_to_wire(
     (out, false)
 }
 
+/// TRANSFER_RULINGS T2 (a later retry): ceiling on the encoded list of
+/// failed entries' places one summary carries
+/// (`TransferSummary.failed_paths_place`). Past it the list stops, and the
+/// places it does not reach are not known — which a later retry reads as
+/// "write nothing that stands there". Beside the summary's other budgets,
+/// below tonic's 4 MiB frame.
+pub const MAX_WIRE_PLACES_ENCODED_BYTES: usize = 256 * 1024;
+
+/// TRANSFER_RULINGS T2 (a later retry): failed entries' places in wire form,
+/// at their places, bounded by [`MAX_WIRE_PLACES_ENCODED_BYTES`]. A name
+/// longer than a report's path bound travels as its text alone; a list of
+/// places none of which is known is no list at all.
+pub fn places_to_wire(
+    places: &[Option<crate::claims::Place>],
+) -> Vec<crate::generated::FailedPlace> {
+    use prost::Message as _;
+    if places.iter().all(Option::is_none) {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(places.len());
+    let mut remaining = MAX_WIRE_PLACES_ENCODED_BYTES;
+    for place in places {
+        let mut entry = crate::claims::place_to_wire(place.as_ref());
+        if entry.other_name_raw.len() > MAX_FAILURE_PATH_BYTES {
+            entry.other_name_raw.clear();
+        }
+        let cost = entry
+            .encoded_len()
+            .saturating_add(WIRE_FAILURE_ENVELOPE_BYTES);
+        let Some(left) = remaining.checked_sub(cost) else {
+            break;
+        };
+        remaining = left;
+        out.push(entry);
+    }
+    out
+}
+
 /// The inverse of [`clashes_to_wire`], for a summary read back.
 pub fn clashes_from_wire(wire: &[crate::generated::FileClash]) -> Vec<crate::claims::SameFile> {
     let name = |text: &str, raw: &[u8]| crate::claims::EntryName {
@@ -2037,8 +2075,9 @@ impl FsTransferSink {
 
         // cr-ecm14-2: a run that keeps what exists creates, or fails —
         // and (cr-ecm15-1) touches nothing of what stands at the name
-        // before the name is its own.
-        let new_only = self.config.ignore_existing;
+        // before the name is its own. TRANSFER_RULINGS T2 (a later retry):
+        // so does a retry of an entry whose place its diff found empty.
+        let new_only = self.config.ignore_existing || claim.must_make();
         // resume-linked-dest-writers: under `--resume` a destination with a
         // second name is replaced, not written through.
         let resume = self.config.resume;
@@ -3557,6 +3596,14 @@ fn create_to_write(
             if let Ok(found) = std::fs::metadata(dst) {
                 claim.check(crate::claims::identity_of(&found))?;
             }
+            // TRANSFER_RULINGS T2 (a later retry): a place found empty is
+            // made only if nothing has come to it since; something did.
+            if claim.must_make() {
+                return Err(std::io::Error::other(crate::claims::PlaceRefused {
+                    name: claim.name().clone(),
+                    why: crate::claims::PlaceRefusal::CameSince,
+                }));
+            }
             Err(taken)
         }
         Err(error) => Err(error),
@@ -3786,6 +3833,14 @@ fn run_after_claim_hook(_dst: &Path) {}
 /// The reason a creation failed, as a file's failure: [`THE_NAME_IS_TAKEN`]
 /// for a name taken under `new_only`, the system's own otherwise.
 fn creation_failed(dst: &Path, error: std::io::Error, new_only: bool) -> eyre::Report {
+    // TRANSFER_RULINGS T2 (a later retry): a retry kept off its place says
+    // so in its own words.
+    if let Some(refused) = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<crate::claims::PlaceRefused>())
+    {
+        return eyre::Report::new(refused.clone());
+    }
     if new_only && error.kind() == std::io::ErrorKind::AlreadyExists {
         return eyre::eyre!(THE_NAME_IS_TAKEN);
     }
@@ -4114,8 +4169,10 @@ fn hold_whole(
             dst.display()
         ),
         Some(seen) => {
+            // TRANSFER_RULINGS T2 (a later retry): written only if it is the
+            // entry's own.
             claim
-                .claim(Some(seen.identity))
+                .claim_found(Some(seen.identity))
                 .map_err(eyre::Report::new)?;
             let replaced = resolved.fresh(dst, unfinished, seen, ready)?;
             if seen.links <= 1 {
@@ -4160,7 +4217,8 @@ fn hold_hashed(
     }
     // TRANSFER_RULINGS T2: claimed before it is made private and patched —
     // and a file another name holds is that clash, changed since or not.
-    claim.claim_looked(&seen).map_err(eyre::Report::new)?;
+    // And (a later retry) only if it is the entry's own.
+    claim.claim_found_looked(&seen).map_err(eyre::Report::new)?;
     if crate::moved::Version::of(&seen) != *hashed {
         eyre::bail!(
             "{} is not the file whose blocks were hashed: it changed, or was replaced, since",
@@ -4338,9 +4396,15 @@ fn hold_partial_unfinished_made(
         #[cfg(unix)]
         identity_fault(dst)?;
         let meta = file.metadata()?;
-        // TRANSFER_RULINGS T2: claimed before anything of it is changed.
+        // TRANSFER_RULINGS T2: claimed before anything of it is changed —
+        // and (a later retry) one found there, not made, only if it is the
+        // entry's own.
         if meta.is_file() {
-            claim.claim_looked(&meta)?;
+            if made {
+                claim.claim_looked(&meta)?;
+            } else {
+                claim.claim_found_looked(&meta)?;
+            }
         }
         // cr-ecm24-5: a partial that cannot be made private is not written:
         // the hold fails, and the file with it. The refusal was logged, and
@@ -4816,10 +4880,12 @@ fn copy_resolved_file_payload(
 
     crate::windows_metadata::validate_payload(header.windows_metadata.as_ref())
         .with_context(|| format!("validating Windows metadata for {}", header.relative_path))?;
+    // TRANSFER_RULINGS T2 (a later retry): a retry whose diff found the
+    // place empty makes it, as a run that keeps what exists does.
     prepare_to_write(
         dst,
         header.windows_metadata.as_ref(),
-        config.ignore_existing,
+        config.ignore_existing || config.claimer(header).must_make(),
     )?;
 
     let mut partial = PartialTarget::new(dst, header.size);
@@ -4862,8 +4928,12 @@ fn probe_destination_writable(dst: &Path, claim: &crate::claims::Claimer) -> Res
     }
     match open.open(dst) {
         Ok(file) if file.metadata().is_ok_and(|found| found.is_file()) => {
-            // TRANSFER_RULINGS T2: the file there, claimed from this look.
-            match file.metadata().and_then(|found| claim.claim_looked(&found)) {
+            // TRANSFER_RULINGS T2: the file there, claimed from this look —
+            // and (a later retry) only if it is the entry's own.
+            match file
+                .metadata()
+                .and_then(|found| claim.claim_found_looked(&found))
+            {
                 Ok(()) => Ok(()),
                 Err(clash) => Err(eyre::Report::new(clash)),
             }
@@ -4910,7 +4980,9 @@ fn copy_and_stamp_opened(
     // and the mode go through that handle, and the name is not opened
     // again: it was made, let go, and opened by name to be written, which
     // truncated whatever another hand had put there in between.
-    let made_here = config.ignore_existing;
+    // TRANSFER_RULINGS T2 (a later retry): so does a retry of an entry whose
+    // place its diff found empty — made only if nothing has come to it.
+    let made_here = config.ignore_existing || claim.must_make();
     let made = if made_here {
         let made = create_to_write(dst, true, false, within, &claim)
             .map_err(|error| creation_failed(dst, error, true))?;
@@ -5302,6 +5374,8 @@ fn write_tar_shard_payload(
     // the helper would otherwise apply. Permissions are best-effort
     // either way (matches the historical FsTransferSink policy).
     // cr-ecm14-2: whether a member is created, or fails if its name is taken.
+    // TRANSFER_RULINGS T2 (a later retry): and, member by member, so is one
+    // a retry's diff found the place of empty (`Claimer::must_make`).
     let new_only = config.ignore_existing;
     // resume-linked-dest-writers: and under `--resume`, a member whose
     // destination has a second name is not written through it.
@@ -5365,17 +5439,13 @@ fn write_tar_shard_payload(
                 }
                 let mkdir = mkdir_started.elapsed();
 
+                let claim = crate::claims::Claimer::new(claims, &f.rel, f.raw.as_deref());
+                let new_only = new_only || claim.must_make();
                 prepare_to_write(&f.dest_path, f.windows_metadata.as_ref(), new_only)?;
 
                 let open_started = std::time::Instant::now();
-                let mut file = create_to_write(
-                    &f.dest_path,
-                    new_only,
-                    resume,
-                    within,
-                    &crate::claims::Claimer::new(claims, &f.rel, f.raw.as_deref()),
-                )
-                .map_err(|error| creation_failed(&f.dest_path, error, new_only))?;
+                let mut file = create_to_write(&f.dest_path, new_only, resume, within, &claim)
+                    .map_err(|error| creation_failed(&f.dest_path, error, new_only))?;
                 // cr-ecm19-2: which file it made, in any run.
                 let own = file.metadata().ok().as_ref().and_then(file_identity);
                 let open = open_started.elapsed();
@@ -5452,6 +5522,9 @@ fn write_shard_member(
     within: Option<&crate::copy::Within>,
     claim: &crate::claims::Claimer,
 ) -> std::result::Result<u64, FailedWrite> {
+    // TRANSFER_RULINGS T2 (a later retry): a member a retry's diff found the
+    // place of empty is made, as under `--ignore-existing`.
+    let new_only = new_only || claim.must_make();
     if let Some(parent) = file.dest_path.parent() {
         crate::copy::create_dirs_within(parent, within)
             .with_context(|| format!("create dir {}", parent.display()))?;
@@ -8392,6 +8465,7 @@ mod tests {
             failed_paths_unread: Vec::new(),
             clashes: Vec::new(),
             clashes_truncated: false,
+            failed_paths_place: Vec::new(),
         }
     }
 
@@ -10592,6 +10666,126 @@ mod cr_win_1_tests {
             std::fs::metadata(dst.join("ro.bin")).unwrap().len(),
             9,
             "marked unfinished, not at its source's size"
+        );
+    }
+
+    /// TRANSFER_RULINGS T2 (a later retry): the writers' second look. A
+    /// retry's diff found an entry's place empty: its writer makes the name
+    /// only by a creation that fails if it is taken — a local copy, a
+    /// streamed record and a tar member alike — and what came there since is
+    /// left as it is, the entry failed in the refusal's own words. The diff
+    /// found the entry's own file there: its writer writes only while that
+    /// file is what it opens — another put in its place is left as it is.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retrys_writers_write_only_what_is_shown_the_entrys_own() {
+        use crate::claims::{Claimer, DestinationClaims, EntryName, PlaceRule};
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        for name in [
+            "copied.bin",
+            "streamed.bin",
+            "member.bin",
+            "own.bin",
+            "swapped.bin",
+        ] {
+            std::fs::write(src.join(name), b"from the source").unwrap();
+            std::fs::write(dst.join(name), b"came there").unwrap();
+        }
+        let claims = Arc::new(DestinationClaims::new());
+        for name in ["copied.bin", "streamed.bin", "member.bin"] {
+            claims.set_rule(&EntryName::of(name, None), PlaceRule::Make);
+        }
+        let identity = |name: &str| {
+            crate::claims::identity_of(&std::fs::metadata(dst.join(name)).unwrap()).unwrap()
+        };
+        claims.set_rule(
+            &EntryName::of("own.bin", None),
+            PlaceRule::File(identity("own.bin")),
+        );
+        claims.set_rule(
+            &EntryName::of("swapped.bin", None),
+            PlaceRule::File(identity("own.bin")),
+        );
+        let sink = FsTransferSink::new(
+            src.clone(),
+            dst.clone(),
+            FsSinkConfig {
+                claims: Some(Arc::clone(&claims)),
+                ..FsSinkConfig::default()
+            },
+        );
+        let refused = |outcome: &SinkOutcome, name: &str| {
+            assert_eq!(outcome.files_failed_total, 1, "{name}: {outcome:?}");
+            assert!(
+                outcome.failures[0]
+                    .reason
+                    .contains("a retry does not write over it"),
+                "{name}: {outcome:?}"
+            );
+            assert_eq!(
+                std::fs::read(dst.join(name)).unwrap(),
+                b"came there",
+                "{name}: left as it is"
+            );
+        };
+        let copied = sink
+            .write_payload(PreparedPayload::File(make_file_header("copied.bin", 15)))
+            .await
+            .unwrap();
+        refused(&copied, "copied.bin");
+        let mut body: &[u8] = b"from the source";
+        let streamed = sink
+            .write_file_stream(&make_file_header("streamed.bin", 15), &mut body)
+            .await
+            .unwrap();
+        refused(&streamed, "streamed.bin");
+        let member = crate::remote::transfer::tar_safety::ExtractedFile {
+            rel: "member.bin".to_string(),
+            dest_path: dst.join("member.bin"),
+            raw: None,
+            contents: b"from the source".to_vec(),
+            mtime: None,
+            permissions: None,
+            size: 15,
+            windows_metadata: None,
+        };
+        let written = write_shard_member(
+            &member,
+            false,
+            false,
+            None,
+            &Claimer::new(Some(&claims), "member.bin", None),
+        );
+        let Err(failed) = written else {
+            panic!("the member is written over what came there");
+        };
+        assert!(
+            format!("{:#}", failed.error).contains("a retry does not write over it"),
+            "{:#}",
+            failed.error
+        );
+        assert_eq!(
+            std::fs::read(dst.join("member.bin")).unwrap(),
+            b"came there"
+        );
+
+        let swapped = sink
+            .write_payload(PreparedPayload::File(make_file_header("swapped.bin", 15)))
+            .await
+            .unwrap();
+        refused(&swapped, "swapped.bin");
+        let own = sink
+            .write_payload(PreparedPayload::File(make_file_header("own.bin", 15)))
+            .await
+            .unwrap();
+        assert_eq!(own.files_failed_total, 0, "{own:?}");
+        assert_eq!(
+            std::fs::read(dst.join("own.bin")).unwrap(),
+            b"from the source"
         );
     }
 

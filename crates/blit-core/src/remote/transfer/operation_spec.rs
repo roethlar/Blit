@@ -1024,6 +1024,7 @@ mod tests {
             files_from_set: false,
             files_from_unread: Vec::new(),
             files_from_unread_raw: Vec::new(),
+            retry_places: Vec::new(),
         });
         let err = NormalizedTransferOperation::from_spec(spec).unwrap_err();
         let msg = format!("{err:#}");
@@ -1053,6 +1054,7 @@ mod tests {
             files_from_set: false,
             files_from_unread: Vec::new(),
             files_from_unread_raw: Vec::new(),
+            retry_places: Vec::new(),
         });
         let err = NormalizedTransferOperation::from_spec(spec).unwrap_err();
         let msg = format!("{err:#}");
@@ -1497,6 +1499,7 @@ mod tests {
             files_from_set: false,
             files_from_unread: Vec::new(),
             files_from_unread_raw: Vec::new(),
+            retry_places: Vec::new(),
         });
         let normalized = NormalizedTransferOperation::from_spec(spec).unwrap();
         let filter = normalized.filter.expect("filter should pass through");

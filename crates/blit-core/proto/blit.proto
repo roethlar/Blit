@@ -943,6 +943,53 @@ message FilterSpec {
   // not exact.
   repeated string files_from_unread = 15;
   repeated bytes files_from_unread_raw = 16;
+  // TRANSFER_RULINGS T2 (a later retry): for each entry a retry sends again,
+  // what stood at its place at the destination when the run it retries
+  // ended (`TransferSummary.failed_paths_place`), by its exact name. The
+  // end that writes holds each listed entry to it: a place that held a file
+  // the run vouched for under another name, and now holds anything, is that
+  // clash; a place that was empty, or of which nothing is known
+  // (`PLACE_KIND_NOT_KNOWN`), is made only by a creation that fails if the
+  // name is taken; a place that held a file of its own is written only while
+  // what is opened there is that file. An entry not listed is held to
+  // nothing of this. Read by the destination only.
+  repeated RetryPlace retry_places = 17;
+}
+
+// TRANSFER_RULINGS T2 (a later retry): what stood at a failed entry's place
+// at the destination as its run ended — looked at there, by what the file
+// IS, never by its name (D-2026-11-24-1).
+enum PlaceKind {
+  // Not looked at, or the look could not tell (a directory there, a link
+  // that leads nowhere, an entry the source's scan could not read).
+  PLACE_KIND_NOT_KNOWN = 0;
+  // Nothing stood at the name.
+  PLACE_KIND_EMPTY = 1;
+  // A file stood there that the run vouched for under no other name —
+  // `identified`, `device` and `file_number` say which, where the
+  // destination's system gives a file's identity.
+  PLACE_KIND_OWN = 2;
+  // The file there is one the run vouched for under another source name,
+  // `other_name` (its exact bytes in `other_name_raw` where they are not
+  // its text).
+  PLACE_KIND_OTHER_NAME = 3;
+}
+
+message FailedPlace {
+  PlaceKind kind = 1;
+  bool identified = 2;
+  uint64 device = 3;
+  uint64 file_number = 4;
+  string other_name = 5;
+  bytes other_name_raw = 6;
+}
+
+// One entry of `FilterSpec.retry_places`: an entry by its exact name, and
+// what the run it retries found at its place.
+message RetryPlace {
+  string relative_path = 1;
+  bytes raw_relative_path = 2;
+  FailedPlace place = 3;
 }
 
 // How the origin decides which files need transfer when both sides
@@ -1163,6 +1210,9 @@ message DelegatedPullSummary {
   // re-encoded verbatim.
   repeated FileClash clashes = 19;
   bool clashes_truncated = 20;
+  // TRANSFER_RULINGS T2 (a later retry): see
+  // TransferSummary.failed_paths_place, re-encoded verbatim.
+  repeated FailedPlace failed_paths_place = 21;
 }
 
 message DelegatedPullError {
@@ -1749,6 +1799,14 @@ message TransferSummary {
   // could not carry them all.
   repeated FileClash clashes = 18;
   bool clashes_truncated = 19;
+  // TRANSFER_RULINGS T2 (a later retry): what stood at each failed entry's
+  // place at the destination as this session ended (`FailedPlace`), at the
+  // place of each path of `failed_paths`. Every failed entry is looked up —
+  // one that failed at the source too, before this end saw its bytes. A
+  // list shorter than `failed_paths` leaves the rest not known (bounded by
+  // MAX_WIRE_PLACES_ENCODED_BYTES). A later retry obeys it
+  // (`FilterSpec.retry_places`).
+  repeated FailedPlace failed_paths_place = 20;
 }
 
 // Structured refusal/abort — an end says why before closing.

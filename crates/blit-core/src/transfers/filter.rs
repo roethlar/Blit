@@ -376,6 +376,7 @@ pub fn build_spec(inputs: &FilterInputs<'_>) -> Result<crate::generated::FilterS
             || inputs.retry_only_raw.is_some(),
         files_from_unread: Vec::new(),
         files_from_unread_raw: Vec::new(),
+        retry_places: Vec::new(),
     };
     // cr-r49-1: which of a retry's entries its run's scan could not read,
     // named as the list names them (each is in the list too).

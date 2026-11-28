@@ -4226,6 +4226,8 @@ mod tests {
             phase_probe: super::super::LocalPhaseProbe::disabled(),
             claims: Arc::default(),
             clashes: StdMutex::new(Vec::new()),
+            retry_places: None,
+            refused: StdMutex::new(Vec::new()),
         });
         let dir_stats = Arc::default();
         let sink = NullSink::new();

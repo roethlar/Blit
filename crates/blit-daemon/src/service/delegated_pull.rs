@@ -892,6 +892,7 @@ mod tests {
             files_from_set: false,
             files_from_unread: Vec::new(),
             files_from_unread_raw: Vec::new(),
+            retry_places: Vec::new(),
         });
         // We deliberately do not depend on a specific message here —
         // the contract is "from_spec rejects malformed globs", and

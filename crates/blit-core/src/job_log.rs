@@ -282,6 +282,16 @@ pub enum EventBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         left_in_place: Option<bool>,
     },
+    /// TRANSFER_RULINGS T2 (a later retry): what stood at a failed file's
+    /// place at the destination as the run ended — written as the log
+    /// closes, after the file's `file-failed`, for every failed file whose
+    /// place was looked at. A later retry obeys it.
+    FilePlace {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw: Option<String>,
+        place: PlaceAtEnd,
+    },
     /// Work outstanding but nothing moving for `idle_ms`.
     Stall { idle_ms: u64, detail: String },
     /// A line of what `-v` shows — scan time, rate, workers, the plan, how
@@ -303,6 +313,85 @@ pub enum EventBody {
     /// A kind this build does not know, from a newer writer.
     #[serde(other)]
     Unknown,
+}
+
+/// TRANSFER_RULINGS T2 (a later retry): what stood at a failed file's place
+/// at the destination as its run ended (`claims::Place`), as a log
+/// (`file-place`) and a run's record keep it. Its absence is "not known".
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum PlaceAtEnd {
+    /// Nothing stood at the name.
+    Empty,
+    /// A file the run vouched for under no other name — by its device and
+    /// number there, where the destination's system gives them.
+    Own {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        device: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<u64>,
+    },
+    /// The file there is one the run vouched for under this other name —
+    /// its text, and its bytes escaped where it is not text (as `raw`).
+    OtherName {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw: Option<String>,
+    },
+}
+
+impl PlaceAtEnd {
+    /// The place as a log and a record keep it.
+    pub fn of(place: &crate::claims::Place) -> Self {
+        use crate::claims::Place;
+        match place {
+            Place::Empty => PlaceAtEnd::Empty,
+            Place::Own(identity) => PlaceAtEnd::Own {
+                device: identity.map(|(device, _)| device),
+                file: identity.map(|(_, file)| file),
+            },
+            Place::OtherName(other) => PlaceAtEnd::OtherName {
+                path: other.text.clone(),
+                raw: other.raw.as_deref().map(crate::raw_name::escape_raw),
+            },
+        }
+    }
+
+    /// The place itself — `None` where what is kept cannot be read back as
+    /// one (an identity half kept, a name's bytes that do not unescape):
+    /// nothing is then known of it.
+    pub fn place(&self) -> Option<crate::claims::Place> {
+        use crate::claims::{EntryName, Place};
+        Some(match self {
+            PlaceAtEnd::Empty => Place::Empty,
+            PlaceAtEnd::Own { device, file } => match (device, file) {
+                (Some(device), Some(file)) => Place::Own(Some((*device, *file))),
+                (None, None) => Place::Own(None),
+                _ => return None,
+            },
+            PlaceAtEnd::OtherName { path, raw } => Place::OtherName(EntryName {
+                text: path.clone(),
+                raw: match raw {
+                    Some(raw) => Some(crate::raw_name::unescape_raw(raw)?),
+                    None => None,
+                },
+            }),
+        })
+    }
+
+    /// In words, for a person reading a log.
+    pub fn said(&self) -> String {
+        match self {
+            PlaceAtEnd::Empty => "nothing stood at the destination".into(),
+            PlaceAtEnd::Own { .. } => {
+                "a file of its own stood at the destination, no other name's".into()
+            }
+            PlaceAtEnd::OtherName { path, raw } => format!(
+                "the file at the destination is the one this run copied as {}",
+                shown(path, raw)
+            ),
+        }
+    }
 }
 
 /// `run-start`'s fields.
@@ -1600,6 +1689,9 @@ fn describe(body: &EventBody) -> String {
         } => {
             format!("FAILED   {}: {reason}", shown(path, raw))
         }
+        EventBody::FilePlace { path, raw, place } => {
+            format!("place    {}: {}", shown(path, raw), place.said())
+        }
         EventBody::Stall { idle_ms, detail } => {
             format!("stall    nothing moved for {}: {detail}", seconds(*idle_ms))
         }
@@ -2642,6 +2734,52 @@ mod tests {
                 path: "p".into(),
                 raw: None
             }
+        );
+    }
+
+    /// TRANSFER_RULINGS T2 (a later retry): a failed file's place, as a log
+    /// keeps it, reads back as the place it was — a name that is not text by
+    /// its bytes; half an identity, or bytes that do not unescape, is no
+    /// place (nothing known). An older reader takes the event for one of a
+    /// newer writer.
+    #[test]
+    fn a_failed_files_place_reads_back_as_it_was() {
+        use crate::claims::{EntryName, Place};
+        for place in [
+            Place::Empty,
+            Place::Own(None),
+            Place::Own(Some((3, u64::MAX))),
+            Place::OtherName(EntryName::of("x.txt", None)),
+            Place::OtherName(EntryName::of("caf\u{fffd}", Some(b"caf\xe9"))),
+        ] {
+            let kept = PlaceAtEnd::of(&place);
+            let line = serde_json::to_string(&EventBody::FilePlace {
+                path: "y.txt".into(),
+                raw: None,
+                place: kept.clone(),
+            })
+            .unwrap();
+            let EventBody::FilePlace { place: read, .. } = serde_json::from_str(&line).unwrap()
+            else {
+                panic!("a file-place: {line}");
+            };
+            assert_eq!(read.place(), Some(place), "{line}");
+        }
+        assert_eq!(
+            PlaceAtEnd::Own {
+                device: Some(1),
+                file: None
+            }
+            .place(),
+            None
+        );
+        assert_eq!(
+            PlaceAtEnd::OtherName {
+                path: "x".into(),
+                raw: Some("\\xZZ".into())
+            }
+            .place(),
+            None
         );
     }
 

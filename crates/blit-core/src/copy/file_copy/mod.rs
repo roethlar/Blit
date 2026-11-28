@@ -375,8 +375,15 @@ fn create_regular_with(
         });
     if let Ok(found) = &looked {
         // TRANSFER_RULINGS T2: claimed first, from this look. Held by
-        // another name, it is that name's — left exactly as it is.
-        claim.claim_looked(found)?;
+        // another name, it is that name's — left exactly as it is. And (a
+        // later retry) a file found there, not made by this write, is
+        // written only if it is the entry's own.
+        let claimed = if made.is_some() {
+            claim.claim_looked(found)
+        } else {
+            claim.claim_found_looked(found)
+        };
+        claimed?;
         // resume-linked-dest-writers: a file that stood there with a second
         // name is replaced, under `--resume`, before anything of it is
         // changed — and what replaces it is this write's claim too.

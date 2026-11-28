@@ -270,6 +270,12 @@ pub struct Failure {
     /// log's `raw`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<String>,
+    /// TRANSFER_RULINGS T2 (a later retry): what stood at the file's place
+    /// at the destination as the run ended. Absent, nothing is known of it —
+    /// a record from before this was kept, or a place the run could not
+    /// look at — and a retry writes nothing that stands there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<crate::job_log::PlaceAtEnd>,
 }
 
 /// Where a run is.
@@ -1110,6 +1116,9 @@ pub struct LogRead {
     shape: crate::job_log::LogShape,
     /// cr-ecm43-4: a session's log is being read — begun, not yet ended.
     open: bool,
+    /// TRANSFER_RULINGS T2 (a later retry): what stood at each failed file's
+    /// place as its session ended (`file-place`), by identity.
+    pub places: Vec<((String, Option<String>), crate::job_log::PlaceAtEnd)>,
 }
 
 impl LogRead {
@@ -1218,8 +1227,20 @@ impl LogRead {
                     .iter()
                     .any(|seen| seen.path == path && seen.raw == raw)
                 {
-                    self.failures.push(Failure { path, reason, raw });
+                    self.failures.push(Failure {
+                        path,
+                        reason,
+                        raw,
+                        place: None,
+                    });
                 }
+            }
+            // TRANSFER_RULINGS T2 (a later retry): what stood at a failed
+            // file's place as the session ended — the latest said wins.
+            EventBody::FilePlace { path, raw, place } => {
+                self.places
+                    .retain(|(seen, _)| seen.0 != path || seen.1 != raw);
+                self.places.push(((path, raw), place));
             }
             // Review cr-jl4fix1-1: the run's terminal state — a file a
             // later event landed, by the same identity, failed no more.
@@ -1227,6 +1248,8 @@ impl LogRead {
             // clears a leftover (these are destination logs, which record
             // no sends — kept for the principle).
             EventBody::FileCopied { path, raw, .. } => {
+                self.places
+                    .retain(|(seen, _)| !(seen.0 == path && seen.1 == raw));
                 self.failures
                     .retain(|failed| !(failed.path == path && failed.raw == raw));
                 self.left_in_place
@@ -1276,7 +1299,7 @@ impl LogRead {
             ended.files_failed = summary.files_failed;
             ended.bytes_copied = summary.bytes_copied;
         }
-        ended.failures = self.failures.clone();
+        ended.failures = self.failures_with_places();
         // cr-ecm36-7: a list the log's file events made names files only.
         ended.failures_are_files = true;
         ended.failures_truncated = truncated;
@@ -1285,6 +1308,23 @@ impl LogRead {
         ended.left_in_place_truncated = truncated || !self.left_unknown.is_empty();
         ended.dispositions_exact = true;
         ended
+    }
+
+    /// The failures the log names, each with the place the log said it had
+    /// as its session ended (TRANSFER_RULINGS T2, a later retry), if it said.
+    fn failures_with_places(&self) -> Vec<Failure> {
+        self.failures
+            .iter()
+            .map(|failure| {
+                let mut failure = failure.clone();
+                failure.place = self
+                    .places
+                    .iter()
+                    .find(|((path, raw), _)| *path == failure.path && *raw == failure.raw)
+                    .map(|(_, place)| place.clone());
+                failure
+            })
+            .collect()
     }
 
     /// The left-in-place identities as a record keeps them: the names of
@@ -1345,7 +1385,7 @@ pub fn settle(
             ended.files_copied = job.files;
             ended.bytes_copied = job.bytes;
             ended.files_failed = job.files_failed;
-            ended.failures = read.failures.clone();
+            ended.failures = read.failures_with_places();
             ended.failures_are_files = true;
             ended.failures_truncated = job.files_failed > 0;
             (ended.left_in_place, ended.left_in_place_raw) = read.left_in_place_lists();
@@ -1689,6 +1729,85 @@ mod tests {
         assert_eq!(removed, vec![ids[1].clone(), ids[0].clone()]);
         assert!(record_path(3).exists() && record_path(2).exists());
         assert!(!dir.path().join(format!("{}.spec.json", ids[0])).exists());
+    }
+
+    /// TRANSFER_RULINGS T2 (a later retry): a detached run's record takes
+    /// each failed file's place from its daemon's log (`file-place`) — the
+    /// latest said — and a record written so reads back as it was written.
+    /// One from before the field has none: nothing is known of the place.
+    #[test]
+    fn a_detached_runs_record_keeps_each_failed_files_place() {
+        use crate::job_log::{Event, EventBody, LogLine, PlaceAtEnd, Summary};
+        let event = |seq, body| {
+            LogLine::Event(Event {
+                ts_ms: 5,
+                seq,
+                body,
+            })
+        };
+        let place = |path: &str, place: PlaceAtEnd| EventBody::FilePlace {
+            path: path.into(),
+            raw: None,
+            place,
+        };
+        let mut read = LogRead::default();
+        read.begin_log(Some(asked()));
+        for (seq, body) in [
+            started(RUN),
+            EventBody::FileFailed {
+                path: "y.txt".into(),
+                reason: "denied".into(),
+                raw: None,
+                left_in_place: Some(false),
+            },
+            place("y.txt", PlaceAtEnd::Empty),
+            place(
+                "y.txt",
+                PlaceAtEnd::OtherName {
+                    path: "x.txt".into(),
+                    raw: None,
+                },
+            ),
+            EventBody::Summary(Summary {
+                files_failed: 1,
+                all_events_logged: true,
+                ..Summary::default()
+            }),
+            EventBody::RunEnd {
+                outcome: Outcome::Failed,
+                detail: None,
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            read.read_line(event(seq as u64, body));
+        }
+        read.end_log();
+        let mut waiting = RunRecord::starting(RUN, &spec());
+        waiting.state = RunState::Waiting {
+            daemon: "server:9031".into(),
+            job_id: "t1-0".into(),
+        };
+        let DaemonAnswer::Ended(ended) = settle(&waiting, &read, None).unwrap() else {
+            panic!("ended");
+        };
+        assert_eq!(
+            ended.failures[0].place,
+            Some(PlaceAtEnd::OtherName {
+                path: "x.txt".into(),
+                raw: None,
+            })
+        );
+        let written = serde_json::to_vec(&*ended).unwrap();
+        assert_eq!(read_record(&written).unwrap(), *ended);
+        let mut older: serde_json::Value = serde_json::from_slice(&written).unwrap();
+        older["failures"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("place");
+        let older = read_record(&serde_json::to_vec(&older).unwrap()).unwrap();
+        assert_eq!(older.failures[0].place, None, "a record from before");
     }
 
     /// cr-ecm41-2: the detached reader takes a session's log as whole only
@@ -2138,6 +2257,7 @@ mod tests {
             path: "a.txt".into(),
             reason: "denied".into(),
             raw: None,
+            place: None,
         };
         let whole = LogRead {
             logs: 1,

@@ -5256,6 +5256,79 @@ fn claims_of_run(run_id: &str, dst_root: &Path) -> Arc<crate::claims::Destinatio
     claims
 }
 
+/// TRANSFER_RULINGS T2 (a later retry): at the session's end, what stands at
+/// the place of each failed entry — `paths`, with `raw` at their places (or
+/// none), as the summary lists them — in the wire's form, at the same
+/// places, bounded by
+/// [`crate::remote::transfer::sink::MAX_WIRE_PLACES_ENCODED_BYTES`] (a list
+/// cut short leaves the rest not known). Every entry that failed is looked
+/// up: one that failed at the source too, before this end saw its bytes —
+/// one its scan could not even look at among them. A clash recorded this
+/// session is that name's. A directory there is not known
+/// ([`crate::claims::place_at_end`]). One look at the name, and one through
+/// it, for each failed entry — none in a run that failed none.
+async fn places_at_end(
+    dst_root: &Path,
+    canonical_dst_root: Option<&Path>,
+    paths: &[String],
+    raw: &[Vec<u8>],
+    clashes: &[crate::claims::SameFile],
+    claims: &Arc<crate::claims::DestinationClaims>,
+    retry_places: Option<&Arc<crate::claims::RetryPlaces>>,
+) -> Vec<crate::generated::FailedPlace> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let names: Vec<crate::claims::EntryName> = paths
+        .iter()
+        .enumerate()
+        .map(|(at, text)| crate::claims::EntryName {
+            text: text.clone(),
+            raw: raw.get(at).filter(|bytes| !bytes.is_empty()).cloned(),
+        })
+        .collect();
+    let clashed: HashMap<crate::claims::EntryName, crate::claims::EntryName> = clashes
+        .iter()
+        .map(|clash| (clash.name.clone(), clash.other.clone()))
+        .collect();
+    let dst_root = dst_root.to_path_buf();
+    let canonical = canonical_dst_root.map(Path::to_path_buf);
+    let claims = Arc::clone(claims);
+    let retry_places = retry_places.cloned();
+    let looked = tokio::task::spawn_blocking(move || {
+        names
+            .iter()
+            .map(|name| {
+                if let Some(other) = clashed.get(name) {
+                    return Some(crate::claims::Place::OtherName(other.clone()));
+                }
+                let joined = match canonical.as_deref() {
+                    Some(canonical) => crate::path_safety::safe_join_contained_named(
+                        canonical,
+                        &dst_root,
+                        &name.text,
+                        name.raw.as_deref(),
+                    ),
+                    None => crate::path_safety::safe_join_named(
+                        &dst_root,
+                        &name.text,
+                        name.raw.as_deref(),
+                    ),
+                };
+                crate::claims::place_at_end(
+                    joined.ok().as_deref(),
+                    name,
+                    &claims,
+                    retry_places.as_deref().and_then(|places| places.get(name)),
+                )
+            })
+            .collect::<Vec<Option<crate::claims::Place>>>()
+    })
+    .await
+    .unwrap_or_default();
+    crate::remote::transfer::sink::places_to_wire(&looked)
+}
+
 #[cfg(test)]
 mod run_claims_tests {
     use super::*;
@@ -5322,6 +5395,17 @@ async fn destination_session_inner(
     let claims: Arc<crate::claims::DestinationClaims> = match &local_apply {
         Some(la) => Arc::clone(&la.claims),
         None => claims_of_run(&negotiated.open.run_id, dst_root),
+    };
+    // TRANSFER_RULINGS T2 (a later retry): what the run this one retries
+    // left of each retried entry's place.
+    let retry_places: Option<Arc<crate::claims::RetryPlaces>> = match &local_apply {
+        Some(la) => la.retry_places.clone(),
+        None => negotiated
+            .open
+            .filter
+            .as_ref()
+            .filter(|filter| !filter.retry_places.is_empty())
+            .map(|filter| Arc::new(crate::claims::RetryPlaces::from_wire(&filter.retry_places))),
     };
     let sink: Arc<dyn TransferSink> = match &local_apply {
         Some(la) => Arc::clone(&la.sink),
@@ -5633,6 +5717,11 @@ async fn destination_session_inner(
         // TRANSFER_RULINGS T2: the run's claims, the ones its writers make.
         claims: Arc::clone(&claims),
         clashes: std::sync::Mutex::new(Vec::new()),
+        // TRANSFER_RULINGS T2 (a later retry): the run this one retries
+        // left each entry's place — the local carrier's own, or the list the
+        // session was opened with.
+        retry_places: retry_places.clone(),
+        refused: std::sync::Mutex::new(Vec::new()),
     });
     // ls-5: ONE destination directory-sweep cache for the whole session,
     // shared by both carriers for the same reason the repair state is —
@@ -6672,6 +6761,21 @@ async fn destination_session_inner(
                 ) {
                     contained_failures.record_clash(&clash);
                 }
+                // TRANSFER_RULINGS T2 (a later retry): and each entry not
+                // written because what stands at its place is not shown to
+                // be its own — by its exact name, its destination as it is.
+                for refused in std::mem::take(
+                    &mut *attribute_repair
+                        .refused
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ) {
+                    contained_failures.record_known_failure(
+                        refused.name.text.clone(),
+                        refused.name.raw.clone(),
+                        refused.to_string(),
+                    );
+                }
                 // Review cr-jl4fix2-1: each failure, and its left-in-place
                 // status, by the exact bytes the manifest granted its text.
                 let contained_failures =
@@ -6682,6 +6786,19 @@ async fn destination_session_inner(
                 // read.
                 let failed_paths_unread =
                     contained_failures.wire_failed_unread(&retry_paths, &failed_paths_raw);
+                // TRANSFER_RULINGS T2 (a later retry): and what stands at
+                // each one's place now — every entry that failed, at the
+                // source too — for a later retry to obey.
+                let failed_paths_place = places_at_end(
+                    dst_root,
+                    canonical_dst_root.as_deref(),
+                    &retry_paths,
+                    &failed_paths_raw,
+                    contained_failures.clashes(),
+                    &claims,
+                    retry_places.as_ref(),
+                )
+                .await;
                 // cr-ecm13-3: and the bytes of those that are not text.
                 // cr-ecm37-3: and an account inexact where the report cannot
                 // carry every failure whose disposition is not known.
@@ -6728,6 +6845,7 @@ async fn destination_session_inner(
                     source_ticket: std::mem::take(&mut source_ticket),
                     clashes,
                     clashes_truncated,
+                    failed_paths_place,
                 };
                 // ph-1c: this end is the scorer and its score is now
                 // final — signal terminal state before the send, whose
@@ -7411,6 +7529,14 @@ struct AttributeRepair {
     /// The clashes the diff met: failures of this session, recorded with
     /// the rest when it ends.
     clashes: std::sync::Mutex<Vec<crate::claims::SameFile>>,
+    /// TRANSFER_RULINGS T2 (a later retry): what the run this session's run
+    /// retries left of each entry's place (`FilterSpec.retry_places`), when
+    /// it is such a retry. The diff holds each listed entry to it.
+    retry_places: Option<Arc<crate::claims::RetryPlaces>>,
+    /// The entries the diff did not write because what stands at their
+    /// place is not shown to be their own — failures of this session,
+    /// recorded with the rest when it ends.
+    refused: std::sync::Mutex<Vec<crate::claims::PlaceRefused>>,
 }
 
 /// ls-5: resolve one destination target — `(size, mtime)` when a regular
@@ -7678,6 +7804,53 @@ fn destination_needs(
         _ => DestinationMetadataVerdict::Converged,
     };
     let settled = finalize_need_verdict(status, target.map(|(size, _)| size), metadata);
+    // TRANSFER_RULINGS T2 (a later retry): an entry a retry sends again is
+    // held to what the run it retries found at its place — whatever the
+    // comparison says, for a file vouched for unwritten is accounted to this
+    // name as surely as one written. A place another name's file held is
+    // not touched while anything stands there; one that was empty, or of
+    // which nothing is known, is made only where nothing stands; one that
+    // held the entry's own file is written only while that file is there.
+    // In doubt, the entry stays failed. Its writer is held to the rule found
+    // here, and looks again as it opens (`Claimer::claim_found`).
+    if let Some(places) = repair.retry_places.as_deref() {
+        let name = crate::claims::EntryName::of(
+            &header.relative_path,
+            header.raw_relative_path.as_deref(),
+        );
+        let fact = places.get(&name);
+        let stands = fact.is_some()
+            && (target.is_some() || link_stands || std::fs::symlink_metadata(&dst).is_ok());
+        // Under `--ignore-existing` what stands there is kept and never
+        // written, and a retry passes over it as any run does (cr-ecm13-1) —
+        // unless the run found another name's file there: then it is that
+        // clash, not a file passed over.
+        let passed_over = opts.ignore_existing
+            && stands
+            && !matches!(fact, Some(Some(crate::claims::Place::OtherName(_))));
+        if let Some(fact) = fact.filter(|_| !passed_over) {
+            let holder = identity.and_then(|identity| repair.claims.holder(identity));
+            match crate::claims::place_verdict(&name, fact, stands, identity, holder.as_ref()) {
+                crate::claims::PlaceVerdict::Rule(rule) => repair.claims.set_rule(&name, rule),
+                crate::claims::PlaceVerdict::Clash(clash) => {
+                    repair
+                        .clashes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(clash);
+                    return Ok(NeedVerdict::Skip);
+                }
+                crate::claims::PlaceVerdict::Refused(refused) => {
+                    repair
+                        .refused
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(refused);
+                    return Ok(NeedVerdict::Skip);
+                }
+            }
+        }
+    }
     // TRANSFER_RULINGS T2: a file the diff vouches for without writing it —
     // accepted as up to date, passed over by `--ignore-existing`, or about to
     // have its attributes put right — is claimed here, under this entry's
@@ -9812,6 +9985,8 @@ mod tests {
             phase_probe: LocalPhaseProbe::disabled(),
             claims: Arc::default(),
             clashes: std::sync::Mutex::new(Vec::new()),
+            retry_places: None,
+            refused: std::sync::Mutex::new(Vec::new()),
         };
         let needs = |name: &str| {
             destination_needs(
@@ -9890,6 +10065,114 @@ mod tests {
         );
     }
 
+    /// TRANSFER_RULINGS T2 (a later retry): the diff holds each entry a
+    /// retry sends to what the run it retries found at its place — whatever
+    /// the comparison says: a place found empty, now taken, is refused (in
+    /// doubt it stays failed) and the entry is not needed; a place another
+    /// name's file held is that clash; an empty place is made by its writer
+    /// (`Make`); the entry's own file is written only while it stands
+    /// (`File`). Under `--ignore-existing` what stands there is passed over
+    /// as in any run — but a place another name's file held is still the
+    /// clash. An entry the retry does not list is held to nothing.
+    #[test]
+    fn a_retrys_diff_holds_each_entry_to_what_its_run_found() {
+        use crate::claims::{EntryName, Place, PlaceRule, RetryPlaces};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        for name in ["came.txt", "theirs.txt", "own.txt", "free.txt"] {
+            std::fs::write(tmp.path().join(name), b"stands there").unwrap();
+        }
+        let own =
+            crate::claims::identity_of(&std::fs::metadata(tmp.path().join("own.txt")).unwrap());
+        let mut places = RetryPlaces::new();
+        places.insert(EntryName::of("came.txt", None), Some(Place::Empty));
+        places.insert(
+            EntryName::of("theirs.txt", None),
+            Some(Place::OtherName(EntryName::of("Theirs.txt", None))),
+        );
+        places.insert(EntryName::of("own.txt", None), Some(Place::Own(own)));
+        places.insert(EntryName::of("gone.txt", None), Some(Place::Empty));
+        let places = Arc::new(places);
+        let header = |name: &str| FileHeader {
+            relative_path: name.into(),
+            size: 99,
+            mtime_seconds: 1_700_000_000,
+            permissions: 0o644,
+            checksum: Vec::new(),
+            windows_metadata: None,
+            raw_relative_path: None,
+        };
+        for ignore_existing in [false, true] {
+            let repair = AttributeRepair {
+                enabled: true,
+                repaired: AtomicU64::new(0),
+                left_listed: false,
+                kept: std::sync::Mutex::new(Vec::new()),
+                uncompared: std::sync::Mutex::new(Vec::new()),
+                phase_probe: LocalPhaseProbe::disabled(),
+                claims: Arc::default(),
+                clashes: std::sync::Mutex::new(Vec::new()),
+                retry_places: Some(Arc::clone(&places)),
+                refused: std::sync::Mutex::new(Vec::new()),
+            };
+            let opts = CompareOptions {
+                ignore_existing,
+                ..CompareOptions::default()
+            };
+            let needs = |name: &str| {
+                destination_needs(
+                    &header(name),
+                    tmp.path(),
+                    None,
+                    &opts,
+                    &AtomicBool::new(false),
+                    &repair,
+                    &dir_stat::DirStatCache::default(),
+                )
+                .expect("a verdict")
+            };
+            let came = needs("came.txt");
+            let theirs = needs("theirs.txt");
+            assert_eq!(theirs, NeedVerdict::Skip, "{ignore_existing}");
+            assert_eq!(
+                repair.clashes.lock().unwrap().clone(),
+                vec![crate::claims::SameFile {
+                    name: EntryName::of("theirs.txt", None),
+                    other: EntryName::of("Theirs.txt", None),
+                }],
+                "ignore_existing {ignore_existing}: the clash, not a file passed over"
+            );
+            assert_eq!(came, NeedVerdict::Skip, "{ignore_existing}");
+            let refused: Vec<String> = repair
+                .refused
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|refused| refused.name.text.clone())
+                .collect();
+            if ignore_existing {
+                assert!(
+                    refused.is_empty(),
+                    "passed over, as in any run: {refused:?}"
+                );
+                continue;
+            }
+            assert_eq!(refused, vec!["came.txt".to_string()]);
+            assert!(matches!(needs("gone.txt"), NeedVerdict::Transfer { .. }));
+            assert_eq!(
+                repair.claims.rule(&EntryName::of("gone.txt", None)),
+                Some(PlaceRule::Make)
+            );
+            assert!(matches!(needs("own.txt"), NeedVerdict::Transfer { .. }));
+            #[cfg(unix)]
+            assert_eq!(
+                repair.claims.rule(&EntryName::of("own.txt", None)),
+                own.map(PlaceRule::File)
+            );
+            assert!(matches!(needs("free.txt"), NeedVerdict::Transfer { .. }));
+            assert_eq!(repair.claims.rule(&EntryName::of("free.txt", None)), None);
+        }
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn unsupported_windows_metadata_is_rejected_before_resume_grant() {
@@ -9925,6 +10208,8 @@ mod tests {
                 phase_probe: LocalPhaseProbe::disabled(),
                 claims: Arc::default(),
                 clashes: std::sync::Mutex::new(Vec::new()),
+                retry_places: None,
+                refused: std::sync::Mutex::new(Vec::new()),
             },
             &dir_stat::DirStatCache::default(),
         )
@@ -15158,6 +15443,8 @@ mod own_incomplete_copy_tests {
             phase_probe: LocalPhaseProbe::disabled(),
             claims: Arc::default(),
             clashes: std::sync::Mutex::new(Vec::new()),
+            retry_places: None,
+            refused: std::sync::Mutex::new(Vec::new()),
         }
     }
 

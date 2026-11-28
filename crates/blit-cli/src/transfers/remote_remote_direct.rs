@@ -230,6 +230,7 @@ async fn run_remote_to_remote_direct_inner(
             failed_paths_unread: Vec::new(),
             clashes: Vec::new(),
             clashes_truncated: false,
+            failed_paths_place: Vec::new(),
         };
         let state = DeferredDelegatedState {
             summary,
@@ -420,6 +421,8 @@ mod delegated_options_tests {
             export: None,
             note: None,
             retry_left: false,
+            retry_places: None,
+            retry_clashes: None,
             retry_only_raw: None,
             retry_left_in_place_raw: None,
             retry_unread: None,

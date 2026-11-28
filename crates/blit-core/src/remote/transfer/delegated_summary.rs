@@ -74,6 +74,9 @@ pub fn delegated_summary_from_session(
         // TRANSFER_RULINGS T2: every clash, as the destination carried it.
         clashes: summary.clashes.clone(),
         clashes_truncated: summary.clashes_truncated,
+        // TRANSFER_RULINGS T2 (a later retry): and what stood at each failed
+        // entry's place, as the destination looked.
+        failed_paths_place: summary.failed_paths_place.clone(),
     }
 }
 
@@ -125,6 +128,7 @@ mod tests {
             failed_paths_unread: Vec::new(),
             clashes: Vec::new(),
             clashes_truncated: false,
+            failed_paths_place: Vec::new(),
         }
     }
 

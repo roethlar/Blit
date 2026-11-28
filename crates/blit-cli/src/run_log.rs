@@ -692,6 +692,9 @@ fn finish_record(
                 // no other — the bytes the log heard for its spelling are
                 // another file's.
                 raw: file.raw.as_deref().map(blit_core::raw_name::escape_raw),
+                // TRANSFER_RULINGS T2 (a later retry): and what stood at its
+                // place as the run ended, for its retry to obey.
+                place: file.place.as_ref().map(blit_core::job_log::PlaceAtEnd::of),
                 path: file.path,
                 reason: file.reason.unwrap_or_default(),
             })
@@ -903,6 +906,7 @@ pub fn totals_from_local(summary: &blit_core::transfer_session::LocalMirrorSumma
         left_in_place: summary.left_in_place.clone(),
         left_in_place_truncated: summary.left_in_place_truncated,
         left_in_place_raw: summary.left_in_place_raw.clone(),
+        failed_paths_place: summary.failed_paths_place.clone(),
     }
 }
 
@@ -969,6 +973,7 @@ pub fn totals_from_delegated(summary: &blit_core::generated::DelegatedPullSummar
         left_in_place: summary.left_in_place.clone(),
         left_in_place_truncated: summary.left_in_place_truncated,
         left_in_place_raw: summary.left_in_place_raw.clone(),
+        failed_paths_place: summary.failed_paths_place.clone(),
     }
 }
 
@@ -1128,16 +1133,19 @@ mod tests {
                     path: shown.clone(),
                     reason: "denied".into(),
                     raw: Some("bad\\xff.txt".into()),
+                    place: None,
                 },
                 Failure {
                     path: shown,
                     reason: "duplicate".into(),
                     raw: Some(blit_core::raw_name::escape_raw(b"bad\xfe.txt")),
+                    place: None,
                 },
                 Failure {
                     path: "plain.txt".into(),
                     reason: String::new(),
                     raw: None,
+                    place: None,
                 },
             ]
         );

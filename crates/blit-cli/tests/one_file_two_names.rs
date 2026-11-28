@@ -835,3 +835,273 @@ fn a_mirror_keeps_the_file_it_wrote_through_a_link() {
         );
     }
 }
+
+// ---------------------------------------------------------------------
+// TRANSFER_RULINGS T2 (AC-3): a later retry (`blit jobs retry`) has no claims
+// of the run it retries to meet; that run leaves it the evidence — what stood
+// at each failed name's place as it ended — and the retry obeys it.
+// ---------------------------------------------------------------------
+
+/// The newest run this rig's machine recorded.
+fn last_run(rig: &Rig) -> String {
+    let listed = rig.blit(&["jobs", "list", "--json"]);
+    assert!(listed.status.success(), "{}", rig.said(&listed));
+    let listing: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    listing["jobs"][0]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a run in {listing}"))
+        .to_string()
+}
+
+/// A source file the source end cannot read: it fails there, for a reason
+/// of its own, before its bytes reach the destination.
+fn unreadable(rig: &Rig, name: &str) {
+    fs::set_permissions(
+        rig.src_dir.join(name),
+        std::os::unix::fs::PermissionsExt::from_mode(0o000),
+    )
+    .unwrap();
+}
+
+fn readable(rig: &Rig, name: &str) {
+    fs::set_permissions(
+        rig.src_dir.join(name),
+        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+    )
+    .unwrap();
+}
+
+/// Whether this process can read a file whose mode grants nothing — as
+/// root can, where the guards that rely on such a file cannot fail it.
+fn reads_what_is_denied(dir: &Path) -> bool {
+    let probe = dir.join(".t2-denied-probe");
+    fs::write(&probe, b"x").unwrap();
+    fs::set_permissions(&probe, std::os::unix::fs::PermissionsExt::from_mode(0o000)).unwrap();
+    let read = fs::read(&probe).is_ok();
+    let _ = fs::remove_file(&probe);
+    read
+}
+
+/// `blit jobs retry` of the rig's newest run.
+fn retry_last(rig: &Rig) -> std::process::Output {
+    let run = last_run(rig);
+    rig.blit(&["jobs", "retry", &run])
+}
+
+/// `winner` lands and `loser` fails at the source for a reason of its own;
+/// at the destination the two names are one file. `blit jobs retry` of that
+/// run does not send `loser` — sent, it would be written over the file that
+/// won — and reports it as the clash, exit 2; the winner's bytes stand. With
+/// `retries`, the first run's own retry pass tried `loser` again first.
+fn a_later_retry_leaves_the_winner_on(rig: &Rig, winner: &str, loser: &str, retries: &str) {
+    readable(rig, loser);
+    unreadable(rig, loser);
+    let first = rig.copy(&["--retries", retries, "--retry-wait", "0"]);
+    assert_eq!(first.status.code(), Some(2), "{}", rig.said(&first));
+    let won = fs::read(rig.src_dir.join(winner)).unwrap();
+    assert_eq!(
+        fs::read(rig.dst_dir.join(winner)).unwrap(),
+        won,
+        "{:?}: {winner} landed\n{}",
+        rig.route,
+        rig.said(&first)
+    );
+    readable(rig, loser);
+    let retried = retry_last(rig);
+    assert_eq!(retried.status.code(), Some(2), "{}", rig.said(&retried));
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&retried.stdout),
+        String::from_utf8_lossy(&retried.stderr)
+    );
+    assert!(
+        said.contains(&format!(
+            "not copied: {loser} is the same file as {winner} at the destination"
+        )),
+        "{:?}: the retry names the clash\n{}",
+        rig.route,
+        rig.said(&retried)
+    );
+    assert_eq!(
+        fs::read(rig.dst_dir.join(winner)).unwrap(),
+        won,
+        "{:?}: the winner's bytes stand after the retry\n{}",
+        rig.route,
+        rig.said(&retried)
+    );
+}
+
+/// Two destination names that are hard links to one file. Runs on any Unix
+/// filesystem.
+fn a_later_retry_meets_a_linked_winner_on(route: Route, retries: &str) {
+    let rig = Rig::new(route);
+    if reads_what_is_denied(&rig.src_dir) {
+        eprintln!("could not run: this process reads a file whose mode grants nothing");
+        return;
+    }
+    source(&rig, "x.txt", b"the winner's bytes");
+    source(
+        &rig,
+        "y.txt",
+        b"the other name's bytes, which must not land",
+    );
+    linked(&rig, "x.txt", "y.txt", b"what the destination held");
+    a_later_retry_leaves_the_winner_on(&rig, "x.txt", "y.txt", retries);
+}
+
+#[test]
+fn a_later_retry_does_not_write_a_clash_over_the_winner_on_every_route() {
+    for route in ROUTES {
+        a_later_retry_meets_a_linked_winner_on(route, "0");
+    }
+}
+
+#[test]
+fn a_later_retry_after_a_retry_pass_does_not_write_a_clash_over_the_winner() {
+    for route in ROUTES {
+        a_later_retry_meets_a_linked_winner_on(route, "1");
+    }
+}
+
+/// A failed name that was absent when the run closed, and is a hard link to
+/// the winner when the retry starts, is not written through: the retry makes
+/// a name it found empty only where nothing has come since.
+#[test]
+fn a_later_retry_does_not_write_through_a_link_made_since() {
+    for route in ROUTES {
+        let rig = Rig::new(route);
+        if reads_what_is_denied(&rig.src_dir) {
+            eprintln!("could not run: this process reads a file whose mode grants nothing");
+            return;
+        }
+        source(&rig, "win.txt", b"the winner's bytes");
+        source(
+            &rig,
+            "lose.txt",
+            b"the other name's bytes, which must not land",
+        );
+        unreadable(&rig, "lose.txt");
+        let first = rig.copy(&["--retries", "0"]);
+        assert_eq!(first.status.code(), Some(2), "{}", rig.said(&first));
+        assert!(!rig.dst_dir.join("lose.txt").exists(), "{route:?}");
+        readable(&rig, "lose.txt");
+        fs::hard_link(rig.dst_dir.join("win.txt"), rig.dst_dir.join("lose.txt")).unwrap();
+        let retried = retry_last(&rig);
+        assert_eq!(retried.status.code(), Some(2), "{}", rig.said(&retried));
+        assert_eq!(
+            fs::read(rig.dst_dir.join("win.txt")).unwrap(),
+            b"the winner's bytes",
+            "{route:?}: not written through the link\n{}",
+            rig.said(&retried)
+        );
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&retried.stdout),
+            String::from_utf8_lossy(&retried.stderr)
+        );
+        assert!(
+            said.contains("lose.txt") && said.contains("a retry does not write over it"),
+            "{route:?}: lose.txt is reported\n{}",
+            rig.said(&retried)
+        );
+    }
+}
+
+/// `jobs retry` of a `move` whose clash is unsettled removes nothing from
+/// the source: the move's retry reads the whole source again, and the name
+/// recorded as another name's file is not written while that file stands.
+/// (The winner was taken out of the source after the first run, so nothing
+/// of this retry claims it: only the record can keep the loser off it.)
+#[test]
+fn a_later_retry_of_a_move_keeps_the_source_while_its_clash_stands() {
+    for route in ROUTES {
+        let rig = Rig::new(route);
+        if reads_what_is_denied(&rig.src_dir) {
+            eprintln!("could not run: this process reads a file whose mode grants nothing");
+            return;
+        }
+        source(&rig, "x.txt", b"the winner's bytes");
+        source(
+            &rig,
+            "y.txt",
+            b"the other name's bytes, which must not land",
+        );
+        linked(&rig, "x.txt", "y.txt", b"what the destination held");
+        unreadable(&rig, "y.txt");
+        let first = rig.blit(&[
+            "move",
+            "--yes",
+            "--retries",
+            "0",
+            &rig.src_arg,
+            &rig.dst_arg,
+        ]);
+        assert!(!first.status.success(), "{}", rig.said(&first));
+        assert!(rig.src_dir.join("y.txt").exists(), "{route:?}");
+        readable(&rig, "y.txt");
+        fs::remove_file(rig.src_dir.join("x.txt")).unwrap();
+        let retried = retry_last(&rig);
+        assert_eq!(retried.status.code(), Some(2), "{}", rig.said(&retried));
+        assert!(
+            rig.src_dir.join("y.txt").exists(),
+            "{route:?}: the source keeps y.txt\n{}",
+            rig.said(&retried)
+        );
+        assert_eq!(
+            fs::read(rig.dst_dir.join("x.txt")).unwrap(),
+            b"the winner's bytes",
+            "{route:?}: the winner's bytes stand\n{}",
+            rig.said(&retried)
+        );
+    }
+}
+
+/// The case pair: `Report.txt` lands and `report.txt` fails at the source,
+/// to a destination that folds case; `jobs retry` of that run does not write
+/// `report.txt` over `Report.txt`'s file. Runs only where the source keeps
+/// case apart and the destination folds it, and says so otherwise.
+fn a_later_retry_of_the_case_pair_on(route: Route) {
+    let name = format!("a_later_retry_of_the_case_pair_on({route:?})");
+    let rig = Rig::with_the_source_beside_the_target(route);
+    if reads_what_is_denied(&rig.src_dir) {
+        record_guard(&name, Err("this process reads what is denied".into()));
+        return;
+    }
+    source(&rig, "Report.txt", b"the capital one's bytes");
+    source(&rig, "report.txt", b"the small one's, not the same");
+    let names: Vec<String> = fs::read_dir(&rig.src_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.eq_ignore_ascii_case("report.txt"))
+        .collect();
+    if names.len() != 2 {
+        record_guard(&name, Err("the source does not hold both names".into()));
+        return;
+    }
+    if keeps_case_apart(&rig.dst_dir) {
+        record_guard(&name, Err("the destination keeps case apart".into()));
+        return;
+    }
+    a_later_retry_leaves_the_winner_on(&rig, "Report.txt", "report.txt", "0");
+    record_guard(&name, Ok(()));
+}
+
+#[test]
+fn a_later_retry_of_the_case_pair_to_a_folding_destination_locally() {
+    a_later_retry_of_the_case_pair_on(Route::Local);
+}
+
+#[test]
+fn a_later_retry_of_the_case_pair_to_a_folding_destination_pushed() {
+    a_later_retry_of_the_case_pair_on(Route::Push);
+}
+
+#[test]
+fn a_later_retry_of_the_case_pair_to_a_folding_destination_pulled() {
+    a_later_retry_of_the_case_pair_on(Route::Pull);
+}
+
+#[test]
+fn a_later_retry_of_the_case_pair_to_a_folding_destination_daemon_to_daemon() {
+    a_later_retry_of_the_case_pair_on(Route::DaemonToDaemon);
+}

@@ -103,6 +103,11 @@ pub struct RunTotals {
     /// The same for names that are not UTF-8, by their exact bytes (review
     /// cr-jl4fix2-1).
     pub left_in_place_raw: Vec<Vec<u8>>,
+    /// TRANSFER_RULINGS T2 (a later retry): what stood at each failed file's
+    /// place at the destination as the run ended, at the place of each of
+    /// `failed_paths` (`TransferSummary.failed_paths_place`); a shorter list
+    /// leaves the rest not known.
+    pub failed_paths_place: Vec<crate::generated::FailedPlace>,
 }
 
 impl RunTotals {
@@ -121,6 +126,13 @@ impl RunTotals {
         other_raw.resize(other.failed_paths.len(), Vec::new());
         self.failed_paths_raw
             .resize(self.failed_paths.len(), Vec::new());
+        // TRANSFER_RULINGS T2 (a later retry): the places stay at their
+        // paths' places — those a list did not reach, not known.
+        let mut other_place = other.failed_paths_place;
+        other_place.resize(other.failed_paths.len(), Default::default());
+        self.failed_paths_place
+            .resize(self.failed_paths.len(), Default::default());
+        self.failed_paths_place.extend(other_place);
         self.failed_paths.extend(other.failed_paths);
         self.failed_paths_raw.extend(other_raw);
         self.failed_paths_truncated |= other.failed_paths_truncated;
@@ -147,6 +159,9 @@ pub struct FailedFile {
     /// does not say (cr-ecm35-5): a file past the reason cap missing from a
     /// left-in-place list that was cut short.
     pub left_in_place: Option<bool>,
+    /// TRANSFER_RULINGS T2 (a later retry): what stood at its place at the
+    /// destination as the run ended — `None` where that is not known.
+    pub place: Option<crate::claims::Place>,
 }
 
 impl RunTotals {
@@ -166,6 +181,23 @@ impl RunTotals {
         let left = |path: &str, raw: Option<&[u8]>| match raw {
             Some(bytes) => left_raw.contains(bytes),
             None => left_text.contains(path),
+        };
+        // TRANSFER_RULINGS T2 (a later retry): each failed path's place, by
+        // its identity — the report's entries name their files by it too.
+        let places: std::collections::HashMap<(&str, &[u8]), &crate::generated::FailedPlace> = self
+            .failed_paths
+            .iter()
+            .enumerate()
+            .filter_map(|(at, path)| {
+                let place = self.failed_paths_place.get(at)?;
+                let bytes = self.failed_paths_raw.get(at).map_or(&[][..], Vec::as_slice);
+                Some(((path.as_str(), bytes), place))
+            })
+            .collect();
+        let place_of = |path: &str, raw: Option<&[u8]>| {
+            places
+                .get(&(path, raw.unwrap_or_default()))
+                .and_then(|place| crate::claims::place_from_wire(place))
         };
         let mut files: Vec<FailedFile> = Vec::new();
         // cr-ecm36-4: by hash, not by searching the list for each — a run of
@@ -190,6 +222,7 @@ impl RunTotals {
             let left_here = failure.left_in_place || left(&failure.relative_path, raw.as_deref());
             files.push(FailedFile {
                 left_in_place: (left_here || !failure.left_unknown).then_some(left_here),
+                place: place_of(&failure.relative_path, raw.as_deref()),
                 path: failure.relative_path.clone(),
                 raw,
                 reason: Some(failure.reason.clone()),
@@ -220,6 +253,10 @@ impl RunTotals {
             };
             files.push(FailedFile {
                 left_in_place,
+                place: self
+                    .failed_paths_place
+                    .get(index)
+                    .and_then(crate::claims::place_from_wire),
                 path: path.clone(),
                 raw,
                 reason: None,
@@ -255,6 +292,7 @@ impl From<&TransferSummary> for RunTotals {
             left_in_place: summary.left_in_place.clone(),
             left_in_place_truncated: summary.left_in_place_truncated,
             left_in_place_raw: summary.left_in_place_raw.clone(),
+            failed_paths_place: summary.failed_paths_place.clone(),
         }
     }
 }
@@ -890,8 +928,19 @@ impl RunLog {
             // account names by its text alone IS a text name (peers of one
             // contract carry the bytes of every name that is not text), and
             // the bytes heard live for its spelling are another file's.
+            // TRANSFER_RULINGS T2 (a later retry): and, after them, what
+            // stood at each failed file's place as the run ended — seen live
+            // or not, for the place is known only now.
+            let mut places = Vec::new();
             for file in totals.failed_files() {
                 let raw = file.raw.as_deref().map(crate::raw_name::escape_raw);
+                if let Some(place) = &file.place {
+                    places.push(EventBody::FilePlace {
+                        path: file.path.clone(),
+                        raw: raw.clone(),
+                        place: crate::job_log::PlaceAtEnd::of(place),
+                    });
+                }
                 if failed.insert((file.path.clone(), raw.clone())) {
                     let left_in_place = file.left_in_place;
                     bodies.push(EventBody::FileFailed {
@@ -904,6 +953,7 @@ impl RunLog {
                     });
                 }
             }
+            bodies.extend(places);
             if totals.failed_paths_truncated {
                 bodies.push(EventBody::Diagnostic {
                     message: format!(
@@ -1242,6 +1292,64 @@ mod tests {
             })
             .collect();
         assert_eq!(raws, [Some(crate::raw_name::escape_raw(b"dup\xff.bin"))]);
+    }
+
+    /// TRANSFER_RULINGS T2 (a later retry): a log closes with what stood at
+    /// each failed file's place as the run ended (`file-place`), each by the
+    /// identity its failure has — the place the summary carries at its
+    /// path's place; one the summary does not know is not said.
+    #[tokio::test]
+    async fn a_log_closes_with_each_failed_files_place() {
+        use crate::claims::{place_to_wire, EntryName, Place};
+        use crate::job_log::{open_log, LogLine, PlaceAtEnd};
+        let dir = tempfile::tempdir().unwrap();
+        let log = RunLog::new(
+            Some(LogPlace {
+                dir: dir.path().to_path_buf(),
+                participant: "m1".into(),
+                keep: DEFAULT_KEEP,
+                finished: None,
+            }),
+            "0123456789abcdef0123456789abcdef",
+        );
+        log.start(Role::Initiator, RunInfo::default(), None);
+        let summary = TransferSummary {
+            files_failed: 3,
+            failed_paths: vec!["y.txt".into(), "e.txt".into(), "u.txt".into()],
+            failed_paths_place: vec![
+                place_to_wire(Some(&Place::OtherName(EntryName::of("x.txt", None)))),
+                place_to_wire(Some(&Place::Empty)),
+                place_to_wire(None),
+            ],
+            ..TransferSummary::default()
+        };
+        let report = log
+            .close(Outcome::Failed, None, Some(RunTotals::from(&summary)))
+            .await
+            .expect("a report");
+        let places: Vec<(String, PlaceAtEnd)> = open_log(&report.path.expect("a log"))
+            .unwrap()
+            .filter_map(|line| match line.unwrap() {
+                LogLine::Event(event) => match event.body {
+                    EventBody::FilePlace { path, place, .. } => Some((path, place)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            places,
+            vec![
+                (
+                    "y.txt".to_string(),
+                    PlaceAtEnd::OtherName {
+                        path: "x.txt".into(),
+                        raw: None
+                    }
+                ),
+                ("e.txt".to_string(), PlaceAtEnd::Empty),
+            ]
+        );
     }
 
     /// cr-ecm34-5: a run whose log heard no name live — its account only

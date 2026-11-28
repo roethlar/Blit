@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- `blit jobs retry` of a run in which two names were one file at the
+  destination sent the second name again and wrote it over the first. A
+  run now records what stood at each failed file's place, and its retry
+  keeps to it: such a name is not sent, an empty place is made only if it
+  is still empty, and a file is written only while it is the same file.
 - A daemon checked the path a request named and then read by that path: a
   directory in a module exchanged for a symbolic link in between had what
   the link pointed to served. A served file is read beneath the directory
