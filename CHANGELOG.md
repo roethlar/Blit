@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- `mirror`'s deleting began from the destination's path, looked up again:
+  where that path had been given to another directory since the run
+  began, files in that one were deleted — on a daemon, through a link put
+  there, a file outside the module. It begins from the directory the run
+  holds, and deletes nothing if the path no longer leads there.
 - A daemon pulling from another daemon checked its destination's path and
   then wrote by that path: a link put there in between had the whole tree
   written where it led, outside the module. It writes beneath the

@@ -279,31 +279,146 @@ pub fn execute_deletion_plan_beneath(
     options: DeletionOptions<'_>,
     removed: &mut dyn FnMut(&Path, bool),
 ) -> Result<DeletionStats, DeletionError> {
+    execute_deletion_plan_held(files, dirs, named_root, None, options, removed)
+}
+
+/// [`execute_deletion_plan_beneath`], starting from the root the run HOLDS
+/// where it holds one (TREE_FIDELITY D10, slice 2): `held`, the
+/// destination's root as its writers hold it ([`crate::copy::Within`]) —
+/// held where it was judged, by a daemon's resolver beneath its module or
+/// by the run as it began. Each entry is then removed by its name in its
+/// directory, reached a name at a time from THAT directory, never from the
+/// root's path looked up again (the plan itself is the caller's to have
+/// made of that root: [`the_root_is_the_one_held`]). Reached again by its
+/// canonical path as the pass began, a root whose path had been given to
+/// another directory had that directory's entries deleted — and one given
+/// a link out, those of wherever the link led. Where nothing is held —
+/// `held` `None`, a destination that is one file, and off Unix — as
+/// [`execute_deletion_plan_beneath`] has it.
+pub(crate) fn execute_deletion_plan_held(
+    files: &[PathBuf],
+    dirs: &[PathBuf],
+    named_root: &Path,
+    held: Option<&crate::copy::Within>,
+    options: DeletionOptions<'_>,
+    removed: &mut dyn FnMut(&Path, bool),
+) -> Result<DeletionStats, DeletionError> {
     #[cfg(unix)]
-    if let (Some(canonical), DirectoryMode::EmptyOnly { tolerate_nonempty }) =
-        (options.canonical_root, options.directory_mode)
-    {
-        return remove_beneath(
-            files,
-            dirs,
-            named_root,
-            canonical,
-            tolerate_nonempty,
-            &options,
-            removed,
-        );
+    if let DirectoryMode::EmptyOnly { tolerate_nonempty } = options.directory_mode {
+        if let Some(beneath) = held.and_then(|within| HeldRoot::of(within, named_root)) {
+            return remove_beneath(
+                files,
+                dirs,
+                named_root,
+                Some(beneath),
+                tolerate_nonempty,
+                &options,
+                removed,
+            );
+        }
+        if options.canonical_root.is_some() {
+            return remove_beneath(
+                files,
+                dirs,
+                named_root,
+                None,
+                tolerate_nonempty,
+                &options,
+                removed,
+            );
+        }
     }
-    let _ = named_root;
+    let _ = (named_root, held);
     execute_deletion_plan_reporting(files, dirs, options, removed)
 }
 
-/// [`execute_deletion_plan_beneath`]'s removal by held parent (Unix).
+/// TREE_FIDELITY D10 (slice 2): where a pass's root is, as the run holds it:
+/// the directory held, its canonical path, and where the root the plan
+/// names lies beneath it (nothing, when it is that directory).
+#[cfg(unix)]
+struct HeldRoot<'a> {
+    directory: &'a std::os::unix::io::OwnedFd,
+    canonical: &'a Path,
+    place: PathBuf,
+}
+
+#[cfg(unix)]
+impl<'a> HeldRoot<'a> {
+    /// `named_root` as `within` holds it, or `None` where it holds no
+    /// directory or the path lies beneath neither of its names.
+    fn of(within: &'a crate::copy::Within, named_root: &Path) -> Option<Self> {
+        Some(Self {
+            directory: within.held_directory()?,
+            canonical: within.path(),
+            place: within.place(named_root)?,
+        })
+    }
+}
+
+/// TREE_FIDELITY D10 (slice 2): whether `named_root`'s path still leads to
+/// the directory `within` holds at its place — the directory reached from
+/// the one held, a name at a time and never through a link, is the one the
+/// path names now (device and file number; nothing at either is the same
+/// nothing). Asked as a `mirror` pass begins, before its plan is made by
+/// that path: not so, the refusal of the pass — what the path names is not
+/// the destination this run holds, and a plan made of it is not one to
+/// apply there. `Ok` where nothing is held to be asked.
+pub(crate) fn the_root_is_the_one_held(
+    named_root: &Path,
+    within: Option<&crate::copy::Within>,
+    operation: &'static str,
+) -> Result<(), DeletionError> {
+    #[cfg(unix)]
+    if let Some(held) = within.and_then(|within| HeldRoot::of(within, named_root)) {
+        return held
+            .leads_here(named_root)
+            .map_err(|source| DeletionError::Containment {
+                operation,
+                target: named_root.to_path_buf(),
+                source,
+            });
+    }
+    let _ = (named_root, within, operation);
+    Ok(())
+}
+
+#[cfg(unix)]
+impl HeldRoot<'_> {
+    /// `Ok` when `named_root`'s path leads now to the root reached from the
+    /// directory held; the refusal when it leads elsewhere.
+    fn leads_here(&self, named_root: &Path) -> Result<(), eyre::Report> {
+        use std::os::unix::fs::MetadataExt as _;
+        let not_there = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+        let reached_is = match anchored::identity_beneath(self.directory, &self.place) {
+            Ok(identity) => Some(identity),
+            Err(error) if not_there(&error) => None,
+            Err(error) => return Err(eyre::Report::new(error)),
+        };
+        let named_is = match std::fs::metadata(named_root) {
+            Ok(found) => Some((found.dev(), found.ino())),
+            Err(error) if not_there(&error) => None,
+            Err(error) => return Err(eyre::Report::new(error)),
+        };
+        if reached_is != named_is {
+            return Err(eyre::eyre!(
+                "{} is no longer the directory this run holds: something else has been put at \
+                 its path",
+                named_root.display()
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// [`execute_deletion_plan_held`]'s removal by held parent (Unix): from the
+/// root the run holds (`held`), or — where it holds none — from the
+/// canonical root, opened from `/` a name at a time as the pass begins.
 #[cfg(unix)]
 fn remove_beneath(
     files: &[PathBuf],
     dirs: &[PathBuf],
     named_root: &Path,
-    canonical: &Path,
+    held: Option<HeldRoot<'_>>,
     tolerate_nonempty: bool,
     options: &DeletionOptions<'_>,
     removed: &mut dyn FnMut(&Path, bool),
@@ -314,13 +429,38 @@ fn remove_beneath(
         target: target.to_path_buf(),
         source,
     };
-    // R46-F3's check, once for the pass: the root the plan names lies in the
-    // canonical root. Below it nothing is looked up by its path again.
-    crate::path_safety::verify_contained(canonical, named_root)
-        .map_err(|source| containment(named_root, source))?;
-    let named = crate::path_safety::canonical_target_path(named_root)
-        .map_err(|source| containment(named_root, source))?;
-    let mut remover = Remover::below(canonical);
+    let (named, mut remover) = match held {
+        // TREE_FIDELITY D10: from the root as the run holds it — nothing is
+        // looked up by its path.
+        Some(held) => {
+            let root = held
+                .directory
+                .try_clone()
+                .map_err(|source| DeletionError::Filesystem {
+                    operation,
+                    action: "hold the root",
+                    target: named_root.to_path_buf(),
+                    source,
+                })?;
+            (
+                held.canonical.join(&held.place),
+                Remover::held(held.canonical, anchored::Passage::held(root)),
+            )
+        }
+        None => {
+            let canonical = options
+                .canonical_root
+                .expect("a pass by path has a canonical root");
+            // R46-F3's check, once for the pass: the root the plan names
+            // lies in the canonical root. Below it nothing is looked up by
+            // its path again.
+            crate::path_safety::verify_contained(canonical, named_root)
+                .map_err(|source| containment(named_root, source))?;
+            let named = crate::path_safety::canonical_target_path(named_root)
+                .map_err(|source| containment(named_root, source))?;
+            (named, Remover::below(canonical))
+        }
+    };
     let filesystem_error =
         |action: &'static str, target: &Path, source: std::io::Error| DeletionError::Filesystem {
             operation,
@@ -498,6 +638,18 @@ impl Remover {
             #[cfg(unix)]
             root: None,
             #[cfg(unix)]
+            held: None,
+        }
+    }
+
+    /// TREE_FIDELITY D10 (slice 2): a remover for entries below
+    /// `canonical_root` that starts from `root`, that directory as a run
+    /// holds it — never opened by its path.
+    #[cfg(unix)]
+    fn held(canonical_root: &Path, root: anchored::Passage) -> Self {
+        Self {
+            canonical_root: canonical_root.to_path_buf(),
+            root: Some(root),
             held: None,
         }
     }
@@ -2262,6 +2414,12 @@ mod anchored {
             Ok(dir)
         }
 
+        /// TREE_FIDELITY D10 (slice 2): a directory someone else reached
+        /// and holds — `fd`, its own descriptor for it.
+        pub(super) fn held(fd: OwnedFd) -> Self {
+            Self { fd }
+        }
+
         /// The same directory, held once more: a descriptor of its own
         /// for the same open directory, whatever has become of its path.
         pub(super) fn try_clone(&self) -> io::Result<Self> {
@@ -2325,6 +2483,36 @@ mod anchored {
         fn descriptor(&self) -> RawFd {
             self.fd.as_raw_fd()
         }
+    }
+
+    /// TREE_FIDELITY D10 (slice 2): which directory `below` names beneath
+    /// the one `held` holds — each name opened in the one before it, never
+    /// through a link — by its device and number; `held` itself when
+    /// `below` is empty.
+    pub(super) fn identity_beneath(held: &OwnedFd, below: &Path) -> io::Result<(u64, u64)> {
+        let mut here: Option<Passage> = None;
+        for component in below.components() {
+            let Component::Normal(name) = component else {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            };
+            let name = CString::new(name.as_bytes())?;
+            // SAFETY: the descriptor is open for the length of the call and
+            // `name` is a NUL-terminated string that outlives it; `openat`
+            // reads both and keeps neither.
+            let fd = unsafe {
+                libc::openat(
+                    here.as_ref().map_or(held.as_raw_fd(), ByName::descriptor),
+                    name.as_ptr(),
+                    TO_SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            here = Some(Passage::from_descriptor(fd)?);
+        }
+        let version = match &here {
+            Some(reached) => reached.version()?,
+            None => version_held(held)?,
+        };
+        Ok((version.device, version.inode))
     }
 
     /// How many links one path's resolution follows before the system

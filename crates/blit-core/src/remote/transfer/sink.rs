@@ -1543,6 +1543,14 @@ pub trait TransferSink: Send + Sync {
 
     /// Destination root path (if applicable).
     fn root(&self) -> &Path;
+
+    /// TREE_FIDELITY D10 (slice 2): the destination's root as this sink
+    /// holds it — what its writers write beneath, and where `mirror`'s
+    /// delete pass starts — or `None` for a sink that holds none (no
+    /// filesystem of its own, or a root it could not hold).
+    fn held_root(&self) -> Option<Arc<crate::copy::Within>> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2793,6 +2801,10 @@ impl TransferSink for FsTransferSink {
 
     fn root(&self) -> &Path {
         &self.dst_root
+    }
+
+    fn held_root(&self) -> Option<Arc<crate::copy::Within>> {
+        self.within.clone()
     }
 }
 

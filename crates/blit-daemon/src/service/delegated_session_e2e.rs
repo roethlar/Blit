@@ -1183,12 +1183,14 @@ async fn run_delegated_into(
 /// TREE_FIDELITY D12 (slice 2), the real delegated service: once a delegated
 /// pull's destination is judged and held — before the connection to the
 /// source — `at`, a directory of the module, is moved aside to `at.saved`
-/// and its path given a link to `to`, or another directory.
+/// and its path given a link to `to`, or another directory (with
+/// `victims`, holding a `victim.txt` of its own).
 #[cfg(unix)]
 fn given_to_another_once_held(
     at: &std::path::Path,
     to: &std::path::Path,
     a_link: bool,
+    victims: bool,
 ) -> impl Drop {
     struct Cleared(PathBuf);
     impl Drop for Cleared {
@@ -1212,6 +1214,9 @@ fn given_to_another_once_held(
                     std::os::unix::fs::symlink(&to, &hook_at).expect("a link in its place");
                 } else {
                     std::fs::create_dir(&hook_at).expect("another directory in its place");
+                    if victims {
+                        std::fs::write(hook_at.join("victim.txt"), b"keep").unwrap();
+                    }
                 }
             }),
         ));
@@ -1243,7 +1248,7 @@ async fn a_delegated_destination_is_written_beneath_the_root_its_check_held() {
         let outside = outside.path().canonicalize().expect("canonical outside");
         let at = dst.root.join("d");
         std::fs::create_dir_all(&at).unwrap();
-        let _seam = given_to_another_once_held(&at, &outside, a_link);
+        let _seam = given_to_another_once_held(&at, &outside, a_link, false);
         let dst_path = if missing { "d/new/deeper" } else { "d" };
         let events =
             run_delegated_into(dst.port, src.port, "dstmod", dst_path, spec("srcmod")).await;
@@ -1271,6 +1276,61 @@ async fn a_delegated_destination_is_written_beneath_the_root_its_check_held() {
             "{case}: {:?}",
             walkdir_entries(&dst.root)
         );
+        src.stop().await;
+        dst.stop().await;
+    }
+}
+
+/// TREE_FIDELITY D10 (slice 2), the real delegated service: a daemon
+/// pulling from another under `mirror` deletes nothing in what took its
+/// destination's path once it held it — a link out of the module, or
+/// another directory, each holding a file the source does not have — nor
+/// in the directory it held, which has one too: the delete pass starts
+/// from the root held and refuses a root whose path names something else.
+/// Its delete pass reaching the root again by its path, the other
+/// directory's file was deleted — and, before the destination was held,
+/// the session held whatever the path named and deleted there.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegated_mirror_deletes_nothing_in_what_took_its_destinations_path() {
+    for a_link in [false, true] {
+        let case = format!("a link {a_link}");
+        let src = Daemon::start("srcmod", false).await;
+        let dst = Daemon::start("dstmod", true).await;
+        write_tree(&src.root, SRC_TREE);
+        let outside = tempfile::tempdir().expect("outside");
+        let outside = outside.path().canonicalize().expect("canonical outside");
+        std::fs::write(outside.join("victim.txt"), b"keep").unwrap();
+        let at = dst.root.join("d");
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("victim.txt"), b"keep").unwrap();
+        let _seam = given_to_another_once_held(&at, &outside, a_link, true);
+        let events = run_delegated_into(
+            dst.port,
+            src.port,
+            "dstmod",
+            "d",
+            TransferOperationSpec {
+                mirror_mode: MirrorMode::All as i32,
+                ..spec("srcmod")
+            },
+        )
+        .await;
+        let kept = |path: &std::path::Path| std::fs::read(path).ok() == Some(b"keep".to_vec());
+        assert!(
+            kept(&outside.join("victim.txt")),
+            "{case}: nothing outside the module is deleted: {events:?}"
+        );
+        assert!(
+            kept(&dst.root.join("d.saved/victim.txt")),
+            "{case}: nothing in the root held by a plan made of another: {events:?}"
+        );
+        if !a_link {
+            assert!(
+                kept(&at.join("victim.txt")),
+                "{case}: nothing in the directory put at its path: {events:?}"
+            );
+        }
         src.stop().await;
         dst.stop().await;
     }

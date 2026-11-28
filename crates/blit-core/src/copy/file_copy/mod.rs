@@ -727,13 +727,22 @@ impl Within {
         self.parents.len()
     }
 
+    /// The directory held — the canonical root, or its deepest part that
+    /// stood when it was held — or `None` where none is (a destination that
+    /// is one file). TREE_FIDELITY D10 (slice 2): `mirror`'s delete pass
+    /// starts from it.
+    #[cfg(unix)]
+    pub(crate) fn held_directory(&self) -> Option<&std::os::unix::io::OwnedFd> {
+        self.held.as_deref()
+    }
+
     /// Where `at` lies beneath the root by its path alone — beneath the name
     /// the transfer gave its root, or beneath the canonical root — or `None`
     /// where it lies beneath neither so. Nothing is looked up, and nothing
     /// remembered: what the path names is the kernel's to find, from the
     /// root held.
     #[cfg_attr(not(unix), allow(dead_code))]
-    fn place(&self, at: &Path) -> Option<std::path::PathBuf> {
+    pub(crate) fn place(&self, at: &Path) -> Option<std::path::PathBuf> {
         if let Some((named, tail)) = &self.named {
             if let Ok(beneath) = at.strip_prefix(named) {
                 return Some(if beneath.as_os_str().is_empty() {

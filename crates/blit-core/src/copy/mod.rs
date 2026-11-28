@@ -45,7 +45,8 @@ pub use file_copy::{create_dirs_within, Within};
 pub use file_copy::{create_regular, create_regular_within, open_regular, open_to_read};
 #[cfg(all(test, unix))]
 pub(crate) use file_copy::{
-    exchange_for_a_link_before_the_write_opens, kernel_walk_switched, EACH_WAY,
+    exchange_for_a_link_before_the_write_opens, kernel_walk_switched, BEFORE_A_WRITE_OPENS,
+    EACH_WAY,
 };
 #[cfg(unix)]
 pub use file_copy::{fresh_partial, fresh_partial_ready, make_partial_private};

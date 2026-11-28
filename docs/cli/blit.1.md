@@ -633,7 +633,11 @@ filter is given, `mirror`'s question says so.
 Each entry is deleted by its name in the directory that holds it, never
 through a symbolic link: if a directory on the way to it has become a
 link since the destination was read, the deleting stops there with an
-error, and nothing the link points to is touched. (On Windows an entry is
+error, and nothing the link points to is touched. The deleting starts
+from the destination's directory as the run took hold of it — on a daemon,
+where the request was found to name it — never from its path again: if
+that path has been given to another directory or to a link since,
+`mirror` deletes nothing and ends with an error. (On Windows an entry is
 still checked and deleted by its path.)
 
 `mirror` does not take `--files-from`: a list chooses files, and a mirror
