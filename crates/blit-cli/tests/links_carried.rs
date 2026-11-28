@@ -459,3 +459,328 @@ fn a_macos_destination_says_each_link_it_does_not_make() {
     assert_eq!(failure["link"], true, "{what}");
     assert_eq!(failure["link_failure"], "not_on_this_system", "{what}");
 }
+
+/// AC-5's routes: locally and through a daemon.
+const LOCAL_AND_DAEMON: [Route; 2] = [Route::Local, Route::Push];
+
+/// Say that a guard's case was NOT run, and why — in one write to the
+/// process's own stderr, past the harness's capture, for the gate to see.
+fn not_run(guard: &str, route: Route, case: &str, why: &str) {
+    use std::io::Write as _;
+    let notice = format!("{guard} {route:?}: the {case} was NOT run — {why}\n");
+    let _ = std::io::stderr().write_all(notice.as_bytes());
+}
+
+/// What D7 pairs, at the source and at the destination: a link where a link
+/// holding another target stands; a link where a file stands; a link where a
+/// directory stands, holding a file and a child the filter leaves out; and a
+/// file where a link to a file stands.
+fn in_the_way(src: &Path, dst: &Path) {
+    symlink("new-1", src.join("over-link")).unwrap();
+    symlink("new-2", src.join("over-file")).unwrap();
+    symlink("new-3", src.join("over-dir")).unwrap();
+    fs::write(src.join("through.txt"), b"the source's").unwrap();
+    symlink("old", dst.join("over-link")).unwrap();
+    fs::write(dst.join("over-file"), b"a file").unwrap();
+    fs::create_dir_all(dst.join("over-dir")).unwrap();
+    fs::write(dst.join("over-dir/inner.txt"), b"inner").unwrap();
+    fs::write(dst.join("over-dir/x.keep"), b"excluded").unwrap();
+    fs::write(dst.join("backing.txt"), b"before").unwrap();
+    symlink("backing.txt", dst.join("through.txt")).unwrap();
+}
+
+fn holds(path: &Path) -> Vec<u8> {
+    fs::read_link(path)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+        .as_os_str()
+        .as_bytes()
+        .to_vec()
+}
+
+/// AC-5 (D7, D8): under `copy` and `mirror`, locally and through a daemon,
+/// with a child the filter leaves out: a link holding another target is
+/// replaced; a file is replaced by the link; a directory is never replaced —
+/// that entry fails, said as a link's, exit 2 — and what it holds is kept,
+/// the excluded child too; a file the source has where a link stands is
+/// written through it, and `mirror` keeps the file it was written to.
+#[cfg(target_os = "linux")]
+#[test]
+fn what_stands_at_a_links_name_is_replaced_or_kept_as_d7_says() {
+    for route in LOCAL_AND_DAEMON {
+        let rig = Rig::new(route);
+        for verb in ["copy", "mirror"] {
+            let (src, dst, src_arg, dst_arg) = rig.case(verb);
+            in_the_way(&src, &dst);
+            let output = rig.run(verb, &["--json", "--exclude", "*.keep"], &src_arg, &dst_arg);
+            let what = format!("{verb}: {}", rig.said(&output));
+            assert_eq!(output.status.code(), Some(2), "{what}");
+            assert_eq!(holds(&dst.join("over-link")), b"new-1", "{what}");
+            assert_eq!(holds(&dst.join("over-file")), b"new-2", "{what}");
+            assert!(dst.join("over-dir").is_dir(), "{what}: never replaced");
+            assert_eq!(fs::read(dst.join("over-dir/inner.txt")).unwrap(), b"inner");
+            assert_eq!(fs::read(dst.join("over-dir/x.keep")).unwrap(), b"excluded");
+            assert_eq!(holds(&dst.join("through.txt")), b"backing.txt", "{what}");
+            assert_eq!(
+                fs::read(dst.join("backing.txt")).unwrap(),
+                b"the source's",
+                "{what}: written through the link, and kept"
+            );
+            let summary = rig.json(&output);
+            assert_eq!(summary["links_made"], 2, "{what}");
+            assert_eq!(summary["files_failed"], 1, "{what}");
+            let failed = summary["failures"]
+                .as_array()
+                .and_then(|failures| {
+                    failures
+                        .iter()
+                        .find(|failure| failure["relative_path"] == "over-dir")
+                })
+                .unwrap_or_else(|| panic!("over-dir is said: {what}"))
+                .clone();
+            assert_eq!(failed["link"], true, "{what}");
+        }
+    }
+}
+
+/// AC-5 (D7): `--ignore-existing` keeps whatever stands at a link's name, of
+/// any kind — a link holding another target, a file, a directory — under
+/// `copy` and `mirror`, locally and through a daemon. The directory is kept
+/// as it is without the option: its link fails (exit 2), and all it holds is
+/// protected from the mirror's deletion; nothing else fails.
+#[cfg(target_os = "linux")]
+#[test]
+fn ignore_existing_keeps_whatever_stands_at_a_links_name() {
+    for route in LOCAL_AND_DAEMON {
+        let rig = Rig::new(route);
+        for verb in ["copy", "mirror"] {
+            let (src, dst, src_arg, dst_arg) = rig.case(verb);
+            in_the_way(&src, &dst);
+            symlink("made", src.join("fresh")).unwrap();
+            let output = rig.run(verb, &["--json", "--ignore-existing"], &src_arg, &dst_arg);
+            let what = format!("{verb}: {}", rig.said(&output));
+            assert_eq!(output.status.code(), Some(2), "{what}");
+            assert_eq!(holds(&dst.join("over-link")), b"old", "{what}");
+            assert_eq!(
+                fs::read(dst.join("over-file")).unwrap(),
+                b"a file",
+                "{what}"
+            );
+            assert!(dst.join("over-dir/inner.txt").is_file(), "{what}");
+            assert_eq!(fs::read(dst.join("backing.txt")).unwrap(), b"before");
+            assert_eq!(holds(&dst.join("fresh")), b"made", "{what}");
+            let summary = rig.json(&output);
+            assert_eq!(summary["links_made"], 1, "{what}");
+            assert_eq!(summary["files_failed"], 1, "{what}: the directory's link");
+            assert!(dst.join("over-dir/x.keep").is_file(), "{what}");
+        }
+    }
+}
+
+/// AC-5 (D7, D9): a local `--dry-run` says how many links it would make —
+/// the three it would replace among them — and that the directory stands in
+/// the way, and changes nothing; a mirror's dry run says it would delete
+/// what the run then deletes — what a replaced link led to among it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_local_dry_run_says_what_it_would_replace_and_changes_nothing() {
+    let rig = Rig::new(Route::Local);
+    for verb in ["copy", "mirror"] {
+        let (src, dst, src_arg, dst_arg) = rig.case(verb);
+        in_the_way(&src, &dst);
+        symlink("new", src.join("swap")).unwrap();
+        symlink("extra", dst.join("swap")).unwrap();
+        fs::create_dir_all(dst.join("extra")).unwrap();
+        fs::write(dst.join("extra/x"), b"x").unwrap();
+        let output = rig.run(verb, &["--json", "--dry-run"], &src_arg, &dst_arg);
+        let what = format!("{verb}: {}", rig.said(&output));
+        assert_eq!(output.status.code(), Some(2), "{what}");
+        let summary = rig.json(&output);
+        assert_eq!(summary["links_made"], 3, "{what}");
+        assert_eq!(summary["files_failed"], 1, "{what}");
+        assert_eq!(holds(&dst.join("over-link")), b"old", "{what}");
+        assert_eq!(holds(&dst.join("swap")), b"extra", "{what}");
+        assert_eq!(fs::read(dst.join("over-file")).unwrap(), b"a file");
+        assert_eq!(fs::read(dst.join("backing.txt")).unwrap(), b"before");
+        assert!(dst.join("over-dir/x.keep").is_file() && dst.join("extra/x").is_file());
+        if verb == "mirror" {
+            let run = rig.run(verb, &["--json"], &src_arg, &dst_arg);
+            let done = rig.json(&run);
+            assert!(!dst.join("extra").exists(), "{}", rig.said(&run));
+            for count in ["deleted_files", "deleted_dirs", "links_made"] {
+                assert_eq!(
+                    summary[count],
+                    done[count],
+                    "{count}: the dry run says what the run does: {what}\n{}",
+                    rig.said(&run)
+                );
+            }
+        }
+    }
+}
+
+/// AC-5 (D8): what a run wrote or accepted through destination links is not
+/// deleted by its `mirror`, nor anything on the way to it: a source file
+/// `report` written through `report -> middle -> backing` leaves `backing`,
+/// holding the bytes, and `middle`; a source's empty `album/` accepted
+/// through `album -> storage` keeps the empty `storage/`. What the source
+/// lacks otherwise goes. Locally the keeping is said.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mirror_keeps_what_it_wrote_or_accepted_through_a_link_and_the_way_to_it() {
+    for route in LOCAL_AND_DAEMON {
+        let rig = Rig::new(route);
+        let (src, dst, src_arg, dst_arg) = rig.case("way");
+        fs::write(src.join("report"), b"delivered").unwrap();
+        fs::create_dir_all(src.join("album")).unwrap();
+        symlink("middle", dst.join("report")).unwrap();
+        symlink("backing", dst.join("middle")).unwrap();
+        fs::write(dst.join("backing"), b"before").unwrap();
+        symlink("storage", dst.join("album")).unwrap();
+        fs::create_dir_all(dst.join("storage")).unwrap();
+        fs::write(dst.join("stale.txt"), b"the source lacks it").unwrap();
+        symlink("backing", dst.join("stale-link")).unwrap();
+        let output = rig.run("mirror", &[], &src_arg, &dst_arg);
+        let what = rig.said(&output);
+        assert_eq!(output.status.code(), Some(0), "{what}");
+        assert_eq!(
+            fs::read(dst.join("backing")).unwrap(),
+            b"delivered",
+            "{what}"
+        );
+        assert_eq!(holds(&dst.join("middle")), b"backing", "{what}");
+        assert_eq!(holds(&dst.join("report")), b"middle", "{what}");
+        assert_eq!(holds(&dst.join("album")), b"storage", "{what}");
+        assert!(dst.join("storage").is_dir(), "{what}: storage/ is kept");
+        assert!(!dst.join("stale.txt").exists(), "{what}");
+        assert!(
+            fs::symlink_metadata(dst.join("stale-link")).is_err(),
+            "{what}: a link only the destination has goes"
+        );
+        if route == Route::Local {
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                said.contains("on the way from the link"),
+                "the keeping is said: {what}"
+            );
+        }
+    }
+}
+
+/// AC-5 (D8): a source file `a` and a link `A` to a destination that folds
+/// case: one is made, the other fails, said, and neither is made over or
+/// written through the other — fresh, and again over what the first run
+/// left. Run under `scripts/linux/fold-run.sh`; elsewhere it says on stderr
+/// that its folding case was NOT run.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_and_a_link_one_name_where_case_folds_are_never_made_one_over_the_other() {
+    for route in LOCAL_AND_DAEMON {
+        let rig = Rig::new(route);
+        let (_, dst, _, dst_arg) = rig.case("fold");
+        fs::write(dst.join("probe"), b"").unwrap();
+        let folds = dst.join("PROBE").exists();
+        fs::remove_file(dst.join("probe")).unwrap();
+        if !folds {
+            not_run(
+                "a_file_and_a_link_one_name_where_case_folds_are_never_made_one_over_the_other",
+                route,
+                "folding case",
+                "the destination keeps case (run it under scripts/linux/fold-run.sh)",
+            );
+            continue;
+        }
+        // The source beside the build, which keeps case: both names stand.
+        let scratch = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("scratch");
+        let src = scratch.path().join("fold");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a"), b"the file").unwrap();
+        if symlink("elsewhere", src.join("A")).is_err() {
+            not_run(
+                "a_file_and_a_link_one_name_where_case_folds_are_never_made_one_over_the_other",
+                route,
+                "folding case",
+                "the build's own directory folds case too: no source holds both names",
+            );
+            continue;
+        }
+        let src_arg = format!("{}/", src.display());
+        for pass in ["fresh", "again"] {
+            let output = rig.run("copy", &["--json"], &src_arg, &dst_arg);
+            let what = format!("{pass}: {}", rig.said(&output));
+            assert_eq!(output.status.code(), Some(2), "{what}");
+            let at = fs::symlink_metadata(dst.join("a")).unwrap();
+            assert!(at.is_file(), "{what}: the file stands, not made over");
+            assert_eq!(fs::read(dst.join("a")).unwrap(), b"the file", "{what}");
+            assert_eq!(fs::read_dir(&dst).unwrap().count(), 1, "{what}: one entry");
+            let summary = rig.json(&output);
+            assert_eq!(summary["files_failed"], 1, "{what}");
+            assert_eq!(summary["links_made"], 0, "{what}");
+        }
+    }
+}
+
+/// AC-4 (D10): `mirror` on every route — a destination link whose source is
+/// gone goes, as itself: what it pointed to, in the destination or out of
+/// it, is untouched byte for byte; a link whose target differs is replaced;
+/// one that holds the source's target stays; a directory that holds only a
+/// link the source lacks is removed.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_mirror_removes_each_link_the_source_lacks_as_itself() {
+    for route in ROUTES {
+        let rig = Rig::new(route);
+        let (src, dst, src_arg, dst_arg) = rig.case("mirror");
+        let outside = rig.dst_dir.parent().unwrap().join("outside.txt");
+        fs::write(&outside, b"outside").unwrap();
+        fs::create_dir_all(src.join("d")).unwrap();
+        fs::write(src.join("d/file"), b"the source's").unwrap();
+        symlink("same", src.join("kept-link")).unwrap();
+        symlink("new", src.join("changed")).unwrap();
+        // What only the destination has.
+        fs::create_dir_all(dst.join("d")).unwrap();
+        fs::write(dst.join("d/file"), b"the source's").unwrap();
+        symlink("same", dst.join("kept-link")).unwrap();
+        // A second name of the source's own link (D8: claimed, kept).
+        fs::hard_link(dst.join("kept-link"), dst.join("kept-link-2")).unwrap();
+        // The source's own link to a directory only the destination has: a
+        // link is data — what it leads to is not the source's, and goes.
+        symlink("extra", src.join("to-extra")).unwrap();
+        symlink("extra", dst.join("to-extra")).unwrap();
+        fs::create_dir_all(dst.join("extra")).unwrap();
+        fs::write(dst.join("extra/x"), b"x").unwrap();
+        symlink("old", dst.join("changed")).unwrap();
+        symlink("d/file", dst.join("gone-to-file")).unwrap();
+        symlink("d", dst.join("gone-to-dir")).unwrap();
+        symlink(&outside, dst.join("gone-out")).unwrap();
+        fs::create_dir_all(dst.join("only-links")).unwrap();
+        symlink("../d", dst.join("only-links/l")).unwrap();
+        let output = rig.run("mirror", &["--json"], &src_arg, &dst_arg);
+        let what = rig.said(&output);
+        assert_eq!(output.status.code(), Some(0), "{what}");
+        assert_eq!(holds(&dst.join("kept-link-2")), b"same", "{what}");
+        assert_eq!(holds(&dst.join("to-extra")), b"extra", "{what}");
+        for gone in [
+            "gone-to-file",
+            "gone-to-dir",
+            "gone-out",
+            "only-links",
+            "extra",
+        ] {
+            assert!(
+                fs::symlink_metadata(dst.join(gone)).is_err(),
+                "{gone} goes: {what}"
+            );
+        }
+        assert_eq!(
+            fs::read(dst.join("d/file")).unwrap(),
+            b"the source's",
+            "{what}"
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"outside", "{what}");
+        assert_eq!(holds(&dst.join("changed")), b"new", "{what}");
+        assert_eq!(holds(&dst.join("kept-link")), b"same", "{what}");
+        let summary = rig.json(&output);
+        assert_eq!(summary["links_made"], 1, "{what}");
+        assert_eq!(summary["files_failed"], 0, "{what}");
+    }
+}

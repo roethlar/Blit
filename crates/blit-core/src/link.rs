@@ -243,6 +243,86 @@ pub fn reason(failure: LinkFailure) -> &'static str {
     }
 }
 
+/// TREE_FIDELITY D5, D7 (slice 5): one link a destination is to make — its
+/// entry, and what its comparison found standing at its name that the link
+/// replaces: nothing (`None`), or a link holding another target, or a file,
+/// each by which it is. The replacement is made in place (D-2026-11-23-1, no
+/// staging): what stands is removed, only while it is still what was found,
+/// and the link made at the empty name.
+#[derive(Debug, Clone)]
+pub struct LinkToMake {
+    pub header: FileHeader,
+    pub replacing: Option<Replaced>,
+}
+
+/// What a link replaces at its name, as its comparison found it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Replaced {
+    /// Which it is (its device and number), looked at as itself.
+    pub identity: crate::claims::FileIdentity,
+    /// A link (holding another target) — else a regular file.
+    pub link: bool,
+}
+
+impl LinkToMake {
+    /// A link to make where nothing stands.
+    pub fn new(header: FileHeader) -> Self {
+        Self {
+            header,
+            replacing: None,
+        }
+    }
+}
+
+/// tf-5a mend 2: the filesystems known, by their own number (`statfs`'s
+/// `f_type`), to make no symbolic links: FAT (vfat, `MSDOS_SUPER_MAGIC`) and
+/// exFAT. A destination on one is refused a link before any file standing at
+/// its name is removed. Wrong, the table refuses a link (exit 2); it never
+/// loses a file.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) const MAKES_NO_LINKS: [i64; 2] = [0x4d44, 0x2011_BAB0];
+
+/// tf-5a mend 2: whether the filesystem numbered `magic` is one known to
+/// make no links ([`MAKES_NO_LINKS`]).
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) fn filesystem_makes_no_links(magic: i64) -> bool {
+    MAKES_NO_LINKS.contains(&magic)
+}
+
+/// TREE_FIDELITY D5, D7, D8 (slice 5): why one link was not made — told by
+/// this type to the sink that says it and claims by it, never by words.
+#[derive(Debug)]
+// Off Unix no link is made: only the refusal is ever given.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) enum NotMade {
+    /// Something stands at the name (the system's `EEXIST`) — this, where
+    /// it could be looked at. Left as it is.
+    Stands(Option<crate::claims::FileIdentity>),
+    /// What was to be replaced is no longer what the comparison found at the
+    /// name: left as it is.
+    Changed,
+    /// What was to be replaced is an entry this run vouched for under
+    /// another source name (TRANSFER_RULINGS T2): never made over.
+    Clash(crate::claims::SameFile),
+    /// The cut between a replacement's two steps: what stood at the name was
+    /// removed, and the link could not be made. The name is empty; the next
+    /// run's comparison finds nothing there and makes the link.
+    Emptied(std::io::Error),
+    /// tf-5a mend 2: that cut, where the making was refused as the
+    /// filesystem's "none" ([`filesystem_makes_none`]): the file is removed,
+    /// and the run makes no other link and removes nothing more.
+    EmptiedNoLinksHere(std::io::Error),
+    /// The destination's filesystem makes no links.
+    NoLinksHere,
+    /// tf-5a mend 3: the filesystem of the directory that holds the link is
+    /// one known to make none ([`filesystem_makes_no_links`]): that link
+    /// fails, the file at its name not removed; the run goes on, asking of
+    /// each directory's own.
+    FilesystemMakesNone,
+    /// Anything else; nothing at the name was changed.
+    Failed(std::io::Error),
+}
+
 /// The word `--json`, a log and a record give a link's failure of its own
 /// kind; `None` for none.
 pub fn failure_word(failure: LinkFailure) -> Option<&'static str> {

@@ -5889,11 +5889,21 @@ fn mirror_delete_pass_keeping(
             &filter,
             plan_root.as_deref(),
         )?;
+    // TREE_FIDELITY D8 (slice 5): nothing on the way to what the run wrote
+    // or accepted through a destination link is deleted.
+    keep_the_way(
+        &mut plan,
+        dst_root,
+        canonical_dst_root,
+        plan_root.as_deref(),
+        claims,
+        execute,
+    );
     // TRANSFER_RULINGS T2: one look at each file to be deleted — itself,
     // never through a link — for which file it is; one the run claimed stays.
     // TREE_FIDELITY D10 (slice 2): looked at beneath the root held, by name,
     // where there is one: the file the removal would take, never what the
-    // path leads to now.
+    // path leads to now. D8 (slice 5): a link the run claimed stays too.
     if !claims.is_empty() {
         #[cfg(unix)]
         let mut looks = plan_root.as_deref().map(crate::rooted::LooksBeneath::of);
@@ -5904,18 +5914,18 @@ fn mirror_delete_pass_keeping(
                     looks
                         .look(relative)
                         .ok()
-                        .filter(crate::enumeration::EntryMetadata::is_file)
+                        .filter(|found| found.is_file() || found.is_symlink())
                         .map(|found| (found.dev(), found.ino()))
                 }),
                 None => std::fs::symlink_metadata(candidate)
                     .ok()
-                    .filter(std::fs::Metadata::is_file)
+                    .filter(|found| found.is_file() || found.file_type().is_symlink())
                     .and_then(|found| crate::claims::identity_of(&found)),
             };
             #[cfg(not(unix))]
             let identity = std::fs::symlink_metadata(candidate)
                 .ok()
-                .filter(std::fs::Metadata::is_file)
+                .filter(|found| found.is_file() || found.file_type().is_symlink())
                 .and_then(|found| crate::claims::identity_of(&found));
             let held = identity.and_then(|identity| claims.holder(identity));
             match held {
@@ -5966,6 +5976,142 @@ fn mirror_delete_pass_keeping(
     )
     .map_err(eyre::Report::new)?;
     Ok((stats.files, stats.dirs))
+}
+
+/// TREE_FIDELITY D8 (slice 5): nothing a run vouched for is deleted by it,
+/// nor any link or folder on the way to it. Each destination link the plan
+/// keeps — at a name the source has as a file or a directory, which the run
+/// wrote or accepted through it (`report -> middle -> backing`; an empty
+/// `album/` accepted through `album -> storage`) — is followed beneath the
+/// root held, a name at a time ([`crate::mirror_planner::the_way`]), and
+/// every link, directory and entry on its way is kept, and said. A link the
+/// run made, replaced or accepted as the source's own is claimed under its
+/// name: it is data, and where it leads is not vouched for. Looked at beneath
+/// the root held where there is one, by path within the root otherwise; a
+/// way out of the root ends where it leaves.
+fn keep_the_way(
+    plan: &mut crate::mirror_planner::MirrorDeletionPlan,
+    dst_root: &Path,
+    canonical_dst_root: Option<&Path>,
+    held: Option<&crate::rooted::SourceRoot>,
+    claims: &crate::claims::DestinationClaims,
+    execute: bool,
+) {
+    use crate::mirror_planner::Met;
+    let starts = std::mem::take(&mut plan.kept_links);
+    if starts.is_empty() {
+        return;
+    }
+    #[cfg(unix)]
+    let looks = std::cell::RefCell::new(held.map(crate::rooted::LooksBeneath::of));
+    #[cfg(not(unix))]
+    let _ = held;
+    let met_of = |link: bool, directory: bool| {
+        if link {
+            Met::Link
+        } else if directory {
+            Met::Directory
+        } else {
+            Met::Other
+        }
+    };
+    let look = |relative: &Path| -> Option<(Met, Option<crate::claims::FileIdentity>)> {
+        #[cfg(unix)]
+        if let Some(looks) = looks.borrow_mut().as_mut() {
+            return looks.look(relative).ok().map(|found| {
+                (
+                    met_of(found.is_symlink(), found.is_dir()),
+                    Some((found.dev(), found.ino())),
+                )
+            });
+        }
+        std::fs::symlink_metadata(dst_root.join(relative))
+            .ok()
+            .map(|found| {
+                (
+                    met_of(found.file_type().is_symlink(), found.is_dir()),
+                    crate::claims::identity_of(&found),
+                )
+            })
+    };
+    let read = |relative: &Path| -> Option<Vec<u8>> {
+        #[cfg(unix)]
+        if let Some(looks) = looks.borrow_mut().as_mut() {
+            return looks.read_link(relative).ok();
+        }
+        link_bytes(&dst_root.join(relative)).ok()
+    };
+    let mut roots = vec![dst_root];
+    roots.extend(canonical_dst_root);
+    let mut kept: HashMap<PathBuf, PathBuf> = HashMap::new();
+    for start in starts {
+        let Ok(relative) = start.strip_prefix(dst_root) else {
+            continue;
+        };
+        let own = look(relative)
+            .and_then(|(_, identity)| identity)
+            .and_then(|identity| claims.holder(identity))
+            .is_some();
+        if own {
+            continue;
+        }
+        let way = crate::mirror_planner::the_way(
+            relative,
+            &roots,
+            &mut |at| look(at).map(|(met, _)| met),
+            &mut |at| read(at),
+        );
+        for on_the_way in way {
+            kept.entry(on_the_way)
+                .or_insert_with(|| relative.to_path_buf());
+        }
+    }
+    if kept.is_empty() {
+        return;
+    }
+    let said = |candidate: &Path, from: &Path| {
+        let from = crate::shown::path(from);
+        if execute {
+            log::warn!(
+                "kept {}: it is on the way from the link {from}, through which the source's entry \
+                 of that name was written or accepted; a mirror deletes nothing on the way to what \
+                 it vouched for",
+                candidate.display()
+            );
+        } else {
+            log::warn!(
+                "{} would be kept: it is on the way from the link {from}, through which the \
+                 source's entry of that name would be written or accepted; a mirror deletes \
+                 nothing on the way to what it vouched for",
+                candidate.display()
+            );
+        }
+    };
+    plan.files.retain(|candidate| {
+        match candidate
+            .strip_prefix(dst_root)
+            .ok()
+            .and_then(|relative| kept.get(relative))
+        {
+            Some(from) => {
+                said(candidate, from);
+                false
+            }
+            None => true,
+        }
+    });
+    plan.dirs.retain(|candidate| {
+        let Ok(relative) = candidate.strip_prefix(dst_root) else {
+            return true;
+        };
+        match kept.iter().find(|(on, _)| on.starts_with(relative)) {
+            Some((_, from)) => {
+                said(candidate, from);
+                false
+            }
+            None => true,
+        }
+    });
 }
 
 async fn destination_session(
@@ -6524,6 +6670,7 @@ async fn destination_session_inner(
         // TRANSFER_RULINGS T2: the run's claims, the ones its writers make.
         claims: Arc::clone(&claims),
         clashes: std::sync::Mutex::new(Vec::new()),
+        link_clashes: std::sync::Mutex::new(Vec::new()),
         // TRANSFER_RULINGS T2 (a later retry): the run this one retries
         // left each entry's place — the local carrier's own, or the list the
         // session was opened with.
@@ -7778,6 +7925,15 @@ async fn destination_session_inner(
                 ) {
                     contained_failures.record_clash(&clash);
                 }
+                for clash in std::mem::take(
+                    &mut *attribute_repair
+                        .link_clashes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ) {
+                    contained_failures
+                        .record_clash_as(&clash, crate::generated::ManifestEntryKind::Link);
+                }
                 // TRANSFER_RULINGS T2 (a later retry): and each entry not
                 // written because what stands at its place is not shown to
                 // be its own — by its exact name, its destination as it is.
@@ -8476,8 +8632,9 @@ async fn diff_chunk_verdicts(
             Refused(Box<(FileHeader, EntryRefused)>),
             /// TREE_FIDELITY D2: a directory to make.
             Make(FileHeader),
-            /// TREE_FIDELITY D5 (slice 5): a link to make.
-            MakeLink(FileHeader),
+            /// TREE_FIDELITY D5 (slice 5): a link to make, with what it
+            /// replaces (D7).
+            MakeLink(crate::link::LinkToMake),
             /// TREE_FIDELITY D7: a directory (slice 5: or a link) where
             /// something else stands.
             InTheWay(FileHeader, InTheWay),
@@ -8503,7 +8660,12 @@ async fn diff_chunk_verdicts(
                     Ok(Checked::Need(header.clone(), resume_eligible))
                 }
                 Ok(NeedVerdict::MakeDirectory) => Ok(Checked::Make(header.clone())),
-                Ok(NeedVerdict::MakeLink) => Ok(Checked::MakeLink(header.clone())),
+                Ok(NeedVerdict::MakeLink(replacing)) => {
+                    Ok(Checked::MakeLink(crate::link::LinkToMake {
+                        header: header.clone(),
+                        replacing,
+                    }))
+                }
                 Ok(NeedVerdict::InTheWay(stands)) => Ok(Checked::InTheWay(header.clone(), stands)),
                 // cr-r50-4: not asked for; the session records it a failure.
                 Ok(NeedVerdict::Uncomparable(kind)) => {
@@ -8571,7 +8733,7 @@ async fn diff_chunk_verdicts(
                 Ok(Checked::Skip) => {}
                 Ok(Checked::Refused(refused)) => diffed.refused.push(*refused),
                 Ok(Checked::Make(header)) => diffed.directories.push(header),
-                Ok(Checked::MakeLink(header)) => diffed.links.push(header),
+                Ok(Checked::MakeLink(link)) => diffed.links.push(link),
                 Ok(Checked::InTheWay(header, stands)) => diffed.in_the_way.push((header, stands)),
                 Err(error) => return Err(error),
             }
@@ -8603,10 +8765,11 @@ enum NeedVerdict {
     /// the destination makes it (never asked of the source — a directory
     /// has no payload).
     MakeDirectory,
-    /// TREE_FIDELITY D5 (slice 5): a link's entry, nothing at its name: the
-    /// destination makes it once every payload has landed (never asked of
-    /// the source — a link has no payload).
-    MakeLink,
+    /// TREE_FIDELITY D5 (slice 5): a link's entry, nothing at its name — or
+    /// (D7) what the link replaces there: the destination makes it once every
+    /// payload has landed (never asked of the source — a link has no
+    /// payload).
+    MakeLink(Option<crate::link::Replaced>),
     /// TREE_FIDELITY D7 (slice 3): a directory's entry where something that
     /// is no directory stands — slice 5: or a link's where something stands
     /// that is not that link: that entry fails, said, and what stands there
@@ -8674,7 +8837,7 @@ impl InTheWay {
 #[derive(Debug, Default)]
 struct ToMake {
     directories: Vec<FileHeader>,
-    links: Vec<FileHeader>,
+    links: Vec<crate::link::LinkToMake>,
 }
 
 /// dest-link-out-ends-run: a manifest entry the destination refuses at its
@@ -8711,7 +8874,7 @@ struct DiffedChunk {
     refused: Vec<(FileHeader, EntryRefused)>,
     directories: Vec<FileHeader>,
     /// TREE_FIDELITY D5 (slice 5): the links to make.
-    links: Vec<FileHeader>,
+    links: Vec<crate::link::LinkToMake>,
     in_the_way: Vec<(FileHeader, InTheWay)>,
 }
 
@@ -8722,7 +8885,7 @@ struct DiffedChunk {
 struct ChunkRest {
     refused: Vec<(FileHeader, EntryRefused)>,
     directories: Vec<FileHeader>,
-    links: Vec<FileHeader>,
+    links: Vec<crate::link::LinkToMake>,
     in_the_way: Vec<(FileHeader, InTheWay)>,
 }
 
@@ -8759,7 +8922,7 @@ async fn make_carried_directories(
 /// the rest. Boxed where it is awaited (tests/stack_budget.rs).
 async fn make_carried_links(
     sink: &dyn TransferSink,
-    links: Vec<FileHeader>,
+    links: Vec<crate::link::LinkToMake>,
     failures: &mut crate::remote::transfer::SinkOutcome,
 ) -> Result<()> {
     if links.is_empty() {
@@ -8884,6 +9047,9 @@ struct AttributeRepair {
     /// The clashes the diff met: failures of this session, recorded with
     /// the rest when it ends.
     clashes: std::sync::Mutex<Vec<crate::claims::SameFile>>,
+    /// TREE_FIDELITY D8 (slice 5): and the clashes it met of links' entries,
+    /// said as links'.
+    link_clashes: std::sync::Mutex<Vec<crate::claims::SameFile>>,
     /// TRANSFER_RULINGS T2 (a later retry): what the run this session's run
     /// retries left of each entry's place (`FilterSpec.retry_places`), when
     /// it is such a retry. The diff holds each listed entry to it.
@@ -9003,7 +9169,14 @@ fn destination_needs(
     // stands at its own name, never followed — only the directory that holds
     // it is resolved within the destination.
     if crate::entry_kind::is_link(header) {
-        return link_needs(header, dst_root, canonical_dst_root, repair, dir_stats);
+        return link_needs(
+            header,
+            dst_root,
+            canonical_dst_root,
+            opts.ignore_existing,
+            repair,
+            dir_stats,
+        );
     }
     // Contract v7 (D-F): a non-UTF-8 name is compared at its raw-byte
     // path, the only place its destination copy can exist.
@@ -9232,7 +9405,7 @@ fn destination_needs(
             // (`directory_needs`, returned before this).
             DiffVerdict::Settled(
                 verdict @ (NeedVerdict::MakeDirectory
-                | NeedVerdict::MakeLink
+                | NeedVerdict::MakeLink(_)
                 | NeedVerdict::InTheWay(_)),
             ) => return Ok(verdict),
         };
@@ -9393,12 +9566,17 @@ fn resolve_entry_place(
 /// every entry is refused); the name in it is looked at as it stands.
 /// Nothing there: it is to be made. A link holding what a link made here of
 /// this entry must hold ([`crate::link::made_here`], the one function a
-/// mirror's comparison and `check` ask too): up to date. Anything else stands
-/// in the way, and the entry fails as a link's — nothing is replaced.
+/// mirror's comparison and `check` ask too): up to date, and claimed (D8).
+/// D7: a link holding another target, or a file, is to be replaced — by its
+/// writer, only while it is still what was found here, and never where
+/// another source name of this run holds it (then that clash). A directory,
+/// or anything else, stands in the way: the entry fails as a link's and
+/// nothing is replaced. Under `ignore_existing` whatever stands is kept.
 fn link_needs(
     header: &FileHeader,
     dst_root: &Path,
     canonical_dst_root: Option<&Path>,
+    ignore_existing: bool,
     repair: &AttributeRepair,
     dir_stats: &dir_stat::DirStatCache,
 ) -> Result<NeedVerdict> {
@@ -9445,28 +9623,109 @@ fn link_needs(
     } else {
         dir_stats.lookup(&parent, &own, &repair.phase_probe)
     };
-    let verdict = match looked {
-        DirStatLookup::Absent => NeedVerdict::MakeLink,
-        DirStatLookup::Entry(SweptEntry::File { .. }) => NeedVerdict::InTheWay(InTheWay::File),
-        DirStatLookup::Entry(SweptEntry::Directory) => NeedVerdict::InTheWay(InTheWay::Directory),
-        DirStatLookup::Entry(SweptEntry::NonFile) => NeedVerdict::InTheWay(InTheWay::Other),
+    /// What stands at a link's name, looked at as itself.
+    enum Stands {
+        Nothing,
+        File(Option<crate::claims::FileIdentity>),
+        Directory,
+        /// A link: which it is, and whether it holds what this one must.
+        Link(Option<crate::claims::FileIdentity>, bool),
+        Other,
+    }
+    let stands = match looked {
+        DirStatLookup::Absent => Stands::Nothing,
+        DirStatLookup::Entry(SweptEntry::File { identity, .. }) => Stands::File(identity),
+        DirStatLookup::Entry(SweptEntry::Directory) => Stands::Directory,
+        DirStatLookup::Entry(SweptEntry::NonFile) => Stands::Other,
         DirStatLookup::Entry(SweptEntry::NeedsStat) | DirStatLookup::Fallback => {
             // Looked at itself: a link there is a link, wherever it leads.
             match std::fs::symlink_metadata(&dst) {
                 Ok(found) if found.file_type().is_symlink() => match link_bytes(&dst) {
-                    Ok(held) if held == wanted => NeedVerdict::Skip,
-                    Ok(_) => NeedVerdict::InTheWay(InTheWay::OtherLink),
-                    Err(_) => NeedVerdict::InTheWay(InTheWay::Other),
+                    Ok(held) => Stands::Link(crate::claims::identity_of(&found), held == wanted),
+                    Err(_) => Stands::Other,
                 },
-                Ok(found) if found.is_dir() => NeedVerdict::InTheWay(InTheWay::Directory),
-                Ok(found) if found.is_file() => NeedVerdict::InTheWay(InTheWay::File),
-                Ok(_) => NeedVerdict::InTheWay(InTheWay::Other),
+                Ok(found) if found.is_dir() => Stands::Directory,
+                Ok(found) if found.is_file() => Stands::File(crate::claims::identity_of(&found)),
+                Ok(_) => Stands::Other,
                 // Nothing there — or a part on the way that is no directory:
                 // made as a file's parents are, whose making says what it
                 // meets.
-                Err(_) => NeedVerdict::MakeLink,
+                Err(_) => Stands::Nothing,
             }
         }
+    };
+    // TREE_FIDELITY D8: what stands is claimed by what it is, under this
+    // entry's exact name — a file's or a link's identity; a directory is no
+    // claim (two folders that are one at the destination merge, as T2 says).
+    let name = crate::claims::EntryName::of(&header.relative_path, raw);
+    let identity = match stands {
+        Stands::File(identity) | Stands::Link(identity, _) => identity,
+        _ => None,
+    };
+    let clash = |clash: crate::claims::SameFile| {
+        repair
+            .link_clashes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(clash);
+        NeedVerdict::Skip
+    };
+    // TRANSFER_RULINGS T2 (a later retry): a place the run it retries found
+    // another name's entry at is not made over while anything stands there
+    // that this run does not hold.
+    if let Some(places) = repair.retry_places.as_deref() {
+        if let Some(Some(crate::claims::Place::OtherName(other))) = places.get(&name) {
+            let held = identity.and_then(|identity| repair.claims.holder(identity));
+            if !matches!(stands, Stands::Nothing) && held.is_none() {
+                return Ok(clash(crate::claims::SameFile {
+                    name,
+                    other: other.clone(),
+                }));
+            }
+        }
+    }
+    // D7: `--ignore-existing` keeps whatever stands at the name, of any kind
+    // — a directory as it is kept without it: that entry fails, and the
+    // directory, with all it holds, is protected from the run's deletion (a
+    // directory kept by passing over its name would keep nothing within).
+    if ignore_existing && !matches!(stands, Stands::Nothing | Stands::Directory) {
+        return Ok(match repair.claims.claim(identity, &name) {
+            Ok(()) => NeedVerdict::Skip,
+            Err(met) => clash(met),
+        });
+    }
+    let replace = |identity: crate::claims::FileIdentity, link: bool| {
+        // Replaced by its writer, who claims; asked here only whether
+        // another name holds it already. A run that writes nothing claims by
+        // looking what it would replace (T2 — and so its mirror says what a
+        // run's would).
+        let looked = if repair.enabled {
+            repair.claims.check(Some(identity), &name)
+        } else {
+            repair.claims.claim(Some(identity), &name)
+        };
+        match looked {
+            Ok(()) => NeedVerdict::MakeLink(Some(crate::link::Replaced { identity, link })),
+            Err(met) => clash(met),
+        }
+    };
+    let verdict = match stands {
+        Stands::Nothing => NeedVerdict::MakeLink(None),
+        // Accepted: the link the source has, claimed as it is.
+        Stands::Link(identity, true) => match repair.claims.claim(identity, &name) {
+            Ok(()) => NeedVerdict::Skip,
+            Err(met) => clash(met),
+        },
+        // D7: a link holding another target, or a file, is replaced.
+        Stands::Link(Some(identity), false) => replace(identity, true),
+        Stands::File(Some(identity)) => replace(identity, false),
+        // Which it is not known (a system that gives no identity): nothing
+        // is replaced that could not be found again.
+        Stands::Link(None, false) => NeedVerdict::InTheWay(InTheWay::OtherLink),
+        Stands::File(None) => NeedVerdict::InTheWay(InTheWay::File),
+        // A directory where the source has a link fails, and is protected.
+        Stands::Directory => NeedVerdict::InTheWay(InTheWay::Directory),
+        Stands::Other => NeedVerdict::InTheWay(InTheWay::Other),
     };
     Ok(verdict)
 }
@@ -11767,6 +12026,7 @@ mod tests {
             phase_probe: LocalPhaseProbe::disabled(),
             claims: Arc::default(),
             clashes: std::sync::Mutex::new(Vec::new()),
+            link_clashes: std::sync::Mutex::new(Vec::new()),
             retry_places: None,
             refused: std::sync::Mutex::new(Vec::new()),
             folds: None,
@@ -11900,6 +12160,7 @@ mod tests {
                 phase_probe: LocalPhaseProbe::disabled(),
                 claims: Arc::default(),
                 clashes: std::sync::Mutex::new(Vec::new()),
+                link_clashes: std::sync::Mutex::new(Vec::new()),
                 retry_places: None,
                 refused: std::sync::Mutex::new(Vec::new()),
                 folds: None,
@@ -12007,6 +12268,7 @@ mod tests {
                 phase_probe: LocalPhaseProbe::disabled(),
                 claims: Arc::default(),
                 clashes: std::sync::Mutex::new(Vec::new()),
+                link_clashes: std::sync::Mutex::new(Vec::new()),
                 retry_places: None,
                 refused: std::sync::Mutex::new(Vec::new()),
                 folds: None,
@@ -12157,6 +12419,7 @@ mod tests {
                 phase_probe: LocalPhaseProbe::disabled(),
                 claims: Arc::default(),
                 clashes: std::sync::Mutex::new(Vec::new()),
+                link_clashes: std::sync::Mutex::new(Vec::new()),
                 retry_places: Some(Arc::clone(&places)),
                 refused: std::sync::Mutex::new(Vec::new()),
                 folds: None,
@@ -12221,6 +12484,168 @@ mod tests {
         }
     }
 
+    /// TREE_FIDELITY D7, D8 (slice 5): a link's comparison, by what stands at
+    /// its name, looked at itself: nothing — made; a link holding its target
+    /// — accepted, and claimed under its name; one holding another, or a file
+    /// — replaced, by which it is; a directory — in the way; a file another
+    /// name of this run holds — that clash. Under `--ignore-existing` all that
+    /// stands is kept, a directory still in the way. A retry holds the link
+    /// to what its run found: a place another name's entry held, still
+    /// occupied, is that clash.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_links_comparison_replaces_accepts_or_refuses_by_what_stands() {
+        use crate::claims::{EntryName, Place, RetryPlaces};
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        std::os::unix::fs::symlink("t", root.join("same")).unwrap();
+        std::os::unix::fs::symlink("other", root.join("differs")).unwrap();
+        std::fs::write(root.join("file"), b"f").unwrap();
+        std::fs::create_dir(root.join("dir")).unwrap();
+        std::fs::write(root.join("theirs"), b"another name's").unwrap();
+        std::fs::write(root.join("retried"), b"another name's, a run ago").unwrap();
+        let identity = |name: &str| {
+            let found = std::fs::symlink_metadata(root.join(name)).unwrap();
+            (found.dev(), found.ino())
+        };
+        let mut places = RetryPlaces::new();
+        places.insert(
+            EntryName::of("retried", None),
+            Some(Place::OtherName(EntryName::of("RETRIED", None))),
+        );
+        let places = Arc::new(places);
+        for ignore_existing in [false, true] {
+            let repair = AttributeRepair {
+                enabled: true,
+                repaired: AtomicU64::new(0),
+                left_listed: false,
+                kept: std::sync::Mutex::new(Vec::new()),
+                uncompared: std::sync::Mutex::new(Vec::new()),
+                phase_probe: LocalPhaseProbe::disabled(),
+                claims: Arc::default(),
+                clashes: std::sync::Mutex::new(Vec::new()),
+                link_clashes: std::sync::Mutex::new(Vec::new()),
+                retry_places: Some(Arc::clone(&places)),
+                refused: std::sync::Mutex::new(Vec::new()),
+                folds: None,
+                containment: Default::default(),
+            };
+            repair
+                .claims
+                .claim(Some(identity("theirs")), &EntryName::of("THEIRS", None))
+                .unwrap();
+            let opts = CompareOptions {
+                ignore_existing,
+                ..CompareOptions::default()
+            };
+            let needs = |name: &str| {
+                destination_needs(
+                    &crate::link::header(
+                        name.into(),
+                        None,
+                        b"t".to_vec(),
+                        crate::generated::LinkPointsTo::NotKnown,
+                    ),
+                    root,
+                    None,
+                    &opts,
+                    &AtomicBool::new(false),
+                    &repair,
+                    &dir_stat::DirStatCache::default(),
+                )
+                .expect("a verdict")
+            };
+            let what = format!("ignore_existing {ignore_existing}");
+            assert_eq!(needs("absent"), NeedVerdict::MakeLink(None), "{what}");
+            assert_eq!(needs("same"), NeedVerdict::Skip, "{what}");
+            assert_eq!(
+                repair.claims.holder(identity("same")),
+                Some(EntryName::of("same", None)),
+                "{what}: accepted, and claimed"
+            );
+            assert_eq!(
+                needs("dir"),
+                NeedVerdict::InTheWay(InTheWay::Directory),
+                "{what}"
+            );
+            assert_eq!(needs("retried"), NeedVerdict::Skip, "{what}");
+            assert_eq!(needs("theirs"), NeedVerdict::Skip, "{what}");
+            let (differs, file) = (needs("differs"), needs("file"));
+            if ignore_existing {
+                assert_eq!((differs, file), (NeedVerdict::Skip, NeedVerdict::Skip));
+            } else {
+                assert_eq!(
+                    (differs, file),
+                    (
+                        NeedVerdict::MakeLink(Some(crate::link::Replaced {
+                            identity: identity("differs"),
+                            link: true,
+                        })),
+                        NeedVerdict::MakeLink(Some(crate::link::Replaced {
+                            identity: identity("file"),
+                            link: false,
+                        })),
+                    ),
+                    "{what}"
+                );
+            }
+            let clashes: Vec<(EntryName, EntryName)> = repair
+                .link_clashes
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|clash| (clash.name.clone(), clash.other.clone()))
+                .collect();
+            assert_eq!(
+                clashes,
+                vec![
+                    (
+                        EntryName::of("retried", None),
+                        EntryName::of("RETRIED", None)
+                    ),
+                    (EntryName::of("theirs", None), EntryName::of("THEIRS", None)),
+                ],
+                "{what}"
+            );
+        }
+    }
+
+    /// TREE_FIDELITY D8 (slice 5): the way a mirror keeps is read beneath the
+    /// root held — each look and each link's target in the directory held —
+    /// never from the root's path again, which names another directory now:
+    /// `report -> middle -> backing` keeps `middle` and `backing`. By the
+    /// path, the way read was the other directory's.
+    #[cfg(unix)]
+    #[test]
+    fn the_way_kept_is_read_beneath_the_root_held_never_from_its_path_again() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        std::os::unix::fs::symlink("middle", dst.join("report")).unwrap();
+        std::os::unix::fs::symlink("backing", dst.join("middle")).unwrap();
+        std::fs::write(dst.join("backing"), b"delivered").unwrap();
+        let held = crate::rooted::SourceRoot::hold(&dst);
+        std::fs::rename(&dst, tmp.path().join("held")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::os::unix::fs::symlink("elsewhere", dst.join("report")).unwrap();
+        std::os::unix::fs::symlink("backing", dst.join("middle")).unwrap();
+        let mut plan = crate::mirror_planner::MirrorDeletionPlan {
+            files: vec![dst.join("middle"), dst.join("backing")],
+            dirs: Vec::new(),
+            kept_links: vec![dst.join("report")],
+        };
+        keep_the_way(
+            &mut plan,
+            &dst,
+            None,
+            Some(&held),
+            &crate::claims::DestinationClaims::new(),
+            true,
+        );
+        assert!(plan.files.is_empty(), "the way kept: {plan:?}");
+    }
+
     #[cfg(not(windows))]
     #[test]
     fn unsupported_windows_metadata_is_rejected_before_resume_grant() {
@@ -12258,6 +12683,7 @@ mod tests {
                 phase_probe: LocalPhaseProbe::disabled(),
                 claims: Arc::default(),
                 clashes: std::sync::Mutex::new(Vec::new()),
+                link_clashes: std::sync::Mutex::new(Vec::new()),
                 retry_places: None,
                 refused: std::sync::Mutex::new(Vec::new()),
                 folds: None,
@@ -19538,6 +19964,7 @@ mod own_incomplete_copy_tests {
             phase_probe: LocalPhaseProbe::disabled(),
             claims: Arc::default(),
             clashes: std::sync::Mutex::new(Vec::new()),
+            link_clashes: std::sync::Mutex::new(Vec::new()),
             retry_places: None,
             refused: std::sync::Mutex::new(Vec::new()),
             folds: None,

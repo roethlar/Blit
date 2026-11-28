@@ -12,6 +12,7 @@ pub(crate) use file_copy::before_a_write_opens;
 pub(crate) use file_copy::create_regular_claimed;
 #[cfg(target_os = "linux")]
 pub(crate) use file_copy::kernel_walk_off;
+pub(crate) use file_copy::make_link_within;
 #[cfg(unix)]
 pub use file_copy::open_to_write;
 #[cfg(target_os = "linux")]
@@ -43,7 +44,7 @@ pub use file_copy::{
     open_resume_partial_held, resume_clone_through, resume_copy_file, resume_copy_from,
     resume_copy_into, resume_copy_through, ResumeCopyOutcome,
 };
-pub use file_copy::{create_dirs_within, make_link_within, Within};
+pub use file_copy::{create_dirs_within, Within};
 pub use file_copy::{create_regular, create_regular_within, open_regular, open_to_read};
 #[cfg(all(test, unix))]
 pub(crate) use file_copy::{
@@ -53,6 +54,6 @@ pub(crate) use file_copy::{
 #[cfg(unix)]
 pub use file_copy::{fresh_partial, fresh_partial_ready, make_partial_private};
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) use file_copy::{LinkMakingRefused, BEFORE_A_LINK_IS_MADE};
+pub(crate) use file_copy::{LinkMakingRefused, BEFORE_A_LINK_IS_MADE, FILESYSTEM_SAYS};
 #[cfg(windows)]
 pub use windows::windows_copyfile;

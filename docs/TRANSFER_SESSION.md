@@ -592,6 +592,30 @@ size.
   retry to ask for each again as what it is. `links_made`: `TransferSummary`
   28, `DelegatedPullSummary` 29, `TransferRecord` 22, `TransferComplete` 8 —
   in a run that writes nothing, what it would make.
+- What stands at a link's name (D7): a link holding another target, or a
+  file, is replaced at `SourceDone` — in place, no staging: looked at again
+  in the held directory, removed there (`unlinkat`) only while it is still
+  what the comparison found and no other source name of the run holds it,
+  then the link made at the empty name (`symlinkat`); a cut between the two
+  leaves the name empty and is said. One session's links are made in this
+  order: those with nothing at their name, those that replace a link, those
+  that replace a file; and before each FILE is removed the filesystem of the
+  held directory is asked what it is (`fstatfs`) — one known to make no
+  links (FAT, exFAT) fails that entry as `NOT_ON_THIS_FILESYSTEM`, nothing
+  removed, and the next is asked of its own directory. A file removed whose
+  link the filesystem then refuses stops the session's later replacements
+  and the run's retry passes. A directory there fails the entry as a link's
+  and is protected, with all it holds, from a mirror's deletion;
+  `ignore_existing` keeps anything else. Every link a run makes, replaces,
+  accepts or passes over is claimed by what it is under its exact name (D8):
+  a second source name meeting it is that clash, said as a link's.
+- A mirror's destination walk (Linux) lists the destination's links as
+  entries — never followed, never entered — and removes, as itself in its
+  held directory, each the source has nothing at. It keeps every link,
+  directory and entry on the way from a destination link at a name the
+  source has as a file or a directory, followed beneath the root held a name
+  at a time; a link the run claimed as the source's own is data, and where
+  it leads is not kept for it.
 - Spec version 21 carries the same to a daemon-to-daemon request.
 
 ### `TransferSummary` per-file failure report (contract v6)

@@ -4367,6 +4367,7 @@ mod tests {
             phase_probe: super::super::LocalPhaseProbe::disabled(),
             claims: Arc::default(),
             clashes: StdMutex::new(Vec::new()),
+            link_clashes: StdMutex::new(Vec::new()),
             retry_places: None,
             refused: StdMutex::new(Vec::new()),
             folds: None,

@@ -1299,20 +1299,132 @@ pub fn create_dirs_within(directory: &Path, within: Option<&Within>) -> std::io:
 /// at where the new one leads. Without a root held, that directory is had by
 /// its path, checked within the destination, and held
 /// ([`resume::resolve_by_path`]). By a path looked up again, a directory on
-/// the way exchanged for a link out since had the link made outside. Something
-/// standing at the name is the system's `EEXIST`: nothing is replaced here.
+/// the way exchanged for a link out since had the link made outside.
+///
+/// TREE_FIDELITY D7, D8 (slice 5): with `replacing`, what the comparison
+/// found at the name — a link holding another target, or a file — is
+/// replaced, in place (D-2026-11-23-1, no staging): looked at again in the
+/// held directory, itself; removed there (`unlinkat`) only while it is still
+/// what was found and no other source name of this run vouches for it
+/// (`claims`, under `name`); and the link made at the empty name. Gone
+/// since: the link is made at the empty name. Anything else there now is
+/// left ([`NotMade::Changed`]). A cut between the two steps leaves the name
+/// empty ([`NotMade::Emptied`]), and the next run makes the link there.
+/// Without `replacing`, something standing at the name is the system's
+/// `EEXIST` ([`NotMade::Stands`]): nothing is replaced. Made, the link's own
+/// identity, looked at in the held directory, is given for its claim.
+///
+/// [`NotMade`]: crate::link::NotMade
+/// [`NotMade::Changed`]: crate::link::NotMade::Changed
+/// [`NotMade::Emptied`]: crate::link::NotMade::Emptied
+/// [`NotMade::Stands`]: crate::link::NotMade::Stands
+///
+/// tf-5a mends 2, 3: before the FILE `replacing` names is removed, the held
+/// directory's filesystem is asked what it is — every time, for each
+/// directory's is its own — and one known to make no links
+/// ([`crate::link::filesystem_makes_no_links`]) refuses that link as
+/// [`NotMade::FilesystemMakesNone`](crate::link::NotMade::FilesystemMakesNone),
+/// nothing removed.
 #[cfg(unix)]
-pub fn make_link_within(dst: &Path, target: &[u8], within: Option<&Within>) -> std::io::Result<()> {
+pub(crate) fn make_link_within(
+    dst: &Path,
+    target: &[u8],
+    within: Option<&Within>,
+    replacing: Option<crate::link::Replaced>,
+    claims: Option<&crate::claims::DestinationClaims>,
+    name: &crate::claims::EntryName,
+) -> std::result::Result<Option<crate::claims::FileIdentity>, crate::link::NotMade> {
+    use crate::link::NotMade;
     let target = std::ffi::CString::new(target)
-        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+        .map_err(|_| NotMade::Failed(std::io::Error::from(std::io::ErrorKind::InvalidInput)))?;
     before_a_write_opens(dst);
     let resolved = match within.and_then(|within| resume::resolve_beneath(within, dst, false)) {
-        Some(resolved) => resolved?,
+        Some(resolved) => resolved.map_err(NotMade::Failed)?,
         None => resume::resolve_by_path(dst, within.map(Within::path), false)
-            .map_err(resume::system_error)?,
+            .map_err(resume::system_error)
+            .map_err(NotMade::Failed)?,
     };
     before_a_link_is_made(dst);
-    resolved.make_link(&target)
+    let mut emptied = false;
+    if let Some(replacing) = replacing {
+        match resolved.look().map_err(NotMade::Failed)? {
+            None => {}
+            Some(found)
+                if found.identity == replacing.identity
+                    && if replacing.link {
+                        resume::is_link(found.mode)
+                    } else {
+                        resume::is_regular(found.mode)
+                    } =>
+            {
+                if let Some(claims) = claims {
+                    claims
+                        .check(Some(found.identity), name)
+                        .map_err(NotMade::Clash)?;
+                }
+                if !replacing.link {
+                    let magic = filesystem_seam(dst).or_else(|| filesystem_of(&resolved));
+                    if magic.is_some_and(crate::link::filesystem_makes_no_links) {
+                        return Err(NotMade::FilesystemMakesNone);
+                    }
+                }
+                resolved.unlink().map_err(NotMade::Failed)?;
+                if let Some(claims) = claims {
+                    claims.release(found.identity, name);
+                }
+                emptied = true;
+            }
+            Some(_) => return Err(NotMade::Changed),
+        }
+    }
+    match resolved.make_link(&target) {
+        Ok(()) => Ok(resolved.look().ok().flatten().map(|made| made.identity)),
+        Err(error) if emptied => Err(NotMade::Emptied(error)),
+        Err(error) if crate::link::filesystem_makes_none(&error) => Err(NotMade::NoLinksHere),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(NotMade::Stands(
+            resolved.look().ok().flatten().map(|stands| stands.identity),
+        )),
+        Err(error) => Err(NotMade::Failed(error)),
+    }
+}
+
+/// tf-5a mend 2: the filesystem the held directory is on, by its number —
+/// where the system says (Linux; elsewhere no link is made, and none asked).
+#[cfg(unix)]
+fn filesystem_of(resolved: &resume::Resolved) -> Option<i64> {
+    #[cfg(target_os = "linux")]
+    {
+        resolved.filesystem_type()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = resolved;
+        None
+    }
+}
+
+/// Test seam (tf-5a mend 2): what the filesystem of a link at or beneath a
+/// path says it is, in place of its own answer — FAT's number, say, on a
+/// filesystem that is no FAT. Production never sets it.
+#[cfg(all(test, unix))]
+pub(crate) static FILESYSTEM_SAYS: std::sync::Mutex<Vec<(std::path::PathBuf, i64, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn filesystem_seam(_dst: &Path) -> Option<i64> {
+    #[cfg(test)]
+    {
+        if let Ok(mut says) = FILESYSTEM_SAYS.lock() {
+            if let Some((_, magic, asked)) = says
+                .iter_mut()
+                .find(|(under, _, _)| _dst.starts_with(under))
+            {
+                *asked += 1;
+                return Some(*magic);
+            }
+        }
+    }
+    None
 }
 
 /// Test seam (TREE_FIDELITY slice 5): hooks run once a link's directory is
@@ -1400,12 +1512,17 @@ impl Drop for LinkMakingRefused {
 /// Off Unix no link is made (TREE_FIDELITY D12: a session refuses a link's
 /// entry there before it is compared); asked, the answer says so.
 #[cfg(not(unix))]
-pub fn make_link_within(
+pub(crate) fn make_link_within(
     _dst: &Path,
     _target: &[u8],
     _within: Option<&Within>,
-) -> std::io::Result<()> {
-    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    _replacing: Option<crate::link::Replaced>,
+    _claims: Option<&crate::claims::DestinationClaims>,
+    _name: &crate::claims::EntryName,
+) -> std::result::Result<Option<crate::claims::FileIdentity>, crate::link::NotMade> {
+    Err(crate::link::NotMade::Failed(std::io::Error::from(
+        std::io::ErrorKind::Unsupported,
+    )))
 }
 
 /// `directory` and every missing directory above it made by their names —

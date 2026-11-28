@@ -442,7 +442,7 @@ fn open_resume_partial_with(
 /// Whether `mode` (type bits included) is a regular file's.
 #[cfg(unix)]
 #[allow(clippy::unnecessary_cast)]
-fn is_regular(mode: u32) -> bool {
+pub(crate) fn is_regular(mode: u32) -> bool {
     mode & libc::S_IFMT as u32 == libc::S_IFREG as u32
 }
 
@@ -2153,6 +2153,20 @@ impl Resolved {
     pub(crate) fn look(&self) -> std::io::Result<Option<Entry>> {
         use std::os::unix::io::AsRawFd as _;
         entry_at(self.directory.as_raw_fd(), &self.name)
+    }
+
+    /// tf-5a mend 2: which filesystem the held directory is on — its own
+    /// number (`fstatfs`'s `f_type`) — where the system says (Linux).
+    #[cfg(target_os = "linux")]
+    pub(crate) fn filesystem_type(&self) -> Option<i64> {
+        use std::os::unix::io::AsRawFd as _;
+        // SAFETY: `statfs` is plain integers, filled by the call.
+        let mut found: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: the held directory is open for the call, and `found` a
+        // properly sized `statfs` that outlives it.
+        let asked = unsafe { libc::fstatfs(self.directory.as_raw_fd(), &mut found) };
+        #[allow(clippy::unnecessary_cast)]
+        (asked == 0).then_some(found.f_type as i64)
     }
 
     /// TREE_FIDELITY D5 (slice 5): a link holding `target` made at the name,

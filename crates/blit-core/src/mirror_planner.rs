@@ -32,7 +32,103 @@ pub struct RemoteEntryState {
 pub struct MirrorDeletionPlan {
     pub files: Vec<PathBuf>,
     pub dirs: Vec<PathBuf>,
+    /// TREE_FIDELITY D8 (slice 5): the destination's links the plan does not
+    /// delete — at a name the source has, or one shielded — each a way that
+    /// may lead to what the run wrote or accepted through it ([`the_way`]).
+    pub kept_links: Vec<PathBuf>,
 }
+
+/// TREE_FIDELITY D8 (slice 5): what [`the_way`] meets, looked at itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Met {
+    Link,
+    Directory,
+    Other,
+}
+
+/// TREE_FIDELITY D8 (slice 5): every entry beneath a destination's root on
+/// the way from the link at `start` (a name with no link above it) to where
+/// it leads — each link met, each directory passed through, and what it ends
+/// at — taken a name at a time: `look` says what stands at a name beneath
+/// the root, itself (`None`: nothing, or no look); `read` what a link there
+/// holds. A link's target is walked from the directory that holds it, an
+/// absolute one from the root where it names a place beneath one of the
+/// root's own names (`root_names`); a way that climbs above the root, leads
+/// out of it, or goes round more than [`MAX_LINKS_ON_A_WAY`] links ends
+/// there. Nothing is followed but by these looks: what is beneath the root
+/// alone is on the way.
+pub(crate) fn the_way(
+    start: &Path,
+    root_names: &[&Path],
+    look: &mut dyn FnMut(&Path) -> Option<Met>,
+    read: &mut dyn FnMut(&Path) -> Option<Vec<u8>>,
+) -> Vec<PathBuf> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+    let mut way = Vec::new();
+    let mut ahead: VecDeque<std::ffi::OsString> = VecDeque::new();
+    let push_front = |ahead: &mut VecDeque<std::ffi::OsString>, path: &Path| {
+        let names: Vec<std::ffi::OsString> = path
+            .components()
+            .filter_map(|component| match component {
+                Component::Normal(name) => Some(name.to_os_string()),
+                Component::ParentDir => Some("..".into()),
+                _ => None,
+            })
+            .collect();
+        for name in names.into_iter().rev() {
+            ahead.push_front(name);
+        }
+    };
+    push_front(&mut ahead, start);
+    let mut here = PathBuf::new();
+    let mut links = 0usize;
+    while let Some(name) = ahead.pop_front() {
+        if name == ".." {
+            if !here.pop() {
+                break;
+            }
+            continue;
+        }
+        let at = here.join(&name);
+        match look(&at) {
+            Some(Met::Link) => {
+                way.push(at.clone());
+                links += 1;
+                let Some(target) = read(&at).filter(|_| links <= MAX_LINKS_ON_A_WAY) else {
+                    break;
+                };
+                let target = crate::raw_name::path_from_received_raw(&target, true)
+                    .unwrap_or_else(|| PathBuf::from(String::from_utf8_lossy(&target).as_ref()));
+                if target.is_absolute() {
+                    let Some(beneath) = root_names
+                        .iter()
+                        .find_map(|root| target.strip_prefix(root).ok())
+                    else {
+                        break;
+                    };
+                    here = PathBuf::new();
+                    push_front(&mut ahead, beneath);
+                } else {
+                    push_front(&mut ahead, &target);
+                }
+            }
+            Some(Met::Directory) => {
+                way.push(at.clone());
+                here = at;
+            }
+            Some(Met::Other) => {
+                way.push(at);
+                break;
+            }
+            None => break,
+        }
+    }
+    way
+}
+
+/// The most links [`the_way`] goes through — the system's own bound.
+pub(crate) const MAX_LINKS_ON_A_WAY: usize = 40;
 
 /// A manifest entry whose name is not valid UTF-8 (contract v7): the
 /// lossy text every map is keyed by, and the exact source bytes.
@@ -368,7 +464,14 @@ impl MirrorPlanner {
     {
         // TREE_FIDELITY D10 (slice 2): beneath the root held, where there is
         // one — on Unix by descriptor in any case (`crate::enumeration`).
-        let enumerator = FileEnumerator::new(filter.clone_without_cache());
+        // D10 (slice 5): the destination's links are entries of the walk —
+        // never followed, never entered — each removed as itself where the
+        // source has nothing at its name, and each kept a way to what the
+        // run wrote or accepted through it (D8). Where links are carried to
+        // (D12: Linux, for now); elsewhere a destination's links are passed
+        // over, as before.
+        let enumerator = FileEnumerator::new(filter.clone_without_cache())
+            .carrying_links(cfg!(target_os = "linux"));
         let mut dest_entries = Vec::new();
         enumerator.walk(dest_root, held, |entry, _| {
             dest_entries.push(entry);
@@ -404,6 +507,13 @@ impl MirrorPlanner {
             }
         }
 
+        // TREE_FIDELITY D8 (slice 5): the destination's links, each a way
+        // that may lead to what the run wrote or accepted through it.
+        let dest_links: Vec<PathBuf> = dest_entries
+            .iter()
+            .filter(|e| matches!(e.kind, EntryKind::Symlink { .. } | EntryKind::Link { .. }))
+            .map(|e| e.relative_path.clone())
+            .collect();
         let mut dest_set = dest_entries
             .into_iter()
             .map(|e| (e.relative_path, matches!(e.kind, EntryKind::Directory)))
@@ -488,6 +598,15 @@ impl MirrorPlanner {
         let mut plan = plan_from_sets(dest_root, source_set, shield_set, dest_set);
         if !filter.is_empty() {
             keep_dirs_holding_left_out_entries(&mut plan.dirs, dest_root, &walked, filter, held);
+        }
+        if !dest_links.is_empty() {
+            let deleted: HashSet<&Path> = plan.files.iter().map(PathBuf::as_path).collect();
+            let kept_links: Vec<PathBuf> = dest_links
+                .into_iter()
+                .map(|rel| dest_root.join(rel))
+                .filter(|abs| !deleted.contains(abs.as_path()))
+                .collect();
+            plan.kept_links = kept_links;
         }
         Ok(plan)
     }
@@ -628,7 +747,11 @@ fn plan_from_sets(
     dirs.sort_by_key(|p| p.components().count());
     dirs.reverse();
 
-    MirrorDeletionPlan { files, dirs }
+    MirrorDeletionPlan {
+        files,
+        dirs,
+        kept_links: Vec::new(),
+    }
 }
 
 /// cr-g3fix5-1: drop from `dirs` (a deletion plan's directories, under
@@ -1671,5 +1794,96 @@ mod destination_walk_tests {
                 assert_eq!(plan.files, vec![dst.join("d/stale.txt")], "{plan:?}");
             }
         }
+    }
+}
+
+/// TREE_FIDELITY D8 (slice 5): the way from a destination link, on a model
+/// of a tree — no filesystem, so on every system alike.
+#[cfg(test)]
+mod the_way_tests {
+    use super::{the_way, Met};
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+
+    /// A tree of names: each a link (holding its target), a directory, or a
+    /// file.
+    fn walk(tree: &[(&str, Option<&str>, Met)], start: &str, roots: &[&Path]) -> Vec<PathBuf> {
+        let kinds: HashMap<PathBuf, (Met, Option<Vec<u8>>)> = tree
+            .iter()
+            .map(|(name, target, met)| {
+                (
+                    PathBuf::from(name),
+                    (*met, target.map(|t| t.as_bytes().to_vec())),
+                )
+            })
+            .collect();
+        let mut look = |at: &Path| kinds.get(at).map(|(met, _)| *met);
+        let mut read = |at: &Path| kinds.get(at).and_then(|(_, target)| target.clone());
+        the_way(Path::new(start), roots, &mut look, &mut read)
+    }
+
+    fn paths(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn a_chain_of_links_to_a_file_is_the_way_and_ends_at_the_file() {
+        let tree = [
+            ("report", Some("middle"), Met::Link),
+            ("middle", Some("deep/backing"), Met::Link),
+            ("deep", None, Met::Directory),
+            ("deep/backing", None, Met::Other),
+        ];
+        assert_eq!(
+            walk(&tree, "report", &[]),
+            paths(&["report", "middle", "deep", "deep/backing"])
+        );
+    }
+
+    #[test]
+    fn a_link_to_a_directory_keeps_the_directory_and_the_way_up_and_down() {
+        let tree = [
+            ("a", None, Met::Directory),
+            ("a/album", Some("../shelf/storage"), Met::Link),
+            ("shelf", None, Met::Directory),
+            ("shelf/storage", None, Met::Directory),
+        ];
+        assert_eq!(
+            walk(&tree, "a/album", &[]),
+            paths(&["a", "a/album", "shelf", "shelf/storage"])
+        );
+    }
+
+    #[test]
+    fn an_absolute_link_is_walked_from_the_root_only_where_it_names_a_place_beneath_it() {
+        // `elsewhere/real` stands beneath the root too: a way out is not
+        // taken to name it.
+        let tree = [
+            ("in", Some("/dst/real"), Met::Link),
+            ("out", Some("/elsewhere/real"), Met::Link),
+            ("real", None, Met::Other),
+            ("elsewhere", None, Met::Directory),
+            ("elsewhere/real", None, Met::Other),
+        ];
+        let roots = [Path::new("/dst")];
+        assert_eq!(walk(&tree, "in", &roots), paths(&["in", "real"]));
+        assert_eq!(walk(&tree, "out", &roots), paths(&["out"]));
+    }
+
+    #[test]
+    fn a_way_above_the_root_round_a_loop_or_to_nothing_ends_where_it_leaves() {
+        let tree = [
+            ("up", Some("../../x"), Met::Link),
+            ("loop", Some("loop"), Met::Link),
+            ("dangling", Some("nothing/there"), Met::Link),
+        ];
+        assert_eq!(walk(&tree, "up", &[]), paths(&["up"]));
+        let looped = walk(&tree, "loop", &[]);
+        assert!(
+            looped.len() == super::MAX_LINKS_ON_A_WAY + 1
+                && looped.iter().all(|at| at == Path::new("loop")),
+            "bounded: {looped:?}"
+        );
+        assert_eq!(walk(&tree, "dangling", &[]), paths(&["dangling"]));
     }
 }

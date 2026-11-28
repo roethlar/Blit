@@ -657,6 +657,16 @@ a disk that ignores case gives an excluded name (`Cache` for `--exclude
 cache`), and whether a directory holds something the filter leaves out.
 (On Windows an entry is still found, checked and deleted by its path.)
 
+On a Linux destination `mirror` removes a symbolic link the source has
+nothing at, as the link itself — what it points to is not touched — and a
+directory left holding nothing goes with it. Where the run wrote or accepted
+something through a destination link — the source has a file or a directory
+at the link's name — `mirror` keeps the link, and every link and directory
+on the way from it to that place (`report -> middle -> backing` keeps
+`middle` and `backing`; an empty `album/` accepted through `album ->
+storage` keeps `storage`). On a Windows or macOS destination the
+destination's links are passed over and kept, as before.
+
 `mirror` does not take `--files-from`: a list chooses files, and a mirror
 would delete what it does not name. It is refused before anything is read
 or changed, under either scope, with or without `-y`; so is a saved job
@@ -827,18 +837,32 @@ Between two local paths, to a daemon and from one:
   and a listed name (`--files-from`) that is a link is taken as the link. A
   link is made once every file of the run has landed, in the directory that
   holds it, so nothing of the run is written through a link the run carries.
-  One already there holding the same target is up to date. Anything else
-  that stands at its name is in the way: that link fails, is named, and the
-  exit status is 2. Links made are counted: `Links made: 3` after the
-  summary, `links_made` with `--json`, in the run's record and `blit jobs`,
-  and in a daemon's record of its job; a dry run says how many it would
-  make. Links are made on Linux destinations only for now. A Windows or
-  macOS destination makes none and says each (`links are not carried to this
-  system yet`), as does a filesystem that makes no links: each is a link
-  that did not land — named, with `(link)` after its name — everything else
-  is copied, and the exit status is 2. A Windows source does not send its
-  links yet: there a link is not carried, as the next entry says. (A source
-  that is itself a link is read as before: what it points to is copied.)
+  One already there holding the same target is up to date. What stands at a
+  link's name decides: a link holding another target, or a file, is replaced
+  by the link — in place: it is removed and the link made at once, in the
+  directory that holds it and only while it is still what the run found
+  there; a run cut between the two leaves the name empty, says so, and the
+  next run makes the link. No file is removed for a link on a filesystem
+  blit knows to make none (FAT, exFAT): it asks what the filesystem is
+  before it removes one, and there that link fails and the file stays. On
+  another filesystem that makes none, the first such file is removed before
+  blit can know: it says so, removes no other, and the exit status is 2. A
+  directory is never replaced: that link fails, is named, and the exit
+  status is 2, under `copy` and `mirror` alike and with `--ignore-existing`
+  too, and the directory stays with all it holds. `--ignore-existing` keeps
+  anything else that stands there. A file `a` and a link `A` on a disk that
+  ignores case are one name there: one is made, the other is said as two
+  names that are one, and neither is made over or written through the other.
+  Links made are counted: `Links made: 3` after the summary, `links_made`
+  with `--json`, in the run's record and `blit jobs`, and in a daemon's
+  record of its job; a dry run says how many it would make. Links are made
+  on Linux destinations only for now. A Windows or macOS destination makes
+  none and says each (`links are not carried to this system yet`), as does a
+  filesystem that makes no links: each is a link that did not land — named,
+  with `(link)` after its name — everything else is copied, and the exit
+  status is 2. A Windows source does not send its links yet: there a link is
+  not carried, as the next entry says. (A source that is itself a link is
+  read as before: what it points to is copied.)
 - What is neither a file, a directory nor a link that is carried is not
   carried: a FIFO, a socket, a device — and, from a Windows source, a
   symbolic link (neither the link nor what it points to) or a junction,

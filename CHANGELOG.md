@@ -784,6 +784,24 @@ with exit status 2.
   not land, exit status 2; a failed link is retried as the link it is. A
   Windows source does not send its links yet (there they are still counted
   as not carried).
+- What stands at a link's name: another link or a file is replaced, in place
+  — a run cut between the removal and the making leaves the name empty, says
+  so, and the next run makes the link; a directory is never replaced — that
+  link fails, said as a link's, exit status 2, and the directory is kept
+  with all it holds; `--ignore-existing` keeps anything else that stands
+  there. A dry run counts the links it would make, replacements among them.
+- A destination filesystem that makes no links keeps its files: links that
+  replace nothing are made first, and before a file is removed for a link
+  the filesystem is asked what it is — on FAT and exFAT the link fails and
+  the file stays. On another filesystem that makes none, one file is removed
+  before that can be known; it is said, and no other is touched.
+- A file `a` and a link `A` where the destination ignores case: one is made,
+  the other is said, and neither is made over or written through the other.
+- `mirror` on a Linux destination now removes the destination's links the
+  source has nothing at, each as itself — they were passed over and kept —
+  and keeps every link and directory on the way to what it wrote or accepted
+  through a destination link (`report -> middle -> backing`; an empty
+  `album/` accepted through `album -> storage`).
 - **Both ends must be this build or later.** The wire contract is 41 and
   the daemon-to-daemon request is version 21: an older or newer peer is
   refused before anything changes.

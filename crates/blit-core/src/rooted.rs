@@ -382,6 +382,42 @@ impl<R: std::borrow::Borrow<SourceRoot>> LooksBeneath<R> {
         &mut self,
         relative: &Path,
     ) -> io::Result<crate::enumeration::EntryMetadata> {
+        self.in_its_directory(relative, |at, name| {
+            crate::held::stat_in(at, name)
+                .map(|found| crate::enumeration::EntryMetadata::of_stat(&found))
+        })
+    }
+
+    /// TREE_FIDELITY D8 (slice 5): what the link at `relative` beneath the
+    /// root holds, as bytes — read in the directory that holds it
+    /// (`readlinkat`), never through a link on the way.
+    pub(crate) fn read_link(&mut self, relative: &Path) -> io::Result<Vec<u8>> {
+        use std::os::unix::ffi::OsStrExt as _;
+        self.in_its_directory(relative, |at, name| {
+            let name = std::ffi::CString::new(name.as_bytes())
+                .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+            let mut held = vec![0u8; libc::PATH_MAX as usize + 1];
+            // SAFETY: the directory is open for the call, the name is a
+            // NUL-terminated string and `held` a buffer of the length given,
+            // each outliving it.
+            let read = unsafe {
+                libc::readlinkat(at, name.as_ptr(), held.as_mut_ptr().cast(), held.len())
+            };
+            if read < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            held.truncate(read as usize);
+            Ok(held)
+        })
+    }
+
+    /// `then` asked of the directory holding the entry at `relative`, held
+    /// beneath the root, and the entry's own name in it.
+    fn in_its_directory<T>(
+        &mut self,
+        relative: &Path,
+        then: impl FnOnce(std::os::unix::io::RawFd, &std::ffi::OsStr) -> io::Result<T>,
+    ) -> io::Result<T> {
         use std::os::unix::io::AsRawFd as _;
         let (Some(name), Some(parent)) = (relative.file_name(), relative.parent()) else {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -419,8 +455,7 @@ impl<R: std::borrow::Borrow<SourceRoot>> LooksBeneath<R> {
             .as_ref()
             .or(self.chain.last().map(|(_, held)| held))
             .map_or(root, |fd| fd.as_raw_fd());
-        crate::held::stat_in(at, name)
-            .map(|found| crate::enumeration::EntryMetadata::of_stat(&found))
+        then(at, name)
     }
 
     /// Which file the entry at `relative` is, where it can be looked at.
