@@ -102,6 +102,10 @@ impl HoldingRelay {
         self.ways.hold_after[way as usize].store(at, Ordering::SeqCst);
     }
 
+    fn passed(&self, way: Way) -> u64 {
+        self.ways.passed[way as usize].load(Ordering::SeqCst)
+    }
+
     fn held(&self, way: Way) -> bool {
         self.ways.held[way as usize].load(Ordering::SeqCst)
     }
@@ -296,6 +300,12 @@ const FILES: usize = 8;
 const FILE_BYTES: usize = 1 << 20;
 /// A pull's source: more than its daemon queues for the pulling command.
 const PULLED_FILES: usize = 96;
+/// What a daemon has handed on for a pull held at three files: well past
+/// what came through.
+const QUEUED_AT_LEAST: u64 = 12 * FILE_BYTES as u64;
+/// What can be on a connection already, past what has crossed it: a
+/// stream's window (2 MiB) and what the sockets hold.
+const ON_THE_CONNECTION_AT_MOST: u64 = 8 * FILE_BYTES as u64;
 
 /// `FILES` files of `FILE_BYTES`, each its own bytes, under `dir`.
 fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -977,4 +987,77 @@ fn a_cancel_beside_a_live_row_is_said_whole() {
         "{words:?} is not a line of its own: {shown:#?}\n{:?}",
         String::from_utf8_lossy(&run.bytes)
     );
+}
+
+/// cancelled-pull-keeps-writing: a pull cancelled while its daemon had
+/// frames queued for it went on writing them all — for as long as they
+/// took to cross the link — after the canceller was told it had stopped.
+/// The cancel overtakes what the daemon queued: the pulling command writes
+/// no file the daemon had not already put on the connection, and leaves
+/// what it was writing as any failed write is.
+#[test]
+fn a_cancelled_pull_stops_writing_what_its_daemon_had_queued() {
+    let ctx = TestContext::new();
+    let files = tree_of(&ctx.module_dir.join("src"), PULLED_FILES);
+    let dst = ctx.workspace.join("dst");
+    let relay = HoldingRelay::to(ctx.daemon_port);
+    relay.hold_after(Way::Down, 3 * FILE_BYTES as u64);
+    let going = start(
+        &ctx,
+        &[
+            "copy",
+            "--force-grpc",
+            &format!("127.0.0.1:{}:/test/src/", relay.port),
+            &format!("{}/", dst.display()),
+        ],
+    );
+    wait_until("the relay holds the pull", || relay.held(Way::Down));
+    // The daemon has queued as much as it will for the held pull: its
+    // count of what it handed on stands still well past what came through.
+    let mut id = String::new();
+    let mut handed = 0;
+    wait_until("the daemon queues frames for the held pull", || {
+        let state = daemon_state(&ctx);
+        let Some(row) = state["active"].as_array().and_then(|active| active.first()) else {
+            return false;
+        };
+        id = row["transfer_id"].as_str().unwrap().to_string();
+        handed = row["bytes_completed"].as_u64().unwrap_or(0);
+        handed >= QUEUED_AT_LEAST
+    });
+    let landed_then = landed(&dst, &files);
+    let passed_then = relay.passed(Way::Down);
+    let cancel = blit(
+        &ctx,
+        &[
+            "jobs",
+            "cancel",
+            &format!("127.0.0.1:{}", ctx.daemon_port),
+            &id,
+        ],
+    );
+    assert_eq!(cancel.status.code(), Some(0), "{}", said(&cancel));
+    relay.release();
+    let pulled = going.end();
+    told_cancelled(&pulled);
+    // What crossed the link after the cancel is what was already on the
+    // connection — at most a stream's window and the sockets' buffers —
+    // never the daemon's queue behind it.
+    let after = relay.passed(Way::Down) - passed_then;
+    assert!(
+        after < ON_THE_CONNECTION_AT_MOST,
+        "{after} bytes came down after the cancel, of the {handed} the daemon had handed on"
+    );
+    let landed_after = landed(&dst, &files);
+    assert!(
+        landed_after - landed_then < ON_THE_CONNECTION_AT_MOST / FILE_BYTES as u64,
+        "{} files were written after the cancel",
+        landed_after - landed_then
+    );
+    // What it was writing is left as any failed write is: removed.
+    let names: Vec<String> = fs::read_dir(&dst)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len() as u64, landed_after, "{names:?}");
 }

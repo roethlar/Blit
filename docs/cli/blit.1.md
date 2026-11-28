@@ -937,7 +937,8 @@ Stops an active transfer on a daemon. `--json` prints the outcome as JSON.
 The command that was running the transfer says `the transfer was cancelled
 on the daemon`, with what it had done by then, and exits 1. `blit jobs
 list` and `blit jobs watch` show the transfer as `CANCELLED`; under
-`--json` it has `"cancelled": true`.
+`--json` it has `"cancelled": true`. A cancelled pull stops writing as
+the cancel reaches it: what the daemon had still to send is not sent.
 
 ### jobs save, note, export, run, delete
 `blit jobs save [--note TEXT] JOB_ID NAME` keeps a run made here as the

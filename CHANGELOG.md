@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- A cancelled pull went on writing for as long as the link took to carry
+  what the daemon had already queued — 13 seconds at 2 MB/s. The cancel
+  goes ahead of what is queued.
 - A cancelled transfer was reported in several different wordings, some
   of them another error's, with a source location. Every place says it
   was cancelled: the command that ran it (exit 1), `jobs list`, `jobs

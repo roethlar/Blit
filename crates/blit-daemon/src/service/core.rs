@@ -429,7 +429,7 @@ impl Blit for BlitService {
     type DelegatedPullStream = ReceiverStream<Result<DelegatedPullProgress, Status>>;
     type SubscribeStream =
         std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<DaemonEvent, Status>> + Send>>;
-    type TransferStream = ReceiverStream<Result<blit_core::generated::TransferFrame, Status>>;
+    type TransferStream = ServedFrames;
     type GetJobLogStream = crate::job_logs::JobLogStream;
 
     async fn get_job_log(
@@ -469,6 +469,9 @@ impl Blit for BlitService {
         // transport carries it to the session (cr-r47-5).
         let local_addr = request.local_addr();
         let (tx, rx) = mpsc::channel(32);
+        // cancelled-pull-keeps-writing: the cancel overtakes what the
+        // session had queued for its peer.
+        let (overtake, overtaking) = tokio::sync::oneshot::channel();
         let inbound = request.into_inner();
         let metrics = Arc::clone(&self.metrics);
         let guard = Arc::clone(&metrics).enter_transfer();
@@ -550,6 +553,7 @@ impl Blit for BlitService {
                     job_log.clone(),
                 ),
                 &tx,
+                overtake,
                 &cancel_token,
                 &metrics,
                 || recorder.completed(),
@@ -613,7 +617,7 @@ impl Blit for BlitService {
             job_log.close(outcome, detail, summary).await;
         });
 
-        Ok(Response::new(ReceiverStream::new(rx)))
+        Ok(Response::new(ServedFrames::new(rx, overtaking)))
     }
 
     async fn subscribe(
@@ -1551,6 +1555,9 @@ const HANGUP_GRACE: std::time::Duration = std::time::Duration::from_millis(500);
 async fn resolve_transfer_session_outcome<H>(
     handler: H,
     tx: &mpsc::Sender<Result<blit_core::generated::TransferFrame, Status>>,
+    // cancelled-pull-keeps-writing: where a cancel goes — ahead of every
+    // frame the session queued on `tx` ([`ServedFrames`]).
+    overtake: tokio::sync::oneshot::Sender<blit_core::generated::TransferFrame>,
     cancel_token: &CancellationToken,
     metrics: &TransferMetrics,
     // ph-1c: whether the session reached its terminal summary
@@ -1587,16 +1594,73 @@ where
         }
         None if session_completed() => JobEnd::Done,
         None if cancel_token.is_cancelled() => {
-            let _ = tx
-                .send(Ok(blit_core::transfer_session::session_error_frame_so_far(
-                    blit_core::generated::session_error::Code::Cancelled,
-                    blit_core::transfer_session::CANCELLED_WORDS,
-                    so_far(),
-                )))
-                .await;
+            // cancelled-pull-keeps-writing: queued on `tx`, the cancel waited
+            // behind every frame the session had queued — on a slow link the
+            // pulling command wrote on for as long as they took to drain.
+            let _ = overtake.send(blit_core::transfer_session::session_error_frame_so_far(
+                blit_core::generated::session_error::Code::Cancelled,
+                blit_core::transfer_session::CANCELLED_WORDS,
+                so_far(),
+            ));
             JobEnd::Cancelled
         }
         None => JobEnd::ClientHungUp,
+    }
+}
+
+/// cancelled-pull-keeps-writing: a served session's response stream, which
+/// a cancel overtakes. The session queues its frames on a bounded channel;
+/// a cancel put at the back of it reached the peer only once every frame
+/// before it had crossed the link — thirty-two of them, as much as a
+/// megabyte each — and a pulling command went on writing them all after
+/// the canceller was told the transfer had stopped. Here the cancel is the
+/// next frame the peer reads, and what was queued behind it is dropped: it
+/// is never sent.
+pub struct ServedFrames {
+    queued: mpsc::Receiver<Result<blit_core::generated::TransferFrame, Status>>,
+    overtaking: Option<tokio::sync::oneshot::Receiver<blit_core::generated::TransferFrame>>,
+    ended: bool,
+}
+
+impl ServedFrames {
+    fn new(
+        queued: mpsc::Receiver<Result<blit_core::generated::TransferFrame, Status>>,
+        overtaking: tokio::sync::oneshot::Receiver<blit_core::generated::TransferFrame>,
+    ) -> Self {
+        Self {
+            queued,
+            overtaking: Some(overtaking),
+            ended: false,
+        }
+    }
+}
+
+impl tokio_stream::Stream for ServedFrames {
+    type Item = Result<blit_core::generated::TransferFrame, Status>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        use std::future::Future;
+        use std::task::Poll;
+        if self.ended {
+            return Poll::Ready(None);
+        }
+        if let Some(overtaking) = self.overtaking.as_mut() {
+            match std::pin::Pin::new(overtaking).poll(cx) {
+                Poll::Ready(Ok(frame)) => {
+                    // Nothing queued is sent after it.
+                    self.ended = true;
+                    self.queued.close();
+                    return Poll::Ready(Some(Ok(frame)));
+                }
+                // The session ended without a cancel.
+                Poll::Ready(Err(_)) => self.overtaking = None,
+                Poll::Pending => {}
+            }
+        }
+        self.queued.poll_recv(cx)
     }
 }
 
@@ -1774,28 +1838,78 @@ mod tests {
     /// session speaks frames, and the aborted session future can't
     /// send it itself). Guard: with the cancel branch reverted to
     /// `Err(Status::cancelled)` this fails (no `Ok` error frame lands).
+    /// cancelled-pull-keeps-writing: a cancel is the next frame the peer
+    /// reads, whatever the session had queued; nothing queued is sent
+    /// after it. Without a cancel the queue is read to its end.
+    #[tokio::test]
+    async fn a_cancel_overtakes_the_frames_queued_for_the_peer() {
+        use blit_core::generated::session_error::Code;
+        use blit_core::generated::transfer_frame::Frame as WireFrame;
+        use tokio_stream::StreamExt as _;
+
+        let queued_frame = || {
+            blit_core::transfer_session::session_error_frame(Code::Internal, "queued, never sent")
+        };
+        let (tx, rx) = mpsc::channel(4);
+        let (overtake, overtaking) = tokio::sync::oneshot::channel();
+        for _ in 0..4 {
+            tx.send(Ok(queued_frame())).await.unwrap();
+        }
+        let mut frames = ServedFrames::new(rx, overtaking);
+        overtake
+            .send(blit_core::transfer_session::session_error_frame(
+                Code::Cancelled,
+                blit_core::transfer_session::CANCELLED_WORDS,
+            ))
+            .unwrap();
+        match frames.next().await {
+            Some(Ok(frame)) => match frame.frame {
+                Some(WireFrame::Error(err)) => assert_eq!(err.code, Code::Cancelled as i32),
+                other => panic!("expected the cancel, got {other:?}"),
+            },
+            other => panic!("expected the cancel, got {other:?}"),
+        }
+        assert!(frames.next().await.is_none(), "nothing queued after it");
+        assert!(tx.is_closed(), "the session's queue is let go");
+
+        let (tx, rx) = mpsc::channel(4);
+        let (overtake, overtaking) = tokio::sync::oneshot::channel();
+        let mut frames = ServedFrames::new(rx, overtaking);
+        tx.send(Ok(queued_frame())).await.unwrap();
+        drop((tx, overtake));
+        assert!(matches!(frames.next().await, Some(Ok(_))));
+        assert!(frames.next().await.is_none());
+    }
+
     #[tokio::test]
     async fn transfer_cancel_emits_framed_cancelled_error() {
         use blit_core::generated::session_error::Code;
         use blit_core::generated::transfer_frame::Frame as WireFrame;
 
-        let (tx, mut rx) = mpsc::channel::<Result<blit_core::generated::TransferFrame, Status>>(4);
+        let (tx, _rx) = mpsc::channel::<Result<blit_core::generated::TransferFrame, Status>>(4);
+        let (overtake, overtaking) = tokio::sync::oneshot::channel();
         let cancel = CancellationToken::new();
         cancel.cancel();
         let metrics = TransferMetrics::disabled();
         // A session that never completes on its own — cancel must win.
         let never = std::future::pending::<Result<(), Status>>();
-        let end =
-            resolve_transfer_session_outcome(never, &tx, &cancel, &metrics, &|| false, || None)
-                .await;
+        let end = resolve_transfer_session_outcome(
+            never,
+            &tx,
+            overtake,
+            &cancel,
+            &metrics,
+            &|| false,
+            || None,
+        )
+        .await;
         assert!(!end.ok(), "cancel is not a success");
         // cancel-has-no-kind: a cancel is told by its kind.
         assert_eq!(end, crate::job_logs::JobEnd::Cancelled);
 
-        let frame = rx
-            .recv()
+        // cancelled-pull-keeps-writing: ahead of anything queued.
+        let frame = overtaking
             .await
-            .expect("a terminal frame")
             .expect("a framed SessionError, not a gRPC Status");
         match frame.frame {
             Some(WireFrame::Error(err)) => assert_eq!(
@@ -1844,6 +1958,7 @@ mod tests {
         let end = resolve_transfer_session_outcome(
             pending::<Result<(), Status>>(),
             &tx,
+            tokio::sync::oneshot::channel().0,
             &token,
             &metrics,
             &|| false,
@@ -1871,6 +1986,7 @@ mod tests {
         let end = resolve_transfer_session_outcome(
             pending::<Result<(), Status>>(),
             &tx,
+            tokio::sync::oneshot::channel().0,
             &token,
             &metrics,
             &|| true,
@@ -1897,6 +2013,7 @@ mod tests {
         let end = resolve_transfer_session_outcome(
             ready(Ok(())),
             &tx,
+            tokio::sync::oneshot::channel().0,
             &token,
             &metrics,
             &|| false,
@@ -1920,6 +2037,7 @@ mod tests {
         let end = resolve_transfer_session_outcome(
             ready(Err(Status::internal("boom"))),
             &tx,
+            tokio::sync::oneshot::channel().0,
             &token,
             &metrics,
             &|| false,
@@ -1950,6 +2068,7 @@ mod tests {
         let end = resolve_transfer_session_outcome(
             ready(Ok(())),
             &tx,
+            tokio::sync::oneshot::channel().0,
             &token,
             &metrics,
             &|| false,

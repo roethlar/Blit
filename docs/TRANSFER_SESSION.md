@@ -772,7 +772,9 @@ ends a session is a defect.
   the destination, its account so far (`so_far`: files and bytes copied,
   entries deleted, files failed), which the command records for the run
   that ended early. The field is additive: a peer that does not know it
-  reads past it, and no version was raised for it.
+  reads past it, and no version was raised for it. A serving daemon
+  sends its cancel on a lane read before the frames it has queued for
+  the peer, and sends none of those after it.
 - StallGuard, byte-accounting, and progress events (w6-1/rel-5 contract)
   attach at the same boundaries they do today. Each accepted need contributes
   its declared primary plus Windows-stream payload bytes and one file to the
