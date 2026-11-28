@@ -4,7 +4,7 @@
 **Status**: Fixed; awaiting review
 **Branch**: — (default-branch mode; fixes land on master)
 **Commit**: this commit (`Fix jobs-daemon-words-raw`)
-**Reviewer**: none — found by an Opus 5.5 agent while it brought the cancel fixes across, 2026-11-29; fixed by the working agent; for the next openreview.
+**Reviewer**: none — found by an Opus 5.5 agent while it brought the cancel fixes across, 2026-11-28; fixed by the working agent; for the next openreview.
 
 ## Evidence
 Read, by the agent that brought the cancel fixes onto the terminal fixes: three places in `blit jobs` still printed what a daemon sent as it was — `jobs watch`'s line for a failure it sees happen ("blit: transfer 'ID' failed: WORDS"), the status of a finished transfer in `jobs list HOST` and `jobs watch` ("FAILED: WORDS"), and three of `jobs cancel`'s four lines (the ID, the host, the daemon's words). A daemon's words for a failure can hold a file's name, and a name can hold an escape sequence: the fault names-raw-on-terminal fixed everywhere else.

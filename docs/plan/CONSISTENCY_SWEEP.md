@@ -342,13 +342,13 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
 | C55 | a temporary file left by a command killed in the middle of a rewrite (seeds, settings, history, recent transfers) is never swept | noted: a few bytes each, named apart from the files they were for |
 | C56 | the daemon's own settings file has no command that sets it | with the seventeenth question |
 
-### Met while the held parent was built for every Unix (2026-11-29)
+### Met while the held parent was built for every Unix (2026-11-28)
 
 | # | What | Becomes |
 |---|---|---|
 | C60 | a destination folder on a daemon renamed away during a run, another put at its name: blit goes on writing into the folder it began on (nothing reaches outside, or into the new one) and reports those files as not copied, or ends as for a destination that is gone | said, not asked: left so — the files are not at the path that was named, which is what "not copied" says |
-| F78 | a daemon pulling from another daemon still holds its destination by its path | landed 2026-11-29 (`tf-2h`) |
-| F79 | `mirror`'s delete pass on a daemon reaches its root again by its path as the pass begins | landed 2026-11-29 (`tf-2i`), for every route |
+| F78 | a daemon pulling from another daemon still holds its destination by its path | landed 2026-11-28 (`tf-2h`) |
+| F79 | `mirror`'s delete pass on a daemon reaches its root again by its path as the pass begins | landed 2026-11-28 (`tf-2i`), for every route |
 | F80 | macOS's copy between two local folders probes, clones, makes and stamps its destination by name | blocked: it can be written only where it can be run |
 
 ## Intake 4 — the sweep's third pass: IPv6 daemons, `jobs cancel`, a real terminal (2026-11-28)
@@ -357,35 +357,35 @@ Measured by an agent that ran the release build of `b319a4ac` as a user would an
 
 | # | What | Becomes |
 |---|---|---|
-| F56 | an IPv6 address without brackets is read as another address and dialled | `ipv6-unbracketed-misread`, MEDIUM, fixed 2026-11-29 |
-| F57 | `--bind`, the client and the allowlist each read a zone differently; an allowlist entry with a zone is accepted and admits nothing | `ipv6-zone-three-readings`, MEDIUM, fixed 2026-11-29 |
-| F58 | the daemon's log line for a delegated pull is the one place an endpoint is not written `HOST:PORT:/MODULE/PATH` | `daemon-log-source-form`, LOW, fixed 2026-11-29 |
-| F59 | `-v` lists a single pulled file as an empty line | `pull-v-single-file-empty-name`, LOW, fixed 2026-11-29 |
-| F60 | a dual-stack daemon judges and prints IPv4 peers in mapped form: loopback may not cancel | `mapped-ipv4-not-loopback`, MEDIUM, fixed 2026-11-29 |
-| F61 | an attached run that is cancelled records 0 copied and 0 deleted whatever landed or was deleted | `cancelled-record-zero-counts`, MEDIUM, fixed 2026-11-29 |
-| F62 | a retry of a cancelled or interrupted run says "failed no files; nothing to retry" and exits 0 | `retry-of-unfinished-run-noop`, HIGH, fixed 2026-11-29 |
-| F63 | a cancel is told six ways, twice as something else, and `--json` carries it only as words | `cancel-has-no-kind`, MEDIUM, fixed 2026-11-29 |
-| F64 | a pull reported cancelled keeps changing the destination for 13 to 16 s | `cancelled-pull-keeps-writing`, MEDIUM, fixed 2026-11-29 |
-| F65 | an in-stream push under `--resume` that is cut leaves nothing: the manual says the partial stays | `resume-push-cut-leaves-no-partial`, MEDIUM, fixed 2026-11-29 |
-| F66 | the in-stream carrier has no stall limit at the client: a silent link hangs the command for good | `grpc-carrier-no-stall-limit`, HIGH, fixed 2026-11-29 |
-| F67 | a refused cancel exits 1 (the manual's "no such ID"), prints no JSON, and the rule is nowhere said | `cancel-refusal-wrong-exit`, MEDIUM, fixed 2026-11-29 |
-| F68 | the retry wait looks like a hang; its record says "listed above" | `retry-wait-silent`, LOW, fixed 2026-11-29 |
-| F69 | `jobs list HOST` orders text and `--json` oppositely | `jobs-list-json-order`, LOW, fixed 2026-11-29 |
-| F70 | `jobs watch` restarts the transfer's counts at zero when it attaches | `jobs-watch-counts-from-watch-start`, LOW, fixed 2026-11-29 |
-| F71 | names with control characters reach the terminal raw from listings, `-v` lists and remote warnings; one name is shown three ways | `names-raw-on-terminal`, HIGH, fixed 2026-11-29 (what blit says for people; the listing verbs wait for the owner) |
-| F72 | `-p` draws two different displays, and the remote one overruns 80 columns | `remote-progress-not-fitted`, MEDIUM, fixed 2026-11-29 |
-| F73 | a push's progress counts what was sent, not what landed | `remote-progress-counts-sent`, LOW, fixed 2026-11-29 |
-| F74 | `--json -p` prints text locally, zero bytes for every file, and different events by route | `json-progress-not-json`, MEDIUM, fixed 2026-11-29 |
-| F75 | `NO_COLOR` does not reach the error report; an empty `NO_COLOR` counts as set | `color-rules-two`, LOW, fixed 2026-11-29 |
-| F76 | the question's end-of-input words are wrong at a terminal | `question-eof-words`, LOW, fixed 2026-11-29 |
-| F77 | "see destination log" names nothing a person can run | `failure-block-names-no-log-command`, LOW, fixed 2026-11-29 |
+| F56 | an IPv6 address without brackets is read as another address and dialled | `ipv6-unbracketed-misread`, MEDIUM, fixed 2026-11-28 |
+| F57 | `--bind`, the client and the allowlist each read a zone differently; an allowlist entry with a zone is accepted and admits nothing | `ipv6-zone-three-readings`, MEDIUM, fixed 2026-11-28 |
+| F58 | the daemon's log line for a delegated pull is the one place an endpoint is not written `HOST:PORT:/MODULE/PATH` | `daemon-log-source-form`, LOW, fixed 2026-11-28 |
+| F59 | `-v` lists a single pulled file as an empty line | `pull-v-single-file-empty-name`, LOW, fixed 2026-11-28 |
+| F60 | a dual-stack daemon judges and prints IPv4 peers in mapped form: loopback may not cancel | `mapped-ipv4-not-loopback`, MEDIUM, fixed 2026-11-28 |
+| F61 | an attached run that is cancelled records 0 copied and 0 deleted whatever landed or was deleted | `cancelled-record-zero-counts`, MEDIUM, fixed 2026-11-28 |
+| F62 | a retry of a cancelled or interrupted run says "failed no files; nothing to retry" and exits 0 | `retry-of-unfinished-run-noop`, HIGH, fixed 2026-11-28 |
+| F63 | a cancel is told six ways, twice as something else, and `--json` carries it only as words | `cancel-has-no-kind`, MEDIUM, fixed 2026-11-28 |
+| F64 | a pull reported cancelled keeps changing the destination for 13 to 16 s | `cancelled-pull-keeps-writing`, MEDIUM, fixed 2026-11-28 |
+| F65 | an in-stream push under `--resume` that is cut leaves nothing: the manual says the partial stays | `resume-push-cut-leaves-no-partial`, MEDIUM, fixed 2026-11-28 |
+| F66 | the in-stream carrier has no stall limit at the client: a silent link hangs the command for good | `grpc-carrier-no-stall-limit`, HIGH, fixed 2026-11-28 |
+| F67 | a refused cancel exits 1 (the manual's "no such ID"), prints no JSON, and the rule is nowhere said | `cancel-refusal-wrong-exit`, MEDIUM, fixed 2026-11-28 |
+| F68 | the retry wait looks like a hang; its record says "listed above" | `retry-wait-silent`, LOW, fixed 2026-11-28 |
+| F69 | `jobs list HOST` orders text and `--json` oppositely | `jobs-list-json-order`, LOW, fixed 2026-11-28 |
+| F70 | `jobs watch` restarts the transfer's counts at zero when it attaches | `jobs-watch-counts-from-watch-start`, LOW, fixed 2026-11-28 |
+| F71 | names with control characters reach the terminal raw from listings, `-v` lists and remote warnings; one name is shown three ways | `names-raw-on-terminal`, HIGH, fixed 2026-11-28 (what blit says for people; the listing verbs wait for the owner) |
+| F72 | `-p` draws two different displays, and the remote one overruns 80 columns | `remote-progress-not-fitted`, MEDIUM, fixed 2026-11-28 |
+| F73 | a push's progress counts what was sent, not what landed | `remote-progress-counts-sent`, LOW, fixed 2026-11-28 |
+| F74 | `--json -p` prints text locally, zero bytes for every file, and different events by route | `json-progress-not-json`, MEDIUM, fixed 2026-11-28 |
+| F75 | `NO_COLOR` does not reach the error report; an empty `NO_COLOR` counts as set | `color-rules-two`, LOW, fixed 2026-11-28 |
+| F76 | the question's end-of-input words are wrong at a terminal | `question-eof-words`, LOW, fixed 2026-11-28 |
+| F77 | "see destination log" names nothing a person can run | `failure-block-names-no-log-command`, LOW, fixed 2026-11-28 |
 | C57 | a command blit prints to be pasted (`blit jobs cancel [::1]:47602 ID`) is not quoted: zsh refuses it, and bash takes it for a pattern | the batch's twenty-first question |
 | C58 | Ctrl-C in the main pass ends the command at once: files being written are left half written (a rerun mends them), and the daemon tells a client that went away in two different ways | the batch's twenty-second question |
 | C59 | the listing verbs print a name as it is on a terminal, by the manual's own rule | the batch's twenty-third question (with `names-raw-on-terminal`) |
 
 Found RIGHT, so known to be covered: every address form the manual gives, on every verb; a name that resolves to both families falling through to the one that answers; the data plane going to the address the control connection reached; daemon to daemon across families; a cancel's own words and status; a `move` cancelled during its copy keeping its whole source; a `mirror` cancelled before its delete pass deleting nothing; the question's place, its answers, and its ends.
 
-### Met while the address faults were fixed (2026-11-29)
+### Met while the address faults were fixed (2026-11-28)
 
 | # | What | Becomes |
 |---|---|---|
@@ -399,7 +399,7 @@ Found RIGHT, so known to be covered: every address form the manual gives, on eve
 
 The third pass is made (Intake 4). Owed before the sweep is called made: Windows and macOS, where a host answers; a second machine (the cancel's owner rule, an IPv6-only host); a terminal emulator of the owner's own.
 
-### Met while the terminal faults were fixed (2026-11-29)
+### Met while the terminal faults were fixed (2026-11-28)
 
 | # | What | Becomes |
 |---|---|---|
@@ -411,16 +411,16 @@ The third pass is made (Intake 4). Owed before the sweep is called made: Windows
 | F81 | between two daemons there is no `file_complete` event and `-v` lists no file: the delegated progress message carries running totals only | a per-file completion on the wire; with the batch's ninth question |
 | F82 | a push's progress counts what was sent, never what landed: the destination says nothing of each file until its closing summary | said by the display (`sending`, `counted`); showing what landed is a wire change, not scheduled |
 
-### Met while slice 2's remainders were built (2026-11-29)
+### Met while slice 2's remainders were built (2026-11-28)
 
 | # | What | Becomes |
 |---|---|---|
 | C71 | the guard of the destination session's stack (`stack_budget`, the in-stream pull-shaped case) passes at 256 KiB and overflows at 254 on master (Linux, a debug build): any growth of that session's frame trips it | a watch item: where it trips, what grew is moved off the frame; the budget is not raised |
 | C72 | the walks disagree on two corners, as before: the copy's refuses a link that climbs above its root and comes back in by name (`../module/x`), which the listing, `rm` and `find -delete` follow; a link to the root by another path through a link outside it is taken by the listing and the copy and refused by `rm` and `find -delete` | noted |
 | C73 | a `mirror` whose delete pass is refused (its destination's path given to something else during the run) ends with the words of an internal session error before the reason | noted: it is said, and nothing is deleted; the words are not a person's |
-| F83 | the plan `mirror` deletes by is made by a walk by path: a path exchanged during that walk and put back has a plan of something else applied beneath the held root (never outside it) | landed 2026-11-29: the plan's walk by descriptor (`tf-2k`) and from the directory the run holds (`tf-2l`) |
+| F83 | the plan `mirror` deletes by is made by a walk by path: a path exchanged during that walk and put back has a plan of something else applied beneath the held root (never outside it) | landed 2026-11-28: the plan's walk by descriptor (`tf-2k`) and from the directory the run holds (`tf-2l`) |
 
-### Met while the cancel and stall faults were fixed (2026-11-29)
+### Met while the cancel and stall faults were fixed (2026-11-28)
 
 | # | What | Becomes |
 |---|---|---|
@@ -434,7 +434,7 @@ The third pass is made (Intake 4). Owed before the sweep is called made: Windows
 | F85 | small files that travel batched together are removed when their batch ends early, with `--resume` too | said in the manual; not scheduled |
 | F86 | a push whose connection is lost records that what landed is not known, and does not ask the daemon afterwards; the SOURCE daemon of a cancelled daemon-to-daemon copy records a peer's close, not a cancel | noted |
 
-### Met while the source's walk was built (2026-11-29)
+### Met while the source's walk was built (2026-11-28)
 
 | # | What | Becomes |
 |---|---|---|
@@ -442,17 +442,36 @@ The third pass is made (Intake 4). Owed before the sweep is called made: Windows
 | C81 | the walk by descriptor is not measured on macOS: by reading Apple's library, two more calls for each directory, the same for each file | for the owner once a Mac can be reached, which needs the push |
 | C82 | two refusals to follow a link had no guard — the scan's own opens of an entry it had looked at, and a directory reached by name beneath a hold: with either taken out every guard stayed green | found by the working agent's mutations and guarded before landing; a mutation that takes out each no-follow is run on every slice that adds one |
 | C83 | `check --checksum`'s hashing, a move's sighting of its root, and Windows' metadata are still read by path | noted |
-| F87 | `tf-2m`: as `mirror`'s pass begins, the destination's own spellings of excluded and pruned names are read by path; on a disk that folds case, a path exchanged at that moment hides the spelling an excluded entry is stored under, and the entry is deleted beneath the held root where the filter decides what may be deleted | landed 2026-11-29 (`tf-2m`) |
-| F88 | with a filter, the look that keeps a directory holding left-out entries is by path: an exchanged path can leave an empty directory behind, never delete wrongly | landed 2026-11-29 (`tf-2m`) |
+| F87 | `tf-2m`: as `mirror`'s pass begins, the destination's own spellings of excluded and pruned names are read by path; on a disk that folds case, a path exchanged at that moment hides the spelling an excluded entry is stored under, and the entry is deleted beneath the held root where the filter decides what may be deleted | landed 2026-11-28 (`tf-2m`) |
+| F88 | with a filter, the look that keeps a directory holding left-out entries is by path: an exchanged path can leave an empty directory behind, never delete wrongly | landed 2026-11-28 (`tf-2m`) |
 
-### Met while the last of slice 2 was built (2026-11-29)
+### Met while the last of slice 2 was built (2026-11-28)
 
 | # | What | Becomes |
 |---|---|---|
 | C84 | on a disk that folds case, a plain excluded name costs `mirror` two system calls more for each directory it visits (no time shows: 58 ms and 58 ms over 946 directories) | said, not asked: the read is made in the directory the run holds |
-| C85 | guards that need a filesystem that folds case run that case only under `scripts/linux/fold-run.sh`; in the ordinary gate they say on standard error that it was not run | the folding run is made after a change of names, case, patterns or `mirror`'s pass; making it a step of the working agent's gate is owed |
+| C85 | guards that need a filesystem that folds case run that case only under `scripts/linux/fold-run.sh`; in the ordinary gate they say on standard error that it was not run | the folding run is made after a change of names, case, patterns or `mirror`'s pass; it is a step of the working agent's gate since 2026-11-28 (C89) |
 | C86 | the source side reads the SOURCE by path when it respells an absolute `--exclude` typed in another case: an exchange there can have an excluded entry copied, never anything deleted | noted |
 | F89 | Windows reads all of `mirror`'s pass by path, and NTFS folds case: the fault `tf-2m` fixed stands there | blocked on a host |
+
+### Met while directories were carried (2026-11-28)
+
+| # | What | Becomes |
+|---|---|---|
+| C87 | the agent that built slice 3 changed what a `--files-from` line naming a folder does: it made the folder, empty, and exited 0, where the line was reported not found, exit 2 | sent back before landing — a listed folder will be the folder and everything in it (`LIST_JOBS.md` rule 4), and until that is built it is a line that cannot be acted on; a retry asks again for a failed directory by a field of its own |
+| C88 | two places no guard held, found by the working agent's mutations: the refusal of a directory's entry that carries a file's Windows metadata, and the count of directories on the path Windows uses | guarded before landing; both mutations are red |
+| C89 | the gate runs the whole suite a third time, on a filesystem that folds case (C85's owed step) | done: it accepts one failure, the known one, and fails if a folding guard says its folding case was not run |
+| C90 | the session's stack guard stood at its edge (it passed at 256 KiB and overflowed at 254), and slice 3's fields pushed it over | the opening and the summary of a session's frames ride boxed: the smallest stack that passes is 246 KiB, the budget untouched |
+| C91 | the changelog and the release notes said wire contract 29; the code had been raised ten times since | both say 39 with this landing; a raise carries them from now on |
+| C92 | `blit-core`'s build script reads its own directory when it is compiled: two source trees sharing one build directory compile the first tree's protocol file | noted — every agent has a build directory of its own |
+| C93 | the checker dial's warm start depends on the run history: up to 11% between two identical runs of 500,000 files | noted |
+| C94 | the directories to make are held in memory until the manifest is whole — one entry for each | noted |
+| C95 | this session's records dated what was done on 2026-11-28 as the day after — 42 places in the plans, the review list and two finding records: the working agent's count of days ran one ahead of the clock | corrected with this entry, by the commits' own dates; the decision's ID `D-2026-11-29-1` keeps the name it was given |
+| F90 | on the wire carrier a directory's entry costs a file's comparison: 20,000 directories with one file each push in 975 ms where they took 561 (pull 521 → 894); ordinary trees unchanged | `diff-resolve-uncached`; an agent has it |
+| F91 | `tf-4c`: under a filter, `mirror` removes an empty destination directory whose source directory holds only what the filter leaves out, as it did before slice 3; `TREE_FIDELITY` D10 keeps it | with slice 4's protecting names; an agent has it |
+| F92 | `tf-4d`: a failed directory is counted in "N file(s) did not land" and warned of as a file | with slice 4 |
+| F93 | `tf-4e`: one file copied between two local paths to a place whose directories are not there makes them and counts none; through a daemon it counts them | with slice 4 |
+| F94 | a directory holding only links or special files is not carried, and `mirror` removes its counterpart with what is in it (as before) | slices 4 and 5 |
 
 ## For the owner — the batch (drafted; not yet asked; none blocks work in hand)
 
@@ -466,7 +485,7 @@ In plain words, each with what the program does today and a recommendation. What
 6. **Exit numbers.** Today 2 means six different things, and the same mistake ends with 1 in one command and 2 in another. One rule: 2 for a command that was refused before it did anything; 1 for a run that finished with something not done; 0 for all done? (Today a copy with failed files exits 2 and a move that left something exits 1.) *Recommended: that rule, on every command.*
 7. **`--force` and `--ignore-times`** do the same thing. Keep both names? *Recommended: keep `--ignore-times`, keep `--force` working but out of the help.*
 8. **Sizes.** `--min-size 100K` means 100,000 bytes and `3k` is refused; `find -size 3k` means 3 × 1024. One meaning? *Recommended: 1024, and both letters' cases taken, as the system's tools do.*
-9. **What `-v` shows.** It lists each file on a copy between two local folders, on a push and on a pull — on standard error, since the terminal faults were fixed (2026-11-29), and off a terminal too, where a local copy listed none and a push and a pull listed them on standard output. Between two daemons it lists none: the command is told only running totals, and a list needs the daemons to say each file as it lands. Have them say it? *Recommended: yes — one list on every route.* (If the list of a local copy off a terminal is not wanted, say so: it landed with the fix as the recommended answer to this question, before it was asked.)
+9. **What `-v` shows.** It lists each file on a copy between two local folders, on a push and on a pull — on standard error, since the terminal faults were fixed (2026-11-28), and off a terminal too, where a local copy listed none and a push and a pull listed them on standard output. Between two daemons it lists none: the command is told only running totals, and a list needs the daemons to say each file as it lands. Have them say it? *Recommended: yes — one list on every route.* (If the list of a local copy off a terminal is not wanted, say so: it landed with the fix as the recommended answer to this question, before it was asked.)
 10. **A `move` whose source is the folder you are standing in.** Typed as `.`, the folder is kept, emptied. Typed by its full path or through `..`, it is removed, as `rm -r` would. *Recommended: keep `rm`'s behaviour and say it in the manual.*
 11. **One report for every route.** The closing lines and the `--json` names differ by route (bytes are `total_bytes` locally and `bytes_transferred` through a daemon; a `mirror` through a daemon calls itself `push`; "nothing to do" reads four ways; a dry run says "Copied: 3 file(s)" for files it did not copy). You asked for one way; this changes names that scripts may read. Go ahead before 1.0? *Recommended: yes — one set of names, "would copy" for a dry run.*
 12. **A connection cut in the middle of a message.** `--retry` runs a transfer again after a lost connection — but not when the connection was cut in the middle of a message: the network libraries then report an error of no kind, and only its wording says what happened, which blit does not decide from. Cut between two messages, the same loss is retried. Three ways: retry on any no-kind network error from that layer (wider than this case); have blit watch its own connections for it (exact, more code); or leave it and say so in the manual. *Recommended: the first.*
@@ -480,7 +499,7 @@ In plain words, each with what the program does today and a recommendation. What
 20. **Clones for a resume on macOS and Windows.** On Linux a local `--resume` is now a clone where the disk makes one — nothing is copied. On macOS (APFS) and Windows (ReFS) it is not built, because it cannot be run here: there a local resume still compares and rewrites, and so is slower than a plain copy, which clones. Build it once a machine of each kind can test it? *Recommended: yes.*
 21. **Commands blit prints for you to paste.** After a detached copy to an IPv6 address, blit prints `blit jobs cancel [::1]:47602 ID`. Pasted into zsh that fails ("no matches found"), and in bash the brackets are a pattern that can match a file. ssh and scp users quote such addresses by hand. Should blit print them quoted — `blit jobs cancel '[::1]:47602' ID` — wherever it prints a command to paste? *Recommended: yes, and the manual says to quote a bracketed address.*
 22. **Ctrl-C while files are being copied.** Ctrl-C during the copy ends blit at once: a file it was writing is left half written, and nothing is printed. The next run copies that file again, so nothing stays wrong — except under `--ignore-existing`, which keeps a file it finds "in any state": there the half-written file stays, and every later run with that option, and `blit jobs retry`, keeps it. During the wait before a retry pass, Ctrl-C already ends tidily — exit 130, with the summary. Should Ctrl-C during the copy end the same way: stop, remove the files it was in the middle of (or leave them marked unfinished under `--resume`), say what was and was not copied, exit 130? *Recommended: yes.*
-23. **Strange file names on your terminal.** A file's name can hold characters that move the cursor, change colours or set the window's title. `blit ls`, `find`, `du` and `check` print names exactly as they are — the manual says so, so that what they print can be passed back as a path — and a name on someone else's daemon can therefore overwrite lines on your screen or hide another name (measured). GNU `ls` shows such characters in a quoted form when it prints to a terminal, and exactly as they are when it prints to a pipe or a file. Do the same — escape them on a terminal only — and for the lines `rm` and `find -delete` print about an entry they could not remove, and `df`'s first column? (blit's own messages — warnings, the `-v` lists, progress, failure lists, questions, errors — never pass such characters now: they show them escaped, on every route, since 2026-11-29.) *Recommended: yes — as GNU `ls` does.*
+23. **Strange file names on your terminal.** A file's name can hold characters that move the cursor, change colours or set the window's title. `blit ls`, `find`, `du` and `check` print names exactly as they are — the manual says so, so that what they print can be passed back as a path — and a name on someone else's daemon can therefore overwrite lines on your screen or hide another name (measured). GNU `ls` shows such characters in a quoted form when it prints to a terminal, and exactly as they are when it prints to a pipe or a file. Do the same — escape them on a terminal only — and for the lines `rm` and `find -delete` print about an entry they could not remove, and `df`'s first column? (blit's own messages — warnings, the `-v` lists, progress, failure lists, questions, errors — never pass such characters now: they show them escaped, on every route, since 2026-11-28.) *Recommended: yes — as GNU `ls` does.*
 24. **A word that is an IPv6 address, typed where a folder could be.** An IPv6 address must be written in brackets. Typed without them, most forms are now refused with words that say so. One kind is not: a bare word that is an IPv6 address but does not end like a port — `fe80::1%eth0`, `2001:db8::abcd` — is still taken as the name of a local folder by `copy`, `mirror` and `move`, as any word with colons is (`a:b:c`), so `blit copy ./src/ fe80::1%eth0` makes a folder called that; `list-modules` and `jobs` refuse the same word. Refuse it in a transfer too, and keep `./fe80::1%eth0` for someone who really has such a folder? *Recommended: yes.*
 25. **A slow link and the daemon's patience.** A daemon gives up on a connection that does not answer its check for 20 seconds. On a slow link that check waits behind data the daemon has already sent, so a `--force-grpc` copy FROM a daemon slower than about 100 KB/s is cut after about a minute (measured at 30 KB/s: it failed at 72 seconds) with an error that `--retry` does not act on. The command itself now waits 90 seconds for its own checks. Make the daemon's 20 seconds 90 too? A dead connection is then noticed by the daemon in about two minutes where it takes 50 seconds today. *Recommended: yes.*
 
