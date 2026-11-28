@@ -924,7 +924,9 @@ ID.
 `blit jobs watch [--timeout-secs N] [--json] HOST TRANSFER_ID`
 
 Follows a daemon's transfer until it ends, then prints how it ended and
-names the files that failed.
+names the files that failed. Each line gives the transfer's own totals
+since it began, whenever the watch was started, and its rate over that
+time.
 
 - `--timeout-secs N` — give up after N seconds (default 0: wait as long as
   it takes).

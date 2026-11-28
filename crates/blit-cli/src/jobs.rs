@@ -1694,6 +1694,28 @@ struct ActiveSnapshot {
 }
 
 impl ActiveSnapshot {
+    /// jobs-watch-counts-from-watch-start: a progress event as the watch
+    /// shows it — the transfer's own totals, and its rate over its run:
+    /// what it moved since it started, in bytes a second. `None` for an
+    /// event behind what the watch has shown: one the daemon replays from
+    /// before the watch began (`replay_recent`). Shown, those counted the
+    /// transfer from nothing again after the watch's first line had its
+    /// totals, and the rate of one tick swung between nothing and a burst.
+    fn progress(&mut self, p: &blit_core::generated::TransferProgress, now_ms: u64) -> Option<u64> {
+        if p.bytes_completed < self.bytes_completed || p.files_completed < self.files_completed {
+            return None;
+        }
+        self.bytes_completed = p.bytes_completed;
+        self.files_completed = p.files_completed;
+        let elapsed_ms = now_ms.saturating_sub(self.start_unix_ms);
+        Some(if elapsed_ms == 0 {
+            0
+        } else {
+            u64::try_from(u128::from(p.bytes_completed) * 1000 / u128::from(elapsed_ms))
+                .unwrap_or(u64::MAX)
+        })
+    }
+
     /// Merge with a `TransferComplete` to produce a
     /// `TransferRecord`-shaped value that matches the JSON
     /// schema emitted by `print_watch_json(Finished(...))`.
@@ -1931,12 +1953,13 @@ async fn run_jobs_watch(args: JobsWatchArgs) -> Result<ExitCode> {
         match next_message {
             Ok(Some(event)) => match event.payload {
                 Some(daemon_event::Payload::TransferProgress(p)) => {
-                    active_snapshot.bytes_completed = p.bytes_completed;
-                    active_snapshot.files_completed = p.files_completed;
+                    let Some(rate) = active_snapshot.progress(&p, unix_now_ms()) else {
+                        continue;
+                    };
                     if args.json {
-                        print_watch_progress_json(&p);
+                        print_watch_progress_json(&p, rate);
                     } else {
-                        emit_human_progress(&args.transfer_id, &p);
+                        emit_human_progress(&args.transfer_id, &p, rate);
                     }
                 }
                 Some(daemon_event::Payload::TransferComplete(c)) => {
@@ -2218,15 +2241,20 @@ fn emit_human_finished(r: &blit_core::generated::TransferRecord) {
     );
 }
 
-fn emit_human_progress(transfer_id: &str, p: &blit_core::generated::TransferProgress) {
-    eprintln!("{}", human_progress_line(transfer_id, p));
+fn emit_human_progress(transfer_id: &str, p: &blit_core::generated::TransferProgress, rate: u64) {
+    eprintln!("{}", human_progress_line(transfer_id, p, rate));
 }
 
-fn human_progress_line(transfer_id: &str, p: &blit_core::generated::TransferProgress) -> String {
-    let bps = p.throughput_bps;
+/// A progress line; `rate` is the transfer's, over its run.
+fn human_progress_line(
+    transfer_id: &str,
+    p: &blit_core::generated::TransferProgress,
+    rate: u64,
+) -> String {
+    let bps = rate;
     format!(
         "[progress] {} bytes={} files={} throughput={}",
-        transfer_id,
+        shown_text(transfer_id),
         format_progress_pair(p.bytes_completed, p.bytes_total),
         format_progress_pair(p.files_completed, p.files_total),
         blit_core::display::format_bps(bps),
@@ -2257,14 +2285,14 @@ fn emit_human_complete(c: &blit_core::generated::TransferComplete) {
     );
 }
 
-fn print_watch_progress_json(p: &blit_core::generated::TransferProgress) {
-    let body = watch_progress_json(p);
+fn print_watch_progress_json(p: &blit_core::generated::TransferProgress, rate: u64) {
+    let body = watch_progress_json(p, rate);
     if let Ok(line) = serde_json::to_string(&body) {
         outln!("{}", line);
     }
 }
 
-fn watch_progress_json(p: &blit_core::generated::TransferProgress) -> serde_json::Value {
+fn watch_progress_json(p: &blit_core::generated::TransferProgress, rate: u64) -> serde_json::Value {
     serde_json::json!({
         "state": "progress",
         "transfer_id": p.transfer_id,
@@ -2273,7 +2301,19 @@ fn watch_progress_json(p: &blit_core::generated::TransferProgress) -> serde_json
         "files_completed": p.files_completed,
         "files_total": p.files_total,
         "throughput_bps": p.throughput_bps,
+        // jobs-watch-counts-from-watch-start: the transfer's rate over its
+        // run, as the text line gives it.
+        "average_bps": rate,
     })
+}
+
+/// Milliseconds since the Unix epoch, now.
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| {
+            u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
+        })
 }
 
 // c-6 round 2: the standalone `print_watch_complete_json` /
@@ -4299,14 +4339,17 @@ mod tests {
 
     #[test]
     fn progress_json_preserves_byte_and_file_denominators() {
-        let value = watch_progress_json(&blit_core::generated::TransferProgress {
-            transfer_id: "t1".into(),
-            bytes_completed: 4096,
-            bytes_total: 8192,
-            files_completed: 2,
-            files_total: 4,
-            throughput_bps: 1024,
-        });
+        let value = watch_progress_json(
+            &blit_core::generated::TransferProgress {
+                transfer_id: "t1".into(),
+                bytes_completed: 4096,
+                bytes_total: 8192,
+                files_completed: 2,
+                files_total: 4,
+                throughput_bps: 1024,
+            },
+            1024,
+        );
         assert_eq!(value["bytes_completed"], 4096);
         assert_eq!(value["bytes_total"], 8192);
         assert_eq!(value["files_completed"], 2);
@@ -4322,9 +4365,42 @@ mod tests {
                     files_total: 4,
                     throughput_bps: 1024,
                 },
+                1024,
             ),
             "[progress] t1 bytes=4096/8192 files=2/4 throughput=1.00 KiB/s"
         );
+    }
+
+    /// jobs-watch-counts-from-watch-start: a watch that began 4 s into a
+    /// transfer showed its totals, then the daemon's replay of the events
+    /// from its start — counting from nothing again — each with the rate
+    /// of one tick. It shows the transfer's own totals, from where its first
+    /// line had them, and the transfer's rate over its run.
+    #[test]
+    fn a_watch_shows_the_transfers_own_totals_and_rate() {
+        let mut shown = sample_active_snapshot();
+        shown.start_unix_ms = 10_000;
+        shown.bytes_completed = 7_077_888;
+        shown.files_completed = 1;
+        let tick =
+            |bytes: u64, files: u64, throughput_bps: u64| blit_core::generated::TransferProgress {
+                transfer_id: "t1".into(),
+                bytes_completed: bytes,
+                bytes_total: 104_857_600,
+                files_completed: files,
+                files_total: 20,
+                throughput_bps,
+            };
+        // Replayed from before the watch began.
+        assert_eq!(shown.progress(&tick(0, 0, 0), 14_000), None);
+        assert_eq!(shown.progress(&tick(786_432, 0, 7_864_320), 14_000), None);
+        // Live: its own totals, its rate over the 4 s it has run.
+        assert_eq!(
+            shown.progress(&tick(8_126_464, 1, 0), 14_000),
+            Some(8_126_464 / 4)
+        );
+        assert_eq!(shown.bytes_completed, 8_126_464);
+        assert_eq!(shown.progress(&tick(7_077_888, 1, 0), 14_100), None);
     }
 
     /// `ExitCode` doesn't implement `PartialEq`, so we compare

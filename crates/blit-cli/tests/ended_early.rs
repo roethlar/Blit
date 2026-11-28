@@ -96,10 +96,12 @@ impl HoldingRelay {
         }
     }
 
-    /// Hold `way` still once it has passed `bytes` more.
+    /// Hold `way` still once it has passed `bytes` more — going on until
+    /// then if it is held now.
     fn hold_after(&self, way: Way, bytes: u64) {
         let at = self.ways.passed[way as usize].load(Ordering::SeqCst) + bytes.max(1);
         self.ways.hold_after[way as usize].store(at, Ordering::SeqCst);
+        self.ways.held[way as usize].store(false, Ordering::SeqCst);
     }
 
     fn passed(&self, way: Way) -> u64 {
@@ -1060,4 +1062,89 @@ fn a_cancelled_pull_stops_writing_what_its_daemon_had_queued() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(names.len() as u64, landed_after, "{names:?}");
+}
+
+/// jobs-watch-counts-from-watch-start: a watch that began mid-transfer
+/// showed the transfer's totals, then counted it from nothing again — the
+/// daemon replays the events from before the watch began — each line with
+/// the rate of one tick, nothing while bytes waited and a burst when they
+/// came. Its lines give the transfer's own totals from its start, never
+/// behind its first line, and the transfer's rate over its run.
+#[test]
+fn a_watch_begun_mid_transfer_shows_its_own_totals_and_rate() {
+    let ctx = TestContext::new();
+    let src = ctx.workspace.join("src");
+    tree(&src);
+    let relay = HoldingRelay::to(ctx.daemon_port);
+    relay.hold_after(Way::Up, FILE_BYTES as u64);
+    let going = start(
+        &ctx,
+        &[
+            "copy",
+            "--force-grpc",
+            &format!("{}/", src.display()),
+            &format!("127.0.0.1:{}:/test/dst/", relay.port),
+        ],
+    );
+    wait_until("the relay holds the push", || relay.held(Way::Up));
+    let host = format!("127.0.0.1:{}", ctx.daemon_port);
+    let mut id = String::new();
+    let mut early = 0;
+    wait_until("the push is active", || {
+        let state = daemon_state(&ctx);
+        match state["active"].as_array().and_then(|active| active.first()) {
+            Some(row) => {
+                id = row["transfer_id"].as_str().unwrap().to_string();
+                early = row["bytes_completed"].as_u64().unwrap_or(0);
+                true
+            }
+            None => false,
+        }
+    });
+    // A first watch sees a tick of the daemon's at these totals: the
+    // daemon keeps it for whoever watches next.
+    let (mut first, lines) = watching(&ctx, &host, &id);
+    let bytes_of = |line: &str| -> u64 {
+        let pair = line.split("bytes=").nth(1).unwrap_or_default();
+        pair.split('/')
+            .next()
+            .unwrap_or_default()
+            .parse()
+            .unwrap_or(0)
+    };
+    line_that(&lines, "a tick at the held totals", |line| {
+        line.starts_with("[progress]") && bytes_of(line) == early
+    });
+    // Further on, held again: what was early is history now.
+    relay.hold_after(Way::Up, 2 * FILE_BYTES as u64);
+    line_that(&lines, "a tick past them", |line| {
+        line.starts_with("[progress]") && bytes_of(line) > early
+    });
+    let _ = first.kill();
+    let _ = first.wait();
+
+    let watched = blit(&ctx, &["jobs", "watch", "--timeout-secs", "1", &host, &id]);
+    let stderr = text(&watched.stderr);
+    let active = stderr
+        .lines()
+        .find(|line| line.starts_with("[active]"))
+        .unwrap_or_else(|| panic!("{}", said(&watched)));
+    let from = bytes_of(active);
+    assert!(from > early, "{}", said(&watched));
+    let progress: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("[progress]"))
+        .collect();
+    for line in &progress {
+        assert!(
+            bytes_of(line) >= from,
+            "behind the watch's first line: {line}\n{stderr}"
+        );
+        assert!(
+            !line.ends_with("throughput=0 B/s"),
+            "the rate of a transfer that has moved {from} bytes: {line}\n{stderr}"
+        );
+    }
+    relay.release();
+    going.end();
 }
