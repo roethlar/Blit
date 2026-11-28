@@ -15,19 +15,19 @@ pub fn run_diagnostics_perf(ctx: &mut AppContext, args: &PerfArgs) -> Result<()>
     if args.enable {
         perf::set_enabled(true)?;
         ctx.perf_history_enabled = true;
-        println!("Performance history enabled (persisted).");
+        outln!("Performance history enabled (persisted).");
     }
 
     if args.disable {
         perf::set_enabled(false)?;
         ctx.perf_history_enabled = false;
-        println!("Performance history disabled (persisted).");
+        outln!("Performance history disabled (persisted).");
     }
 
     if args.clear {
         match perf::clear()? {
-            true => println!("Cleared performance history log."),
-            false => println!("No performance history log to clear."),
+            true => outln!("Cleared performance history log."),
+            false => outln!("No performance history log to clear."),
         }
     }
 
@@ -55,23 +55,23 @@ pub fn run_diagnostics_perf(ctx: &mut AppContext, args: &PerfArgs) -> Result<()>
             "records": records,
             "aggregates": aggregates,
         });
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        outln!("{}", serde_json::to_string_pretty(&output)?);
         return Ok(());
     }
 
-    println!(
+    outln!(
         "Performance history (showing up to {} entries): {}",
         args.limit,
         records.len()
     );
-    println!("History file: {}", history_path.display());
+    outln!("History file: {}", history_path.display());
     if let Some(path) = history.daemon_path.as_ref() {
-        println!("Daemon history merged from: {}", path.display());
+        outln!("Daemon history merged from: {}", path.display());
     }
     if let Some(note) = history.daemon_note.as_ref() {
-        println!("Warning: {note}");
+        outln!("Warning: {note}");
     }
-    println!(
+    outln!(
         "Status: {}",
         if ctx.perf_history_enabled {
             if records.is_empty() {
@@ -112,15 +112,16 @@ pub fn run_diagnostics_perf(ctx: &mut AppContext, args: &PerfArgs) -> Result<()>
         100.0 * fast_path_runs as f64 / total_runs_f64
     };
 
-    println!(
+    outln!(
         "Fast-path runs: {} ({:.1}%), streaming runs: {}",
         fast_path_runs,
         fast_pct,
         total_runs - fast_path_runs
     );
-    println!(
+    outln!(
         "Average planner: {:.1} ms | Average transfer: {:.1} ms",
-        avg_planner, avg_transfer
+        avg_planner,
+        avg_transfer
     );
 
     if let Some(row) = records.last() {
@@ -133,12 +134,12 @@ pub fn run_diagnostics_perf(ctx: &mut AppContext, args: &PerfArgs) -> Result<()>
         };
         let fast_path_label = last.fast_path.as_deref().unwrap_or("streaming");
 
-        println!("Most recent run:");
-        println!(
+        outln!("Most recent run:");
+        outln!(
             "  Timestamp : {}",
             timestamp.format("%Y-%m-%d %H:%M:%S UTC")
         );
-        println!(
+        outln!(
             "  Route     : [{}] {}/{}/{} key={}",
             row.origin.label(),
             last.topology.label(),
@@ -146,25 +147,29 @@ pub fn run_diagnostics_perf(ctx: &mut AppContext, args: &PerfArgs) -> Result<()>
             last.initiator.label(),
             last.peer_key.as_deref().unwrap_or("-")
         );
-        println!("  Mode      : {}", mode);
-        println!("  Fast path : {}", fast_path_label);
-        println!(
+        outln!("  Mode      : {}", mode);
+        outln!("  Fast path : {}", fast_path_label);
+        outln!(
             "  Planned   : {} file(s), {} bytes",
-            last.file_count, last.total_bytes
+            last.file_count,
+            last.total_bytes
         );
-        println!(
+        outln!(
             "  Planner   : {} ms | Transfer: {} ms",
-            last.planner_duration_ms, last.transfer_duration_ms
+            last.planner_duration_ms,
+            last.transfer_duration_ms
         );
-        println!(
+        outln!(
             "  Options   : checksum={} skip_unchanged={} workers={}",
-            last.options.checksum, last.options.skip_unchanged, last.options.workers
+            last.options.checksum,
+            last.options.skip_unchanged,
+            last.options.workers
         );
         if let Some(fs) = &last.source_fs {
-            println!("  Source FS : {}", fs);
+            outln!("  Source FS : {}", fs);
         }
         if let Some(fs) = &last.dest_fs {
-            println!("  Dest FS   : {}", fs);
+            outln!("  Dest FS   : {}", fs);
         }
     }
 
@@ -216,7 +221,7 @@ pub fn run_diagnostics_dump(args: &DiagnosticsDumpArgs) -> Result<()> {
     });
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        outln!("{}", serde_json::to_string_pretty(&output)?);
     } else {
         print_dump_human(&output);
     }
@@ -224,90 +229,90 @@ pub fn run_diagnostics_dump(args: &DiagnosticsDumpArgs) -> Result<()> {
 }
 
 fn print_dump_human(v: &Value) {
-    println!("blit diagnostics dump");
-    println!(
+    outln!("blit diagnostics dump");
+    outln!(
         "  version     : {}",
         v["blit_version"].as_str().unwrap_or("?")
     );
     if let Some(invocation) = v["invocation"].as_array() {
         let joined: Vec<&str> = invocation.iter().filter_map(|s| s.as_str()).collect();
-        println!("  invocation  : {}", joined.join(" "));
+        outln!("  invocation  : {}", joined.join(" "));
     }
-    println!();
-    println!("Source");
+    outln!();
+    outln!("Source");
     print_endpoint_human(&v["source"]);
-    println!();
-    println!("Destination");
+    outln!();
+    outln!("Destination");
     print_endpoint_human(&v["destination"]);
-    println!();
+    outln!();
     let res = &v["rsync_resolution"];
-    println!("Rsync resolution");
-    println!(
+    outln!("Rsync resolution");
+    outln!(
         "  source_is_contents     : {}",
         res["source_is_contents"].as_bool().unwrap_or(false)
     );
-    println!(
+    outln!(
         "  destination_is_container: {}",
         res["destination_is_container"].as_bool().unwrap_or(false)
     );
-    println!(
+    outln!(
         "  pre_resolve_destination: {}",
         res["pre_resolve_destination"].as_str().unwrap_or("?")
     );
-    println!(
+    outln!(
         "  resolved_destination   : {}",
         res["resolved_destination"].as_str().unwrap_or("?")
     );
-    println!(
+    outln!(
         "  resolution_changed     : {}",
         res["resolution_changed"].as_bool().unwrap_or(false)
     );
     if let Some(same) = v["same_device"].as_bool() {
-        println!();
-        println!("Transport hints");
-        println!("  same_device (local-only): {}", same);
+        outln!();
+        outln!("Transport hints");
+        outln!("  same_device (local-only): {}", same);
     }
 }
 
 fn print_endpoint_human(v: &Value) {
     if v["kind"] == "local" {
-        println!("  raw            : {}", v["raw"].as_str().unwrap_or("?"));
-        println!(
+        outln!("  raw            : {}", v["raw"].as_str().unwrap_or("?"));
+        outln!(
             "  absolute_path  : {}",
             v["absolute_path"].as_str().unwrap_or("(not canonicalized)")
         );
-        println!(
+        outln!(
             "  exists         : {}  is_file={} is_dir={}",
             v["exists"].as_bool().unwrap_or(false),
             v["is_file"].as_bool().unwrap_or(false),
             v["is_dir"].as_bool().unwrap_or(false)
         );
         if let Some(size) = v["size_bytes"].as_u64() {
-            println!("  size_bytes     : {}", size);
+            outln!("  size_bytes     : {}", size);
         }
         if let Some(fs) = v["filesystem_type"].as_str() {
-            println!("  filesystem     : {}", fs);
+            outln!("  filesystem     : {}", fs);
         }
         if let Some(reflink) = v["reflink"].as_bool() {
-            println!("  reflink        : {}", reflink);
+            outln!("  reflink        : {}", reflink);
         }
         if let Some(free) = v["free_bytes"].as_u64() {
             let total = v["total_bytes"].as_u64().unwrap_or(0);
-            println!("  disk (free/total): {} / {} bytes", free, total);
+            outln!("  disk (free/total): {} / {} bytes", free, total);
         }
     } else {
-        println!("  raw       : {}", v["raw"].as_str().unwrap_or("?"));
-        println!("  display   : {}", v["display"].as_str().unwrap_or("?"));
-        println!("  host      : {}", v["host"].as_str().unwrap_or("?"));
+        outln!("  raw       : {}", v["raw"].as_str().unwrap_or("?"));
+        outln!("  display   : {}", v["display"].as_str().unwrap_or("?"));
+        outln!("  host      : {}", v["host"].as_str().unwrap_or("?"));
         if let Some(port) = v["port"].as_u64() {
-            println!("  port      : {}", port);
+            outln!("  port      : {}", port);
         }
-        println!("  path_kind : {}", v["path_kind"].as_str().unwrap_or("?"));
+        outln!("  path_kind : {}", v["path_kind"].as_str().unwrap_or("?"));
         if let Some(module) = v["module"].as_str() {
-            println!("  module    : {}", module);
+            outln!("  module    : {}", module);
         }
         if let Some(rel) = v["rel_path"].as_str() {
-            println!("  rel_path  : {}", rel);
+            outln!("  rel_path  : {}", rel);
         }
     }
 }

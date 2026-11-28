@@ -18,14 +18,14 @@ pub(crate) async fn list_modules_remote(remote: RemoteEndpoint, json: bool) -> R
     let modules = list_modules::query(&remote).await?;
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&modules)?);
+        outln!("{}", serde_json::to_string_pretty(&modules)?);
     } else if modules.is_empty() {
-        println!("No modules exported by {}", remote.display());
+        outln!("No modules exported by {}", remote.display());
     } else {
-        println!("Modules on {}:", remote.display());
+        outln!("Modules on {}:", remote.display());
         for module in modules {
             let mode = if module.read_only { "ro" } else { "rw" };
-            println!("{} ({})\t{}", module.name, mode, module.path);
+            outln!("{} ({})\t{}", module.name, mode, module.path);
         }
     }
 

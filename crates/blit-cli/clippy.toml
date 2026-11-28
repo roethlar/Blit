@@ -1,0 +1,7 @@
+# closed-output-endings: a command's answer goes to standard output through
+# `crate::output` alone, which keeps the one rule for an output nobody
+# reads any more (`blit … | head -1`). `println!` is refused by
+# `#![deny(clippy::print_stdout)]` in `src/main.rs`.
+disallowed-methods = [
+    { path = "std::io::stdout", reason = "write standard output through crate::output (closed-output-endings)" },
+]

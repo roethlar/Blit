@@ -120,12 +120,14 @@ async fn run_jobs_save(args: JobsSaveArgs) -> Result<()> {
     } else {
         ""
     };
-    println!(
+    outln!(
         "Saved job {} from run {}{replacing}; `blit jobs run {}` runs it again.",
-        args.name, args.job_id, args.name
+        args.name,
+        args.job_id,
+        args.name
     );
     for line in saved_note_lines(&args.name, &done, args.note.is_some()) {
-        println!("{line}");
+        outln!("{line}");
     }
     Ok(())
 }
@@ -141,8 +143,8 @@ async fn run_jobs_note(args: JobsNoteArgs) -> Result<()> {
             .await
             .context("reading the saved job")??;
         match job.note {
-            Some(note) => println!("The note of saved job {}: {}", args.name, shown_note(&note)),
-            None => println!("Saved job {} has no note.", args.name),
+            Some(note) => outln!("The note of saved job {}: {}", args.name, shown_note(&note)),
+            None => outln!("Saved job {} has no note.", args.name),
         }
         return Ok(());
     };
@@ -153,7 +155,7 @@ async fn run_jobs_note(args: JobsNoteArgs) -> Result<()> {
         .await
         .context("setting the note")??;
     for line in note_lines(&args.name, &changed, true) {
-        println!("{line}");
+        outln!("{line}");
     }
     Ok(())
 }
@@ -297,7 +299,7 @@ async fn run_jobs_export(args: JobsExportArgs) -> Result<()> {
         .await
         .context("writing the job")?
         .with_context(|| format!("writing {}", args.file.display()))?;
-    println!("Wrote job {} to {}.", args.job, args.file.display());
+    outln!("Wrote job {} to {}.", args.job, args.file.display());
     Ok(())
 }
 
@@ -308,7 +310,7 @@ async fn run_jobs_delete(args: JobsDeleteArgs) -> Result<()> {
     tokio::task::spawn_blocking(move || saved.delete(&name))
         .await
         .context("deleting the job")??;
-    println!("Deleted saved job {}.", args.name);
+    outln!("Deleted saved job {}.", args.name);
     Ok(())
 }
 
@@ -422,7 +424,7 @@ pub(crate) async fn job_to_retry(target: &str) -> Result<Option<JobToRun>> {
         RunState::Finished | RunState::Interrupted => {}
     }
     if record.files_failed == 0 && record.failures.is_empty() {
-        println!("Job {} failed no files; nothing to retry.", record.run_id);
+        outln!("Job {} failed no files; nothing to retry.", record.run_id);
         return Ok(None);
     }
     let (mut args, list) = spec_args(&config_dir, &spec)?;
@@ -974,8 +976,7 @@ async fn run_jobs_log(args: JobsLogArgs) -> Result<()> {
         let shown = {
             let target = target.clone();
             tokio::task::spawn_blocking(move || {
-                let stdout = std::io::stdout();
-                let mut out = stdout.lock();
+                let mut out = crate::output::Stdout;
                 write_local_log(&mut out, &target, role, json)
             })
             .await
@@ -990,8 +991,7 @@ async fn run_jobs_log(args: JobsLogArgs) -> Result<()> {
         .with_context(|| format!("parsing remote endpoint '{}'", args.target))?;
     let mut first = true;
     jobs::read_job_logs(&remote, &job_id, role, false, move |header, lines| {
-        let stdout = std::io::stdout();
-        let mut out = stdout.lock();
+        let mut out = crate::output::Stdout;
         if json {
             write_json_log(&mut out, lines)?;
         } else {
@@ -1241,8 +1241,7 @@ async fn local_jobs_list(limit: u32, json: bool) -> Result<()> {
         let saved_jobs = saved
             .list()
             .with_context(|| format!("reading {}", saved.dir().display()))?;
-        let stdout = std::io::stdout();
-        let mut out = stdout.lock();
+        let mut out = crate::output::Stdout;
         write_local_list(&mut out, &store, &logs, &runs, &saved, &saved_jobs, json)
     })
     .await
@@ -1991,7 +1990,7 @@ fn emit_human_complete(c: &blit_core::generated::TransferComplete) {
 fn print_watch_progress_json(p: &blit_core::generated::TransferProgress) {
     let body = watch_progress_json(p);
     if let Ok(line) = serde_json::to_string(&body) {
-        println!("{}", line);
+        outln!("{}", line);
     }
 }
 
@@ -2017,9 +2016,9 @@ fn watch_progress_json(p: &blit_core::generated::TransferProgress) -> serde_json
 fn print_watch_json(snap: &WatchSnapshot) {
     let body = watch_json(snap);
     // JSON-Lines: one object per poll, no trailing newline
-    // from to_string (println! adds it).
+    // from to_string (outln! adds it).
     if let Ok(line) = serde_json::to_string(&body) {
-        println!("{}", line);
+        outln!("{}", line);
     }
 }
 
@@ -2074,7 +2073,7 @@ fn print_watch_timeout_json(transfer_id: &str, timeout_secs: u64) {
         "timeout_secs": timeout_secs,
     });
     if let Ok(line) = serde_json::to_string(&body) {
-        println!("{}", line);
+        outln!("{}", line);
     }
 }
 
@@ -2098,7 +2097,7 @@ fn print_cancel_json(outcome: &CancelJobOutcome) {
             "message": message,
         }),
     };
-    println!(
+    outln!(
         "{}",
         serde_json::to_string_pretty(&body).unwrap_or_default()
     );
@@ -2107,7 +2106,7 @@ fn print_cancel_json(outcome: &CancelJobOutcome) {
 fn print_cancel_human(remote: &RemoteEndpoint, outcome: &CancelJobOutcome) {
     match outcome {
         CancelJobOutcome::Cancelled { transfer_id } => {
-            println!("Cancelled transfer {transfer_id} on {}", remote.display());
+            outln!("Cancelled transfer {transfer_id} on {}", remote.display());
         }
         CancelJobOutcome::NotFound { transfer_id } => {
             eprintln!(
@@ -2195,18 +2194,18 @@ fn print_json(state: &DaemonState) -> Result<()> {
         "recent": recent,
         "counters": counters,
     });
-    println!("{}", serde_json::to_string_pretty(&body)?);
+    outln!("{}", serde_json::to_string_pretty(&body)?);
     Ok(())
 }
 
 fn print_human(remote: &RemoteEndpoint, state: &DaemonState) {
-    println!(
+    outln!(
         "Daemon: blit {} on {} — uptime {}",
         state.version,
         remote.display(),
         format_uptime(state.uptime_seconds),
     );
-    println!(
+    outln!(
         "Delegation: {}",
         if state.delegation_enabled {
             "enabled"
@@ -2215,21 +2214,21 @@ fn print_human(remote: &RemoteEndpoint, state: &DaemonState) {
         }
     );
     if state.modules.is_empty() {
-        println!("Modules: (none)");
+        outln!("Modules: (none)");
     } else {
         let names: Vec<&str> = state.modules.iter().map(|m| m.name.as_str()).collect();
-        println!("Modules: {}", names.join(", "));
+        outln!("Modules: {}", names.join(", "));
     }
 
-    println!();
+    outln!();
     if state.active.is_empty() {
-        println!("Active: (none)");
+        outln!("Active: (none)");
     } else {
-        println!("Active ({}):", state.active.len());
+        outln!("Active ({}):", state.active.len());
         for a in &state.active {
             // `<id> <kind> <module>/<path> peer=<peer> bytes=N/M files=N/M age=<ms>`
             let age_ms = age_ms_since(a.start_unix_ms);
-            println!(
+            outln!(
                 "  {}  {}  {}  peer={}  bytes={}  files={}  age={}",
                 a.transfer_id,
                 jobs::kind_label(a.kind),
@@ -2242,16 +2241,16 @@ fn print_human(remote: &RemoteEndpoint, state: &DaemonState) {
         }
     }
 
-    println!();
+    outln!();
     if state.recent.is_empty() {
-        println!("Recent: (none)");
+        outln!("Recent: (none)");
     } else {
         // Display newest-first for human eyes — the wire is
         // oldest-first, so iterate in reverse.
-        println!("Recent ({}):", state.recent.len());
+        outln!("Recent ({}):", state.recent.len());
         for r in state.recent.iter().rev() {
             let status = finished_status(r);
-            println!(
+            outln!(
                 "  {}  {}  {}  peer={}  duration={}  {}",
                 r.transfer_id,
                 jobs::kind_label(r.kind),
@@ -2264,8 +2263,8 @@ fn print_human(remote: &RemoteEndpoint, state: &DaemonState) {
     }
 
     if let Some(c) = &state.counters {
-        println!();
-        println!(
+        outln!();
+        outln!(
             "Counters: push={} pull={} purge={} active={} errors={}",
             c.push_operations_total,
             c.pull_operations_total,

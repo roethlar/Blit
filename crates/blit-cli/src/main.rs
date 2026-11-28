@@ -1,3 +1,11 @@
+// closed-output-endings: a command's answer is written through
+// `crate::output`, under its one rule for an output nobody reads, and
+// nowhere else (`std::io::stdout` is refused by `clippy.toml`).
+#![deny(clippy::print_stdout)]
+
+#[macro_use]
+mod output;
+
 mod check;
 mod cli;
 mod completions;
@@ -49,6 +57,9 @@ async fn main() -> Result<ExitCode> {
     // "Windows fixes"). `tests/main_thread_stack_budget.rs` holds the
     // budget on every platform.
     let result = Box::pin(run_cli(&lifecycle_trace)).await;
+    // closed-output-endings: what is held is written, and a command whose
+    // output nobody read ends as every command does then.
+    let result = output::settle(result);
     match finish_command_lifecycle(&lifecycle_trace, result).await {
         // TRANSFER_RULINGS T2: a move that kept its source because a name was
         // the same file as another at the destination exits 2 — said as every
@@ -66,12 +77,18 @@ async fn run_cli(lifecycle_trace: &TransferLifecycleTrace) -> Result<ExitCode> {
     // silently discarded. Stderr, warn level, `blit: <level>: <msg>`.
     blit_core::stderr_log::init("blit");
     color_eyre::install()?;
+    // `--help` and `--version` are the command's answer, written as every
+    // answer is (closed-output-endings); clap would exit 0 behind a closed
+    // output.
     let Cli {
         config_dir,
         diagnostics_counter_file,
         diagnostics_scan_failure_name_cap,
         command,
-    } = Cli::parse();
+    } = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(ended) => return Ok(output::parse_ended(ended)),
+    };
     lifecycle_trace.record(
         "argument_parse_end",
         Some(TransferLifecycleOutcome::Success),
@@ -352,13 +369,17 @@ async fn run_command(
                 // The transfer's own error comes first; this one is said.
                 match &result {
                     Ok(_) => return Err(error),
-                    Err(_) => eprintln!("blit: {error:#}"),
+                    Err(_) => sayln!("blit: {error:#}"),
                 }
             }
         }
     } else if args.export.is_some() {
         eyre::bail!("this command's job cannot be exported: it has no run ID");
     }
+    // closed-output-endings: the run's record is written; now its summary,
+    // held since it was made (`transfers::render_result`). A run whose
+    // summary has been seen is listed, and can be retried.
+    output::release();
     result
 }
 

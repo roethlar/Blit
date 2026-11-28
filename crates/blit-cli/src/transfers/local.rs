@@ -987,7 +987,7 @@ impl SummaryOptions {
 fn print_summary(options: SummaryOptions, summary: &LocalMirrorSummary, elapsed: Duration) {
     let palette = Palette::detect(console::Term::stdout().features().colors_supported());
     for line in summary_lines(options, summary, elapsed, palette) {
-        println!("{line}");
+        outln!("{line}");
     }
 }
 
@@ -1247,7 +1247,7 @@ fn print_summary_json(
         "files_repaired": summary.files_repaired,
     });
     let output = super::left_at_source::with_move_fields(output, move_fields);
-    println!("{}", serde_json::to_string_pretty(&output).unwrap());
+    outln!("{}", serde_json::to_string_pretty(&output).unwrap());
 }
 
 /// Review clp-3 F1: the summary block's colour roles, pinned on the exact

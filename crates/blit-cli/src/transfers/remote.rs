@@ -281,7 +281,7 @@ pub(crate) fn spawn_progress_monitor_with_options(
                                         path.replace('\\', "\\\\").replace('"', "\\\""),
                                     );
                                 } else if verbose {
-                                    println!("{}", path);
+                                    outln!("{}", path);
                                 }
                             }
                         }
@@ -300,7 +300,7 @@ pub(crate) fn spawn_progress_monitor_with_options(
                             if json {
                                 eprintln!("{}", progress_json_line(&totals, &sample));
                             } else {
-                                println!("{}", progress_line(&totals, &sample));
+                                outln!("{}", progress_line(&totals, &sample));
                             }
                         }
                     } else if totals.manifest_files > 0 {
@@ -310,7 +310,7 @@ pub(crate) fn spawn_progress_monitor_with_options(
                                 totals.manifest_files
                             );
                         } else {
-                            println!(
+                            outln!(
                                 "[progress] manifest enumerated {} file(s)\u{2026}",
                                 totals.manifest_files
                             );
@@ -327,7 +327,7 @@ pub(crate) fn spawn_progress_monitor_with_options(
             if json {
                 eprintln!("{}", final_json_line(&totals, avg_bps));
             } else {
-                println!("{}", final_line(&totals, avg_bps));
+                outln!("{}", final_line(&totals, avg_bps));
             }
         } else if !totals.started() && totals.manifest_files > 0 {
             if json {
@@ -336,7 +336,7 @@ pub(crate) fn spawn_progress_monitor_with_options(
                     totals.manifest_files
                 );
             } else {
-                println!(
+                outln!(
                     "[progress] manifest enumerated {} file(s)",
                     totals.manifest_files
                 );
@@ -782,7 +782,7 @@ fn print_pull_json(
         "files_not_retried": unretried,
     });
     let summary = super::left_at_source::with_move_fields(summary, move_fields);
-    println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    outln!("{}", serde_json::to_string_pretty(&summary).unwrap());
 }
 
 fn print_push_json(
@@ -815,7 +815,7 @@ fn print_push_json(
         "files_not_retried": unretried,
     });
     let summary = super::left_at_source::with_move_fields(summary, move_fields);
-    println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+    outln!("{}", serde_json::to_string_pretty(&summary).unwrap());
 }
 
 pub fn describe_pull_result(summary: &blit_core::generated::TransferSummary, dest_root: &Path) {
@@ -829,7 +829,7 @@ pub fn describe_pull_result(summary: &blit_core::generated::TransferSummary, des
     } else {
         String::new()
     };
-    println!(
+    outln!(
         "Pull complete: {} file(s), {} bytes{}{} -> {}.",
         summary.files_transferred,
         summary.bytes_transferred,
@@ -847,9 +847,10 @@ pub fn describe_pull_result(summary: &blit_core::generated::TransferSummary, des
         } else {
             "ies"
         };
-        println!(
+        outln!(
             "Mirror purge removed {} entr{}.",
-            summary.entries_deleted, plural
+            summary.entries_deleted,
+            plural
         );
     }
 }
@@ -862,7 +863,7 @@ pub fn describe_push_result(summary: &blit_core::generated::TransferSummary, des
     // TRANSFER_RULINGS T1: "up to date" only where nothing was to be sent —
     // never of a run in which a file failed.
     if summary.files_transferred == 0 && summary.files_resumed == 0 && summary.files_failed == 0 {
-        println!(
+        outln!(
             "Remote already up to date; nothing to upload ({}).",
             destination
         );
@@ -872,7 +873,7 @@ pub fn describe_push_result(summary: &blit_core::generated::TransferSummary, des
     } else {
         String::new()
     };
-    println!(
+    outln!(
         "Transfer complete: {} file(s), {} bytes{}{}.",
         summary.files_transferred,
         summary.bytes_transferred,
@@ -891,12 +892,13 @@ pub fn describe_push_result(summary: &blit_core::generated::TransferSummary, des
         } else {
             "ies"
         };
-        println!(
+        outln!(
             "Remote purge removed {} entr{}.",
-            summary.entries_deleted, plural
+            summary.entries_deleted,
+            plural
         );
     }
-    println!("Destination: {}", destination);
+    outln!("Destination: {}", destination);
 }
 
 // This module's test surface is reserved for CLI-entry-point

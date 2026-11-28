@@ -362,7 +362,7 @@ impl CommandRun {
         })
         .await??;
         if !quiet {
-            eprintln!("blit: wrote this job to {}", file.display());
+            sayln!("blit: wrote this job to {}", file.display());
         }
         Ok(())
     }
@@ -481,7 +481,7 @@ impl CommandRun {
             .await;
         let started = self.settle_start().await;
         for warning in std::mem::take(&mut *lock(&started.warnings)) {
-            eprintln!("{warning}");
+            sayln!("{warning}");
         }
         let recorded = lock(&started.record).take();
         // JOB_LOGS jl-5 (FAST): the log and the record finish at once.
@@ -494,7 +494,7 @@ impl CommandRun {
         let (report, ()) = tokio::join!(log, self.close_record(recorded, ending, outcome, detail));
         if let Some(report) = report {
             if !report.complete {
-                eprintln!(
+                sayln!(
                     "blit: this run's log is incomplete: {}",
                     report.problem.unwrap_or_default()
                 );
@@ -710,7 +710,7 @@ fn finish_record(
         record.dispositions_exact = true;
     }
     if let Err(error) = recorded.store.update(&recorded.record) {
-        eprintln!("blit: warning: could not finish this run's job record: {error}");
+        sayln!("blit: warning: could not finish this run's job record: {error}");
     }
     let (store, keep) = (recorded.store.clone(), recorded.keep);
     // Let go of the run before pruning, so it counts as ended.

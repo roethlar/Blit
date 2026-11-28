@@ -169,7 +169,7 @@ pub async fn run_rm(args: RmArgs) -> Result<ExitCode> {
     said.finish();
 
     if args.json {
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "entries_removed": entries_removed,

@@ -672,6 +672,12 @@ holding one entry.
 
 ### Fixes
 
+- A command whose output was piped into something that stopped reading
+  (`blit copy … | head -1`) crashed, printed `Broken pipe`, or carried on,
+  depending on the command, and a local transfer that ended so was missing
+  from `blit jobs list`. Every command now ends quietly, exit 141, as the
+  system's tools do — unless it failed for a reason of its own — and a
+  transfer's record is written before its summary is printed.
 - The question `mirror`, `move`, `rm` and `find -delete` ask before deleting
   was written on standard output: `--json` could not be parsed, and output
   sent to a file took the question with it. It is asked on standard error.

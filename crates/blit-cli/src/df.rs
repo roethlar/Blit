@@ -36,14 +36,11 @@ pub async fn run_df(args: DfArgs) -> Result<ExitCode> {
     };
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&space)?);
+        outln!("{}", serde_json::to_string_pretty(&space)?);
     } else {
         // The operand by its own bytes (cr-uv2-5): as text, a name that
         // is not text was printed as another file's.
-        use std::io::Write as _;
-        std::io::stdout()
-            .lock()
-            .write_all(&table(operand.typed(), &space, args.human_readable))?;
+        crate::output::put(&table(operand.typed(), &space, args.human_readable));
     }
     Ok(ExitCode::SUCCESS)
 }

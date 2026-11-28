@@ -277,13 +277,15 @@ async fn run_remote_to_remote_direct_inner(
 }
 
 fn print_detach_human(transfer_id: &str, dst_host_hint: &str) {
-    eprintln!(
+    // On standard error, and — as every summary — once the run's record
+    // is written (closed-output-endings).
+    sayln!(
         "Detached transfer {transfer_id}; daemon owns it to completion or cancel.\n  cancel: blit jobs cancel {dst_host_hint} {transfer_id}\n  status: blit jobs list {dst_host_hint}"
     );
 }
 
 fn print_detach_json(transfer_id: &str) {
-    println!(
+    outln!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
             "outcome": "detached",
@@ -323,7 +325,7 @@ fn print_delegated_json(
         "files_not_retried": unretried,
     });
     let body = super::left_at_source::with_move_fields(body, move_fields);
-    println!("{}", serde_json::to_string_pretty(&body).unwrap());
+    outln!("{}", serde_json::to_string_pretty(&body).unwrap());
 }
 
 fn describe_delegated_result(
@@ -331,7 +333,7 @@ fn describe_delegated_result(
     src: &RemoteEndpoint,
     dst: &RemoteEndpoint,
 ) {
-    println!(
+    outln!(
         "Delegated remote-to-remote transfer complete: {} file(s), {} bytes (zero-copy {} bytes){} from {} to {}.",
         summary.files_transferred,
         summary.bytes_transferred,
@@ -345,7 +347,7 @@ fn describe_delegated_result(
         format_remote_endpoint(dst)
     );
     if summary.entries_deleted > 0 {
-        println!(
+        outln!(
             "Mirror purge removed {} entrie(s) on destination.",
             summary.entries_deleted
         );

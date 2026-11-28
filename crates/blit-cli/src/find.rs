@@ -277,7 +277,7 @@ pub async fn run_find(args: FindArgs) -> Result<ExitCode> {
         })
         .await?;
         failed = !failures.is_empty();
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "paths": paths,
@@ -286,18 +286,19 @@ pub async fn run_find(args: FindArgs) -> Result<ExitCode> {
             }))?
         );
     } else {
-        let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-        // Whoever was reading has gone (`blit find … | head`): there is
-        // nobody to print for, and nothing to report.
-        let mut reader_gone = false;
-        let streamed = find::stream(&remote, query, |event| {
-            let written = match event {
+        // Many lines to a write. Standard output never fails: once whoever
+        // was reading has gone (`blit find … | head`), the walk stops —
+        // there is nobody to print for — and the command ends as every
+        // command does then (`crate::output`).
+        let mut out = std::io::BufWriter::new(crate::output::Stdout);
+        find::stream(&remote, query, |event| {
+            match event {
                 FindEvent::Found(path) => {
                     // The path's own bytes: a name that is not valid text
                     // is printed as the name it is.
                     let mut line = shown(&path);
                     line.push(b'\n');
-                    out.write_all(&line)
+                    out.write_all(&line)?;
                 }
                 FindEvent::Failure {
                     path,
@@ -306,7 +307,7 @@ pub async fn run_find(args: FindArgs) -> Result<ExitCode> {
                 } => {
                     failed = true;
                     // What was found before it is printed before it.
-                    let flushed = out.flush();
+                    out.flush()?;
                     // The name as `find` writes it (cr-uv2-5), and what
                     // could not be done with it, in `find`'s words.
                     eprintln!(
@@ -314,28 +315,12 @@ pub async fn run_find(args: FindArgs) -> Result<ExitCode> {
                         if deleting { "cannot delete " } else { "" },
                         blit_core::admin::quote::for_find(&shown(&path))
                     );
-                    flushed
                 }
-            };
-            match written {
-                Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
-                    reader_gone = true;
-                    Err(eyre::eyre!("the reader has gone"))
-                }
-                other => Ok(other?),
             }
+            crate::output::still_read()
         })
-        .await;
-        if reader_gone {
-            return Ok(ExitCode::from(141));
-        }
-        streamed?;
-        match out.flush() {
-            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {
-                return Ok(ExitCode::from(141))
-            }
-            flushed => flushed?,
-        }
+        .await?;
+        out.flush()?;
     }
 
     Ok(if failed {

@@ -42,7 +42,9 @@ pub async fn run_completions(args: CompletionArgs) -> Result<()> {
 fn run_shell_completions(args: ShellCompletionArgs) -> Result<()> {
     let mut cmd = Cli::command();
     let bin_name = "blit";
-    clap_complete::generate(args.shell, &mut cmd, bin_name, &mut std::io::stdout());
+    // closed-output-endings: through the one standard output, which never
+    // fails — clap_complete panics on a write that does.
+    clap_complete::generate(args.shell, &mut cmd, bin_name, &mut crate::output::Stdout);
     Ok(())
 }
 
@@ -85,10 +87,10 @@ async fn run_remote_completions(args: RemoteCompletionArgs) -> Result<()> {
         .into_inner();
 
     if response.completions.is_empty() {
-        println!("(no matches)");
+        outln!("(no matches)");
     } else {
         for item in response.completions {
-            println!("{}", item);
+            outln!("{}", item);
         }
     }
 

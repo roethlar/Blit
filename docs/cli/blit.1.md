@@ -873,6 +873,10 @@ Every command:
   argument, a value that is not allowed, two options that cannot go
   together. Nothing was done. (Some commands also use 2 for their own
   meaning, below.)
+- `141` — nobody was reading its output any more (its reader went away, as
+  `| head -1` does): nothing more is written there and nothing is said. A
+  transfer first finishes its work and its record. A command that failed
+  for a reason of its own ends with that status instead.
 
 The question asked by `mirror`, `move`, `rm` and `find -delete` is written
 on standard error, as is `Aborted.`; standard output carries only the

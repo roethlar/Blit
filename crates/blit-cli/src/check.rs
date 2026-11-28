@@ -83,7 +83,7 @@ pub async fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     .context("check task panicked")??;
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        outln!("{}", serde_json::to_string_pretty(&result)?);
     } else {
         print_result(&result, one_way);
     }
@@ -110,7 +110,7 @@ fn print_result(result: &CheckResult, one_way: bool) {
         };
 
     if total_diffs == 0 && result.errors.is_empty() {
-        println!(
+        outln!(
             "Check complete: {} files match, no differences found.",
             result.matching
         );
@@ -120,12 +120,13 @@ fn print_result(result: &CheckResult, one_way: bool) {
     // check-unread-dir-silent: a check that could not compare something
     // says so first — never that it found no differences.
     if result.errors.is_empty() {
-        println!(
+        outln!(
             "Check complete: {} matching, {} difference(s) found.",
-            result.matching, total_diffs
+            result.matching,
+            total_diffs
         );
     } else {
-        println!(
+        outln!(
             "Check incomplete: {} matching, {} difference(s) found, {} could not be compared.",
             result.matching,
             total_diffs,
@@ -134,30 +135,30 @@ fn print_result(result: &CheckResult, one_way: bool) {
     }
 
     if !result.differing.is_empty() {
-        println!("\nDiffering ({}):", result.differing.len());
+        outln!("\nDiffering ({}):", result.differing.len());
         for entry in &result.differing {
-            println!("  * {} ({})", entry.path, entry.reason);
+            outln!("  * {} ({})", entry.path, entry.reason);
         }
     }
     if !result.missing_on_dest.is_empty() {
-        println!(
+        outln!(
             "\nMissing on destination ({}):",
             result.missing_on_dest.len()
         );
         for path in &result.missing_on_dest {
-            println!("  + {path}");
+            outln!("  + {path}");
         }
     }
     if !one_way && !result.missing_on_src.is_empty() {
-        println!("\nMissing on source ({}):", result.missing_on_src.len());
+        outln!("\nMissing on source ({}):", result.missing_on_src.len());
         for path in &result.missing_on_src {
-            println!("  - {path}");
+            outln!("  - {path}");
         }
     }
     if !result.errors.is_empty() {
-        println!("\nErrors ({}):", result.errors.len());
+        outln!("\nErrors ({}):", result.errors.len());
         for (path, err) in &result.errors {
-            println!("  ! {path}: {err}");
+            outln!("  ! {path}: {err}");
         }
     }
 }

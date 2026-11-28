@@ -7,7 +7,6 @@
 //! daemon could not read is reported on stderr in `du`'s words and the
 //! exit status is 1, the rest of the answer printed all the same.
 
-use std::io::Write as _;
 use std::process::ExitCode;
 
 use crate::cli::DuArgs;
@@ -67,7 +66,7 @@ pub async fn run_du(args: DuArgs) -> Result<ExitCode> {
         })
         .await?;
         failed = !failures.is_empty();
-        println!(
+        outln!(
             "{}",
             serde_json::to_string_pretty(
                 &serde_json::json!({ "rows": rows, "failures": failures })
@@ -86,7 +85,9 @@ pub async fn run_du(args: DuArgs) -> Result<ExitCode> {
                     line.push(b'\t');
                     line.extend_from_slice(&operand.below(&path));
                     line.push(b'\n');
-                    std::io::stdout().lock().write_all(&line)?;
+                    crate::output::put(&line);
+                    // Nobody reads it any more: the rest is not asked for.
+                    crate::output::still_read()?;
                 }
                 DuEvent::Failure {
                     path,

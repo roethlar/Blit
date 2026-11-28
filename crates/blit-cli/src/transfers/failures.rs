@@ -140,7 +140,7 @@ fn not_retried(unretried: u64) -> String {
 pub(crate) fn print_failure_block(files_failed: u64, failures: &[FileFailure], unretried: u64) {
     let palette = Palette::detect(console::Term::stdout().features().colors_supported());
     if let Some(block) = failure_block_styled(files_failed, failures, unretried, palette) {
-        println!("{block}");
+        outln!("{block}");
     }
 }
 

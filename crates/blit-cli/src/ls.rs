@@ -80,8 +80,10 @@ pub async fn run_ls(args: ListArgs) -> Result<ExitCode> {
     };
 
     // One write for many lines: the standard output writes each line by
-    // itself, which for 200,000 names is 200,000 calls.
-    let mut out = std::io::BufWriter::with_capacity(64 * 1024, std::io::stdout().lock());
+    // itself, which for 200,000 names is 200,000 calls. It never fails:
+    // when nobody reads it, the command ends as every command does then
+    // (`crate::output`).
+    let mut out = std::io::BufWriter::with_capacity(64 * 1024, crate::output::Stdout);
     let written = if args.json {
         writeln!(
             out,
@@ -104,12 +106,7 @@ pub async fn run_ls(args: ListArgs) -> Result<ExitCode> {
             .iter()
             .try_for_each(|line| out.write_all(line).and_then(|()| out.write_all(b"\n")))
     };
-    match written.and_then(|()| out.flush()) {
-        Ok(()) => {}
-        // The reader went away (`blit ls … | head -1`): stop, quietly.
-        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
-        Err(error) => return Err(error.into()),
-    }
+    written.and_then(|()| out.flush())?;
     Ok(status)
 }
 

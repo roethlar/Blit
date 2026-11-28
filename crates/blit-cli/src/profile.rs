@@ -17,9 +17,9 @@ pub fn run_profile(args: ProfileArgs) -> Result<()> {
             "daemon_history_path": report.daemon_history_path.as_ref().map(|p| p.to_string_lossy().into_owned()),
             "daemon_note": report.daemon_note,
         });
-        println!("{}", serde_json::to_string_pretty(&json)?);
+        outln!("{}", serde_json::to_string_pretty(&json)?);
     } else {
-        println!(
+        outln!(
             "Performance history {} ({} record(s) loaded)",
             if report.enabled {
                 "ENABLED"
@@ -29,10 +29,10 @@ pub fn run_profile(args: ProfileArgs) -> Result<()> {
             report.records.len()
         );
         if let Some(path) = report.daemon_history_path.as_ref() {
-            println!("Daemon history merged from: {}", path.display());
+            outln!("Daemon history merged from: {}", path.display());
         }
         if let Some(note) = report.daemon_note.as_ref() {
-            println!("Warning: {note}");
+            outln!("Warning: {note}");
         }
         print_aggregates(&report.aggregates);
     }
@@ -48,9 +48,9 @@ pub(crate) fn print_aggregates(aggregates: &[blit_core::profile::RouteAggregate]
     if aggregates.is_empty() {
         return;
     }
-    println!("Per-route aggregates ({} key(s)):", aggregates.len());
+    outln!("Per-route aggregates ({} key(s)):", aggregates.len());
     for agg in aggregates {
-        println!(
+        outln!(
             "  [{}] {}/{}/{} key={} — {} run(s) ({} real), {} file(s), {:.1} MiB, avg transfer {:.1} ms",
             agg.origin.label(),
             agg.topology.label(),

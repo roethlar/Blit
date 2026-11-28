@@ -48,19 +48,19 @@ pub async fn run_scan(args: ScanArgs) -> Result<()> {
                 delegation_enabled: s.delegation_enabled(),
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&entries)?);
+        outln!("{}", serde_json::to_string_pretty(&entries)?);
         return Ok(());
     }
 
     if services.is_empty() {
-        println!("No blit daemons discovered within {} second(s).", wait_secs);
+        outln!("No blit daemons discovered within {} second(s).", wait_secs);
         return Ok(());
     }
 
-    println!("Discovered {} daemon(s):", services.len());
+    outln!("Discovered {} daemon(s):", services.len());
     for service in &services {
         for line in service_lines(service) {
-            println!("{line}");
+            outln!("{line}");
         }
     }
 

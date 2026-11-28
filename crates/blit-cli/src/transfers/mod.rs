@@ -734,11 +734,16 @@ fn refuse_a_local_move_source(route: &TransferRoute) -> Result<()> {
     }
 }
 
+/// The transfer's summary. closed-output-endings: it is held from here
+/// until the run's record is written (`run_command` releases it), so a
+/// summary that has been seen tells of a run that is listed and can be
+/// retried — and one whose output is closed loses nothing of its record.
 pub(super) fn render_result(
     lifecycle_trace: &TransferLifecycleTrace,
     render: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     lifecycle_trace.record("result_render_begin", None);
+    crate::output::hold();
     let result = render();
     lifecycle_trace.record(
         "result_render_end",
@@ -893,7 +898,7 @@ async fn run_transfer_inner(
                 )
             })?;
             if retry.interrupted {
-                eprintln!("{}", retry::INTERRUPTED_NOTE);
+                sayln!("{}", retry::INTERRUPTED_NOTE);
                 return Ok(ExitCode::from(retry::INTERRUPTED_EXIT));
             }
             Ok(exit_for_failures(summary.files_failed))
@@ -956,7 +961,7 @@ async fn run_transfer_inner(
                 Ok(())
             })?;
             if retry.interrupted {
-                eprintln!("{}", retry::INTERRUPTED_NOTE);
+                sayln!("{}", retry::INTERRUPTED_NOTE);
                 return Ok(ExitCode::from(retry::INTERRUPTED_EXIT));
             }
             Ok(exit_for_failures(state.summary.files_failed))
@@ -1016,7 +1021,7 @@ async fn run_transfer_inner(
                 Ok(())
             })?;
             if retry.interrupted {
-                eprintln!("{}", retry::INTERRUPTED_NOTE);
+                sayln!("{}", retry::INTERRUPTED_NOTE);
                 return Ok(ExitCode::from(retry::INTERRUPTED_EXIT));
             }
             Ok(exit_for_failures(state.summary.files_failed))
@@ -1087,7 +1092,7 @@ async fn run_transfer_inner(
                     Ok(())
                 })?;
                 if retry.interrupted {
-                    eprintln!("{}", retry::INTERRUPTED_NOTE);
+                    sayln!("{}", retry::INTERRUPTED_NOTE);
                     return Ok(ExitCode::from(retry::INTERRUPTED_EXIT));
                 }
             }

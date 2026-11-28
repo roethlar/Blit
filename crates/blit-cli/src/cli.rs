@@ -1,5 +1,4 @@
 use clap::{Args, Parser, Subcommand};
-use std::io::IsTerminal;
 use std::path::PathBuf;
 
 /// Appended to `--help` (not `-h`) for copy/mirror/move so the three
@@ -762,7 +761,7 @@ impl TransferArgs {
         if self.json {
             return false;
         }
-        std::io::stdout().is_terminal()
+        crate::output::is_terminal()
     }
 
     /// True when `--delete-scope all` was passed. Maps onto
