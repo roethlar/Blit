@@ -445,6 +445,15 @@ The third pass is made (Intake 4). Owed before the sweep is called made: Windows
 | F87 | `tf-2m`: as `mirror`'s pass begins, the destination's own spellings of excluded and pruned names are read by path; on a disk that folds case, a path exchanged at that moment hides the spelling an excluded entry is stored under, and the entry is deleted beneath the held root where the filter decides what may be deleted | landed 2026-11-29 (`tf-2m`) |
 | F88 | with a filter, the look that keeps a directory holding left-out entries is by path: an exchanged path can leave an empty directory behind, never delete wrongly | landed 2026-11-29 (`tf-2m`) |
 
+### Met while the last of slice 2 was built (2026-11-29)
+
+| # | What | Becomes |
+|---|---|---|
+| C84 | on a disk that folds case, a plain excluded name costs `mirror` two system calls more for each directory it visits (no time shows: 58 ms and 58 ms over 946 directories) | said, not asked: the read is made in the directory the run holds |
+| C85 | guards that need a filesystem that folds case run that case only under `scripts/linux/fold-run.sh`; in the ordinary gate they say on standard error that it was not run | the folding run is made after a change of names, case, patterns or `mirror`'s pass; making it a step of the working agent's gate is owed |
+| C86 | the source side reads the SOURCE by path when it respells an absolute `--exclude` typed in another case: an exchange there can have an excluded entry copied, never anything deleted | noted |
+| F89 | Windows reads all of `mirror`'s pass by path, and NTFS folds case: the fault `tf-2m` fixed stands there | blocked on a host |
+
 ## For the owner — the batch (drafted; not yet asked; none blocks work in hand)
 
 In plain words, each with what the program does today and a recommendation. What is a fault is not here: it is fixed.
