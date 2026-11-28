@@ -329,7 +329,7 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
 |---|---|---|
 | F51 | two commands settling at once can tear the planner's seed file, or lose one's update | `seed-store-shared-temp-name`, LOW, made to happen and fixed 2026-11-28 |
 | F52 | the performance history's settings are emptied before they are written, and a reader at that moment takes the defaults | `perf-settings-truncated-in-place`, LOW, made to happen and fixed 2026-11-28 |
-| F53 | one line that is not text stops the performance history's trimming for good | `perf-rotation-stops-on-bad-line`, LOW, admitted (read) |
+| F53 | one line that is not text stops the performance history's trimming for good | `perf-rotation-stops-on-bad-line`, LOW, made to happen and fixed 2026-11-28 |
 | F54 | a record appended after a cut-off last line is joined to it and lost | `perf-append-after-cut-line`, LOW, admitted (read) |
 | F55 | one byte that is not text empties the daemon's recent-transfers list | `recents-load-one-bad-byte`, LOW, admitted (read) |
 

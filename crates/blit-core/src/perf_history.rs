@@ -811,25 +811,10 @@ fn read_records_from_path(path: &Path, limit: usize) -> Result<Vec<PerformanceRe
         return Ok(Vec::new());
     }
 
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
     let mut records = Vec::new();
 
-    for line in reader.lines() {
-        let line = match line {
-            Ok(line) => line,
-            // A non-UTF-8 line: `read_line` consumed through the
-            // newline before failing validation, so iteration has
-            // advanced — skipping is safe and keeps one corrupt line
-            // from hiding the rest of the history.
-            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => continue,
-            // Any other I/O error may not have consumed anything
-            // (unreadable file, directory where the file should be):
-            // `continue` would retry the same failing read forever at
-            // 100% CPU (ph-2 red test, found via the merged-read
-            // unreadable-daemon-store guard). Surface it.
-            Err(err) => return Err(err.into()),
-        };
+    for line in text_lines(File::open(path)?) {
+        let line = line?;
         if line.trim().is_empty() {
             continue;
         }
@@ -844,6 +829,27 @@ fn read_records_from_path(path: &Path, limit: usize) -> Result<Vec<PerformanceRe
 
     let start = records.len().saturating_sub(limit);
     Ok(records[start..].to_vec())
+}
+
+/// The lines of a history file that are text, in order — what both the
+/// reader ([`read_records_from_path`]) and the trim ([`enforce_size_cap`])
+/// go through, so the two pass over the same lines.
+///
+/// A line that is not UTF-8 is passed over: `read_line` consumed it through
+/// its newline before failing validation, so the next line follows, and one
+/// corrupt line never hides the rest of the history.
+/// perf-rotation-stops-on-bad-line: the trim collected every line and stopped
+/// at the first such error, so one line that was not text failed every
+/// append after its record was written, and the history grew past its cap.
+///
+/// Any other I/O error is yielded: it may not have consumed anything
+/// (unreadable file, directory where the file should be), and passing over
+/// it would retry the same failing read forever at 100% CPU (ph-2 red test,
+/// found via the merged-read unreadable-daemon-store guard).
+fn text_lines(file: File) -> impl Iterator<Item = std::io::Result<String>> {
+    BufReader::new(file)
+        .lines()
+        .filter(|line| !matches!(line, Err(err) if err.kind() == std::io::ErrorKind::InvalidData))
 }
 
 /// Rewrite the user (CLI) history file, migrating all records to the current
@@ -1066,10 +1072,9 @@ fn enforce_size_cap(path: &Path, max_bytes: u64) -> Result<()> {
     // Capture the size we observed so we can detect concurrent appends.
     let observed_len = metadata.len();
 
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    let mut lines: VecDeque<String> = reader
-        .lines()
+    // A line that is not text is dropped here, the lines around it kept, in
+    // order, as the reader passes it over ([`text_lines`]).
+    let mut lines: VecDeque<String> = text_lines(File::open(path)?)
         .collect::<std::result::Result<Vec<String>, _>>()
         .context("read performance history for rotation")?
         .into_iter()
@@ -1709,6 +1714,95 @@ mod tests {
             .map(|record| record.file_count)
             .collect();
         assert_eq!(read, [1, 4]);
+    }
+
+    /// perf-rotation-stops-on-bad-line: a history over its cap with lines
+    /// that are not text in it — one in the part the trim drops, one among
+    /// the newest. The next append succeeds and trims the history under its
+    /// cap: the lines that are not text are gone, and the newest records
+    /// are kept whole, in order, the neighbours of the bad line among them.
+    /// The trim read every line and stopped at the first that was not
+    /// UTF-8: the append wrote its record and then returned that error, and
+    /// so did every append after it, the history growing past its cap.
+    #[test]
+    fn a_line_that_is_not_text_never_stops_the_trim() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = HistoryStore::at_dir(dir.path().to_path_buf());
+        let path = store.history_path();
+        let line = |n: usize| serde_json::to_string(&sample_record(n)).expect("serialize");
+        let count = (DEFAULT_MAX_BYTES / (line(0).len() as u64 + 1)) as usize + 10;
+        let mut bytes = Vec::new();
+        for n in 0..count {
+            if n == 2 {
+                bytes.extend_from_slice(&[0xFF, 0xFE, 0xFD, b'\n']);
+            }
+            if n == count - 3 {
+                bytes.extend_from_slice(b"{\"cut\xC3(\n");
+            }
+            bytes.extend_from_slice(line(n).as_bytes());
+            bytes.push(b'\n');
+        }
+        fs::write(&path, &bytes).expect("write a history over its cap");
+        assert!(bytes.len() as u64 > DEFAULT_MAX_BYTES);
+
+        for n in count..count + 2 {
+            store
+                .append(&sample_record(n))
+                .expect("an append does not fail for a line that is not text");
+        }
+
+        let bytes = fs::read(&path).expect("read back");
+        assert!(
+            bytes.len() as u64 <= DEFAULT_MAX_BYTES,
+            "the history is under its cap"
+        );
+        assert!(
+            std::str::from_utf8(&bytes).is_ok(),
+            "the lines that are not text are gone"
+        );
+        let read: Vec<usize> = read_records_from_path(&path, 0)
+            .expect("read")
+            .iter()
+            .map(|record| record.file_count)
+            .collect();
+        let first = *read.first().expect("records are kept");
+        assert!(first > 2, "the front of the history is trimmed away");
+        assert!(first < count - 3, "the bad line's neighbours are kept");
+        assert_eq!(
+            read,
+            (first..count + 2).collect::<Vec<usize>>(),
+            "the newest records, whole and in order"
+        );
+    }
+
+    /// perf-rotation-stops-on-bad-line: the trim passes over a line that is
+    /// not text as the reader does — that line dropped, every line around it
+    /// kept, in order. Here the text lines alone fit the cap, so every one
+    /// of them stays.
+    #[test]
+    fn the_trim_drops_a_line_that_is_not_text_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("perf_local.jsonl");
+        let lines: Vec<String> = (0..6usize)
+            .map(|i| serde_json::to_string(&sample_record(i)).expect("serialize"))
+            .collect();
+        let text_len: u64 = lines.iter().map(|line| line.len() as u64 + 1).sum();
+        let mut bytes = Vec::new();
+        for (i, line) in lines.iter().enumerate() {
+            if i == 3 {
+                bytes.extend_from_slice(&[0xC0, 0xAF, b'\n']);
+            }
+            bytes.extend_from_slice(line.as_bytes());
+            bytes.push(b'\n');
+        }
+        fs::write(&path, &bytes).expect("write");
+
+        let _writer = WRITER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        enforce_size_cap(&path, text_len).expect("the trim passes the bad line over");
+
+        let expected: String = lines.iter().map(|line| format!("{line}\n")).collect();
+        assert_eq!(fs::read(&path).expect("read back"), expected.into_bytes());
+        assert_eq!(entries_of(dir.path()), ["perf_local.jsonl"]);
     }
 
     /// The names in `dir`, sorted.
