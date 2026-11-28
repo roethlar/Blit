@@ -164,7 +164,14 @@ use crate::generated::{
 ///     places, `FilterSpec.retry_places` — what stood at each failed
 ///     entry's place as the run it retries ended, which the destination
 ///     holds the entry to (tr-t2c).
-pub const SUPPORTED_SPEC_VERSION: u32 = 17;
+///   - 18: an entry is known by its exact name (manifest-key-display-text):
+///     on the daemon-to-daemon route too, two names that are not text and
+///     show as one text are two entries — each asked for, sent, failed and
+///     reported by its own bytes. A version-17 daemon, asked by a newer CLI,
+///     would refuse the second of them and name each entry by its text
+///     alone; the request names the version it expects, and each refuses
+///     the other's number.
+pub const SUPPORTED_SPEC_VERSION: u32 = 18;
 
 /// Normalized, internal-friendly view of a transfer operation. Folds
 /// proto-`Unspecified` into concrete defaults, converts `FilterSpec`
@@ -1372,6 +1379,31 @@ mod tests {
             "a resume's comparing is bounded since version 17, not {version}"
         );
         for other in [16, version + 1] {
+            let mut spec = empty_spec();
+            spec.spec_version = other;
+            let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();
+            let said = error.to_string();
+            assert!(
+                said.contains(&format!("spec_version {other}"))
+                    && said.contains(&format!("expected {version}")),
+                "{said}"
+            );
+        }
+    }
+
+    /// manifest-key-display-text: an entry is known by its exact name since
+    /// version 18 — two names that show as one text are two entries. A
+    /// daemon of version 17, which would refuse the second of them and name
+    /// each entry by its text alone, is not asked by this build, and does
+    /// not answer it: each refuses the other's number, naming both.
+    #[test]
+    fn a_daemon_that_knows_an_entry_by_its_text_is_not_asked() {
+        let version = std::hint::black_box(SUPPORTED_SPEC_VERSION);
+        assert!(
+            version >= 18,
+            "an entry is known by its exact name since version 18, not {version}"
+        );
+        for other in [17, version + 1] {
             let mut spec = empty_spec();
             spec.spec_version = other;
             let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();

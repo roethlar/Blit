@@ -2,7 +2,12 @@
 
 **Status**: Active (contract; the session is the ONLY remote transfer
 path since cutover, otp-10c-2)
-**Contract version**: 37 (v37 = a resume's comparing is bounded: the
+**Contract version**: 38 (v38 = an entry is known by its exact name — its
+text, and its bytes where its name is not text — from manifest to summary:
+two names that show as one text are two entries; `NeedEntry`, `BlockHashList`,
+`ResumeWindowRequest`, `BlockTransfer` and `BlockTransferComplete` carry
+`raw_relative_path`, every data-plane record names its entry by its exact
+bytes, and the summaries carry `removed_incomplete_raw`; v37 = a resume's comparing is bounded: the
 destination's hashes of what stands at a resumed file's name come a window
 at a time — the first with the need, each later one only when the source
 asks (`ResumeWindowRequest`) — and the source stops where a window shows the
@@ -279,7 +284,7 @@ a daemon-to-daemon request.
 | 5 | `ManifestComplete manifest_complete` | SOURCE | streaming |
 | 6 | `NeedBatch need_batch` | DESTINATION | streaming |
 | 7 | `NeedComplete need_complete` | DESTINATION | streaming |
-| 8 | `BlockHashList block_hashes` | DESTINATION | resume, per flagged file: one window of hashes (`first_block`, `more`, `withdrawn`, `blocks_held`; contract v37) |
+| 8 | `BlockHashList block_hashes` | DESTINATION | resume, per flagged file: one window of hashes (`first_block`, `more`, `withdrawn`, `blocks_held`; contract v37), its file by `raw_relative_path` where its name is not text (contract v38) |
 | 9 | `FileHeader file_begin` | SOURCE | in-stream carrier |
 | 10 | `FileData file_data` | SOURCE | in-stream carrier |
 | 11 | `TarShardHeader tar_shard_header` | SOURCE | in-stream carrier |
@@ -318,7 +323,10 @@ alone.
 
 - **Skip record.** `TransferFrame.file_skipped` (21, a `FileFailure`)
   on the in-stream carrier; on the TCP data plane the `SKIP` record tag
-  (`4`): `[tag:1][path_len:4][path][reason_len:4][reason]`. The SOURCE
+  (`4`): `[tag:1][path_len:4][path][reason_len:4][reason]`. (Since contract
+  v38 the `path` of every data-plane record — FILE, SKIP, each member of a
+  tar shard, BLOCK, BLOCK_COMPLETE — is the entry's exact name bytes: its
+  text's where that is valid UTF-8, its own otherwise.) The SOURCE
   sends one instead of a record when it cannot open a granted file, or
   when the opened handle's size no longer matches the manifest (the
   reason starts with `source:`, e.g. `source: cannot open: …`,
@@ -356,9 +364,12 @@ alone.
   `PROTOCOL_VIOLATION`s.
 - **`FileHeader.raw_relative_path`** (7, `optional bytes`) carries the
   exact source bytes, `/`-separated, of a name with a component that is
-  not valid UTF-8 — present only then; `relative_path` stays the lossy
-  text and the protocol identity for every map, need, record, skip and
-  terminator (ssc-5, D-2026-09-29-3 — rsync parity). The SOURCE opens
+  not valid UTF-8 — present only then; `relative_path` is the text shown
+  for it. Since contract v38 an entry's IDENTITY everywhere — every map,
+  need, record, skip and terminator — is its exact name: `relative_path`
+  where `raw_relative_path` is absent, those bytes where it is present;
+  two names whose text is one are two entries (D-2026-11-29-1, which
+  supersedes D-2026-09-29-3's lossy-text identity). The SOURCE opens
   such a file by the bytes, never by the text. The DESTINATION decides
   once per session whether it can create names from bytes (Linux and the
   other byte-keyed Unix filesystems can; macOS and Windows cannot): a
@@ -369,11 +380,11 @@ alone.
   the destination cannot store it (rename it to transfer)`, whatever the
   diff would have said, never grants it, and keeps it in the mirror's
   kept set. The manifest is authoritative for the bytes: the DESTINATION
-  takes them from the retained grant, not from the record on the wire
-  (data-plane records carry only the text). A second manifest entry that
-  collapses to a text path already seen is recorded as `source: duplicate
-  manifest path (lossy name collision)` and never granted; the first
-  header wins.
+  takes them from the retained grant (each record names its entry by its
+  exact bytes, and the destination holds it to the grant of that name). A
+  second manifest entry of an exact name already seen is recorded as
+  `source: duplicate manifest path (the source named this entry twice)`
+  and never granted; the first header wins.
 - **Sink lifecycle.** A DESTINATION sink opens one `RecordWriter` per
   single-file record (`begin_record`), appends the body, and finalises it
   only through `commit` (ok terminator) or `abort` (failed terminator or
@@ -392,7 +403,9 @@ alone.
   at the destination; `removed_incomplete` (12) /
   `removed_incomplete_truncated` (13) those whose incomplete copy the
   session positively removed; `left_in_place_raw` (14) carries
-  left-in-place names that are not UTF-8 by their exact bytes. Under
+  left-in-place names that are not UTF-8 by their exact bytes, and
+  `removed_incomplete_raw` (21, contract v38) the removed ones, in
+  `removed_incomplete`'s own budget. Under
   `--ignore-existing` the initiator's retry passes re-send exactly the
   left-in-place set with that flag off, and retry none of the paths they
   cannot classify.

@@ -184,6 +184,9 @@ pub(crate) struct PassFailures {
     /// produced this report positively removed, and whether all fit.
     pub removed_incomplete: Vec<String>,
     pub removed_incomplete_truncated: bool,
+    /// manifest-key-display-text: the same for the names that are not text,
+    /// by their bytes (a list of its own, as the wire has it).
+    pub removed_incomplete_raw: Vec<Vec<u8>>,
     /// cr-ssc6-1: failures no retry pass was ever given — the unnamed
     /// remainder of a truncated retry set. They stay failed (they were
     /// never observed to converge), are counted in `files_failed`, and
@@ -276,6 +279,7 @@ impl PassFailures {
             left_in_place_truncated: summary.left_in_place_truncated,
             removed_incomplete: summary.removed_incomplete.clone(),
             removed_incomplete_truncated: summary.removed_incomplete_truncated,
+            removed_incomplete_raw: summary.removed_incomplete_raw.clone(),
             unretried: 0,
             retried: false,
             withheld: Vec::new(),
@@ -306,6 +310,7 @@ impl PassFailures {
             left_in_place_truncated: summary.left_in_place_truncated,
             removed_incomplete: summary.removed_incomplete.clone(),
             removed_incomplete_truncated: summary.removed_incomplete_truncated,
+            removed_incomplete_raw: summary.removed_incomplete_raw.clone(),
             unretried: 0,
             retried: false,
             withheld: Vec::new(),
@@ -336,6 +341,7 @@ impl PassFailures {
             left_in_place_truncated: left_truncated,
             removed_incomplete: removed.to_vec(),
             removed_incomplete_truncated: removed_truncated,
+            removed_incomplete_raw: outcome.removed_incomplete_raw().to_vec(),
             unretried: 0,
             retried: false,
             withheld: Vec::new(),
@@ -362,7 +368,6 @@ impl PassFailures {
                 relative_path: clash.name.text.clone(),
                 reason: clash.to_string(),
                 raw_relative_path: clash.name.raw.clone(),
-                identity_known: true,
                 same_file_as: Some(clash.other.clone()),
                 ..FileFailure::default()
             });
@@ -574,6 +579,8 @@ impl PassFailures {
         self.left_in_place_truncated |= other.left_in_place_truncated;
         self.removed_incomplete.extend(other.removed_incomplete);
         self.removed_incomplete_truncated |= other.removed_incomplete_truncated;
+        self.removed_incomplete_raw
+            .extend(other.removed_incomplete_raw);
         self.unretried = self.unretried.saturating_add(other.unretried);
         self.withheld.extend(other.withheld);
         self.withheld_paths.extend(other.withheld_paths);
@@ -731,8 +738,23 @@ impl PassFailures {
         // there: it is carried as neither, and classification is marked
         // incomplete, so the next pass retries only the leftovers it can
         // name and leaves the rest reported as not retried.
-        let still_failing: HashSet<&str> = next.failed_paths.iter().map(String::as_str).collect();
+        // manifest-key-display-text: each list by the exact name — a name
+        // that is text by its text, one that is not by its bytes. (By the
+        // text alone, a twin still failing kept a text name's leftover, and
+        // one removed struck its twin's.)
+        let still_failing: HashSet<&str> = next
+            .failed_paths
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| next.failed_paths_raw.get(*at).is_none_or(Vec::is_empty))
+            .map(|(_, path)| path.as_str())
+            .collect();
         let removed: HashSet<&str> = next.removed_incomplete.iter().map(String::as_str).collect();
+        let removed_raw: HashSet<&[u8]> = next
+            .removed_incomplete_raw
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
         let mut left: HashSet<String> = std::mem::take(&mut next.left_in_place)
             .into_iter()
             .collect();
@@ -744,7 +766,7 @@ impl PassFailures {
             .filter(|path| !left.contains(*path))
             .collect();
         // cr-ecm13-3: the same for the names that are not text, each by
-        // its bytes. (What a pass removed is listed by text alone.)
+        // its bytes.
         let still_failing_raw: HashSet<&[u8]> = next
             .failed_paths_raw
             .iter()
@@ -758,7 +780,7 @@ impl PassFailures {
             .left_in_place_raw
             .iter()
             .filter(|raw| still_failing_raw.contains(raw.as_slice()))
-            .filter(|raw| !removed.contains(String::from_utf8_lossy(raw).as_ref()))
+            .filter(|raw| !removed_raw.contains(raw.as_slice()))
             .filter(|raw| !left_raw.contains(*raw))
             .collect();
         let ambiguous =
@@ -797,6 +819,7 @@ impl PassFailures {
         summary.left_in_place_truncated = self.left_in_place_truncated;
         summary.removed_incomplete = self.removed_incomplete.clone();
         summary.removed_incomplete_truncated = self.removed_incomplete_truncated;
+        summary.removed_incomplete_raw = self.removed_incomplete_raw.clone();
         let (clashes, cut) = blit_core::remote::transfer::sink::clashes_to_wire(&self.clashes);
         summary.clashes = clashes;
         summary.clashes_truncated = self.clashes_truncated || cut;
@@ -818,6 +841,7 @@ impl PassFailures {
         summary.left_in_place_truncated = self.left_in_place_truncated;
         summary.removed_incomplete = self.removed_incomplete.clone();
         summary.removed_incomplete_truncated = self.removed_incomplete_truncated;
+        summary.removed_incomplete_raw = self.removed_incomplete_raw.clone();
         summary.clashes = self.clashes.clone();
         summary.clashes_truncated = self.clashes_truncated;
         summary.failed_paths_place = places_at(&self.places, &summary.failed_paths, &raw);
@@ -974,6 +998,7 @@ impl RetryOutcome {
         summary.left_in_place_truncated = self.final_failures.left_in_place_truncated;
         summary.removed_incomplete = self.final_failures.removed_incomplete.clone();
         summary.removed_incomplete_truncated = self.final_failures.removed_incomplete_truncated;
+        summary.removed_incomplete_raw = self.final_failures.removed_incomplete_raw.clone();
         let (clashes, cut) =
             blit_core::remote::transfer::sink::clashes_to_wire(&self.final_failures.clashes);
         summary.clashes = clashes;
@@ -1367,7 +1392,6 @@ mod tests {
             left_in_place: false,
             path_shortened: false,
             left_unknown: false,
-            identity_known: false,
             unread: false,
             same_file_as: None,
         }
@@ -1385,6 +1409,7 @@ mod tests {
             left_in_place_truncated: false,
             removed_incomplete: Vec::new(),
             removed_incomplete_truncated: false,
+            removed_incomplete_raw: Vec::new(),
             unretried: 0,
             retried: false,
             withheld: Vec::new(),
@@ -1800,6 +1825,48 @@ mod tests {
         );
         assert_eq!(out.passes_run, 2);
         assert_eq!(out.final_failures.files_failed, 0);
+    }
+
+    /// manifest-key-display-text: a leftover is carried by its exact name.
+    /// A text name's leftover whose name landed on the pass is not kept by
+    /// its twin of bytes, of the same text, still failing; and a leftover
+    /// of a name that is not text, still failing, that the pass removed by
+    /// its bytes is no longer this run's own copy. By the text alone, the
+    /// first was kept and the second carried on.
+    #[test]
+    fn a_leftover_is_carried_by_its_exact_name() {
+        let text = "dup\u{FFFD}";
+        let given = RetrySet {
+            text: [PathBuf::from(text)].into(),
+            raw: [b"dup\xff".to_vec()].into(),
+            ..RetrySet::default()
+        };
+        // The text name's copy was left; on the pass it landed, and only
+        // its twin of bytes still fails.
+        let mut before = failures(&[text, text]);
+        before.failed_paths_raw = vec![Vec::new(), b"dup\xff".to_vec()];
+        before.left_in_place = vec![text.to_string()];
+        let mut next = failures(&[text]);
+        next.failed_paths_raw = vec![b"dup\xff".to_vec()];
+        let after = before.after_pass(&given, false, next);
+        assert!(
+            after.left_in_place.is_empty(),
+            "the text name landed: no leftover of it is kept by its twin: {:?}",
+            after.left_in_place
+        );
+        // The twin's copy was left; the pass removed it, by its bytes.
+        let mut before = failures(&[text]);
+        before.failed_paths_raw = vec![b"dup\xff".to_vec()];
+        before.left_in_place_raw = vec![b"dup\xff".to_vec()];
+        let mut next = failures(&[text]);
+        next.failed_paths_raw = vec![b"dup\xff".to_vec()];
+        next.removed_incomplete_raw = vec![b"dup\xff".to_vec()];
+        let after = before.after_pass(&given, false, next);
+        assert!(
+            after.left_in_place_raw.is_empty(),
+            "removed by its bytes, it is this run's copy no longer: {:?}",
+            after.left_in_place_raw
+        );
     }
 
     /// cr-rework-3: once a retry positively removed this run's leftover,
@@ -2278,7 +2345,6 @@ mod cr_fix2_2_tests {
                 left_in_place: false,
                 path_shortened: false,
                 left_unknown: false,
-                identity_known: false,
                 unread: false,
                 same_file_as: None,
             }],
@@ -2288,6 +2354,7 @@ mod cr_fix2_2_tests {
             left_in_place_truncated: false,
             removed_incomplete: Vec::new(),
             removed_incomplete_truncated: false,
+            removed_incomplete_raw: Vec::new(),
             unretried: 0,
             retried: false,
             withheld: Vec::new(),

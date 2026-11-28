@@ -430,6 +430,9 @@ pub struct LocalMirrorSummary {
     /// (see `TransferSummary.removed_incomplete`).
     pub removed_incomplete: Vec<String>,
     pub removed_incomplete_truncated: bool,
+    /// manifest-key-display-text: the removed entries whose names are not
+    /// text, by their exact bytes (`TransferSummary.removed_incomplete_raw`).
+    pub removed_incomplete_raw: Vec<Vec<u8>>,
     /// Files whose destination attributes were repaired in place at diff
     /// time, with no payload bytes re-sent (pfc-6). Counted by the
     /// destination end, so a remote session repairs the same way without
@@ -683,9 +686,11 @@ impl LocalApplyRun {
 /// re-copies the destination into itself one level deeper).
 struct DestSubtreeExcludedSource {
     inner: Arc<dyn TransferSource>,
-    /// POSIX-form relative path of the destination under the source
-    /// root (no trailing slash).
-    exclude_rel: String,
+    /// The destination's relative path under the source root, by its
+    /// exact bytes, `/`-separated (no trailing slash) — manifest-key-
+    /// display-text: matched against each entry's exact name, so a twin of
+    /// its text that is another name is not left out with it.
+    exclude_rel: Vec<u8>,
 }
 
 #[async_trait]
@@ -766,11 +771,14 @@ impl DestSubtreeExcludedSource {
         };
         let (tx, rx) = mpsc::channel(64);
         let exact = self.exclude_rel.clone();
-        let prefix = format!("{}/", self.exclude_rel);
         let handle = tokio::spawn(async move {
             let mut forwarded = 0u64;
             while let Some(header) = inner_rx.recv().await {
-                if header.relative_path == exact || header.relative_path.starts_with(&prefix) {
+                let name = crate::entry_name::exact_of_header(&header);
+                let below = name.len() > exact.len()
+                    && name.starts_with(&exact)
+                    && name[exact.len()] == b'/';
+                if name == exact.as_slice() || below {
                     continue;
                 }
                 forwarded += 1;
@@ -923,7 +931,8 @@ pub async fn run_local_session(
     let scan_source: Arc<dyn TransferSource> = match nested_dest_rel {
         Some(rel) => Arc::new(DestSubtreeExcludedSource {
             inner: filtered,
-            exclude_rel: relative_path_to_posix(&rel),
+            exclude_rel: crate::raw_name::raw_relative_bytes(&rel)
+                .unwrap_or_else(|| relative_path_to_posix(&rel).into_bytes()),
         }),
         None => filtered,
     };
@@ -1146,6 +1155,7 @@ pub async fn run_local_session(
         left_in_place_raw: outcome.summary.left_in_place_raw.clone(),
         removed_incomplete: outcome.summary.removed_incomplete.clone(),
         removed_incomplete_truncated: outcome.summary.removed_incomplete_truncated,
+        removed_incomplete_raw: outcome.summary.removed_incomplete_raw.clone(),
         clashes: crate::remote::transfer::sink::clashes_from_wire(&outcome.summary.clashes),
         clashes_truncated: outcome.summary.clashes_truncated,
         // TRANSFER_RULINGS T2 (a later retry): what stood at each failed
@@ -2913,7 +2923,7 @@ mod tests {
         let mut totals = ProgressTotals::default();
         let mut completed: Vec<String> = Vec::new();
         while let Ok(event) = rx.try_recv() {
-            if let ProgressEvent::FileComplete { path } = &event {
+            if let ProgressEvent::FileComplete { path, .. } = &event {
                 completed.push(path.clone());
             }
             totals.apply(&event);
@@ -3355,7 +3365,7 @@ mod tests {
 
         let wrapper = DestSubtreeExcludedSource {
             inner: Arc::new(FsTransferSource::new(src_root.clone())),
-            exclude_rel: "backup".to_string(),
+            exclude_rel: b"backup".to_vec(),
         };
         let (mut rx, mut scan) = wrapper.scan(None, Arc::default());
         let mut forwarded = Vec::new();

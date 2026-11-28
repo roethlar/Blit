@@ -16,6 +16,7 @@ pub mod disk_usage;
 pub mod display;
 pub mod endpoint;
 pub mod endpoints;
+pub mod entry_name;
 pub mod enumeration;
 pub mod find;
 pub mod find_name;

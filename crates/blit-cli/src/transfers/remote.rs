@@ -269,7 +269,7 @@ pub(crate) fn spawn_progress_monitor_with_options(
                                 // ticks are normal from here (phase 3).
                                 window.begin_post_payload();
                             }
-                            if let ProgressEvent::FileComplete { path } = &event {
+                            if let ProgressEvent::FileComplete { path, .. } = &event {
                                 if json {
                                     // `bytes` stays in the JSON shape for
                                     // stream compatibility; per-event bytes
@@ -1070,12 +1070,18 @@ mod rate_window_tests {
         let script = vec![
             (
                 500,
-                Step::Event(ProgressEvent::FileComplete { path: "a".into() }),
+                Step::Event(ProgressEvent::FileComplete {
+                    path: "a".into(),
+                    raw: None,
+                }),
             ),
             (1000, Step::Tick),
             (
                 1500,
-                Step::Event(ProgressEvent::FileComplete { path: "b".into() }),
+                Step::Event(ProgressEvent::FileComplete {
+                    path: "b".into(),
+                    raw: None,
+                }),
             ),
             (2000, Step::Tick),
             // Nothing at all moves in this window.
@@ -1247,7 +1253,8 @@ mod rate_window_tests {
             bytes: 0
         }));
         assert!(!carries_payload(&ProgressEvent::FileComplete {
-            path: "a".into()
+            path: "a".into(),
+            raw: None,
         }));
         assert!(!carries_payload(&ProgressEvent::ManifestBatch {
             files: 1,

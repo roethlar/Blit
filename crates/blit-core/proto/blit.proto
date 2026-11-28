@@ -350,10 +350,15 @@ message BlockHashList {
   string relative_path = 1;              // File this applies to
   uint32 block_size = 2;                 // Size of each block (last may be smaller)
   repeated bytes hashes = 3;             // Blake3 hashes (32 bytes each), in order
+  // Contract 38 (manifest-key-display-text, D-2026-11-24-1): the entry's
+  // exact name bytes where its name is not valid UTF-8 — present only then,
+  // as `FileHeader.raw_relative_path` is. An entry is known by its exact
+  // name: two names that show as one `relative_path` are two entries.
+  optional bytes raw_relative_path = 4;
   // Contract 37 (TRANSFER_RULINGS T3): comparing is bounded — the hashes of
   // what stands at the destination come a window at a time, the first with
   // the need, each later one only when the SOURCE asks for it
-  // (`ResumeWindowRequest`). Fields 4-6 are left free.
+  // (`ResumeWindowRequest`). Fields 5-6 are left free.
   // The index of the block the first of `hashes` is of: 0 for the window
   // sent with the need, the end of the one before for every later one.
   uint64 first_block = 7;
@@ -382,12 +387,22 @@ message BlockHashList {
 message ResumeWindowRequest {
   string relative_path = 1;
   uint32 blocks = 2;
+  // Contract 38 (manifest-key-display-text, D-2026-11-24-1): the entry's
+  // exact name bytes where its name is not valid UTF-8 — present only then,
+  // as `FileHeader.raw_relative_path` is. An entry is known by its exact
+  // name: two names that show as one `relative_path` are two entries.
+  optional bytes raw_relative_path = 3;
 }
 
 message BlockTransfer {
   string relative_path = 1;              // File this block belongs to
   uint64 offset = 2;                     // Byte offset in file
   bytes content = 3;                     // Block data
+  // Contract 38 (manifest-key-display-text, D-2026-11-24-1): the entry's
+  // exact name bytes where its name is not valid UTF-8 — present only then,
+  // as `FileHeader.raw_relative_path` is. An entry is known by its exact
+  // name: two names that show as one `relative_path` are two entries.
+  optional bytes raw_relative_path = 4;
 }
 
 message BlockTransferComplete {
@@ -400,6 +415,11 @@ message BlockTransferComplete {
   // Absent (proto3 default false) is NOT ok — every v7 sender sets it.
   bool ok = 4;
   string reason = 5;
+  // Contract 38 (manifest-key-display-text, D-2026-11-24-1): the entry's
+  // exact name bytes where its name is not valid UTF-8 — present only then,
+  // as `FileHeader.raw_relative_path` is. An entry is known by its exact
+  // name: two names that show as one `relative_path` are two entries.
+  optional bytes raw_relative_path = 6;
 }
 
 // `ls PATH` inside one module (contract 28). A directory is listed into;
@@ -1245,6 +1265,9 @@ message DelegatedPullSummary {
   // TRANSFER_RULINGS T2 (a later retry): see
   // TransferSummary.failed_paths_place, re-encoded verbatim.
   repeated FailedPlace failed_paths_place = 21;
+  // Contract 38 (manifest-key-display-text): `TransferSummary`'s
+  // `removed_incomplete_raw`, carried as it is.
+  repeated bytes removed_incomplete_raw = 22;
 }
 
 message DelegatedPullError {
@@ -1690,6 +1713,11 @@ message NeedEntry {
   // source must not send any byte of this file before receiving it;
   // stale/mismatched partials fall back to full-file transfer.
   bool resume = 2;
+  // Contract 38 (manifest-key-display-text, D-2026-11-24-1): the entry's
+  // exact name bytes where its name is not valid UTF-8 — present only then,
+  // as `FileHeader.raw_relative_path` is. An entry is known by its exact
+  // name: two names that show as one `relative_path` are two entries.
+  optional bytes raw_relative_path = 3;
 }
 message NeedBatch {
   repeated NeedEntry entries = 1;
@@ -1839,6 +1867,12 @@ message TransferSummary {
   // MAX_WIRE_PLACES_ENCODED_BYTES). A later retry obeys it
   // (`FilterSpec.retry_places`).
   repeated FailedPlace failed_paths_place = 20;
+  // Contract 38 (manifest-key-display-text): the removed-incomplete entries
+  // whose names are not UTF-8, by their exact bytes (`/`-separated);
+  // `removed_incomplete` then holds only entries named by their text, as
+  // `left_in_place` and `left_in_place_raw` divide theirs. Bounded like
+  // `removed_incomplete`; `removed_incomplete_truncated` covers both lists.
+  repeated bytes removed_incomplete_raw = 21;
 }
 
 // Structured refusal/abort — an end says why before closing.

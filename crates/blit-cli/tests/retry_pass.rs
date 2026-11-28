@@ -1198,15 +1198,12 @@ fn a_failed_name_that_is_not_text_is_retried_as_itself() {
     );
 }
 
-/// cr-ecm13-3: two names of one text both arrive. A source holding `dup`
-/// and the byte `FF`, and `dup` and U+FFFD, sends both under one text; the end that
-/// writes takes the first and refuses the second, whichever the listing
-/// gives first, and the retry asks for the one refused BY ITS OWN BYTES.
-/// Asked for by its text, the refused name that is not text was never
-/// sent (the other was, again); and named afterwards from the manifest,
-/// the refused name that IS text was taken for the other's bytes and
-/// never sent either. Which of the two a filesystem lists first differs:
-/// this guard holds for both orders, and each fault fails it under one.
+/// cr-ecm13-3, manifest-key-display-text: two names of one text both
+/// arrive. A source holding `dup` and the byte `FF`, and `dup` and U+FFFD,
+/// sends each by its exact name, and the end that writes takes both in the
+/// main pass — no retry pass is needed, whichever the listing gives first.
+/// (Keyed by the text, the end that writes refused the second, and only a
+/// retry that asked for it by its own bytes landed it.)
 #[cfg(unix)]
 #[test]
 fn two_names_of_one_text_both_arrive() {
@@ -1233,7 +1230,10 @@ fn two_names_of_one_text_both_arrive() {
         &counters,
     );
     let said = format!("{}{}", stdout_of(&output), stderr_of(&output));
-    assert_eq!(counter_lines(&counters, "retry_pass"), vec![1], "{said}");
+    assert!(
+        counter_lines(&counters, "retry_pass").is_empty(),
+        "both land in the main pass: {said}"
+    );
     assert!(output.status.success(), "{said}");
     assert_eq!(
         fs::read(dst.join(raw)).expect("the one named by a byte"),

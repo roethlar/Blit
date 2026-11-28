@@ -234,6 +234,7 @@ async fn run_remote_to_remote_direct_inner(
             left_in_place_truncated: false,
             removed_incomplete: Vec::new(),
             removed_incomplete_truncated: false,
+            removed_incomplete_raw: Vec::new(),
             left_in_place_raw: Vec::new(),
             failed_paths_unread: Vec::new(),
             clashes: Vec::new(),

@@ -13,6 +13,7 @@ use filetime::FileTime;
 use crate::buffer::BufferSizer;
 use crate::checksum::ChecksumType;
 
+use crate::entry_name::{EntryName, Named};
 use crate::generated::{ComparisonMode, FileHeader};
 use crate::remote::transfer::payload::PreparedPayload;
 use crate::remote::transfer::progress::{ByteProgressSink, NoProbe, Probe};
@@ -200,11 +201,6 @@ pub struct FileFailure {
     /// the destination could not be looked at. `left_in_place` is false
     /// then.
     pub left_unknown: bool,
-    /// cr-ecm39-1: the failure's identity was known as it was recorded — a
-    /// text name recorded by its text by whoever knew it — and is not named
-    /// again from the manifest. In memory only: the wire carries the
-    /// identity itself.
-    pub identity_known: bool,
     /// cr-r49-1: the entry is one the source's scan could not read — a
     /// directory it could not list — and its retry reads what stands there
     /// again by the run's own rules. Set where the scan knows it, never read
@@ -218,6 +214,11 @@ pub struct FileFailure {
 }
 
 impl FileFailure {
+    /// The exact name of the entry that failed.
+    pub fn name(&self) -> EntryName {
+        EntryName::of(&self.relative_path, self.raw_relative_path.as_deref())
+    }
+
     /// Wire form of one contained failure (contract v6), per-entry
     /// bounded (cr-pfc4-2).
     ///
@@ -275,7 +276,6 @@ impl FileFailure {
             path_shortened: wire.path_shortened,
             // cr-ecm37-3: as the wire carries it (contract 32).
             left_unknown: wire.left_unknown,
-            identity_known: false,
             // cr-r49-1: as the wire carries it.
             unread: wire.unread,
             // TRANSFER_RULINGS T2: as the wire carries it (contract 36).
@@ -457,13 +457,16 @@ pub fn clashes_from_wire(wire: &[crate::generated::FileClash]) -> Vec<crate::cla
         .collect()
 }
 
-/// A path set in wire form: sorted, bounded by
-/// [`MAX_WIRE_LEFT_IN_PLACE_ENCODED_BYTES`], `(paths, truncated)`.
-fn wire_path_set(set: &std::collections::HashSet<String>) -> (Vec<String>, bool) {
-    let mut paths: Vec<&String> = set.iter().collect();
+/// A set of names in wire form, each by its text: sorted, bounded by
+/// `budget` encoded bytes, `(paths, truncated)`.
+fn wire_text_set<'a>(
+    names: impl Iterator<Item = &'a EntryName>,
+    budget: usize,
+) -> (Vec<String>, bool) {
+    let mut paths: Vec<&String> = names.map(|name| &name.text).collect();
     paths.sort();
     let mut out = Vec::new();
-    let mut remaining = MAX_WIRE_LEFT_IN_PLACE_ENCODED_BYTES;
+    let mut remaining = budget;
     for path in paths {
         let cost = path.len().saturating_add(4);
         if cost > remaining {
@@ -475,7 +478,54 @@ fn wire_path_set(set: &std::collections::HashSet<String>) -> (Vec<String>, bool)
     (out, false)
 }
 
+/// A set of names in wire form, each by its exact bytes: sorted, bounded
+/// like [`wire_text_set`], `(entries, truncated)`.
+fn wire_raw_set<'a>(names: impl Iterator<Item = &'a [u8]>, budget: usize) -> (Vec<Vec<u8>>, bool) {
+    let mut entries: Vec<&[u8]> = names.collect();
+    entries.sort();
+    let mut out = Vec::new();
+    let mut remaining = budget;
+    for entry in entries {
+        let cost = entry.len().saturating_add(4);
+        if cost > remaining {
+            return (out, true);
+        }
+        remaining -= cost;
+        out.push(entry.to_vec());
+    }
+    (out, false)
+}
+
+/// A set of names in its two wire lists: those that are text by their text,
+/// those that are not by their bytes (cr-jl4fix2-1's form), and whether
+/// either list was cut short. `shared`: the two lists share one budget of
+/// [`MAX_WIRE_LEFT_IN_PLACE_ENCODED_BYTES`] (the removed-incomplete lists,
+/// whose bytes list is new in contract 38 and must not grow the summary);
+/// otherwise each has its own (the left-in-place lists, as they were).
+fn wire_name_lists(
+    names: &std::collections::HashSet<EntryName>,
+    shared: bool,
+) -> (Vec<String>, Vec<Vec<u8>>, bool) {
+    let (text, text_truncated) = wire_text_set(
+        names.iter().filter(|name| name.raw.is_none()),
+        MAX_WIRE_LEFT_IN_PLACE_ENCODED_BYTES,
+    );
+    let left = if shared {
+        let spent: usize = text.iter().map(|path| path.len().saturating_add(4)).sum();
+        MAX_WIRE_LEFT_IN_PLACE_ENCODED_BYTES.saturating_sub(spent)
+    } else {
+        MAX_WIRE_LEFT_IN_PLACE_ENCODED_BYTES
+    };
+    let (raw, raw_truncated) = wire_raw_set(names.iter().filter_map(EntryName::raw), left);
+    (text, raw, text_truncated || raw_truncated)
+}
+
 /// Outcome of writing payload(s) to a sink.
+///
+/// manifest-key-display-text (D-2026-11-24-1): every entry in it is known by
+/// its exact name ([`EntryName`]) — its text, and its bytes where its name is
+/// not text — as every write site gives it: two names that show as one text
+/// fail, are left in place, are removed and are retried as two entries.
 #[derive(Debug, Default, Clone)]
 pub struct SinkOutcome {
     pub files_written: usize,
@@ -485,62 +535,35 @@ pub struct SinkOutcome {
     pub failures: Vec<FileFailure>,
     /// Every per-file failure counted, including those past the cap.
     pub files_failed_total: u64,
-    /// Exact identity of the paths *this outcome's own payload* failed,
-    /// uncapped and separate from the reported list (pfc-3). One payload
-    /// is inherently bounded — the planner clamps a shard's member count
-    /// to at most 4096 (`count_target.clamp(128, 4096)`,
-    /// `transfer_plan.rs`), every other payload shape carries exactly one
-    /// file — while the reported list is a session-wide report that has
-    /// to stay capped for memory and the wire. Keeping identity here is
-    /// what lets a shard that failed more members than the cap still
-    /// name its healthy ones as complete.
-    /// [`SinkOutcome::merge_failures`] deliberately does not extend it:
-    /// the session-wide set has no such bound, and the resulting excess
-    /// of `files_failed_total` over this list is exactly the signal
-    /// [`SinkOutcome::file_failed`] reads as "identity is incomplete
-    /// here, answer conservatively".
-    failed_paths: std::collections::HashSet<String>,
-    /// cr-rework-1: the exact subset of `failed_paths` whose failure left
-    /// this run's own incomplete copy at the destination — recorded here,
-    /// at the one point every failure passes through, from the failure's
-    /// own flag (D-2026-11-24-1: never from its words), so it never
-    /// depends on the capped report. Merged like `failed_paths`.
-    left_in_place: std::collections::HashSet<String>,
-    /// JOB_LOGS review cr-jl4fix2-1: the same for entries whose names are
-    /// not UTF-8, by their exact bytes — `left_in_place` then holds only
-    /// entries named by their text, so two names that collapse to one text
-    /// never share the status. A write site records a failure by its text;
-    /// [`named_raw`](Self::named_raw) names it from the session's manifest.
-    left_in_place_raw: std::collections::HashSet<Vec<u8>>,
-    /// cr-ecm13-3, cr-ecm36-4: each failed entry by its exact identity — its
-    /// text, and its bytes where its name is not text. Keyed by the text,
-    /// every name of one text was one entry with one name's bytes: seventy
-    /// failed names of one spelling went out as one, the rest counted as
-    /// unnamed, and the retry refused.
-    failed_identities: std::collections::HashSet<(String, Option<Vec<u8>>)>,
-    /// cr-rework-3: the exact set of failed paths whose incomplete copy
-    /// this outcome's writes positively removed. The retry loop keeps a
-    /// path classified as this run's leftover only while the copy is
-    /// still there; once a retry removed it, a file that appears at the
-    /// path later is protected by `--ignore-existing` like any other.
-    removed_incomplete: std::collections::HashSet<String>,
-    /// cr-ecm37-3: the failed paths whose failure may or may not have left
+    /// Exact identity of every entry this outcome failed, uncapped and
+    /// separate from the reported list (pfc-3, cr-ssc1-1): one payload's
+    /// is bounded by the payload (a shard holds at most 4096 members), a
+    /// merged outcome's is the session's exact failed set — what the
+    /// mirror's shield, the retry set and [`SinkOutcome::file_failed`]
+    /// answer from. A total past it ([`SinkOutcome::has_unnamed_failures`])
+    /// is a count of failures no name was given for.
+    failed: std::collections::HashSet<EntryName>,
+    /// cr-rework-1: the exact subset of `failed` whose failure left this
+    /// run's own incomplete copy at the destination — recorded here, at the
+    /// one point every failure passes through, from the failure's own flag
+    /// (D-2026-11-24-1: never from its words).
+    left_in_place: std::collections::HashSet<EntryName>,
+    /// cr-rework-3: the failed entries whose incomplete copy this outcome's
+    /// writes positively removed. The retry loop keeps an entry classified
+    /// as this run's leftover only while the copy is still there; once a
+    /// retry removed it, a file that appears at the name later is protected
+    /// by `--ignore-existing` like any other.
+    removed_incomplete: std::collections::HashSet<EntryName>,
+    /// cr-ecm37-3: the failed entries whose failure may or may not have left
     /// this run's copy — the destination could not be looked at — and how
     /// many failures said so, for the account to tell whether its report
     /// carried them all.
-    left_unknown: std::collections::HashSet<String>,
+    left_unknown: std::collections::HashSet<EntryName>,
     left_unknown_total: u64,
-    /// cr-ecm38-1, cr-ecm39-1: the write sites' failures recorded by their
-    /// text alone, their identity still to be named from the manifest
-    /// ([`named_raw`](Self::named_raw)) — kept apart from the identities
-    /// known as they were recorded, which `failed_identities` holds. Marked
-    /// known by the text instead, a known failure and a write site's of a
-    /// sibling of its spelling were one identity for two failures.
-    unnamed_texts: std::collections::HashSet<String>,
-    /// cr-r49-1: the failed identities that are an entry the source's scan
-    /// could not read ([`FileFailure::unread`]) — exact, uncapped, merged
-    /// like `failed_identities`, so the retry set says it of each.
-    unread: std::collections::HashSet<(String, Option<Vec<u8>>)>,
+    /// cr-r49-1: the failed entries that are one the source's scan could not
+    /// read ([`FileFailure::unread`]) — exact, uncapped, merged like
+    /// `failed`, so the retry set says it of each.
+    unread: std::collections::HashSet<EntryName>,
     /// TRANSFER_RULINGS T2: every clash recorded, uncapped — the summary
     /// carries them all, past the 64 failures it samples.
     clashes: Vec<crate::claims::SameFile>,
@@ -554,89 +577,70 @@ impl SinkOutcome {
         Self {
             files_written,
             bytes_written,
-            failures: Vec::new(),
-            files_failed_total: 0,
-            failed_paths: std::collections::HashSet::new(),
-            left_in_place: std::collections::HashSet::new(),
-            left_in_place_raw: std::collections::HashSet::new(),
-            failed_identities: std::collections::HashSet::new(),
-            removed_incomplete: std::collections::HashSet::new(),
-            left_unknown: std::collections::HashSet::new(),
-            left_unknown_total: 0,
-            unnamed_texts: std::collections::HashSet::new(),
-            unread: std::collections::HashSet::new(),
-            clashes: Vec::new(),
+            ..Self::default()
         }
     }
 
-    /// cr-rework-3: name `relative_path` among the failures whose
-    /// incomplete copy was removed.
-    pub fn mark_removed_incomplete(&mut self, relative_path: impl Into<String>) {
-        self.removed_incomplete.insert(relative_path.into());
+    /// cr-rework-3: name `name` among the failures whose incomplete copy was
+    /// removed.
+    pub fn mark_removed_incomplete(&mut self, name: impl Into<EntryName>) {
+        self.removed_incomplete.insert(name.into());
     }
 
-    /// cr-rework-3: the failed paths whose incomplete copy was removed.
-    pub fn removed_incomplete(&self) -> &std::collections::HashSet<String> {
+    /// cr-rework-3: the failed entries whose incomplete copy was removed.
+    pub fn removed_incomplete(&self) -> &std::collections::HashSet<EntryName> {
         &self.removed_incomplete
     }
 
-    /// Whether `relative_path`'s failure left this run's incomplete copy in
-    /// place, by the exact set (D-2026-11-24-1).
-    pub fn left_in_place_holds(&self, relative_path: &str) -> bool {
-        self.left_in_place.contains(relative_path)
+    /// Whether `name`'s failure left this run's incomplete copy in place,
+    /// by the exact set (D-2026-11-24-1).
+    pub fn left_in_place_holds(&self, name: &(impl Named + ?Sized)) -> bool {
+        self.left_in_place.contains(name.exact_name())
     }
 
-    /// cr-ecm37-3: whether `relative_path`'s failure may or may not have
-    /// left this run's copy — the destination could not be looked at.
-    pub fn left_unknown_holds(&self, relative_path: &str) -> bool {
-        self.left_unknown.contains(relative_path)
+    /// cr-ecm37-3: whether `name`'s failure may or may not have left this
+    /// run's copy — the destination could not be looked at.
+    pub fn left_unknown_holds(&self, name: &(impl Named + ?Sized)) -> bool {
+        self.left_unknown.contains(name.exact_name())
     }
 
     /// One file that could not be written. Nothing is counted as landed
     /// for it — a failed file is never a written file, whatever partial
     /// bytes reached the destination.
-    pub fn failed(relative_path: impl Into<String>, reason: impl Into<String>) -> Self {
-        Self::failed_leaving(relative_path, reason, false)
+    pub fn failed(name: impl Into<EntryName>, reason: impl Into<String>) -> Self {
+        Self::failed_leaving(name, reason, false)
     }
 
     /// [`failed`](Self::failed), saying whether the failure left this run's
     /// incomplete copy at the destination (D-2026-11-24-1).
     pub fn failed_leaving(
-        relative_path: impl Into<String>,
+        name: impl Into<EntryName>,
         reason: impl Into<String>,
         left_in_place: bool,
     ) -> Self {
         let mut outcome = Self::default();
-        outcome.record_failure_leaving(relative_path, None, reason, left_in_place);
+        outcome.record_failure_as(name.into(), reason.into(), Some(left_in_place), false);
         outcome
     }
 
     /// cr-ecm37-3: [`failed`](Self::failed), saying that whether the failure
     /// left this run's copy is not known — the destination could not be
     /// looked at.
-    pub fn failed_unknown(relative_path: impl Into<String>, reason: impl Into<String>) -> Self {
+    pub fn failed_unknown(name: impl Into<EntryName>, reason: impl Into<String>) -> Self {
         let mut outcome = Self::default();
-        outcome.record_failure_as(
-            relative_path.into(),
-            None,
-            reason.into(),
-            None,
-            false,
-            false,
-        );
+        outcome.record_failure_as(name.into(), reason.into(), None, false);
         outcome
     }
 
     /// Record one per-file failure that left nothing of this run's behind.
     /// The reported list stops growing at [`MAX_REPORTED_FILE_FAILURES`];
     /// the total keeps counting.
-    pub fn record_failure(&mut self, relative_path: impl Into<String>, reason: impl Into<String>) {
-        self.record_named_failure(relative_path, None, reason);
+    pub fn record_failure(&mut self, name: impl Into<EntryName>, reason: impl Into<String>) {
+        self.record_failure_as(name.into(), reason.into(), Some(false), false);
     }
 
-    /// cr-ecm38-1: record a failure whose identity is known as it is given —
-    /// its bytes where its name is not text, and otherwise its text, which
-    /// then IS its identity: naming the rest from the manifest leaves it.
+    /// cr-ecm38-1: record a failure of the entry named `relative_path` with
+    /// the bytes `raw_relative_path` where its name is not text.
     pub fn record_known_failure(
         &mut self,
         relative_path: impl Into<String>,
@@ -658,11 +662,9 @@ impl SinkOutcome {
         unread: bool,
     ) {
         self.record_failure_as(
-            relative_path.into(),
-            raw_relative_path,
+            EntryName::owned(relative_path.into(), raw_relative_path),
             reason.into(),
             Some(false),
-            true,
             unread,
         );
     }
@@ -689,35 +691,30 @@ impl SinkOutcome {
         left_in_place: bool,
     ) {
         self.record_failure_as(
-            relative_path.into(),
-            raw_relative_path,
+            EntryName::owned(relative_path.into(), raw_relative_path),
             reason.into(),
             Some(left_in_place),
-            false,
             false,
         );
     }
 
-    /// Record one per-file failure with its disposition: `Some(true)` it left
-    /// this run's copy, `Some(false)` it left nothing, `None` (cr-ecm37-3)
-    /// that is not known — and (cr-r49-1) whether it is an entry the
-    /// source's scan could not read.
+    /// Record one per-file failure of the entry `name` with its disposition:
+    /// `Some(true)` it left this run's copy, `Some(false)` it left nothing,
+    /// `None` (cr-ecm37-3) that is not known — and (cr-r49-1) whether it is
+    /// an entry the source's scan could not read.
     fn record_failure_as(
         &mut self,
-        relative_path: String,
-        raw_relative_path: Option<Vec<u8>>,
+        name: EntryName,
         reason: String,
         left: Option<bool>,
-        known: bool,
         unread: bool,
     ) {
         if unread {
-            self.unread
-                .insert((relative_path.clone(), raw_relative_path.clone()));
+            self.unread.insert(name.clone());
         }
         let left_in_place = left == Some(true);
         if left.is_none() {
-            self.left_unknown.insert(relative_path.clone());
+            self.left_unknown.insert(name.clone());
             self.left_unknown_total = self.left_unknown_total.saturating_add(1);
         }
         // Every contained failure is logged here, exactly once — the one
@@ -726,46 +723,29 @@ impl SinkOutcome {
         // and the log is the only surface a failure has until the summary
         // carries the report. `merge`/`merge_failures` copy records rather
         // than re-recording them, so no file is logged twice.
-        let named = if relative_path.is_empty() {
+        let named = if name.text.is_empty() {
             "<destination root>"
         } else {
-            relative_path.as_str()
+            name.text.as_str()
         };
         log::warn!("file failed, session continues: {named} ({reason})");
         self.files_failed_total = self.files_failed_total.saturating_add(1);
-        self.failed_paths.insert(relative_path.clone());
-        // cr-ecm39-1: an identity known as recorded — by its bytes, or a text
-        // known to be its name — is exact now; a write site's by its text
-        // alone waits to be named from the manifest.
-        if raw_relative_path.is_none() && !known {
-            self.unnamed_texts.insert(relative_path.clone());
-        } else {
-            self.failed_identities
-                .insert((relative_path.clone(), raw_relative_path.clone()));
-        }
         if left_in_place {
-            match &raw_relative_path {
-                Some(raw) => {
-                    self.left_in_place_raw.insert(raw.clone());
-                }
-                None => {
-                    self.left_in_place.insert(relative_path.clone());
-                }
-            }
+            self.left_in_place.insert(name.clone());
         }
         if self.failures.len() < MAX_REPORTED_FILE_FAILURES {
             self.failures.push(FileFailure {
-                relative_path,
+                relative_path: name.text.clone(),
                 reason,
-                raw_relative_path,
+                raw_relative_path: name.raw.clone(),
                 left_in_place,
                 left_unknown: left.is_none(),
-                identity_known: known,
                 path_shortened: false,
                 unread,
                 same_file_as: None,
             });
         }
+        self.failed.insert(name);
     }
 
     /// TRANSFER_RULINGS T2: record one clash — a name not copied because
@@ -774,14 +754,7 @@ impl SinkOutcome {
     /// exact; and, past the reported sample, kept whole in [`Self::clashes`].
     pub fn record_clash(&mut self, clash: &crate::claims::SameFile) {
         let sampled = self.failures.len();
-        self.record_failure_as(
-            clash.name.text.clone(),
-            clash.name.raw.clone(),
-            clash.to_string(),
-            Some(false),
-            true,
-            false,
-        );
+        self.record_failure_as(clash.name.clone(), clash.to_string(), Some(false), false);
         if self.failures.len() > sampled {
             if let Some(entry) = self.failures.last_mut() {
                 entry.same_file_as = Some(clash.other.clone());
@@ -804,39 +777,40 @@ impl SinkOutcome {
 
     /// cr-ssc6-1: count failures the peer could not name (a scoped scan's
     /// overflow past the wire budget). They raise `files_failed_total`
-    /// without a path, so the report's elided count carries them and
+    /// without a name, so the report's elided count carries them and
     /// `file_failed` answers conservatively for the rest of the session.
     pub fn record_unnamed_failures(&mut self, count: u64) {
         self.files_failed_total = self.files_failed_total.saturating_add(count);
     }
 
     /// cr-fix2-2: whether this outcome counts failures it cannot name —
-    /// `files_failed_total` exceeds the represented path identities. A
-    /// retry set built from such an outcome is inexact by construction,
-    /// whatever the wire budget says, and must be reported as truncated
-    /// so the initiator carries the unnamed remainder forward instead of
-    /// letting a later clean pass erase it.
+    /// `files_failed_total` exceeds the names it holds. A retry set built
+    /// from such an outcome is inexact by construction, whatever the wire
+    /// budget says, and must be reported as truncated so the initiator
+    /// carries the unnamed remainder forward instead of letting a later
+    /// clean pass erase it. (One name failed twice in a session — a
+    /// manifest that names one entry twice — is one name for two failures,
+    /// and counts so too.)
     pub fn has_unnamed_failures(&self) -> bool {
-        let named = self.failed_identities.len() + self.unnamed_texts.len();
-        self.files_failed_total > named as u64
+        self.files_failed_total > self.failed.len() as u64
     }
 
-    /// Whether this outcome failed `relative_path`.
+    /// Whether this outcome failed the entry `name`.
     ///
     /// Exact for the outcome of one payload, however many members that
     /// payload failed (pfc-3): a tar shard past the reported-list cap
     /// still answers `false` for the members that landed, so the
     /// progress lane completes them. Since cr-ssc1-1 a merged outcome
-    /// carries the exact failed-path set too (the mirror shield needs
-    /// it), so it answers per path as well; only an outcome whose total
-    /// exceeds the identity it holds — a wire-decoded summary past the
-    /// report cap — answers `true` for every path rather than let a
-    /// failed file be reported complete.
-    pub fn file_failed(&self, relative_path: &str) -> bool {
+    /// carries the exact failed set too (the mirror shield needs it), so
+    /// it answers per entry as well; only an outcome whose total exceeds
+    /// the names it holds — a wire-decoded summary past the report cap —
+    /// answers `true` for every entry rather than let a failed file be
+    /// reported complete.
+    pub fn file_failed(&self, name: &(impl Named + ?Sized)) -> bool {
         if self.has_unnamed_failures() {
             return true;
         }
-        self.failed_paths.contains(relative_path)
+        self.failed.contains(name.exact_name())
     }
 
     pub fn merge(&mut self, other: &SinkOutcome) {
@@ -849,12 +823,11 @@ impl SinkOutcome {
     /// caller that keeps those per lane (the session counts writes lane by
     /// lane but reports failures as one bounded list).
     ///
-    /// Per-payload identity (`failed_paths`) IS folded in (cr-ssc1-1,
-    /// SOURCE_SIDE_CONTAINMENT A19): the mirror pass needs the exact,
-    /// uncapped set of failed paths to shield their destination subtrees
-    /// from deletion, and an exact set also lets
-    /// [`SinkOutcome::file_failed`] answer per path on a merged outcome.
-    /// Only the wire report (`failures`) stays bounded.
+    /// The exact failed set IS folded in (cr-ssc1-1, SOURCE_SIDE_CONTAINMENT
+    /// A19): the mirror pass needs the exact, uncapped set of failed entries
+    /// to shield their destination subtrees from deletion, and an exact set
+    /// also lets [`SinkOutcome::file_failed`] answer per entry on a merged
+    /// outcome. Only the wire report (`failures`) stays bounded.
     pub fn merge_failures(&mut self, other: &SinkOutcome) {
         self.files_failed_total = self
             .files_failed_total
@@ -862,49 +835,39 @@ impl SinkOutcome {
         let room = MAX_REPORTED_FILE_FAILURES.saturating_sub(self.failures.len());
         self.failures
             .extend(other.failures.iter().take(room).cloned());
-        self.failed_paths.extend(other.failed_paths.iter().cloned());
-        self.failed_identities
-            .extend(other.failed_identities.iter().cloned());
+        self.failed.extend(other.failed.iter().cloned());
         self.left_in_place
             .extend(other.left_in_place.iter().cloned());
-        self.left_in_place_raw
-            .extend(other.left_in_place_raw.iter().cloned());
         self.removed_incomplete
             .extend(other.removed_incomplete.iter().cloned());
         self.left_unknown.extend(other.left_unknown.iter().cloned());
         self.left_unknown_total = self
             .left_unknown_total
             .saturating_add(other.left_unknown_total);
-        self.unnamed_texts
-            .extend(other.unnamed_texts.iter().cloned());
         self.unread.extend(other.unread.iter().cloned());
         self.clashes.extend(other.clashes.iter().cloned());
     }
 
-    /// cr-rework-1: the failed paths whose failure left this run's own
-    /// incomplete copy at the destination, in wire form — sorted, bounded
-    /// by [`MAX_WIRE_LEFT_IN_PLACE_ENCODED_BYTES`], `(paths, truncated)`.
+    /// cr-rework-1: the failed entries named by their text whose failure
+    /// left this run's own incomplete copy at the destination, in wire form
+    /// — sorted, bounded by [`MAX_WIRE_LEFT_IN_PLACE_ENCODED_BYTES`],
+    /// `(paths, truncated)`. Those whose names are not text are in
+    /// [`Self::wire_left_in_place_raw`].
     pub fn wire_left_in_place(&self) -> (Vec<String>, bool) {
-        wire_path_set(&self.left_in_place)
+        wire_text_set(
+            self.left_in_place.iter().filter(|name| name.raw.is_none()),
+            MAX_WIRE_LEFT_IN_PLACE_ENCODED_BYTES,
+        )
     }
 
-    /// JOB_LOGS review cr-jl4fix2-1: the left-in-place entries named by
-    /// their exact bytes, in wire form — sorted, bounded like the text set,
-    /// `(entries, truncated)`.
+    /// JOB_LOGS review cr-jl4fix2-1: the left-in-place entries whose names
+    /// are not text, by their exact bytes, in wire form — sorted, bounded
+    /// like the text set, `(entries, truncated)`.
     pub fn wire_left_in_place_raw(&self) -> (Vec<Vec<u8>>, bool) {
-        let mut entries: Vec<&Vec<u8>> = self.left_in_place_raw.iter().collect();
-        entries.sort();
-        let mut out = Vec::new();
-        let mut remaining = MAX_WIRE_LEFT_IN_PLACE_ENCODED_BYTES;
-        for entry in entries {
-            let cost = entry.len().saturating_add(4);
-            if cost > remaining {
-                return (out, true);
-            }
-            remaining -= cost;
-            out.push(entry.clone());
-        }
-        (out, false)
+        wire_raw_set(
+            self.left_in_place.iter().filter_map(EntryName::raw),
+            MAX_WIRE_LEFT_IN_PLACE_ENCODED_BYTES,
+        )
     }
 
     /// The leftover account in wire form: the leftovers by text and by
@@ -916,8 +879,7 @@ impl SinkOutcome {
         &self,
         reported: &[crate::generated::FileFailure],
     ) -> (Vec<String>, Vec<Vec<u8>>, bool) {
-        let (text, text_truncated) = self.wire_left_in_place();
-        let (raw, raw_truncated) = self.wire_left_in_place_raw();
+        let (text, raw, truncated) = wire_name_lists(&self.left_in_place, false);
         // cr-ecm38-5: an entry linked to its exact name says it, shortened
         // or not (cr-ecm37-5).
         let said = reported
@@ -927,74 +889,44 @@ impl SinkOutcome {
             })
             .count() as u64;
         let unsaid = self.left_unknown_total > said;
-        (text, raw, text_truncated || raw_truncated || unsaid)
+        (text, raw, truncated || unsaid)
     }
 
-    /// JOB_LOGS review cr-jl4fix2-1: name each failure recorded by its text
-    /// alone by its exact bytes, from `raw_of` — the session's manifest,
-    /// where a text names one granted entry — and move its left-in-place
-    /// status to the raw set, so the status belongs to the entry that
-    /// failed and not to every name of that text.
-    pub fn named_raw(mut self, raw_of: impl Fn(&str) -> Option<Vec<u8>>) -> Self {
-        // cr-ecm38-1, cr-ecm39-1: all but those whose identity was known as
-        // they were recorded — each failure by its own mark.
-        for failure in &mut self.failures {
-            if failure.raw_relative_path.is_none() && !failure.identity_known {
-                failure.raw_relative_path = raw_of(&failure.relative_path);
-            }
-        }
-        // cr-ecm13-3: and every failed path a write site recorded by its text
-        // alone, for the exact set.
-        for text in std::mem::take(&mut self.unnamed_texts) {
-            let raw = raw_of(&text);
-            self.failed_identities.insert((text, raw));
-        }
-        let moved: Vec<(String, Vec<u8>)> = self
-            .left_in_place
-            .iter()
-            .filter_map(|text| raw_of(text).map(|raw| (text.clone(), raw)))
-            .collect();
-        for (text, raw) in moved {
-            self.left_in_place.remove(&text);
-            self.left_in_place_raw.insert(raw);
-        }
-        self
+    /// cr-rework-3: [`SinkOutcome::removed_incomplete`] in wire form: those
+    /// named by their text, and (manifest-key-display-text) those whose
+    /// names are not text by their bytes, the two in the one budget the
+    /// text list had — `(paths, raw, truncated)`.
+    pub fn wire_removed_incomplete(&self) -> (Vec<String>, Vec<Vec<u8>>, bool) {
+        wire_name_lists(&self.removed_incomplete, true)
     }
 
-    /// cr-rework-3: [`SinkOutcome::removed_incomplete`] in wire form,
-    /// bounded like the left-in-place set.
-    pub fn wire_removed_incomplete(&self) -> (Vec<String>, bool) {
-        wire_path_set(&self.removed_incomplete)
-    }
-
-    /// Every path this outcome recorded as failed — uncapped, exact
-    /// (the wire report is the bounded view of the same set).
-    pub fn failed_paths(&self) -> &std::collections::HashSet<String> {
-        &self.failed_paths
+    /// Every entry this outcome recorded as failed — uncapped, exact (the
+    /// wire report is the bounded view of the same set).
+    pub fn failed_names(&self) -> &std::collections::HashSet<EntryName> {
+        &self.failed
     }
 
     /// cr-r50-1: what a mirror's deletions leave alone, each failed entry by
-    /// the identity it was recorded with — `(texts, raw)`: the entries
-    /// known by their text, and those a write site gave by its text alone
-    /// (the deletion plan names those from the manifest); and apart, those
-    /// known by their exact bytes, each shielded by its bytes and not by its
-    /// text, which is another name. Uncapped, as [`Self::failed_paths`].
+    /// its exact name — `(texts, raw)`: those whose names are text, by their
+    /// text; and apart, those whose names are not, each shielded by its bytes
+    /// and not by its text, which is another name. Uncapped, as
+    /// [`Self::failed_names`].
     pub(crate) fn deletion_shield(
         &self,
     ) -> (
         std::collections::HashSet<String>,
         Vec<crate::mirror_planner::RawNamedEntry>,
     ) {
-        let mut texts: std::collections::HashSet<String> = self.unnamed_texts.clone();
+        let mut texts: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut raw: Vec<crate::mirror_planner::RawNamedEntry> = Vec::new();
-        for (text, bytes) in &self.failed_identities {
-            match bytes {
+        for name in &self.failed {
+            match &name.raw {
                 Some(bytes) => raw.push(crate::mirror_planner::RawNamedEntry {
-                    text: text.clone(),
+                    text: name.text.clone(),
                     raw: bytes.clone(),
                 }),
                 None => {
-                    texts.insert(text.clone());
+                    texts.insert(name.text.clone());
                 }
             }
         }
@@ -1002,35 +934,9 @@ impl SinkOutcome {
         (texts, raw)
     }
 
-    /// This report's carried details in wire form, bounded by BOTH the
-    /// entry count ([`MAX_REPORTED_FILE_FAILURES`]) and the encoded
-    /// bytes the closing summary frame can afford
-    /// ([`MAX_WIRE_FAILURES_ENCODED_BYTES`], contract v6).
-    ///
-    /// This is the one producer of the wire list: every summary
-    /// construction site calls it, and the delegated topology's
-    /// re-encode copies the already-bounded list off `TransferSummary`
-    /// (`delegated_summary::delegated_summary_from_session`) rather than
-    /// re-deriving one, so the bound is applied exactly once per report.
-    ///
-    /// Both halves are re-applied here rather than trusted from
-    /// upstream: this is the sender-side bound the wire contract states,
-    /// and it must hold for any producer of `failures`, not only the
-    /// ones that build the list through
-    /// [`SinkOutcome::record_failure`].
-    ///
-    /// cr-pfc4-2: the count cap alone bounds entries, not bytes. Each
-    /// entry is per-entry bounded by [`FileFailure::to_wire`], and the
-    /// aggregate budget then drops trailing entries once the encoded
-    /// cost would exceed it — measured against prost's own
-    /// `encoded_len`, plus the repeated field's envelope, so the number
-    /// bounded is the number the frame actually pays.
-    /// `files_failed_total` keeps the exact count the summary reports
-    /// alongside the list, so a list shortened by either bound reads as
-    /// "capped", never as "failures were forgotten".
-    /// ssc-6: the exact failed-path set for the initiator's retry passes,
+    /// ssc-6: the exact failed set for the initiator's retry passes,
     /// bounded by encoded bytes rather than by entry count — a retry set
-    /// is a work list, not a report, so it carries every path it can and
+    /// is a work list, not a report, so it carries every entry it can and
     /// says when it could not carry them all (`(paths, truncated)`).
     pub fn wire_failed_paths(&self) -> (Vec<String>, bool) {
         let (paths, _, truncated) = self.wire_failed_identities();
@@ -1038,69 +944,52 @@ impl SinkOutcome {
     }
 
     /// cr-ecm36-4: the exact failed set in wire form, one entry for each
-    /// failed entry by its identity — `(paths, raw at their places,
+    /// failed entry by its exact name — `(paths, raw at their places,
     /// truncated)`; no raw list at all when every name is text. Two names of
     /// one text are two entries, each with its own bytes.
     pub fn wire_failed_identities(&self) -> (Vec<String>, Vec<Vec<u8>>, bool) {
         let mut paths: Vec<String> = Vec::new();
         let mut raw: Vec<Vec<u8>> = Vec::new();
         let mut remaining = MAX_WIRE_FAILED_PATHS_ENCODED_BYTES;
-        // cr-fix2-2: failures with no path identity (a scoped scan's
-        // dropped overflow) make the set inexact even when every named
-        // path fits — say so, or a later clean retry pass would clear
-        // failures no pass was ever given.
-        // cr-ecm40-6: and a write site's failure not yet named whose text is
-        // also a known failure's identity collapses into it here — two
-        // failures, one entry — so the list says it is incomplete. Asked
-        // before the manifest named them, it gave one path for two failures
-        // and called itself whole.
-        let collapsed = self
-            .unnamed_texts
-            .iter()
-            .any(|text| self.failed_identities.contains(&(text.clone(), None)));
-        let unnamed = self.has_unnamed_failures() || collapsed;
-        // cr-ecm39-1: with the write sites' not yet named, each by its text.
-        let identities: std::collections::HashSet<(String, Option<Vec<u8>>)> = self
-            .failed_identities
-            .iter()
-            .cloned()
-            .chain(self.unnamed_texts.iter().map(|text| (text.clone(), None)))
-            .collect();
+        // cr-fix2-2: failures with no name (a scoped scan's dropped
+        // overflow) make the set inexact even when every named entry fits —
+        // say so, or a later clean retry pass would clear failures no pass
+        // was ever given.
+        let mut truncated = self.has_unnamed_failures();
         // Deterministic order: the report's order for the named ones,
         // then the rest sorted, so a retry set is reproducible.
-        let mut ordered: Vec<(&String, &Option<Vec<u8>>)> = Vec::new();
-        let mut placed: std::collections::HashSet<(&String, &Option<Vec<u8>>)> =
-            std::collections::HashSet::new();
+        let mut ordered: Vec<&EntryName> = Vec::with_capacity(self.failed.len());
+        let mut placed: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
         for failure in &self.failures {
-            let identity = (&failure.relative_path, &failure.raw_relative_path);
-            if identities.contains(&(
-                failure.relative_path.clone(),
-                failure.raw_relative_path.clone(),
-            )) && placed.insert(identity)
-            {
-                ordered.push(identity);
+            let exact = crate::entry_name::exact_of(
+                &failure.relative_path,
+                failure.raw_relative_path.as_deref(),
+            );
+            if let Some(name) = self.failed.get(exact) {
+                if placed.insert(name.exact()) {
+                    ordered.push(name);
+                }
             }
         }
-        let mut rest: Vec<(&String, &Option<Vec<u8>>)> = identities
+        let mut rest: Vec<&EntryName> = self
+            .failed
             .iter()
-            .map(|(text, bytes)| (text, bytes))
-            .filter(|identity| !placed.contains(identity))
+            .filter(|name| !placed.contains(name.exact()))
             .collect();
         rest.sort();
         ordered.extend(rest);
-        let mut truncated = unnamed;
-        for (path, bytes) in ordered {
+        for name in ordered {
             // 4 bytes of envelope per repeated string entry is a safe
             // over-estimate (tag + length varint); a name's bytes are never
             // more than its text's.
-            let cost = path.len().saturating_add(4);
+            let cost = name.text.len().saturating_add(4);
             if cost > remaining {
                 truncated = true;
                 break;
             }
             remaining -= cost;
-            paths.push(path.clone());
-            raw.push(bytes.clone().unwrap_or_default());
+            paths.push(name.text.clone());
+            raw.push(name.raw_or_empty());
         }
         if raw.iter().all(Vec::is_empty) {
             raw.clear();
@@ -1120,8 +1009,9 @@ impl SinkOutcome {
             .iter()
             .enumerate()
             .map(|(at, path)| {
-                let bytes = raw.get(at).filter(|bytes| !bytes.is_empty()).cloned();
-                self.unread.contains(&(path.clone(), bytes))
+                let bytes = raw.get(at).map(Vec::as_slice).unwrap_or_default();
+                self.unread
+                    .contains(EntryName::from_wire(path, bytes).exact())
             })
             .collect();
         if marks.iter().any(|unread| *unread) {
@@ -1390,9 +1280,10 @@ pub(crate) fn a_link_put_in_place_before_the_writer_checks(
 /// hostile path can never arrive here.
 fn per_file_failure(
     dst_root: &Path,
-    relative_path: &str,
+    name: impl Into<EntryName>,
     error: eyre::Report,
 ) -> Result<SinkOutcome> {
+    let name = name.into();
     if let Some(clash) = crate::claims::same_file_of(&error) {
         // TRANSFER_RULINGS T2: a clash is this entry's failure whatever the
         // root's state — nothing of it was written.
@@ -1400,9 +1291,9 @@ fn per_file_failure(
         outcome.record_clash(clash);
         return Ok(outcome);
     }
-    if failure_is_containable(dst_root, relative_path, &error) {
+    if failure_is_containable(dst_root, &name.text, &error) {
         Ok(SinkOutcome::failed_leaving(
-            relative_path,
+            name,
             format!("{error:#}"),
             leaves_in_place(&error),
         ))
@@ -1536,13 +1427,6 @@ pub trait TransferSink: Send + Sync {
         true
     }
 
-    /// Contract v7 (D-F): tell the sink the raw name bytes behind a text
-    /// path whose later records (resume blocks and completions) carry
-    /// only the text. Sinks without a filesystem ignore it.
-    fn note_raw_name(&self, relative_path: &str, raw: &[u8]) {
-        let _ = (relative_path, raw);
-    }
-
     /// cr-win-1: a resume block record for `relative_path`, manifested at
     /// `total_size`, is about to patch its partial in place — called
     /// before each block, so it must be idempotent. [`FsTransferSink`]
@@ -1552,8 +1436,8 @@ pub trait TransferSink: Send + Sync {
     /// process) would otherwise keep the source's size with a write-time
     /// mtime and pass for a finished copy on every later compare. Sinks
     /// without a filesystem ignore it.
-    async fn hold_resume_partial(&self, relative_path: &str, total_size: u64) -> Result<()> {
-        let _ = (relative_path, total_size);
+    async fn hold_resume_partial(&self, name: &EntryName, total_size: u64) -> Result<()> {
+        let _ = (name, total_size);
         Ok(())
     }
 
@@ -1561,8 +1445,8 @@ pub trait TransferSink: Send + Sync {
     /// `relative_path` were made of — the file as it was hashed, or none,
     /// every block to come. The hold before the first block goes by it.
     /// Sinks without a filesystem ignore it.
-    fn note_resume_baseline(&self, relative_path: &str, baseline: ResumeBaseline) {
-        let _ = (relative_path, baseline);
+    fn note_resume_baseline(&self, name: &EntryName, baseline: ResumeBaseline) {
+        let _ = (name, baseline);
     }
 
     /// Open one single-file record (contract v7). Returns `Err` only for
@@ -1614,17 +1498,17 @@ pub trait TransferSink: Send + Sync {
     /// ([`Self::forget_resume`], cr-ecm27-5) and reports it failed; a sink
     /// that tracks granted needs overrides it to move the need to `Failed`
     /// first, and hands the skip on.
-    async fn skip_record(&self, relative_path: &str, reason: &str) -> Result<SinkOutcome> {
-        self.forget_resume(relative_path);
-        Ok(SinkOutcome::failed(relative_path, reason))
+    async fn skip_record(&self, name: &EntryName, reason: &str) -> Result<SinkOutcome> {
+        self.forget_resume(name);
+        Ok(SinkOutcome::failed(name, reason))
     }
 
     /// cr-ecm25-6: the record for `relative_path` closed without this sink
     /// having been asked — the source skipped the file: what it noted for
     /// it goes. A sink that wraps another passes it on; one that notes
     /// nothing ignores it.
-    fn forget_resume(&self, relative_path: &str) {
-        let _ = relative_path;
+    fn forget_resume(&self, name: &EntryName) {
+        let _ = name;
     }
 
     /// The SOURCE closed `relative_path`'s resume record failed (a v7
@@ -1632,8 +1516,8 @@ pub trait TransferSink: Send + Sync {
     /// and the file is reported failed. Same override rule as
     /// [`Self::skip_record`]; a sink that wraps another passes it on, and
     /// one that holds the partial lets it go (cr-ecm22-5).
-    async fn fail_resume_record(&self, relative_path: &str, reason: &str) -> Result<SinkOutcome> {
-        Ok(SinkOutcome::failed(relative_path, reason))
+    async fn fail_resume_record(&self, name: &EntryName, reason: &str) -> Result<SinkOutcome> {
+        Ok(SinkOutcome::failed(name, reason))
     }
 
     /// A sink that keys record ordering per inbound connection returns
@@ -1737,10 +1621,6 @@ pub struct FsTransferSink {
     /// link. `None` for a wire receive (no source root).
     source: Option<Arc<crate::rooted::SourceRoot>>,
     config: FsSinkConfig,
-    /// Contract v7 (D-F): raw name bytes noted by the session for text
-    /// paths whose resume records carry only the text
-    /// ([`TransferSink::note_raw_name`]).
-    raw_names: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
     /// Optional byte-level progress sink. When set,
     /// `write_file_stream` passes it into
     /// `receive_stream_double_buffered` so chunk-granularity
@@ -1763,22 +1643,24 @@ pub struct FsTransferSink {
     /// serves every socket of a session's receive plane, so this holds
     /// for a file whose blocks and completion arrive on different
     /// sockets.
-    failed_resume_reasons: std::sync::Mutex<std::collections::HashMap<String, (String, bool)>>,
-    /// TRANSFER_RULINGS T2: of those, the ones that are a clash, by path.
-    resume_clashes: std::sync::Mutex<std::collections::HashMap<String, crate::claims::SameFile>>,
+    /// manifest-key-display-text: every resume map below is keyed by the
+    /// entry's exact name, which its records carry.
+    failed_resume_reasons: std::sync::Mutex<std::collections::HashMap<EntryName, (String, bool)>>,
+    /// TRANSFER_RULINGS T2: of those, the ones that are a clash, by name.
+    resume_clashes: std::sync::Mutex<std::collections::HashMap<EntryName, crate::claims::SameFile>>,
     /// Resume partials already held unfinished this session
     /// ([`TransferSink::hold_resume_partial`] runs before every block).
-    resume_held: std::sync::Mutex<std::collections::HashSet<String>>,
+    resume_held: std::sync::Mutex<std::collections::HashSet<EntryName>>,
     /// cr-ecm20-2: what each resumed file's hashes were made of, until its
     /// hold.
-    resume_baselines: std::sync::Mutex<std::collections::HashMap<String, ResumeBaseline>>,
+    resume_baselines: std::sync::Mutex<std::collections::HashMap<EntryName, ResumeBaseline>>,
     /// cr-ecm20-1, cr-ecm21-4: what each resumed file's hold holds, until
     /// its completion: every block, the completion and a failure's
     /// cleanup go through it.
-    resume_files: std::sync::Mutex<std::collections::HashMap<String, HeldPartial>>,
+    resume_files: std::sync::Mutex<std::collections::HashMap<EntryName, HeldPartial>>,
     /// TRANSFER_RULINGS T3, a resume's flush: each resumed file a block has
     /// been written to, until its completion — which flushes only those.
-    resume_written: std::sync::Mutex<std::collections::HashSet<String>>,
+    resume_written: std::sync::Mutex<std::collections::HashSet<EntryName>>,
     /// Successful parent-directory readiness, shared by every receive
     /// worker that owns this session sink. The map lock only protects
     /// lookup/insertion; each parent has its own async once-cell so first
@@ -1856,7 +1738,6 @@ impl FsTransferSink {
             resume_baselines: std::sync::Mutex::new(std::collections::HashMap::new()),
             resume_files: std::sync::Mutex::new(std::collections::HashMap::new()),
             resume_written: std::sync::Mutex::new(std::collections::HashSet::new()),
-            raw_names: std::sync::Mutex::new(std::collections::HashMap::new()),
             ready_parents: std::sync::Mutex::new(std::collections::HashMap::new()),
             containment: crate::path_safety::ContainedPathCache::new(),
             #[cfg(test)]
@@ -1931,19 +1812,14 @@ impl FsTransferSink {
         }
     }
 
-    /// cr-ecm24-8: a resume record for `relative_path` has closed — failed,
-    /// or completed: what was noted for it goes, its raw name and its hold's
-    /// mark with its handle and its baseline. They stayed to the session's
-    /// end.
-    fn forget_record(&self, relative_path: &str) {
-        self.raw_names
-            .lock()
-            .expect("raw-names lock poisoned")
-            .remove(relative_path);
+    /// cr-ecm24-8: a resume record for `name` has closed — failed, or
+    /// completed: what was noted for it goes, its hold's mark with its
+    /// handle and its baseline. They stayed to the session's end.
+    fn forget_record(&self, name: &EntryName) {
         self.resume_held
             .lock()
             .expect("resume-held lock poisoned")
-            .remove(relative_path);
+            .remove(name);
     }
 
     #[cfg(test)]
@@ -1955,78 +1831,60 @@ impl FsTransferSink {
     }
 
     #[cfg(all(test, unix))]
-    fn records_noted(&self) -> (usize, usize) {
-        (
-            self.raw_names
-                .lock()
-                .expect("raw-names lock poisoned")
-                .len(),
-            self.resume_held
-                .lock()
-                .expect("resume-held lock poisoned")
-                .len(),
-        )
-    }
-
-    /// The raw name bytes noted for `relative_path`, if any (contract v7).
-    fn raw_name_for(&self, relative_path: &str) -> Option<Vec<u8>> {
-        self.raw_names
+    fn records_noted(&self) -> usize {
+        self.resume_held
             .lock()
-            .expect("raw-names lock poisoned")
-            .get(relative_path)
-            .cloned()
+            .expect("resume-held lock poisoned")
+            .len()
     }
 
     /// Hold the first resume-block failure for `relative_path`. Nothing
     /// is reported yet: a resumed file fails once, at its completion
     /// record, so several failed blocks of one file cannot inflate the
     /// failure count.
-    fn hold_resume_block_failure(&self, relative_path: &str, error: &eyre::Report) {
+    fn hold_resume_block_failure(&self, name: &EntryName, error: &eyre::Report) {
         let mut held = self
             .failed_resume_reasons
             .lock()
             .expect("failed-resume-reasons lock poisoned");
-        if held.contains_key(relative_path) {
+        if held.contains_key(name) {
             return;
         }
-        held.insert(
-            relative_path.to_string(),
-            (format!("{error:#}"), leaves_in_place(error)),
-        );
+        held.insert(name.clone(), (format!("{error:#}"), leaves_in_place(error)));
         // TRANSFER_RULINGS T2: and a clash, as what it is, for the record
         // that names the failure.
         if let Some(clash) = crate::claims::same_file_of(error) {
             self.resume_clashes
                 .lock()
                 .expect("resume-clashes lock poisoned")
-                .insert(relative_path.to_string(), clash.clone());
+                .insert(name.clone(), clash.clone());
         }
     }
 
     /// TRANSFER_RULINGS T2: the clash held for `relative_path`'s resume, if
     /// its held failure is one.
-    fn take_resume_clash(&self, relative_path: &str) -> Option<crate::claims::SameFile> {
+    fn take_resume_clash(&self, name: &EntryName) -> Option<crate::claims::SameFile> {
         self.resume_clashes
             .lock()
             .expect("resume-clashes lock poisoned")
-            .remove(relative_path)
+            .remove(name)
     }
 
     /// Take the held resume-block failure for `relative_path`, if any: its
     /// reason, and whether it left this run's copy in place.
-    fn take_resume_block_failure(&self, relative_path: &str) -> Option<(String, bool)> {
+    fn take_resume_block_failure(&self, name: &EntryName) -> Option<(String, bool)> {
         self.failed_resume_reasons
             .lock()
             .expect("failed-resume-reasons lock poisoned")
-            .remove(relative_path)
+            .remove(name)
     }
 
     /// cr-ecm20-2: whether a failure is held for `relative_path`'s resume.
-    fn resume_failed(&self, relative_path: &str) -> bool {
+    fn resume_failed(&self, name: &EntryName) -> bool {
         self.failed_resume_reasons
             .lock()
             .expect("failed-resume-reasons lock poisoned")
-            .contains_key(relative_path)
+            .contains_key(name)
     }
 
     async fn create_parent_directory(&self, parent: &Path) -> Result<()> {
@@ -2295,20 +2153,14 @@ impl TransferSink for FsTransferSink {
         crate::raw_name::destination_can_store_raw_names()
     }
 
-    fn note_raw_name(&self, relative_path: &str, raw: &[u8]) {
-        self.raw_names
-            .lock()
-            .expect("raw-names lock poisoned")
-            .insert(relative_path.to_string(), raw.to_vec());
-    }
-
-    async fn hold_resume_partial(&self, relative_path: &str, total_size: u64) -> Result<()> {
+    async fn hold_resume_partial(&self, name: &EntryName, total_size: u64) -> Result<()> {
+        let relative_path: &str = &name.text;
         if self.config.dry_run
             || !self
                 .resume_held
                 .lock()
                 .expect("resume-held lock poisoned")
-                .insert(relative_path.to_string())
+                .insert(name.clone())
         {
             return Ok(());
         }
@@ -2318,7 +2170,7 @@ impl TransferSink for FsTransferSink {
             &self.dst_root,
             self.canonical_dst_root.as_deref(),
             relative_path,
-            self.raw_name_for(relative_path).as_deref(),
+            name.raw(),
             "block-hold",
         )
         .await
@@ -2329,7 +2181,7 @@ impl TransferSink for FsTransferSink {
             // completion record.
             Err(error) => match entry_refused(&self.dst_root, relative_path, &error) {
                 Some(words) => {
-                    self.hold_resume_block_failure(relative_path, &eyre::Report::msg(words));
+                    self.hold_resume_block_failure(name, &eyre::Report::msg(words));
                     return Ok(());
                 }
                 None => return Err(error),
@@ -2339,14 +2191,11 @@ impl TransferSink for FsTransferSink {
             .resume_baselines
             .lock()
             .expect("resume-baselines lock poisoned")
-            .remove(relative_path);
+            .remove(name);
         // cr-ecm38-2: from the root this transfer holds.
         let within = self.within.clone();
-        let claim = crate::claims::Claimer::new(
-            self.config.claims.as_ref(),
-            relative_path,
-            self.raw_name_for(relative_path).as_deref(),
-        );
+        let claim =
+            crate::claims::Claimer::new(self.config.claims.as_ref(), relative_path, name.raw());
         let held = tokio::task::spawn_blocking(move || {
             hold_partial(&dst, total_size, baseline, within.as_deref(), &claim)
         })
@@ -2357,7 +2206,7 @@ impl TransferSink for FsTransferSink {
                 self.resume_files
                     .lock()
                     .expect("resume-files lock poisoned")
-                    .insert(relative_path.to_string(), file);
+                    .insert(name.clone(), file);
             }
             Ok(None) => {}
             // cr-ecm21-5: a volume that refuses writes, or the destination
@@ -2371,16 +2220,16 @@ impl TransferSink for FsTransferSink {
             // cr-ecm20-2: a partial that cannot be had safely is not
             // written: its blocks are passed over, and the file fails at
             // its completion record.
-            Err(error) => self.hold_resume_block_failure(relative_path, &error),
+            Err(error) => self.hold_resume_block_failure(name, &error),
         }
         Ok(())
     }
 
-    fn note_resume_baseline(&self, relative_path: &str, baseline: ResumeBaseline) {
+    fn note_resume_baseline(&self, name: &EntryName, baseline: ResumeBaseline) {
         self.resume_baselines
             .lock()
             .expect("resume-baselines lock poisoned")
-            .insert(relative_path.to_string(), baseline);
+            .insert(name.clone(), baseline);
     }
 
     /// cr-ecm22-5: a record the source closed failed lets its partial go —
@@ -2392,10 +2241,11 @@ impl TransferSink for FsTransferSink {
     /// cr-ecm34-4: a failure the destination held for the record already —
     /// its partial left in place, say — keeps what it knows: the source's
     /// reason first, the destination's account after it, and its flag.
-    async fn fail_resume_record(&self, relative_path: &str, reason: &str) -> Result<SinkOutcome> {
-        let held = self.take_resume_block_failure(relative_path);
+    async fn fail_resume_record(&self, name: &EntryName, reason: &str) -> Result<SinkOutcome> {
+        let relative_path: &str = &name.text;
+        let held = self.take_resume_block_failure(name);
         // The source's reason is the file's: a clash held for it goes too.
-        let _ = self.take_resume_clash(relative_path);
+        let _ = self.take_resume_clash(name);
         // cr-ecm35-4, cr-ecm36-5: what the hold holds — whether this run made
         // it, and which file it is — and what stands at the name as the record
         // closes: the held partial, there still, stays (unstamped, one byte
@@ -2407,7 +2257,7 @@ impl TransferSink for FsTransferSink {
             .resume_files
             .lock()
             .expect("resume-files lock poisoned")
-            .get(relative_path)
+            .get(name)
             .map(|partial| (partial.made, partial.identity));
         //
         // cr-ecm37-3: a destination that cannot be looked at — its
@@ -2423,7 +2273,7 @@ impl TransferSink for FsTransferSink {
                     &self.dst_root,
                     self.canonical_dst_root.as_deref(),
                     relative_path,
-                    self.raw_name_for(relative_path).as_deref(),
+                    name.raw(),
                     "block-fail",
                 )
                 .await
@@ -2447,7 +2297,7 @@ impl TransferSink for FsTransferSink {
             }
             _ => Ok(false),
         };
-        self.forget_resume(relative_path);
+        self.forget_resume(name);
         let held_left = held.as_ref().is_some_and(|(_, left)| *left);
         let left = match partial {
             Some((made, _)) if made || held_left => stands,
@@ -2467,46 +2317,44 @@ impl TransferSink for FsTransferSink {
                     None => reason.to_string(),
                 };
                 SinkOutcome::failed_unknown(
-                    relative_path,
+                    name,
                     format!(
                         "{account}; whether this run's incomplete copy is left in place is not \
                          known: the destination could not be looked at ({unseen})"
                     ),
                 )
             }
-            (Some((held, _)), Ok(left)) if left && !held_left => SinkOutcome::failed_leaving(
-                relative_path,
-                format!("{reason}; {held}; {}", kept()),
-                true,
-            ),
+            (Some((held, _)), Ok(left)) if left && !held_left => {
+                SinkOutcome::failed_leaving(name, format!("{reason}; {held}; {}", kept()), true)
+            }
             (Some((held, _)), Ok(left)) => {
-                SinkOutcome::failed_leaving(relative_path, format!("{reason}; {held}"), left)
+                SinkOutcome::failed_leaving(name, format!("{reason}; {held}"), left)
             }
             (None, Ok(true)) => {
-                SinkOutcome::failed_leaving(relative_path, format!("{reason}; {}", kept()), true)
+                SinkOutcome::failed_leaving(name, format!("{reason}; {}", kept()), true)
             }
-            (None, Ok(false)) => SinkOutcome::failed(relative_path, reason),
+            (None, Ok(false)) => SinkOutcome::failed(name, reason),
         })
     }
 
     /// cr-ecm22-5, cr-ecm24-8, cr-ecm25-6: everything noted for a record
     /// that closed — its held handle, its baseline, a failure held for it,
     /// its raw name and its hold's mark.
-    fn forget_resume(&self, relative_path: &str) {
+    fn forget_resume(&self, name: &EntryName) {
         self.resume_files
             .lock()
             .expect("resume-files lock poisoned")
-            .remove(relative_path);
+            .remove(name);
         self.resume_baselines
             .lock()
             .expect("resume-baselines lock poisoned")
-            .remove(relative_path);
+            .remove(name);
         self.resume_written
             .lock()
             .expect("resume-written lock poisoned")
-            .remove(relative_path);
-        let _ = self.take_resume_block_failure(relative_path);
-        self.forget_record(relative_path);
+            .remove(name);
+        let _ = self.take_resume_block_failure(name);
+        self.forget_record(name);
     }
 
     async fn write_payload(&self, payload: PreparedPayload) -> Result<SinkOutcome> {
@@ -2516,10 +2364,11 @@ impl TransferSink for FsTransferSink {
         // extraction can use std::fs.
         let outcome = match payload {
             PreparedPayload::FileBlock {
-                relative_path,
+                name,
                 offset,
                 bytes,
             } => {
+                let relative_path = name.text.clone();
                 // Path safety first and separately: a hostile relative
                 // path is a protocol violation, never one file's failure.
                 // The block's bytes arrive as a payload rather than an
@@ -2531,7 +2380,7 @@ impl TransferSink for FsTransferSink {
                     &self.dst_root,
                     self.canonical_dst_root.as_deref(),
                     &relative_path,
-                    self.raw_name_for(&relative_path).as_deref(),
+                    name.raw(),
                     "block-write",
                 )
                 .await
@@ -2542,10 +2391,7 @@ impl TransferSink for FsTransferSink {
                     // completion record, and no block is written.
                     Err(error) => match entry_refused(&self.dst_root, &relative_path, &error) {
                         Some(words) => {
-                            self.hold_resume_block_failure(
-                                &relative_path,
-                                &eyre::Report::msg(words),
-                            );
+                            self.hold_resume_block_failure(&name, &eyre::Report::msg(words));
                             return Ok(SinkOutcome::default());
                         }
                         None => return Err(error),
@@ -2560,14 +2406,14 @@ impl TransferSink for FsTransferSink {
                 // cr-ecm20-2: a partial that could not be had safely, or
                 // whose block failed already, is written no more: the file
                 // fails once, at its completion record.
-                if self.resume_failed(&relative_path) {
+                if self.resume_failed(&name) {
                     return Ok(SinkOutcome::default());
                 }
                 let held = self
                     .resume_files
                     .lock()
                     .expect("resume-files lock poisoned")
-                    .get(&relative_path)
+                    .get(&name)
                     .map(|held| held.file.try_clone());
                 let patched = match held {
                     Some(Ok(file)) => patch_held_block(file, &dst, offset, bytes).await,
@@ -2582,7 +2428,7 @@ impl TransferSink for FsTransferSink {
                         self.resume_written
                             .lock()
                             .expect("resume-written lock poisoned")
-                            .insert(relative_path.clone());
+                            .insert(name.clone());
                         outcome
                     }
                     Err(error)
@@ -2595,25 +2441,26 @@ impl TransferSink for FsTransferSink {
                         return Err(error);
                     }
                     Err(error) => {
-                        self.hold_resume_block_failure(&relative_path, &error);
+                        self.hold_resume_block_failure(&name, &error);
                         SinkOutcome::default()
                     }
                 }
             }
             PreparedPayload::FileBlockComplete {
-                relative_path,
+                name,
                 total_size,
                 mtime_seconds,
                 permissions,
                 windows_metadata,
             } => {
+                let relative_path = name.text.clone();
                 before_a_writer_checks(&self.dst_root, &relative_path);
                 let dst = match resolve_resume_destination(
                     &self.containment,
                     &self.dst_root,
                     self.canonical_dst_root.as_deref(),
                     &relative_path,
-                    self.raw_name_for(&relative_path).as_deref(),
+                    name.raw(),
                     "block-complete",
                 )
                 .await
@@ -2627,11 +2474,11 @@ impl TransferSink for FsTransferSink {
                             self.resume_files
                                 .lock()
                                 .expect("resume-files lock poisoned")
-                                .remove(&relative_path);
-                            let _ = self.take_resume_block_failure(&relative_path);
-                            let _ = self.take_resume_clash(&relative_path);
-                            self.forget_record(&relative_path);
-                            return Ok(SinkOutcome::failed(&relative_path, words));
+                                .remove(&name);
+                            let _ = self.take_resume_block_failure(&name);
+                            let _ = self.take_resume_clash(&name);
+                            self.forget_record(&name);
+                            return Ok(SinkOutcome::failed(&name, words));
                         }
                         None => return Err(error),
                     },
@@ -2640,13 +2487,13 @@ impl TransferSink for FsTransferSink {
                 // block matched — has its partial too, by the hashes' word,
                 // before it is cut and stamped: it went to the name, and a
                 // file put there since was cut and stamped as complete.
-                self.hold_resume_partial(&relative_path, total_size).await?;
+                self.hold_resume_partial(&name, total_size).await?;
                 let held = self
                     .resume_files
                     .lock()
                     .expect("resume-files lock poisoned")
-                    .remove(&relative_path);
-                let closed = if let Some(reason) = self.take_resume_block_failure(&relative_path) {
+                    .remove(&name);
+                let closed = if let Some(reason) = self.take_resume_block_failure(&name) {
                     // Finalizing here would stamp a stale file as
                     // converged (see `failed_resume_reasons`); the file
                     // fails once, and this is the record that names it.
@@ -2690,20 +2537,20 @@ impl TransferSink for FsTransferSink {
                         }
                     }
                     let (reason, left) = reason;
-                    match self.take_resume_clash(&relative_path) {
+                    match self.take_resume_clash(&name) {
                         Some(clash) => {
                             let mut outcome = SinkOutcome::default();
                             outcome.record_clash(&clash);
                             outcome
                         }
-                        None => SinkOutcome::failed_leaving(&relative_path, reason, left),
+                        None => SinkOutcome::failed_leaving(&name, reason, left),
                     }
                 } else {
                     let wrote = self
                         .resume_written
                         .lock()
                         .expect("resume-written lock poisoned")
-                        .remove(&relative_path);
+                        .remove(&name);
                     match self
                         .finalize_resumed_file(
                             &dst,
@@ -2717,10 +2564,10 @@ impl TransferSink for FsTransferSink {
                         .await
                     {
                         Ok(outcome) => outcome,
-                        Err(error) => per_file_failure(&self.dst_root, &relative_path, error)?,
+                        Err(error) => per_file_failure(&self.dst_root, &name, error)?,
                     }
                 };
-                self.forget_record(&relative_path);
+                self.forget_record(&name);
                 closed
             }
             // otp-7b: the composite resume payload is send-side only
@@ -2732,7 +2579,7 @@ impl TransferSink for FsTransferSink {
             // ssc-4 (D-E, local route): the source could not prepare the
             // file — this sink's own recorded failure, nothing written.
             PreparedPayload::Skipped(failure) => {
-                SinkOutcome::failed(failure.relative_path, failure.reason)
+                SinkOutcome::failed(failure.name(), failure.reason)
             }
             PreparedPayload::File(_) | PreparedPayload::TarShard { .. } => {
                 let src_root = self.src_root.clone();
@@ -2771,7 +2618,7 @@ impl TransferSink for FsTransferSink {
                         if headers.is_empty() {
                             let mut outcome = SinkOutcome::default();
                             for failure in skipped {
-                                outcome.record_failure(failure.relative_path, failure.reason);
+                                outcome.record_failure(failure.name(), failure.reason);
                             }
                             return Ok(outcome);
                         }
@@ -2796,7 +2643,7 @@ impl TransferSink for FsTransferSink {
                         // `record_failure` (identity kept — see the relay
                         // sink's note); `merge` would drop `failed_paths`.
                         for failure in skipped {
-                            outcome.record_failure(failure.relative_path, failure.reason);
+                            outcome.record_failure(failure.name(), failure.reason);
                         }
                         Ok(outcome)
                     }
@@ -3184,7 +3031,7 @@ impl RecordWriter for FsRecordWriter<'_> {
             return match std::mem::replace(&mut self.mode, FsRecordMode::DryRun) {
                 FsRecordMode::Discard(error) => {
                     self.guard_armed = false;
-                    per_file_failure(&sink.dst_root, &header.relative_path, error)
+                    per_file_failure(&sink.dst_root, EntryName::of_header(&header), error)
                 }
                 // write-failure-ends-pull: the record was read to its end;
                 // the write that failed is the file's failure, with what
@@ -3321,7 +3168,7 @@ impl RecordWriter for FsRecordWriter<'_> {
     }
 
     async fn abort(mut self: Box<Self>, reason: &str) -> Result<SinkOutcome> {
-        let path = self.header.relative_path.clone();
+        let path = EntryName::of_header(&self.header);
         // cr-ecm16-2: a write still in flight keeps the file from being
         // handed back as the writer's own handle, and settling it then
         // cannot say which file it made. Let it finish first.
@@ -3413,7 +3260,7 @@ fn write_file_payload(
             // TREE_FIDELITY slice 2: a link come to its place since the
             // comparison fails this entry alone.
             Err(error) => match entry_refused(dst_root, &header.relative_path, &error) {
-                Some(words) => return Ok(SinkOutcome::failed(&header.relative_path, words)),
+                Some(words) => return Ok(SinkOutcome::failed(EntryName::of_header(header), words)),
                 None => {
                     return Err(error.wrap_err(format!(
                         "validating file payload path {:?}",
@@ -3441,10 +3288,10 @@ fn write_file_payload(
     match copy_resolved_file_payload(&src, &read, &dst, header, config, within) {
         Ok(outcome) => Ok(outcome),
         Err(failed) if is_unrepresentable_name_failure(&failed.error) => Ok(SinkOutcome::failed(
-            &header.relative_path,
+            EntryName::of_header(header),
             crate::raw_name::DESTINATION_CANNOT_STORE_REASON.to_string(),
         )),
-        Err(failed) => failed_write_outcome(dst_root, &header.relative_path, failed),
+        Err(failed) => failed_write_outcome(dst_root, EntryName::of_header(header), failed),
     }
 }
 
@@ -4833,10 +4680,12 @@ impl FailedWrite {
 /// path among those whose incomplete copy this write removed.
 fn failed_write_outcome(
     dst_root: &Path,
-    relative_path: &str,
+    name: impl Into<EntryName>,
     failed: FailedWrite,
 ) -> Result<SinkOutcome> {
-    let mut outcome = per_file_failure(dst_root, relative_path, failed.error)?;
+    let name = name.into();
+    let relative_path = &name;
+    let mut outcome = per_file_failure(dst_root, &name, failed.error)?;
     if failed.removed {
         outcome.mark_removed_incomplete(relative_path);
     }
@@ -5562,7 +5411,7 @@ fn write_tar_shard_payload(
     // canonical root before writing.
     // TREE_FIDELITY slice 2: a member refused for what the destination holds
     // at its place — a link come there since the comparison — fails alone.
-    let mut refused: Vec<(String, eyre::Report)> = Vec::new();
+    let mut refused: Vec<(EntryName, eyre::Report)> = Vec::new();
     if let Some(canonical) = within.map(crate::copy::Within::path) {
         let mut kept = Vec::with_capacity(extracted.len());
         for f in extracted {
@@ -5570,7 +5419,7 @@ fn write_tar_shard_payload(
             match crate::path_safety::verify_contained(canonical, &f.dest_path) {
                 Ok(()) => kept.push(f),
                 Err(error) => match entry_refused(dst_root, &f.rel, &error) {
-                    Some(words) => refused.push((f.rel, eyre::Report::msg(words))),
+                    Some(words) => refused.push((f.name(), eyre::Report::msg(words))),
                     None => {
                         return Err(error.wrap_err(format!(
                             "tar shard entry {:?} escapes destination root",
@@ -5622,14 +5471,14 @@ fn write_tar_shard_payload(
     // member on (cr-pfc3-2) — inside the closure is the only place the
     // destination is still in the state that write saw.
     if probe.is_none() {
-        let mut results: Vec<(String, ClassifiedMember<()>)> = extracted
+        let mut results: Vec<(EntryName, ClassifiedMember<()>)> = extracted
             .into_par_iter()
             .map(|f: ExtractedFile| {
                 let claim = crate::claims::Claimer::new(claims, &f.rel, f.raw.as_deref());
                 let written = write_shard_member(&f, new_only, resume, within, &claim)
                     .map(|bytes| (bytes, ()));
                 let member = classify_shard_member(dst_root, &f.rel, written);
-                (f.rel, member)
+                (f.into_name(), member)
             })
             .collect();
         results.extend(refused_members(refused));
@@ -5645,7 +5494,7 @@ fn write_tar_shard_payload(
         std::time::Duration,
     );
     let members_started = probe.map(|_| std::time::Instant::now());
-    let mut results: Vec<(String, ClassifiedMember<MemberSample>)> = extracted
+    let mut results: Vec<(EntryName, ClassifiedMember<MemberSample>)> = extracted
         .into_par_iter()
         .map(|f: ExtractedFile| {
             let written = (|| -> std::result::Result<(u64, MemberSample), FailedWrite> {
@@ -5701,7 +5550,7 @@ fn write_tar_shard_payload(
             // Same worker-time classification as the probe-less path
             // above (cr-pfc3-2): this closure is where the error exists.
             let member = classify_shard_member(dst_root, &f.rel, written);
-            (f.rel, member)
+            (f.into_name(), member)
         })
         .collect();
     results.extend(refused_members(refused));
@@ -5856,8 +5705,8 @@ fn stamp_shard_member_metadata(
 /// TREE_FIDELITY slice 2: the members a writer's check refused
 /// ([`entry_refused`]), each its own failure — nothing of it written.
 fn refused_members<S>(
-    refused: Vec<(String, eyre::Report)>,
-) -> impl Iterator<Item = (String, ClassifiedMember<S>)> {
+    refused: Vec<(EntryName, eyre::Report)>,
+) -> impl Iterator<Item = (EntryName, ClassifiedMember<S>)> {
     refused.into_iter().map(|(rel, error)| {
         (
             rel,
@@ -5869,12 +5718,13 @@ fn refused_members<S>(
     })
 }
 
-pub(super) fn fold_shard_member_results<S>(
-    results: Vec<(String, ClassifiedMember<S>)>,
+pub(super) fn fold_shard_member_results<S, N: Into<EntryName>>(
+    results: Vec<(N, ClassifiedMember<S>)>,
     mut record_sample: impl FnMut(S),
 ) -> Result<SinkOutcome> {
     let mut outcome = SinkOutcome::default();
     for (relative_path, member) in results {
+        let relative_path: EntryName = relative_path.into();
         match member {
             ClassifiedMember::Written(bytes, sample) => {
                 outcome.files_written += 1;
@@ -5894,7 +5744,7 @@ pub(super) fn fold_shard_member_results<S>(
                     outcome.mark_removed_incomplete(relative_path.clone());
                 }
                 let left = leaves_in_place(&error);
-                outcome.record_failure_leaving(relative_path, None, format!("{error:#}"), left)
+                outcome.record_failure_as(relative_path, format!("{error:#}"), Some(left), false)
             }
         }
     }
@@ -6076,10 +5926,10 @@ impl<P: Probe> TransferSink for DataPlaneSink<P> {
             // completion is reported for it.
             PreparedPayload::Skipped(failure) => {
                 session
-                    .send_skip(&failure.relative_path, &failure.reason)
+                    .send_skip(&failure.name(), &failure.reason)
                     .await
                     .context("sending skip for an unprepared file")?;
-                Ok(SinkOutcome::failed(failure.relative_path, failure.reason))
+                Ok(SinkOutcome::failed(failure.name(), failure.reason))
             }
             PreparedPayload::File(header) => {
                 let size = header
@@ -6103,12 +5953,12 @@ impl<P: Probe> TransferSink for DataPlaneSink<P> {
                     // no completion is reported for it; the destination's
                     // summary is the authoritative report.
                     FileSendOutcome::Skipped(reason) => {
-                        Ok(SinkOutcome::failed(header.relative_path, reason))
+                        Ok(SinkOutcome::failed(EntryName::of_header(&header), reason))
                     }
                     // ssc-3: the record went out and was closed FAILED;
                     // same accounting — the destination discarded it.
                     FileSendOutcome::Retracted(reason) => {
-                        Ok(SinkOutcome::failed(header.relative_path, reason))
+                        Ok(SinkOutcome::failed(EntryName::of_header(&header), reason))
                     }
                 }
             }
@@ -6123,7 +5973,7 @@ impl<P: Probe> TransferSink for DataPlaneSink<P> {
                 // failures so no completion is reported for them.
                 for failure in &skipped {
                     session
-                        .send_skip(&failure.relative_path, &failure.reason)
+                        .send_skip(&failure.name(), &failure.reason)
                         .await
                         .context("sending tar shard member skip")?;
                 }
@@ -6150,7 +6000,7 @@ impl<P: Probe> TransferSink for DataPlaneSink<P> {
                     SinkOutcome::written(count, bytes)
                 };
                 for failure in skipped {
-                    outcome.record_failure(failure.relative_path, failure.reason);
+                    outcome.record_failure(failure.name(), failure.reason);
                 }
                 Ok(outcome)
             }
@@ -6169,6 +6019,7 @@ impl<P: Probe> TransferSink for DataPlaneSink<P> {
             PreparedPayload::ResumeFile { header, plan } => {
                 use crate::remote::transfer::resume_diff::ResumeSend;
                 let path = header.relative_path.clone();
+                let name = EntryName::of_header(&header);
                 let record = async {
                     // TRANSFER_RULINGS T3: the comparing ended before this
                     // record (the session's send half compared the
@@ -6183,10 +6034,10 @@ impl<P: Probe> TransferSink for DataPlaneSink<P> {
                         Some(ResumeSend::Compared(diff)) => diff,
                         Some(ResumeSend::Skipped(reason)) => {
                             session
-                                .send_skip(&header.relative_path, &reason)
+                                .send_skip(&name, &reason)
                                 .await
                                 .context("sending resume skip record")?;
-                            return Ok(SinkOutcome::failed(header.relative_path.clone(), reason));
+                            return Ok(SinkOutcome::failed(&name, reason));
                         }
                         None => eyre::bail!(
                             "the resume plan for '{}' was taken twice",
@@ -6211,7 +6062,7 @@ impl<P: Probe> TransferSink for DataPlaneSink<P> {
                         match current {
                             Ok(Some((offset, bytes))) => {
                                 let (sent, next) = tokio::join!(
-                                    session.send_block(&header.relative_path, offset, &bytes),
+                                    session.send_block(&name, offset, &bytes),
                                     diff.next_into(std::mem::take(&mut spare)),
                                 );
                                 sent.context("sending resume block")?;
@@ -6229,7 +6080,7 @@ impl<P: Probe> TransferSink for DataPlaneSink<P> {
                     let ok = failed.is_none();
                     session
                         .send_block_complete(
-                            &header.relative_path,
+                            &name,
                             header.size,
                             header.mtime_seconds,
                             header.permissions,
@@ -6240,7 +6091,7 @@ impl<P: Probe> TransferSink for DataPlaneSink<P> {
                         .await
                         .context("sending resume block complete")?;
                     if let Some(reason) = failed {
-                        return Ok(SinkOutcome::failed(header.relative_path.clone(), reason));
+                        return Ok(SinkOutcome::failed(&name, reason));
                     }
                     Ok(SinkOutcome::written(
                         1,
@@ -6339,7 +6190,7 @@ impl<P: Probe> RecordWriter for DataPlaneRecordWriter<'_, P> {
             .await
             .with_context(|| format!("relaying {}", self.header.relative_path))?;
         Ok(SinkOutcome::failed(
-            self.header.relative_path.clone(),
+            EntryName::of_header(&self.header),
             reason,
         ))
     }
@@ -6385,7 +6236,7 @@ impl RecordWriter for NullRecordWriter {
 
     async fn abort(self: Box<Self>, reason: &str) -> Result<SinkOutcome> {
         Ok(SinkOutcome::failed(
-            self.header.relative_path.clone(),
+            EntryName::of_header(&self.header),
             reason,
         ))
     }
@@ -6434,7 +6285,7 @@ impl TransferSink for NullSink {
                     ),
                 );
                 for failure in skipped {
-                    outcome.record_failure(failure.relative_path, failure.reason);
+                    outcome.record_failure(failure.name(), failure.reason);
                 }
                 Ok(outcome)
             }
@@ -6449,7 +6300,7 @@ impl TransferSink for NullSink {
             }
             // ssc-4: counted as the failure it is.
             PreparedPayload::Skipped(failure) => {
-                Ok(SinkOutcome::failed(failure.relative_path, failure.reason))
+                Ok(SinkOutcome::failed(failure.name(), failure.reason))
             }
         }
     }
@@ -6472,6 +6323,8 @@ impl TransferSink for NullSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[allow(unused_imports)]
+    use crate::entry_name::EntryName;
 
     /// cr-ecm34-5: a failure keeps whether it left its copy across the
     /// wire (contract 30), as it keeps its name's bytes.
@@ -6541,14 +6394,17 @@ mod tests {
             reason.clone(),
             true,
         );
-        // Recorded by text alone, as a write site does: named at the end
-        // from the manifest, which grants one entry per text.
-        outcome.record_failure_leaving("own\u{FFFD}", None, reason.clone(), true);
+        // manifest-key-display-text: a write site records its failure by
+        // the entry's exact name — its bytes with it — and nothing names it
+        // again afterwards.
+        outcome.record_failure_leaving(
+            "own\u{FFFD}",
+            Some(b"own\xfe".to_vec()),
+            reason.clone(),
+            true,
+        );
         outcome.record_failure_leaving("plain.txt", None, reason, true);
-        let named = outcome.named_raw(|text| match text {
-            "own\u{FFFD}" => Some(b"own\xfe".to_vec()),
-            _ => None,
-        });
+        let named = outcome;
         let (text, _) = named.wire_left_in_place();
         let (raw, truncated) = named.wire_left_in_place_raw();
         assert_eq!(text, ["plain.txt"]);
@@ -7343,7 +7199,7 @@ mod tests {
         for index in 0..4 {
             let relative_path = format!("resumed-{index}.bin");
             sink.write_payload(PreparedPayload::FileBlock {
-                relative_path: relative_path.clone(),
+                name: crate::entry_name::EntryName::from(relative_path.clone()),
                 offset: 0,
                 bytes: vec![0xABu8; 32],
             })
@@ -7351,7 +7207,7 @@ mod tests {
             .unwrap();
             let outcome = sink
                 .write_payload(PreparedPayload::FileBlockComplete {
-                    relative_path,
+                    name: relative_path.into(),
                     total_size: 32,
                     mtime_seconds,
                     permissions: 0o640,
@@ -8063,7 +7919,7 @@ mod tests {
         let block_bytes = vec![0xABu8; 32];
         let outcome = sink
             .write_payload(PreparedPayload::FileBlock {
-                relative_path: "resume.bin".to_string(),
+                name: crate::entry_name::EntryName::from("resume.bin".to_string()),
                 offset: 16,
                 bytes: block_bytes.clone(),
             })
@@ -8627,7 +8483,6 @@ mod tests {
                 left_in_place: false,
                 path_shortened: false,
                 left_unknown: false,
-                identity_known: false,
                 unread: false,
                 same_file_as: None,
             })
@@ -8681,6 +8536,7 @@ mod tests {
             clashes: Vec::new(),
             clashes_truncated: false,
             failed_paths_place: Vec::new(),
+            removed_incomplete_raw: Vec::new(),
         }
     }
 
@@ -8888,7 +8744,6 @@ mod tests {
             left_in_place: false,
             path_shortened: false,
             left_unknown: false,
-            identity_known: false,
             unread: false,
             same_file_as: None,
         };
@@ -8915,7 +8770,7 @@ mod tests {
             !total.file_failed("a.bin"),
             "identity is merged, so the merged answer is exact"
         );
-        assert!(total.failed_paths().contains("b.bin"));
+        assert!(total.failed_names().contains("b.bin".as_bytes()));
     }
 
     /// Merging holds the same bound and sums both totals, so the
@@ -8956,7 +8811,7 @@ mod tests {
         for offset in [0u64, 32] {
             let outcome = sink
                 .write_payload(PreparedPayload::FileBlock {
-                    relative_path: "resume.bin".to_string(),
+                    name: crate::entry_name::EntryName::from("resume.bin".to_string()),
                     offset,
                     bytes: vec![0xABu8; 32],
                 })
@@ -8970,7 +8825,7 @@ mod tests {
 
         let complete = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "resume.bin".to_string(),
+                name: crate::entry_name::EntryName::from("resume.bin".to_string()),
                 total_size: 64,
                 mtime_seconds: 1_700_000_000,
                 permissions: 0o644,
@@ -9798,7 +9653,7 @@ mod cr_win_1_tests {
             "no same-size copy may stay behind looking finished"
         );
         assert!(
-            outcome.removed_incomplete().contains("tail.bin"),
+            outcome.removed_incomplete().contains("tail.bin".as_bytes()),
             "cr-rework-3: the removal is reported"
         );
     }
@@ -9843,10 +9698,12 @@ mod cr_win_1_tests {
             "the failed member may not stay behind looking finished"
         );
         assert!(
-            outcome.removed_incomplete().contains("sub/b.txt"),
+            outcome
+                .removed_incomplete()
+                .contains("sub/b.txt".as_bytes()),
             "cr-rework-3: the removal is reported"
         );
-        assert!(!outcome.removed_incomplete().contains("a.txt"));
+        assert!(!outcome.removed_incomplete().contains("a.txt".as_bytes()));
     }
 
     /// The local route's plain copy: the guard already removed a partial
@@ -9869,7 +9726,7 @@ mod cr_win_1_tests {
         assert_eq!(outcome.files_failed_total, 1, "{outcome:?}");
         assert!(!dst.join("a.bin").exists());
         assert!(
-            outcome.removed_incomplete().contains("a.bin"),
+            outcome.removed_incomplete().contains("a.bin".as_bytes()),
             "cr-rework-3: the removal is reported"
         );
     }
@@ -9891,7 +9748,7 @@ mod cr_win_1_tests {
         let outcome = record.abort("source: read error: injected").await.unwrap();
         assert_eq!(outcome.files_failed_total, 1, "{outcome:?}");
         assert!(!dst.join("half.bin").exists());
-        assert!(outcome.removed_incomplete().contains("half.bin"));
+        assert!(outcome.removed_incomplete().contains("half.bin".as_bytes()));
         assert!(outcome.failures[0].reason.starts_with("source: read error"));
     }
 
@@ -10047,12 +9904,14 @@ mod cr_win_1_tests {
         let at = dst.join("r.bin");
         std::fs::write(&at, b"0123456789").unwrap();
         sink.note_resume_baseline(
-            "r.bin",
+            &EntryName::from("r.bin"),
             ResumeBaseline::Hashed(crate::moved::Version::of(&std::fs::metadata(&at).unwrap())),
         );
-        sink.hold_resume_partial("r.bin", 10).await.unwrap();
+        sink.hold_resume_partial(&EntryName::from("r.bin"), 10)
+            .await
+            .unwrap();
         sink.write_payload(PreparedPayload::FileBlock {
-            relative_path: "r.bin".to_string(),
+            name: crate::entry_name::EntryName::from("r.bin".to_string()),
             offset: 0,
             bytes: b"AB".to_vec(),
         })
@@ -10061,10 +9920,13 @@ mod cr_win_1_tests {
         let theirs = tmp.path().join("theirs");
         std::fs::write(&theirs, b"somebody's").unwrap();
         std::fs::rename(&theirs, &at).unwrap();
-        sink.hold_resume_block_failure("r.bin", &eyre::eyre!("a block that failed"));
+        sink.hold_resume_block_failure(
+            &EntryName::from("r.bin"),
+            &eyre::eyre!("a block that failed"),
+        );
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "r.bin".to_string(),
+                name: crate::entry_name::EntryName::from("r.bin".to_string()),
                 total_size: 10,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -10094,7 +9956,7 @@ mod cr_win_1_tests {
             },
         );
         let complete = |name: &str| PreparedPayload::FileBlockComplete {
-            relative_path: name.to_string(),
+            name: crate::entry_name::EntryName::from(name.to_string()),
             total_size: 10,
             mtime_seconds: 1_600_000_000,
             permissions: 0o100600,
@@ -10103,10 +9965,12 @@ mod cr_win_1_tests {
         // Written: one block, then the completion.
         let written = dst.join("written.bin");
         std::fs::write(&written, b"0123456789").unwrap();
-        sink.note_resume_baseline("written.bin", ResumeBaseline::Whole);
-        sink.hold_resume_partial("written.bin", 10).await.unwrap();
+        sink.note_resume_baseline(&EntryName::from("written.bin"), ResumeBaseline::Whole);
+        sink.hold_resume_partial(&EntryName::from("written.bin"), 10)
+            .await
+            .unwrap();
         sink.write_payload(PreparedPayload::FileBlock {
-            relative_path: "written.bin".to_string(),
+            name: crate::entry_name::EntryName::from("written.bin".to_string()),
             offset: 0,
             bytes: b"abcdefghij".to_vec(),
         })
@@ -10129,7 +9993,7 @@ mod cr_win_1_tests {
             std::fs::set_permissions(&matched, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         sink.note_resume_baseline(
-            "matched.bin",
+            &EntryName::from("matched.bin"),
             ResumeBaseline::Hashed(crate::moved::Version::of(
                 &std::fs::metadata(&matched).unwrap(),
             )),
@@ -10160,9 +10024,9 @@ mod cr_win_1_tests {
                 ..FsSinkConfig::default()
             },
         );
-        sink.note_resume_baseline("r.bin", ResumeBaseline::Whole);
+        sink.note_resume_baseline(&EntryName::from("r.bin"), ResumeBaseline::Whole);
         let outcome = sink
-            .skip_record("r.bin", "source: cannot open")
+            .skip_record(&EntryName::from("r.bin"), "source: cannot open")
             .await
             .unwrap();
         assert!(outcome.file_failed("r.bin"), "{outcome:?}");
@@ -10200,8 +10064,10 @@ mod cr_win_1_tests {
                 }),
             ));
         }
-        sink.note_resume_baseline("r.bin", ResumeBaseline::Whole);
-        let held = sink.hold_resume_partial("r.bin", 10).await;
+        sink.note_resume_baseline(&EntryName::from("r.bin"), ResumeBaseline::Whole);
+        let held = sink
+            .hold_resume_partial(&EntryName::from("r.bin"), 10)
+            .await;
         crate::copy::AFTER_A_RESOLVE_HOOKS
             .lock()
             .unwrap()
@@ -10217,7 +10083,7 @@ mod cr_win_1_tests {
         assert_eq!(std::fs::read(&elsewhere).unwrap(), b"elsewhere");
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "r.bin".to_string(),
+                name: crate::entry_name::EntryName::from("r.bin".to_string()),
                 total_size: 10,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -10249,7 +10115,7 @@ mod cr_win_1_tests {
         let at = dst.join("r.bin");
         std::fs::write(&at, b"0123456789").unwrap();
         sink.note_resume_baseline(
-            "r.bin",
+            &EntryName::from("r.bin"),
             ResumeBaseline::Hashed(crate::moved::Version::of(&std::fs::metadata(&at).unwrap())),
         );
         std::fs::remove_file(&at).unwrap();
@@ -10258,7 +10124,7 @@ mod cr_win_1_tests {
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
         let held = tokio::time::timeout(
             std::time::Duration::from_secs(20),
-            sink.hold_resume_partial("r.bin", 10),
+            sink.hold_resume_partial(&EntryName::from("r.bin"), 10),
         )
         .await;
         let Ok(held) = held else {
@@ -10269,7 +10135,7 @@ mod cr_win_1_tests {
         held.unwrap();
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "r.bin".to_string(),
+                name: crate::entry_name::EntryName::from("r.bin".to_string()),
                 total_size: 10,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -10307,11 +10173,11 @@ mod cr_win_1_tests {
         std::fs::write(&at, b"01234567").unwrap();
         std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o644)).unwrap();
         sink.note_resume_baseline(
-            "r.bin",
+            &EntryName::from("r.bin"),
             ResumeBaseline::Hashed(crate::moved::Version::of(&std::fs::metadata(&at).unwrap())),
         );
         MARK_FAULTS.lock().unwrap().push(at.clone());
-        let held = sink.hold_resume_partial("r.bin", 8).await;
+        let held = sink.hold_resume_partial(&EntryName::from("r.bin"), 8).await;
         MARK_FAULTS.lock().unwrap().retain(|fault| fault != &at);
         held.unwrap();
         assert_eq!(
@@ -10322,7 +10188,7 @@ mod cr_win_1_tests {
         assert_eq!(std::fs::read(&at).unwrap(), b"01234567", "its bytes kept");
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "r.bin".to_string(),
+                name: crate::entry_name::EntryName::from("r.bin".to_string()),
                 total_size: 8,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -10355,11 +10221,13 @@ mod cr_win_1_tests {
         std::fs::write(&at, b"0123456789").unwrap();
         std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o644)).unwrap();
         sink.note_resume_baseline(
-            "r.bin",
+            &EntryName::from("r.bin"),
             ResumeBaseline::Hashed(crate::moved::Version::of(&std::fs::metadata(&at).unwrap())),
         );
         HASHED_REOPEN_FAULTS.lock().unwrap().push(at.clone());
-        let held = sink.hold_resume_partial("r.bin", 10).await;
+        let held = sink
+            .hold_resume_partial(&EntryName::from("r.bin"), 10)
+            .await;
         HASHED_REOPEN_FAULTS
             .lock()
             .unwrap()
@@ -10372,7 +10240,7 @@ mod cr_win_1_tests {
         );
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "r.bin".to_string(),
+                name: crate::entry_name::EntryName::from("r.bin".to_string()),
                 total_size: 10,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -10399,17 +10267,15 @@ mod cr_win_1_tests {
                 ..FsSinkConfig::default()
             },
         );
-        sink.note_raw_name("r.bin", b"r.bin");
-        sink.note_resume_baseline("r.bin", ResumeBaseline::Whole);
+        sink.note_resume_baseline(&EntryName::from("r.bin"), ResumeBaseline::Whole);
         assert_eq!(sink.baselines_noted(), 1);
-        sink.forget_resume("r.bin");
+        sink.forget_resume(&EntryName::from("r.bin"));
         assert_eq!(sink.baselines_noted(), 0, "its baseline gone");
-        assert!(sink.raw_name_for("r.bin").is_none(), "its raw name gone");
     }
 
     /// cr-ecm24-8: a resume record that closes — failed by its source, or
-    /// completed — leaves nothing noted for it: its raw name and its hold's
-    /// mark go with its handle and baseline. They stayed to the session's
+    /// completed — leaves nothing noted for it: its hold's
+    /// mark goes with its handle and baseline. They stayed to the session's
     /// end.
     #[cfg(unix)]
     #[tokio::test]
@@ -10428,24 +10294,21 @@ mod cr_win_1_tests {
         for (name, failed) in [("failed.bin", true), ("done.bin", false)] {
             let at = dst.join(name);
             std::fs::write(&at, b"0123456789").unwrap();
-            // ci-macos-block-hold: a raw name only where the destination
-            // stores one — macOS refuses any, and its record was refused.
-            if crate::raw_name::destination_can_store_raw_names() {
-                sink.note_raw_name(name, name.as_bytes());
-            }
             sink.note_resume_baseline(
-                name,
+                &EntryName::from(name),
                 ResumeBaseline::Hashed(crate::moved::Version::of(&std::fs::metadata(&at).unwrap())),
             );
-            sink.hold_resume_partial(name, 10).await.unwrap();
+            sink.hold_resume_partial(&EntryName::from(name), 10)
+                .await
+                .unwrap();
             if failed {
-                sink.fail_resume_record(name, "source: read error")
+                sink.fail_resume_record(&EntryName::from(name), "source: read error")
                     .await
                     .unwrap();
             } else {
                 let outcome = sink
                     .write_payload(PreparedPayload::FileBlockComplete {
-                        relative_path: name.to_string(),
+                        name: crate::entry_name::EntryName::from(name.to_string()),
                         total_size: 10,
                         mtime_seconds: 0,
                         permissions: 0o600,
@@ -10456,7 +10319,7 @@ mod cr_win_1_tests {
                 assert!(!outcome.file_failed(name), "{outcome:?}");
             }
         }
-        assert_eq!(sink.records_noted(), (0, 0), "nothing noted");
+        assert_eq!(sink.records_noted(), 0, "nothing noted");
     }
 
     /// cr-ecm24-5: a hold with no word of the hashes that cannot make its
@@ -10482,12 +10345,14 @@ mod cr_win_1_tests {
         std::fs::write(&at, b"0123456789").unwrap();
         std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o644)).unwrap();
         PRIVATE_FAULTS.lock().unwrap().push(at.clone());
-        let held = sink.hold_resume_partial("r.bin", 10).await;
+        let held = sink
+            .hold_resume_partial(&EntryName::from("r.bin"), 10)
+            .await;
         PRIVATE_FAULTS.lock().unwrap().retain(|fault| fault != &at);
         held.unwrap();
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "r.bin".to_string(),
+                name: crate::entry_name::EntryName::from("r.bin".to_string()),
                 total_size: 10,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -10519,7 +10384,9 @@ mod cr_win_1_tests {
             },
         );
         std::os::unix::fs::symlink("../outside/new", dst.join("r.bin")).unwrap();
-        sink.hold_resume_partial("r.bin", 10).await.unwrap();
+        sink.hold_resume_partial(&EntryName::from("r.bin"), 10)
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_dir(&outside).unwrap().count(),
             0,
@@ -10527,7 +10394,7 @@ mod cr_win_1_tests {
         );
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "r.bin".to_string(),
+                name: crate::entry_name::EntryName::from("r.bin".to_string()),
                 total_size: 10,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -10557,11 +10424,13 @@ mod cr_win_1_tests {
                 ..FsSinkConfig::default()
             },
         );
-        sink.note_resume_baseline("", ResumeBaseline::Whole);
-        sink.hold_resume_partial("", 10).await.unwrap();
+        sink.note_resume_baseline(&EntryName::from(""), ResumeBaseline::Whole);
+        sink.hold_resume_partial(&EntryName::from(""), 10)
+            .await
+            .unwrap();
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: String::new(),
+                name: crate::entry_name::EntryName::from(String::new()),
                 total_size: 10,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -10595,8 +10464,10 @@ mod cr_win_1_tests {
             },
         );
         std::os::unix::fs::symlink("../outside/new", dst.join("r.bin")).unwrap();
-        sink.note_resume_baseline("r.bin", ResumeBaseline::Whole);
-        sink.hold_resume_partial("r.bin", 10).await.unwrap();
+        sink.note_resume_baseline(&EntryName::from("r.bin"), ResumeBaseline::Whole);
+        sink.hold_resume_partial(&EntryName::from("r.bin"), 10)
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read_dir(&outside).unwrap().count(),
             0,
@@ -10604,7 +10475,7 @@ mod cr_win_1_tests {
         );
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "r.bin".to_string(),
+                name: crate::entry_name::EntryName::from("r.bin".to_string()),
                 total_size: 10,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -10637,12 +10508,14 @@ mod cr_win_1_tests {
         let at = dst.join("r.bin");
         std::fs::write(&at, b"0123456789").unwrap();
         IDENTITY_FAULTS.lock().unwrap().push(at.clone());
-        let held = sink.hold_resume_partial("r.bin", 10).await;
+        let held = sink
+            .hold_resume_partial(&EntryName::from("r.bin"), 10)
+            .await;
         IDENTITY_FAULTS.lock().unwrap().retain(|fault| fault != &at);
         held.unwrap();
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "r.bin".to_string(),
+                name: crate::entry_name::EntryName::from("r.bin".to_string()),
                 total_size: 10,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -10674,9 +10547,11 @@ mod cr_win_1_tests {
             },
         );
         let at = dst.join("gone.bin");
-        sink.note_resume_baseline("gone.bin", ResumeBaseline::Whole);
+        sink.note_resume_baseline(&EntryName::from("gone.bin"), ResumeBaseline::Whole);
         IDENTITY_FAULTS.lock().unwrap().push(at.clone());
-        let held = sink.hold_resume_partial("gone.bin", 8).await;
+        let held = sink
+            .hold_resume_partial(&EntryName::from("gone.bin"), 8)
+            .await;
         IDENTITY_FAULTS.lock().unwrap().retain(|fault| fault != &at);
         held.unwrap();
         assert_eq!(
@@ -10696,8 +10571,10 @@ mod cr_win_1_tests {
                     Arc::new(move |_: &Path| std::fs::write(&late, b"theirs").unwrap()),
                 ));
         }
-        sink.note_resume_baseline("late.bin", ResumeBaseline::Whole);
-        let held = sink.hold_resume_partial("late.bin", 8).await;
+        sink.note_resume_baseline(&EntryName::from("late.bin"), ResumeBaseline::Whole);
+        let held = sink
+            .hold_resume_partial(&EntryName::from("late.bin"), 8)
+            .await;
         crate::copy::BEFORE_A_FRESH_PARTIAL_IS_MADE_HOOKS
             .lock()
             .unwrap()
@@ -10706,7 +10583,7 @@ mod cr_win_1_tests {
         assert_eq!(std::fs::read(&late).unwrap(), b"theirs", "left as it is");
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "late.bin".to_string(),
+                name: crate::entry_name::EntryName::from("late.bin".to_string()),
                 total_size: 8,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -11318,7 +11195,7 @@ mod cr_win_1_tests {
             },
         );
         let complete = |name: &str| PreparedPayload::FileBlockComplete {
-            relative_path: name.to_string(),
+            name: crate::entry_name::EntryName::from(name.to_string()),
             total_size: 10,
             mtime_seconds: 0,
             permissions: 0o600,
@@ -11326,8 +11203,10 @@ mod cr_win_1_tests {
         };
         let late = dst.join("late.bin");
         std::fs::write(&late, b"theirs").unwrap();
-        sink.note_resume_baseline("late.bin", ResumeBaseline::Unjustified);
-        sink.hold_resume_partial("late.bin", 10).await.unwrap();
+        sink.note_resume_baseline(&EntryName::from("late.bin"), ResumeBaseline::Unjustified);
+        sink.hold_resume_partial(&EntryName::from("late.bin"), 10)
+            .await
+            .unwrap();
         assert_eq!(std::fs::read(&late).unwrap(), b"theirs", "left as it is");
         let outcome = sink.write_payload(complete("late.bin")).await.unwrap();
         assert!(outcome.file_failed("late.bin"), "{outcome:?}");
@@ -11341,7 +11220,7 @@ mod cr_win_1_tests {
             .unwrap();
         let leaf = crate::moved::Version::of(&std::fs::symlink_metadata(&link).unwrap());
         sink.note_resume_baseline(
-            "link.bin",
+            &EntryName::from("link.bin"),
             ResumeBaseline::WholeOf {
                 leaf: Some(leaf),
                 end: None,
@@ -11350,7 +11229,9 @@ mod cr_win_1_tests {
         );
         std::fs::remove_file(dst.join("mid.bin")).unwrap();
         std::os::unix::fs::symlink("b.bin", dst.join("mid.bin")).unwrap();
-        sink.hold_resume_partial("link.bin", 10).await.unwrap();
+        sink.hold_resume_partial(&EntryName::from("link.bin"), 10)
+            .await
+            .unwrap();
         assert!(!dst.join("b.bin").exists(), "nothing made at the new name");
         assert!(!dst.join("a.bin").exists());
         let outcome = sink.write_payload(complete("link.bin")).await.unwrap();
@@ -11380,14 +11261,16 @@ mod cr_win_1_tests {
         let linked = dst.join("linked.bin");
         std::os::unix::fs::symlink("elsewhere.bin", &linked).unwrap();
         sink.note_resume_baseline(
-            "linked.bin",
+            &EntryName::from("linked.bin"),
             ResumeBaseline::WholeOf {
                 leaf: None,
                 end: None,
                 place: None,
             },
         );
-        sink.hold_resume_partial("linked.bin", 10).await.unwrap();
+        sink.hold_resume_partial(&EntryName::from("linked.bin"), 10)
+            .await
+            .unwrap();
         assert!(linked.is_symlink(), "the link is left as it is");
         assert!(
             !dst.join("elsewhere.bin").exists(),
@@ -11395,7 +11278,7 @@ mod cr_win_1_tests {
         );
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "linked.bin".to_string(),
+                name: crate::entry_name::EntryName::from("linked.bin".to_string()),
                 total_size: 10,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -11410,14 +11293,16 @@ mod cr_win_1_tests {
         let found = crate::moved::Version::of(&std::fs::metadata(&gone).unwrap());
         std::fs::remove_file(&gone).unwrap();
         sink.note_resume_baseline(
-            "gone.bin",
+            &EntryName::from("gone.bin"),
             ResumeBaseline::WholeOf {
                 leaf: Some(found),
                 end: Some(found),
                 place: None,
             },
         );
-        sink.hold_resume_partial("gone.bin", 10).await.unwrap();
+        sink.hold_resume_partial(&EntryName::from("gone.bin"), 10)
+            .await
+            .unwrap();
         let made = std::fs::metadata(&gone).expect("a fresh partial at the empty name");
         assert_eq!(made.len(), 11, "unfinished");
     }
@@ -11448,7 +11333,7 @@ mod cr_win_1_tests {
         std::fs::write(tmp.path().join("theirs"), b"theirs").unwrap();
         std::fs::rename(tmp.path().join("theirs"), &replaced).unwrap();
         sink.note_resume_baseline(
-            "replaced.bin",
+            &EntryName::from("replaced.bin"),
             ResumeBaseline::WholeOf {
                 leaf: Some(compared),
                 end: Some(compared),
@@ -11458,7 +11343,7 @@ mod cr_win_1_tests {
         let appeared = dst.join("appeared.bin");
         std::fs::write(&appeared, b"appeared").unwrap();
         sink.note_resume_baseline(
-            "appeared.bin",
+            &EntryName::from("appeared.bin"),
             ResumeBaseline::WholeOf {
                 leaf: None,
                 end: None,
@@ -11469,11 +11354,13 @@ mod cr_win_1_tests {
             ("replaced.bin", &replaced, &b"theirs"[..]),
             ("appeared.bin", &appeared, &b"appeared"[..]),
         ] {
-            sink.hold_resume_partial(name, 10).await.unwrap();
+            sink.hold_resume_partial(&EntryName::from(name), 10)
+                .await
+                .unwrap();
             assert_eq!(std::fs::read(at).unwrap(), theirs, "{name}: left as it is");
             let outcome = sink
                 .write_payload(PreparedPayload::FileBlockComplete {
-                    relative_path: name.to_string(),
+                    name: crate::entry_name::EntryName::from(name.to_string()),
                     total_size: 10,
                     mtime_seconds: 0,
                     permissions: 0o600,
@@ -11505,7 +11392,7 @@ mod cr_win_1_tests {
         );
         let at = dst.join("r.bin");
         std::fs::write(&at, b"0123456789").unwrap();
-        sink.note_resume_baseline("r.bin", ResumeBaseline::Whole);
+        sink.note_resume_baseline(&EntryName::from("r.bin"), ResumeBaseline::Whole);
         {
             let (to, aside) = (at.clone(), tmp.path().join("theirs"));
             crate::copy::BEFORE_A_FRESH_PARTIAL_IS_MADE_HOOKS
@@ -11519,7 +11406,9 @@ mod cr_win_1_tests {
                     }),
                 ));
         }
-        let held = sink.hold_resume_partial("r.bin", 10).await;
+        let held = sink
+            .hold_resume_partial(&EntryName::from("r.bin"), 10)
+            .await;
         crate::copy::BEFORE_A_FRESH_PARTIAL_IS_MADE_HOOKS
             .lock()
             .unwrap()
@@ -11533,7 +11422,7 @@ mod cr_win_1_tests {
         );
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "r.bin".to_string(),
+                name: crate::entry_name::EntryName::from("r.bin".to_string()),
                 total_size: 10,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -11565,16 +11454,18 @@ mod cr_win_1_tests {
         );
         let at = dst.join("r.bin");
         std::fs::write(&at, b"0123456789").unwrap();
-        sink.note_resume_baseline("r.bin", ResumeBaseline::Whole);
+        sink.note_resume_baseline(&EntryName::from("r.bin"), ResumeBaseline::Whole);
         IDENTITY_FAULTS.lock().unwrap().push(at.clone());
-        let held = sink.hold_resume_partial("r.bin", 10).await;
+        let held = sink
+            .hold_resume_partial(&EntryName::from("r.bin"), 10)
+            .await;
         IDENTITY_FAULTS.lock().unwrap().retain(|fault| fault != &at);
         held.unwrap();
         assert!(!at.exists(), "nothing at the name that looks finished");
         assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 0, "nothing left");
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "r.bin".to_string(),
+                name: crate::entry_name::EntryName::from("r.bin".to_string()),
                 total_size: 10,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -11613,7 +11504,7 @@ mod cr_win_1_tests {
             std::fs::write(&at, b"0123456789").unwrap();
             if name != "none.bin" {
                 sink.note_resume_baseline(
-                    name,
+                    &EntryName::from(name),
                     if baseline {
                         ResumeBaseline::Hashed(crate::moved::Version::of(
                             &std::fs::metadata(&at).unwrap(),
@@ -11624,12 +11515,12 @@ mod cr_win_1_tests {
                 );
             }
             IDENTITY_FAULTS.lock().unwrap().push(at.clone());
-            let held = sink.hold_resume_partial(name, 10).await;
+            let held = sink.hold_resume_partial(&EntryName::from(name), 10).await;
             IDENTITY_FAULTS.lock().unwrap().retain(|fault| fault != &at);
             held.unwrap();
             let outcome = sink
                 .write_payload(PreparedPayload::FileBlockComplete {
-                    relative_path: name.to_string(),
+                    name: crate::entry_name::EntryName::from(name.to_string()),
                     total_size: 10,
                     mtime_seconds: 0,
                     permissions: 0o600,
@@ -11685,9 +11576,9 @@ mod cr_win_1_tests {
         let outcome = Box::new(writer).abort("source: read error").await.unwrap();
         assert!(!outcome.failures[0].left_in_place, "{outcome:?}");
 
-        sink.hold_resume_block_failure("r.bin", &left());
+        sink.hold_resume_block_failure(&EntryName::from("r.bin"), &left());
         let outcome = sink
-            .fail_resume_record("r.bin", "source: read error")
+            .fail_resume_record(&EntryName::from("r.bin"), "source: read error")
             .await
             .unwrap();
         assert!(outcome.failures[0].left_in_place, "{outcome:?}");
@@ -11761,7 +11652,7 @@ mod cr_win_1_tests {
         let outcome = Box::new(writer).commit().await.expect("a per-file outcome");
         assert!(outcome.file_failed("big.bin"), "{outcome:?}");
         assert!(
-            outcome.removed_incomplete().contains("big.bin"),
+            outcome.removed_incomplete().contains("big.bin".as_bytes()),
             "{outcome:?}"
         );
         assert!(!outcome.failures[0].left_in_place, "{outcome:?}");
@@ -11887,19 +11778,21 @@ mod cr_win_1_tests {
         );
     }
 
-    /// cr-ecm40-6: asked before the manifest names the write sites' failures,
-    /// the exact set says it is incomplete where one of them collapses into a
-    /// known failure of its spelling; named, both are there.
+    /// cr-ecm40-6, manifest-key-display-text: two failures of one exact
+    /// name are one entry for two failures, and the exact set says it is
+    /// incomplete; a name and its twin of one text are two entries, whole.
     #[test]
-    fn an_unnamed_failure_that_collapses_leaves_the_set_incomplete() {
+    fn one_name_failed_twice_leaves_the_set_incomplete_and_twins_do_not() {
         let mut outcome = SinkOutcome::default();
         outcome.record_known_failure("dup\u{FFFD}", None, "source: missing at retry");
         outcome.record_failure("dup\u{FFFD}", "denied");
         let (paths, _, truncated) = outcome.wire_failed_identities();
         assert_eq!(paths.len(), 1);
         assert!(truncated, "two failures in one entry: incomplete");
-        let named = outcome.named_raw(|text| (text == "dup\u{FFFD}").then(|| b"dup\xff".to_vec()));
-        let (paths, _, truncated) = named.wire_failed_identities();
+        let mut twins = SinkOutcome::default();
+        twins.record_known_failure("dup\u{FFFD}", None, "source: missing at retry");
+        twins.record_failure(EntryName::of("dup\u{FFFD}", Some(b"dup\xff")), "denied");
+        let (paths, _, truncated) = twins.wire_failed_identities();
         assert_eq!(paths.len(), 2);
         assert!(!truncated);
     }
@@ -11913,8 +11806,8 @@ mod cr_win_1_tests {
     fn a_known_text_and_a_sibling_of_its_spelling_are_two_failures() {
         let mut outcome = SinkOutcome::default();
         outcome.record_known_failure("dup\u{FFFD}", None, "source: missing at retry");
-        outcome.record_failure("dup\u{FFFD}", "denied");
-        let named = outcome.named_raw(|text| (text == "dup\u{FFFD}").then(|| b"dup\xff".to_vec()));
+        outcome.record_failure(EntryName::of("dup\u{FFFD}", Some(b"dup\xff")), "denied");
+        let named = outcome;
         assert!(!named.has_unnamed_failures());
         let (paths, mut raw, truncated) = named.wire_failed_identities();
         assert_eq!(paths.len(), 2, "{paths:?}");
@@ -12059,11 +11952,13 @@ mod cr_win_1_tests {
                 ..FsSinkConfig::default()
             },
         );
-        sink.note_resume_baseline("fresh.bin", ResumeBaseline::Whole);
-        sink.hold_resume_partial("fresh.bin", 8).await.unwrap();
+        sink.note_resume_baseline(&EntryName::from("fresh.bin"), ResumeBaseline::Whole);
+        sink.hold_resume_partial(&EntryName::from("fresh.bin"), 8)
+            .await
+            .unwrap();
         assert_eq!(sink.held_resume_partials(), 1, "made and held");
         let outcome = sink
-            .fail_resume_record("fresh.bin", "source: read error")
+            .fail_resume_record(&EntryName::from("fresh.bin"), "source: read error")
             .await
             .unwrap();
         assert!(outcome.failures[0].left_in_place, "{outcome:?}");
@@ -12073,12 +11968,14 @@ mod cr_win_1_tests {
         let at = dst.join("hashed.bin");
         std::fs::write(&at, b"0123456789").unwrap();
         sink.note_resume_baseline(
-            "hashed.bin",
+            &EntryName::from("hashed.bin"),
             ResumeBaseline::Hashed(crate::moved::Version::of(&std::fs::metadata(&at).unwrap())),
         );
-        sink.hold_resume_partial("hashed.bin", 10).await.unwrap();
+        sink.hold_resume_partial(&EntryName::from("hashed.bin"), 10)
+            .await
+            .unwrap();
         let outcome = sink
-            .fail_resume_record("hashed.bin", "source: read error")
+            .fail_resume_record(&EntryName::from("hashed.bin"), "source: read error")
             .await
             .unwrap();
         assert!(!outcome.failures[0].left_in_place, "{outcome:?}");
@@ -12102,21 +11999,28 @@ mod cr_win_1_tests {
                 ..FsSinkConfig::default()
             },
         );
-        sink.note_resume_baseline("errored.bin", ResumeBaseline::Whole);
-        sink.hold_resume_partial("errored.bin", 8).await.unwrap();
-        sink.hold_resume_block_failure("errored.bin", &eyre::eyre!("block write: I/O error"));
+        sink.note_resume_baseline(&EntryName::from("errored.bin"), ResumeBaseline::Whole);
+        sink.hold_resume_partial(&EntryName::from("errored.bin"), 8)
+            .await
+            .unwrap();
+        sink.hold_resume_block_failure(
+            &EntryName::from("errored.bin"),
+            &eyre::eyre!("block write: I/O error"),
+        );
         let outcome = sink
-            .fail_resume_record("errored.bin", "source: read error")
+            .fail_resume_record(&EntryName::from("errored.bin"), "source: read error")
             .await
             .unwrap();
         assert!(outcome.failures[0].left_in_place, "{outcome:?}");
         assert_eq!(std::fs::metadata(dst.join("errored.bin")).unwrap().len(), 9);
 
-        sink.note_resume_baseline("gone.bin", ResumeBaseline::Whole);
-        sink.hold_resume_partial("gone.bin", 8).await.unwrap();
+        sink.note_resume_baseline(&EntryName::from("gone.bin"), ResumeBaseline::Whole);
+        sink.hold_resume_partial(&EntryName::from("gone.bin"), 8)
+            .await
+            .unwrap();
         std::fs::remove_file(dst.join("gone.bin")).unwrap();
         let outcome = sink
-            .fail_resume_record("gone.bin", "source: read error")
+            .fail_resume_record(&EntryName::from("gone.bin"), "source: read error")
             .await
             .unwrap();
         assert!(!outcome.failures[0].left_in_place, "{outcome:?}");
@@ -12147,11 +12051,13 @@ mod cr_win_1_tests {
                 ..FsSinkConfig::default()
             },
         );
-        sink.note_resume_baseline("sub/hidden.bin", ResumeBaseline::Whole);
-        sink.hold_resume_partial("sub/hidden.bin", 8).await.unwrap();
+        sink.note_resume_baseline(&EntryName::from("sub/hidden.bin"), ResumeBaseline::Whole);
+        sink.hold_resume_partial(&EntryName::from("sub/hidden.bin"), 8)
+            .await
+            .unwrap();
         std::fs::set_permissions(dst.join("sub"), std::fs::Permissions::from_mode(0o600)).unwrap();
         let outcome = sink
-            .fail_resume_record("sub/hidden.bin", "source: read error")
+            .fail_resume_record(&EntryName::from("sub/hidden.bin"), "source: read error")
             .await;
         std::fs::set_permissions(dst.join("sub"), std::fs::Permissions::from_mode(0o755)).unwrap();
         let outcome = outcome.unwrap();
@@ -12186,13 +12092,15 @@ mod cr_win_1_tests {
         let at = dst.join("r.bin");
         std::fs::write(&at, b"0123456789").unwrap();
         sink.note_resume_baseline(
-            "r.bin",
+            &EntryName::from("r.bin"),
             ResumeBaseline::Hashed(crate::moved::Version::of(&std::fs::metadata(&at).unwrap())),
         );
-        sink.hold_resume_partial("r.bin", 10).await.unwrap();
+        sink.hold_resume_partial(&EntryName::from("r.bin"), 10)
+            .await
+            .unwrap();
         assert_eq!(sink.held_resume_partials(), 1);
         let outcome = sink
-            .fail_resume_record("r.bin", "source: read error")
+            .fail_resume_record(&EntryName::from("r.bin"), "source: read error")
             .await
             .unwrap();
         assert!(outcome.file_failed("r.bin"), "{outcome:?}");
@@ -12226,7 +12134,7 @@ mod cr_win_1_tests {
             },
         );
         let complete = |rel: &str| PreparedPayload::FileBlockComplete {
-            relative_path: rel.to_string(),
+            name: crate::entry_name::EntryName::from(rel.to_string()),
             total_size: 10,
             mtime_seconds: 1_600_000_000,
             permissions: 0o644,
@@ -12236,7 +12144,7 @@ mod cr_win_1_tests {
         std::fs::write(&ro, b"0123456789").unwrap();
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o444)).unwrap();
         sink.note_resume_baseline(
-            "ro.bin",
+            &EntryName::from("ro.bin"),
             ResumeBaseline::Hashed(crate::moved::Version::of(&std::fs::metadata(&ro).unwrap())),
         );
         let outcome = sink.write_payload(complete("ro.bin")).await.unwrap();
@@ -12250,7 +12158,7 @@ mod cr_win_1_tests {
         let replaced = dst.join("replaced.bin");
         std::fs::write(&replaced, b"0123456789").unwrap();
         sink.note_resume_baseline(
-            "replaced.bin",
+            &EntryName::from("replaced.bin"),
             ResumeBaseline::Hashed(crate::moved::Version::of(
                 &std::fs::metadata(&replaced).unwrap(),
             )),
@@ -12263,7 +12171,7 @@ mod cr_win_1_tests {
         assert_eq!(std::fs::read(&replaced).unwrap(), b"somebody else's");
 
         sink.write_payload(PreparedPayload::FileBlock {
-            relative_path: "untouched.bin".to_string(),
+            name: crate::entry_name::EntryName::from("untouched.bin".to_string()),
             offset: 0,
             bytes: Vec::new(),
         })
@@ -12308,18 +12216,20 @@ mod cr_win_1_tests {
             faults.push((one.clone(), std::io::ErrorKind::PermissionDenied));
             Unfaulted(vec![read_only, one])
         };
-        sink.note_resume_baseline("ro.bin", ResumeBaseline::Whole);
+        sink.note_resume_baseline(&EntryName::from("ro.bin"), ResumeBaseline::Whole);
         assert!(
-            sink.hold_resume_partial("ro.bin", 4).await.is_err(),
+            sink.hold_resume_partial(&EntryName::from("ro.bin"), 4)
+                .await
+                .is_err(),
             "a read-only volume ends the session"
         );
-        sink.note_resume_baseline("one.bin", ResumeBaseline::Whole);
-        sink.hold_resume_partial("one.bin", 4)
+        sink.note_resume_baseline(&EntryName::from("one.bin"), ResumeBaseline::Whole);
+        sink.hold_resume_partial(&EntryName::from("one.bin"), 4)
             .await
             .expect("one file's own failure is that file's");
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "one.bin".to_string(),
+                name: crate::entry_name::EntryName::from("one.bin".to_string()),
                 total_size: 4,
                 mtime_seconds: 0,
                 permissions: 0o600,
@@ -12363,8 +12273,10 @@ mod cr_win_1_tests {
         // cr-ecm31-6: held open, so that its number cannot be given to the
         // fresh partial — a number freed may be given again at once (ext4).
         let _held = std::fs::File::open(real.join("named.bin")).unwrap();
-        sink.note_resume_baseline("link.bin", ResumeBaseline::Whole);
-        sink.hold_resume_partial("link.bin", 4).await.unwrap();
+        sink.note_resume_baseline(&EntryName::from("link.bin"), ResumeBaseline::Whole);
+        sink.hold_resume_partial(&EntryName::from("link.bin"), 4)
+            .await
+            .unwrap();
         assert!(dst.join("link.bin").is_symlink(), "the link stays");
         let named = std::fs::metadata(real.join("named.bin")).unwrap();
         assert_ne!(named.ino(), before, "a fresh partial in its place");
@@ -12378,8 +12290,10 @@ mod cr_win_1_tests {
             eprintln!("skipped: this process is not barred by a directory's mode");
             return;
         }
-        sink.note_resume_baseline("kept.bin", ResumeBaseline::Whole);
-        sink.hold_resume_partial("kept.bin", 4).await.unwrap();
+        sink.note_resume_baseline(&EntryName::from("kept.bin"), ResumeBaseline::Whole);
+        sink.hold_resume_partial(&EntryName::from("kept.bin"), 4)
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::read(real.join("kept.bin")).unwrap(),
             b"kept as it was",
@@ -12416,12 +12330,12 @@ mod cr_win_1_tests {
             },
         );
         let block = |rel: &str| PreparedPayload::FileBlock {
-            relative_path: rel.to_string(),
+            name: crate::entry_name::EntryName::from(rel.to_string()),
             offset: 0,
             bytes: b"XY".to_vec(),
         };
         let complete = |rel: &str| PreparedPayload::FileBlockComplete {
-            relative_path: rel.to_string(),
+            name: crate::entry_name::EntryName::from(rel.to_string()),
             total_size: 10,
             mtime_seconds: 0,
             permissions: 0o600,
@@ -12444,8 +12358,10 @@ mod cr_win_1_tests {
         let was = FileTime::from_last_modification_time(&std::fs::metadata(&at).unwrap());
         std::fs::write(&at, b"abcdefghij").unwrap();
         filetime::set_file_mtime(&at, was).unwrap();
-        sink.note_resume_baseline("changed.bin", baseline);
-        sink.hold_resume_partial("changed.bin", 10).await.unwrap();
+        sink.note_resume_baseline(&EntryName::from("changed.bin"), baseline);
+        sink.hold_resume_partial(&EntryName::from("changed.bin"), 10)
+            .await
+            .unwrap();
         sink.write_payload(block("changed.bin")).await.unwrap();
         let outcome = sink.write_payload(complete("changed.bin")).await.unwrap();
         assert_eq!(outcome.files_failed_total, 1, "changed: {outcome:?}");
@@ -12456,8 +12372,10 @@ mod cr_win_1_tests {
         );
 
         // Replaced after the hold, before its block.
-        sink.note_resume_baseline("replaced.bin", hashed("replaced.bin"));
-        sink.hold_resume_partial("replaced.bin", 10).await.unwrap();
+        sink.note_resume_baseline(&EntryName::from("replaced.bin"), hashed("replaced.bin"));
+        sink.hold_resume_partial(&EntryName::from("replaced.bin"), 10)
+            .await
+            .unwrap();
         theirs("replaced.bin", b"somebody's");
         sink.write_payload(block("replaced.bin")).await.unwrap();
         let outcome = sink.write_payload(complete("replaced.bin")).await.unwrap();
@@ -12468,8 +12386,10 @@ mod cr_win_1_tests {
         );
 
         // Replaced after its block, before the completion.
-        sink.note_resume_baseline("late.bin", hashed("late.bin"));
-        sink.hold_resume_partial("late.bin", 10).await.unwrap();
+        sink.note_resume_baseline(&EntryName::from("late.bin"), hashed("late.bin"));
+        sink.hold_resume_partial(&EntryName::from("late.bin"), 10)
+            .await
+            .unwrap();
         sink.write_payload(block("late.bin")).await.unwrap();
         theirs("late.bin", b"somebody else's, longer");
         let outcome = sink.write_payload(complete("late.bin")).await.unwrap();
@@ -12481,8 +12401,10 @@ mod cr_win_1_tests {
         );
 
         // Replaced as it is completed, once it was cut and stamped.
-        sink.note_resume_baseline("last.bin", hashed("last.bin"));
-        sink.hold_resume_partial("last.bin", 10).await.unwrap();
+        sink.note_resume_baseline(&EntryName::from("last.bin"), hashed("last.bin"));
+        sink.hold_resume_partial(&EntryName::from("last.bin"), 10)
+            .await
+            .unwrap();
         sink.write_payload(block("last.bin")).await.unwrap();
         let _hooked = {
             let (made, at) = (tmp.path().join("theirs-last"), dst.join("last.bin"));
@@ -12538,10 +12460,12 @@ mod cr_win_1_tests {
         std::fs::set_permissions(&hashed, std::fs::Permissions::from_mode(0o644)).unwrap();
         let before = std::fs::metadata(&hashed).unwrap();
         sink.note_resume_baseline(
-            "hashed.bin",
+            &EntryName::from("hashed.bin"),
             ResumeBaseline::Hashed(crate::moved::Version::of(&before)),
         );
-        sink.hold_resume_partial("hashed.bin", 10).await.unwrap();
+        sink.hold_resume_partial(&EntryName::from("hashed.bin"), 10)
+            .await
+            .unwrap();
         assert_eq!(mode_of(&hashed), 0o600, "made private in place");
         assert_eq!(std::fs::metadata(&hashed).unwrap().ino(), before.ino());
         assert_eq!(std::fs::metadata(&hashed).unwrap().len(), 11);
@@ -12551,8 +12475,10 @@ mod cr_win_1_tests {
         std::fs::set_permissions(&whole, std::fs::Permissions::from_mode(0o644)).unwrap();
         let before = std::fs::metadata(&whole).unwrap().ino();
         let mut reader = std::fs::File::open(&whole).unwrap();
-        sink.note_resume_baseline("whole.bin", ResumeBaseline::Whole);
-        sink.hold_resume_partial("whole.bin", 10).await.unwrap();
+        sink.note_resume_baseline(&EntryName::from("whole.bin"), ResumeBaseline::Whole);
+        sink.hold_resume_partial(&EntryName::from("whole.bin"), 10)
+            .await
+            .unwrap();
         assert_ne!(
             std::fs::metadata(&whole).unwrap().ino(),
             before,
@@ -12572,12 +12498,12 @@ mod cr_win_1_tests {
             eprintln!("skipped: this process is not barred by a directory's mode");
             return;
         }
-        sink.note_resume_baseline("closed/kept.bin", ResumeBaseline::Whole);
-        sink.hold_resume_partial("closed/kept.bin", 4)
+        sink.note_resume_baseline(&EntryName::from("closed/kept.bin"), ResumeBaseline::Whole);
+        sink.hold_resume_partial(&EntryName::from("closed/kept.bin"), 4)
             .await
             .unwrap();
         sink.write_payload(PreparedPayload::FileBlock {
-            relative_path: "closed/kept.bin".to_string(),
+            name: crate::entry_name::EntryName::from("closed/kept.bin".to_string()),
             offset: 0,
             bytes: b"new!".to_vec(),
         })
@@ -12585,7 +12511,7 @@ mod cr_win_1_tests {
         .unwrap();
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "closed/kept.bin".to_string(),
+                name: crate::entry_name::EntryName::from("closed/kept.bin".to_string()),
                 total_size: 4,
                 mtime_seconds: 0,
                 permissions: 0o644,
@@ -12877,7 +12803,10 @@ mod cr_win_1_tests {
             .unwrap();
         assert_eq!(made.files_failed_total, 1, "{made:?}");
         assert!(!dst.join("new.bin").exists(), "nothing of it stays");
-        assert!(made.removed_incomplete().contains("new.bin"), "{made:?}");
+        assert!(
+            made.removed_incomplete().contains("new.bin".as_bytes()),
+            "{made:?}"
+        );
         assert!(
             !made.failures[0].reason.contains(INCOMPLETE_LEFT_IN_PLACE),
             "{:?}",
@@ -13875,11 +13804,12 @@ mod cr_win_1_tests {
             .wire_failed_paths_raw(&outcome.wire_failed_paths().0)
             .is_empty());
         outcome.record_named_failure("dup\u{fffd}", Some(b"dup\xff".to_vec()), "write: no room");
-        outcome.record_failure("later\u{fffd}", "write: no room");
+        outcome.record_failure(
+            EntryName::of("later\u{fffd}", Some(b"later\xfe")),
+            "write: no room",
+        );
         let mut merged = SinkOutcome::default();
         merged.merge_failures(&outcome);
-        let merged =
-            merged.named_raw(|text| (text == "later\u{fffd}").then(|| b"later\xfe".to_vec()));
         let (paths, truncated) = merged.wire_failed_paths();
         assert!(!truncated);
         let raw = merged.wire_failed_paths_raw(&paths);
@@ -13894,31 +13824,34 @@ mod cr_win_1_tests {
         assert_eq!(by_text["later\u{fffd}"], b"later\xfe");
     }
 
-    /// cr-ecm13-3: a failure recorded with its bytes keeps them. An entry
-    /// refused because another has its text is recorded by its own bytes
-    /// though its name is text, and naming failures from the manifest
-    /// afterwards — which holds the OTHER entry under that text — leaves
-    /// it as it is, in the report and in the exact set.
+    /// cr-ecm13-3, manifest-key-display-text: a failure is the exact name
+    /// it was recorded with. Bytes that are the text's own are no second
+    /// form of it: the entry is the text name — and its twin of bytes, of
+    /// that text, is another entry, each in the report and the exact set
+    /// by its own name.
     #[test]
-    fn a_failure_recorded_by_its_bytes_is_not_named_again_from_the_manifest() {
+    fn a_failure_is_the_exact_name_it_was_recorded_with() {
         let twin = "dup\u{fffd}";
         let mut outcome = SinkOutcome::default();
         outcome.record_named_failure(
             twin,
             Some(twin.as_bytes().to_vec()),
-            "refused: its text is taken",
+            "refused: the manifest names it twice",
         );
-        // What the manifest holds under that text is the other file.
-        let named = outcome.named_raw(|text| (text == twin).then(|| b"dup\xff".to_vec()));
+        outcome.record_named_failure(twin, Some(b"dup\xff".to_vec()), "denied");
+        assert_eq!(outcome.failures[0].raw_relative_path, None);
         assert_eq!(
-            named.failures[0].raw_relative_path.as_deref(),
-            Some(twin.as_bytes())
+            outcome.failures[1].raw_relative_path.as_deref(),
+            Some(&b"dup\xff"[..])
         );
-        let (paths, _) = named.wire_failed_paths();
+        let (paths, _) = outcome.wire_failed_paths();
         assert_eq!(
-            named.wire_failed_paths_raw(&paths),
-            [twin.as_bytes().to_vec()]
+            outcome.wire_failed_paths_raw(&paths),
+            [Vec::new(), b"dup\xff".to_vec()]
         );
+        assert!(outcome.file_failed(twin));
+        assert!(outcome.file_failed(&EntryName::of(twin, Some(b"dup\xff"))));
+        assert!(!outcome.file_failed(&EntryName::of(twin, Some(b"dup\xfe"))));
     }
 
     /// cr-ecm13-4: a path kept where a copy was left is recorded as one
@@ -13956,7 +13889,7 @@ mod cr_win_1_tests {
             FsTransferSink::new(tmp.path().join("src"), dst.clone(), FsSinkConfig::default());
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "r.bin".to_string(),
+                name: crate::entry_name::EntryName::from("r.bin".to_string()),
                 total_size: 10,
                 mtime_seconds: 1_700_000_000,
                 permissions: 0o644,
@@ -13981,20 +13914,24 @@ mod cr_win_1_tests {
         let sink =
             FsTransferSink::new(tmp.path().join("src"), dst.clone(), FsSinkConfig::default());
         let len = || std::fs::metadata(dst.join("r.bin")).unwrap().len();
-        sink.hold_resume_partial("r.bin", 10).await.unwrap();
+        sink.hold_resume_partial(&EntryName::from("r.bin"), 10)
+            .await
+            .unwrap();
         assert_eq!(len(), 11, "held before the first block");
         sink.write_payload(PreparedPayload::FileBlock {
-            relative_path: "r.bin".to_string(),
+            name: crate::entry_name::EntryName::from("r.bin".to_string()),
             offset: 0,
             bytes: b"ABCDE".to_vec(),
         })
         .await
         .unwrap();
-        sink.hold_resume_partial("r.bin", 10).await.unwrap();
+        sink.hold_resume_partial(&EntryName::from("r.bin"), 10)
+            .await
+            .unwrap();
         assert_eq!(len(), 11, "still held mid-record (idempotent)");
         let outcome = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "r.bin".to_string(),
+                name: crate::entry_name::EntryName::from("r.bin".to_string()),
                 total_size: 10,
                 mtime_seconds: 1_700_000_000,
                 permissions: 0o644,

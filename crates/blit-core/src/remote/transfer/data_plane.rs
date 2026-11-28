@@ -5,6 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::buffer::BufferPool;
+use crate::entry_name::EntryName;
 use crate::generated::{FileHeader, WindowsFileMetadata};
 
 use super::payload::{prepared_payload_stream, PreparedPayload, TransferPayload};
@@ -152,7 +153,7 @@ fn tar_shard_header_wire_bytes(headers: &[FileHeader]) -> Result<usize> {
     let mut total = std::mem::size_of::<u32>();
     for header in headers {
         let fixed = std::mem::size_of::<u32>()
-            + header.relative_path.len()
+            + crate::entry_name::exact_of_header(header).len()
             + std::mem::size_of::<u64>()
             + std::mem::size_of::<i64>()
             + std::mem::size_of::<u32>();
@@ -416,7 +417,7 @@ impl<P: Probe> DataPlaneSession<P> {
             match prepared? {
                 // ssc-4 (D-E): unprepared file → SKIP record, no completion.
                 PreparedPayload::Skipped(failure) => {
-                    self.send_skip(&failure.relative_path, &failure.reason)
+                    self.send_skip(&failure.name(), &failure.reason)
                         .await
                         .wrap_err("sending skip for an unprepared file")?;
                     continue;
@@ -440,7 +441,7 @@ impl<P: Probe> DataPlaneSession<P> {
                     if let Some(progress) = progress {
                         progress.report_payload(0, payload_bytes);
                         progress
-                            .report_file_complete(header.relative_path.clone())
+                            .report_file_complete(EntryName::of_header(&header))
                             .await;
                     }
                 }
@@ -451,7 +452,7 @@ impl<P: Probe> DataPlaneSession<P> {
                 } => {
                     // ssc-2: skips before the shard record, as every carrier.
                     for failure in &skipped {
-                        self.send_skip(&failure.relative_path, &failure.reason)
+                        self.send_skip(&failure.name(), &failure.reason)
                             .await
                             .wrap_err("sending tar shard member skip")?;
                     }
@@ -479,7 +480,7 @@ impl<P: Probe> DataPlaneSession<P> {
                                     .saturating_add(crate::windows_metadata::payload_bytes(header)),
                             );
                             progress
-                                .report_file_complete(header.relative_path.clone())
+                                .report_file_complete(EntryName::of_header(header))
                                 .await;
                         }
                     }
@@ -520,11 +521,12 @@ impl<P: Probe> DataPlaneSession<P> {
         header: &FileHeader,
     ) -> Result<FileSendOutcome> {
         let rel = &header.relative_path;
+        let name = EntryName::of_header(header);
         let mut file = match source.open_file(header).await {
             Ok(file) => file,
             Err(err) => {
                 let reason = format!("source: cannot open: {err:#}");
-                self.send_skip(rel, &reason).await?;
+                self.send_skip(&name, &reason).await?;
                 return Ok(FileSendOutcome::Skipped(reason));
             }
         };
@@ -534,7 +536,7 @@ impl<P: Probe> DataPlaneSession<P> {
             Ok(now) => now,
             Err(err) => {
                 let reason = format!("source: cannot read metadata: {err}");
-                self.send_skip(rel, &reason).await?;
+                self.send_skip(&name, &reason).await?;
                 return Ok(FileSendOutcome::Skipped(reason));
             }
         };
@@ -543,7 +545,7 @@ impl<P: Probe> DataPlaneSession<P> {
                 "source: changed size during transfer (manifest {} bytes, now {now})",
                 header.size
             );
-            self.send_skip(rel, &reason).await?;
+            self.send_skip(&name, &reason).await?;
             return Ok(FileSendOutcome::Skipped(reason));
         }
         // ssc-3 (D-C/D-D): the body rides the chunk framing; a read error
@@ -588,8 +590,11 @@ impl<P: Probe> DataPlaneSession<P> {
     }
 
     /// Contract v7: tell the receiver a granted file will not arrive.
-    pub async fn send_skip(&mut self, relative_path: &str, reason: &str) -> Result<()> {
-        let path_bytes = relative_path.as_bytes();
+    pub async fn send_skip(&mut self, name: &EntryName, reason: &str) -> Result<()> {
+        // manifest-key-display-text (contract 38): a record names its entry
+        // by its exact bytes — the text's where its name is text.
+        let relative_path = name.text.as_str();
+        let path_bytes = name.exact();
         if path_bytes.len() > u32::MAX as usize {
             bail!("relative path too long for transfer: {}", relative_path);
         }
@@ -619,7 +624,8 @@ impl<P: Probe> DataPlaneSession<P> {
     /// one-shot form of the same three steps.
     pub async fn begin_file_record(&mut self, header: &FileHeader) -> Result<()> {
         let rel = &header.relative_path;
-        let path_bytes = rel.as_bytes();
+        // manifest-key-display-text (contract 38): by its exact bytes.
+        let path_bytes = crate::entry_name::exact_of_header(header);
         if path_bytes.len() > u32::MAX as usize {
             bail!("relative path too long for transfer: {}", rel);
         }
@@ -899,7 +905,8 @@ impl<P: Probe> DataPlaneSession<P> {
             .context("writing tar shard count")?;
 
         for header in headers {
-            let rel_bytes = header.relative_path.as_bytes();
+            // manifest-key-display-text (contract 38): by its exact bytes.
+            let rel_bytes = crate::entry_name::exact_of_header(&header);
             if rel_bytes.len() > u32::MAX as usize {
                 bail!(
                     "relative path too long for transfer: {}",
@@ -967,11 +974,13 @@ impl<P: Probe> DataPlaneSession<P> {
     /// Format: [type:1][path_len:4][path][offset:8][block_len:4][content]
     pub async fn send_block(
         &mut self,
-        relative_path: &str,
+        name: &EntryName,
         offset: u64,
         content: &[u8],
     ) -> Result<()> {
-        let path_bytes = relative_path.as_bytes();
+        // manifest-key-display-text (contract 38): by its exact bytes.
+        let relative_path = name.text.as_str();
+        let path_bytes = name.exact();
         if path_bytes.len() > u32::MAX as usize {
             bail!("relative path too long for transfer: {}", relative_path);
         }
@@ -1039,7 +1048,7 @@ impl<P: Probe> DataPlaneSession<P> {
     /// "mtime touched, content identical" case for mirror).
     pub async fn send_block_complete(
         &mut self,
-        relative_path: &str,
+        name: &EntryName,
         total_size: u64,
         mtime_seconds: i64,
         permissions: u32,
@@ -1047,7 +1056,9 @@ impl<P: Probe> DataPlaneSession<P> {
         ok: bool,
         reason: &str,
     ) -> Result<()> {
-        let path_bytes = relative_path.as_bytes();
+        // manifest-key-display-text (contract 38): by its exact bytes.
+        let relative_path = name.text.as_str();
+        let path_bytes = name.exact();
         if path_bytes.len() > u32::MAX as usize {
             bail!("relative path too long for transfer: {}", relative_path);
         }
@@ -1404,7 +1415,7 @@ mod block_telemetry_tests {
         let content = vec![0xA5; 8 * 1024 * 1024];
 
         session
-            .send_block("resume.bin", 0, &content)
+            .send_block(&EntryName::from("resume.bin"), 0, &content)
             .await
             .expect("resume block sends");
         let snapshot = probe.snapshot();

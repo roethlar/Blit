@@ -48,6 +48,7 @@ use std::collections::HashMap;
 use eyre::Result;
 use tokio::sync::watch;
 
+use crate::entry_name::{EntryName, Named};
 use crate::generated::FileHeader;
 
 use super::SessionFault;
@@ -108,7 +109,9 @@ pub(super) enum NeedState {
 /// receive workers behind one mutex (`SharedNeedLedger`).
 #[derive(Debug)]
 pub(super) struct NeedLedger {
-    entries: HashMap<String, NeedState>,
+    /// manifest-key-display-text: each need by its entry's exact name —
+    /// two names that show as one text are two needs.
+    entries: HashMap<EntryName, NeedState>,
     /// `Granted` + `Active` — what `SourceDone` must find at zero.
     open: usize,
     /// The subset of `open` that is a resume grant (`Granted{resume}` or
@@ -144,8 +147,13 @@ impl Default for NeedLedger {
 
 pub(super) type SharedNeedLedger = std::sync::Arc<std::sync::Mutex<NeedLedger>>;
 
-fn violation(path: &str, message: String) -> eyre::Report {
-    eyre::Report::new(SessionFault::protocol_violation(message).with_path(path))
+fn violation(name: &[u8], message: String) -> eyre::Report {
+    eyre::Report::new(SessionFault::protocol_violation(message).with_path(shown(name)))
+}
+
+/// How an exact name is shown in a message: the text nearest its bytes.
+fn shown(name: &[u8]) -> std::borrow::Cow<'_, str> {
+    String::from_utf8_lossy(name)
 }
 
 /// A need the session is owed and no record has announced.
@@ -191,20 +199,24 @@ impl NeedLedger {
     /// ([`Self::hashes_sent`]), and a need the source has already answered
     /// — its record announced, or a skip, while the send was finishing —
     /// is no longer the session's to be owed.
-    pub(super) fn needs_sent<'a>(&mut self, paths: impl IntoIterator<Item = &'a str>) {
-        for path in paths {
+    pub(super) fn needs_sent<'a, N: Named + ?Sized + 'a>(
+        &mut self,
+        names: impl IntoIterator<Item = &'a N>,
+    ) {
+        for name in names {
+            let name = name.exact_name();
             if let Some(NeedState::Granted {
                 header,
                 resume: false,
                 asked: false,
-            }) = self.entries.get(path)
+            }) = self.entries.get(name)
             {
                 let state = NeedState::Granted {
                     header: header.clone(),
                     resume: false,
                     asked: true,
                 };
-                self.replace(path, state);
+                self.replace(name, state);
             }
         }
     }
@@ -212,7 +224,8 @@ impl NeedLedger {
     /// A resume grant's hash list has gone out, so the destination has
     /// finished asking for it. A no-op for anything that is not a resume
     /// grant still waiting for its list.
-    pub(super) fn hashes_sent(&mut self, path: &str) {
+    pub(super) fn hashes_sent(&mut self, name: &(impl Named + ?Sized)) {
+        let path = name.exact_name();
         if let Some(NeedState::Granted {
             header,
             resume: true,
@@ -230,10 +243,23 @@ impl NeedLedger {
 
     /// Every state change goes through here, so the account of what is
     /// owed and unannounced follows the entries exactly.
-    fn replace(&mut self, path: &str, state: NeedState) {
+    fn replace(&mut self, path: &[u8], state: NeedState) {
         let was = unannounced(self.entries.get(path));
         let is = unannounced(Some(&state));
-        self.entries.insert(path.to_string(), state);
+        match self.entries.get_mut(path) {
+            Some(slot) => *slot = state,
+            None => {
+                let name = match &state {
+                    NeedState::Granted { header, .. } | NeedState::Active { header, .. } => {
+                        EntryName::of_header(header)
+                    }
+                    NeedState::Completed | NeedState::Failed => {
+                        EntryName::from_exact(path.to_vec())
+                    }
+                };
+                self.entries.insert(name, state);
+            }
+        }
         match (was, is) {
             (false, true) => self.unannounced += 1,
             (true, false) => self.unannounced = self.unannounced.saturating_sub(1),
@@ -259,12 +285,12 @@ impl NeedLedger {
     /// it is not owed until that request has gone out ([`Self::needs_sent`],
     /// [`Self::hashes_sent`]).
     pub(super) fn grant(&mut self, header: FileHeader, resume: bool) -> bool {
-        if self.entries.contains_key(&header.relative_path) {
+        if self.entries.contains_key(header.exact_name()) {
             return false;
         }
-        let path = header.relative_path.clone();
-        self.replace(
-            &path,
+        let name = EntryName::of_header(&header);
+        self.entries.insert(
+            name,
             NeedState::Granted {
                 header,
                 resume,
@@ -280,24 +306,27 @@ impl NeedLedger {
 
     /// The retained manifest header of a `Granted` need and whether it
     /// was granted with `resume`. `None` for anything else.
-    pub(super) fn granted(&self, path: &str) -> Option<(&FileHeader, bool)> {
-        match self.entries.get(path) {
+    pub(super) fn granted(&self, name: &(impl Named + ?Sized)) -> Option<(&FileHeader, bool)> {
+        let key = name.exact_name();
+        match self.entries.get(key) {
             Some(NeedState::Granted { header, resume, .. }) => Some((header, *resume)),
             _ => None,
         }
     }
 
     /// `Granted` → `Failed`: the source will not deliver this need.
-    pub(super) fn skip(&mut self, path: &str) -> Result<()> {
-        match self.entries.get(path) {
+    pub(super) fn skip(&mut self, name: &(impl Named + ?Sized)) -> Result<()> {
+        let key = name.exact_name();
+        let path = shown(key);
+        match self.entries.get(key) {
             Some(NeedState::Granted { resume, .. }) => {
                 let resume = *resume;
-                self.replace(path, NeedState::Failed);
+                self.replace(key, NeedState::Failed);
                 self.close(resume);
                 Ok(())
             }
             other => Err(violation(
-                path,
+                key,
                 format!(
                     "skip for '{path}' which is {} (a skip is valid only for a granted, \
                      unannounced need)",
@@ -310,8 +339,14 @@ impl NeedLedger {
     /// `Granted` (non-resume) → `Active(lane, File)`: a whole-file record
     /// was announced for it. Returns the retained manifest header for the
     /// caller's payload validation.
-    pub(super) fn activate_file(&mut self, path: &str, lane: Lane) -> Result<FileHeader> {
-        match self.entries.get(path) {
+    pub(super) fn activate_file(
+        &mut self,
+        name: &(impl Named + ?Sized),
+        lane: Lane,
+    ) -> Result<FileHeader> {
+        let key = name.exact_name();
+        let path = shown(key);
+        match self.entries.get(key) {
             Some(NeedState::Granted {
                 header,
                 resume: false,
@@ -319,7 +354,7 @@ impl NeedLedger {
             }) => {
                 let header = header.clone();
                 self.replace(
-                    path,
+                    key,
                     NeedState::Active {
                         header: header.clone(),
                         lane,
@@ -329,14 +364,14 @@ impl NeedLedger {
                 Ok(header)
             }
             Some(NeedState::Granted { resume: true, .. }) => Err(violation(
-                path,
+                key,
                 format!(
                     "file record for resume-flagged '{path}' — the contract requires its \
                      block record"
                 ),
             )),
             other => Err(violation(
-                path,
+                key,
                 format!(
                     "payload for '{path}' which is not on the need list ({})",
                     describe(other)
@@ -347,19 +382,26 @@ impl NeedLedger {
 
     /// The `Active(lane, kind)` header for `path`, or a violation naming
     /// what the ledger holds instead (wrong lane, wrong kind, not active).
-    pub(super) fn active(&self, path: &str, lane: Lane, kind: RecordKind) -> Result<FileHeader> {
-        match self.entries.get(path) {
+    pub(super) fn active(
+        &self,
+        name: &(impl Named + ?Sized),
+        lane: Lane,
+        kind: RecordKind,
+    ) -> Result<FileHeader> {
+        let key = name.exact_name();
+        let path = shown(key);
+        match self.entries.get(key) {
             Some(NeedState::Active {
                 header,
                 lane: held,
                 kind: held_kind,
             }) if *held == lane && *held_kind == kind => Ok(header.clone()),
             Some(NeedState::Active { lane: held, .. }) if *held != lane => Err(violation(
-                path,
+                key,
                 format!("record for '{path}' on the {lane} while its record is open on the {held}"),
             )),
             other => Err(violation(
-                path,
+                key,
                 format!(
                     "{} for '{path}' with no open record on the {lane} ({})",
                     match kind {
@@ -377,10 +419,16 @@ impl NeedLedger {
     /// outcome for the record: a writer that committed cleanly completes
     /// the need; one that reported the file failed (a contained
     /// destination failure, or an aborted record) fails it.
-    pub(super) fn settle_file(&mut self, path: &str, lane: Lane, failed: bool) -> Result<()> {
-        self.active(path, lane, RecordKind::File)?;
+    pub(super) fn settle_file(
+        &mut self,
+        name: &(impl Named + ?Sized),
+        lane: Lane,
+        failed: bool,
+    ) -> Result<()> {
+        let key = name.exact_name();
+        self.active(key, lane, RecordKind::File)?;
         self.replace(
-            path,
+            key,
             if failed {
                 NeedState::Failed
             } else {
@@ -409,18 +457,19 @@ impl NeedLedger {
     ) -> Result<()> {
         let mut seen = std::collections::HashSet::with_capacity(headers.len());
         for header in headers {
-            let path = &header.relative_path;
-            if !seen.insert(path.as_str()) {
+            let key = header.exact_name();
+            let path = shown(key);
+            if !seen.insert(key) {
                 return Err(violation(
-                    path,
+                    key,
                     format!("tar shard lists '{path}' twice (a member is delivered once)"),
                 ));
             }
-            match self.entries.get(path) {
+            match self.entries.get(key) {
                 Some(NeedState::Granted { resume: false, .. }) => {}
                 Some(NeedState::Granted { resume: true, .. }) => {
                     return Err(violation(
-                        path,
+                        key,
                         format!(
                             "tar shard entry for resume-flagged '{path}' — the contract \
                              requires its block record"
@@ -429,7 +478,7 @@ impl NeedLedger {
                 }
                 other => {
                     return Err(violation(
-                        path,
+                        key,
                         format!(
                             "tar shard entry '{path}' which is not on the need list ({})",
                             describe(other)
@@ -439,16 +488,16 @@ impl NeedLedger {
             }
         }
         for header in headers {
-            let path = &header.relative_path;
+            let key = header.exact_name();
             let Some(NeedState::Granted {
                 header: retained, ..
-            }) = self.entries.get(path)
+            }) = self.entries.get(key)
             else {
                 unreachable!("every member was verified Granted above")
             };
             let retained = retained.clone();
             self.replace(
-                path,
+                key,
                 NeedState::Active {
                     header: retained,
                     lane,
@@ -467,19 +516,18 @@ impl NeedLedger {
         &mut self,
         headers: &[FileHeader],
         lane: Lane,
-        failed: impl Fn(&str) -> bool,
+        failed: impl Fn(&FileHeader) -> bool,
     ) -> Result<()> {
         for header in headers {
-            self.active(&header.relative_path, lane, RecordKind::Shard)?;
+            self.active(header, lane, RecordKind::Shard)?;
         }
         for header in headers {
-            let path = &header.relative_path;
-            let state = if failed(path) {
+            let state = if failed(header) {
                 NeedState::Failed
             } else {
                 NeedState::Completed
             };
-            self.replace(path, state);
+            self.replace(header.exact_name(), state);
             self.close(false);
         }
         Ok(())
@@ -489,8 +537,14 @@ impl NeedLedger {
     /// `Active(lane, Resume)` on the first block, or the existing
     /// `Active(lane, Resume)` on the same lane for later blocks. Returns
     /// the retained header.
-    pub(super) fn activate_resume(&mut self, path: &str, lane: Lane) -> Result<FileHeader> {
-        match self.entries.get(path) {
+    pub(super) fn activate_resume(
+        &mut self,
+        name: &(impl Named + ?Sized),
+        lane: Lane,
+    ) -> Result<FileHeader> {
+        let key = name.exact_name();
+        let path = shown(key);
+        match self.entries.get(key) {
             Some(NeedState::Granted {
                 header,
                 resume: true,
@@ -498,7 +552,7 @@ impl NeedLedger {
             }) => {
                 let header = header.clone();
                 self.replace(
-                    path,
+                    key,
                     NeedState::Active {
                         header: header.clone(),
                         lane,
@@ -507,13 +561,13 @@ impl NeedLedger {
                 );
                 Ok(header)
             }
-            Some(NeedState::Active { .. }) => self.active(path, lane, RecordKind::Resume),
+            Some(NeedState::Active { .. }) => self.active(key, lane, RecordKind::Resume),
             Some(NeedState::Granted { resume: false, .. }) => Err(violation(
-                path,
+                key,
                 format!("block record for '{path}' which was not granted a resume-flagged need"),
             )),
             other => Err(violation(
-                path,
+                key,
                 format!(
                     "block record for '{path}' which is not on the need list ({})",
                     describe(other)
@@ -525,20 +579,26 @@ impl NeedLedger {
     /// The header a `BlockTransferComplete` on `lane` closes: the resume
     /// grant straight from `Granted` (the zero-block record — every block
     /// matched) or the `Active(lane, Resume)` record on this lane.
-    pub(super) fn resume_completing(&self, path: &str, lane: Lane) -> Result<FileHeader> {
-        match self.entries.get(path) {
+    pub(super) fn resume_completing(
+        &self,
+        name: &(impl Named + ?Sized),
+        lane: Lane,
+    ) -> Result<FileHeader> {
+        let key = name.exact_name();
+        let path = shown(key);
+        match self.entries.get(key) {
             Some(NeedState::Granted {
                 header,
                 resume: true,
                 ..
             }) => Ok(header.clone()),
-            Some(NeedState::Active { .. }) => self.active(path, lane, RecordKind::Resume),
+            Some(NeedState::Active { .. }) => self.active(key, lane, RecordKind::Resume),
             Some(NeedState::Granted { resume: false, .. }) => Err(violation(
-                path,
+                key,
                 format!("block complete for '{path}' which was not granted a resume-flagged need"),
             )),
             other => Err(violation(
-                path,
+                key,
                 format!(
                     "block complete for '{path}' which is not on the need list ({})",
                     describe(other)
@@ -549,10 +609,16 @@ impl NeedLedger {
 
     /// Close a resume grant (`Granted{resume}` or `Active(lane, Resume)`
     /// on this lane) as `Completed` or `Failed`.
-    pub(super) fn settle_resume(&mut self, path: &str, lane: Lane, failed: bool) -> Result<()> {
-        self.resume_completing(path, lane)?;
+    pub(super) fn settle_resume(
+        &mut self,
+        name: &(impl Named + ?Sized),
+        lane: Lane,
+        failed: bool,
+    ) -> Result<()> {
+        let key = name.exact_name();
+        self.resume_completing(key, lane)?;
         self.replace(
-            path,
+            key,
             if failed {
                 NeedState::Failed
             } else {
@@ -640,14 +706,17 @@ mod tests {
         let err = ledger.reserve_shard_members(&dup, SOCK0).unwrap_err();
         assert!(format!("{err:#}").contains("twice"), "{err:#}");
         assert!(
-            matches!(ledger.entries.get("a"), Some(NeedState::Granted { .. })),
+            matches!(
+                ledger.entries.get("a".as_bytes()),
+                Some(NeedState::Granted { .. })
+            ),
             "a failed reservation reserves nothing"
         );
         // An invalid later member faults before any earlier one is reserved.
         let mixed = [header("a"), header("zzz")];
         assert!(ledger.reserve_shard_members(&mixed, SOCK0).is_err());
         assert!(matches!(
-            ledger.entries.get("a"),
+            ledger.entries.get("a".as_bytes()),
             Some(NeedState::Granted { .. })
         ));
         // A valid shard reserves every member on its lane.
@@ -655,7 +724,7 @@ mod tests {
             .reserve_shard_members(&[header("a"), header("b")], SOCK0)
             .unwrap();
         assert!(matches!(
-            ledger.entries.get("a"),
+            ledger.entries.get("a".as_bytes()),
             Some(NeedState::Active {
                 lane: SOCK0,
                 kind: RecordKind::Shard,
@@ -679,17 +748,25 @@ mod tests {
             .unwrap_err();
         assert!(format!("{err:#}").contains("on the"), "{err:#}");
         assert!(
-            matches!(ledger.entries.get("a"), Some(NeedState::Active { .. })),
+            matches!(
+                ledger.entries.get("a".as_bytes()),
+                Some(NeedState::Active { .. })
+            ),
             "a rejected settlement settles nothing"
         );
         ledger
-            .settle_shard_members(&[header("a"), header("b")], SOCK0, |p| p == "b")
+            .settle_shard_members(&[header("a"), header("b")], SOCK0, |p| {
+                p.relative_path == "b"
+            })
             .unwrap();
         assert!(matches!(
-            ledger.entries.get("a"),
+            ledger.entries.get("a".as_bytes()),
             Some(NeedState::Completed)
         ));
-        assert!(matches!(ledger.entries.get("b"), Some(NeedState::Failed)));
+        assert!(matches!(
+            ledger.entries.get("b".as_bytes()),
+            Some(NeedState::Failed)
+        ));
         assert_eq!(ledger.open_count(), 1, "only c is still open");
         // Settling twice is a violation, not a silent no-op.
         assert!(ledger
@@ -781,10 +858,13 @@ mod tests {
         ledger.needs_sent(["b", "c"]);
         assert!(!ledger.owed(), "an answered need is not owed again");
         assert!(matches!(
-            ledger.entries.get("b"),
+            ledger.entries.get("b".as_bytes()),
             Some(NeedState::Active { .. })
         ));
-        assert!(matches!(ledger.entries.get("c"), Some(NeedState::Failed)));
+        assert!(matches!(
+            ledger.entries.get("c".as_bytes()),
+            Some(NeedState::Failed)
+        ));
 
         // A second mark counts once.
         ledger.grant(header("d"), false);
@@ -938,13 +1018,18 @@ mod tests {
             .reserve_shard_members(&[header("a"), header("b")], CONTROL)
             .unwrap();
         ledger
-            .settle_shard_members(&[header("a"), header("b")], CONTROL, |p| p == "b")
+            .settle_shard_members(&[header("a"), header("b")], CONTROL, |p| {
+                p.relative_path == "b"
+            })
             .unwrap();
         assert_eq!(ledger.open_count(), 0);
         assert!(matches!(
-            ledger.entries.get("a"),
+            ledger.entries.get("a".as_bytes()),
             Some(NeedState::Completed)
         ));
-        assert!(matches!(ledger.entries.get("b"), Some(NeedState::Failed)));
+        assert!(matches!(
+            ledger.entries.get("b".as_bytes()),
+            Some(NeedState::Failed)
+        ));
     }
 }

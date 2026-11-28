@@ -120,7 +120,6 @@ pub async fn prepare_payload_beneath(
                         left_in_place: false,
                         path_shortened: false,
                         left_unknown: false,
-                        identity_known: false,
                         unread: false,
                         same_file_as: None,
                     }),
@@ -149,7 +148,6 @@ pub async fn prepare_payload_beneath(
                         left_in_place: false,
                         path_shortened: false,
                         left_unknown: false,
-                        identity_known: false,
                         unread: false,
                         same_file_as: None,
                     }),
@@ -190,7 +188,6 @@ pub async fn prepare_payload_beneath(
                         left_in_place: false,
                         path_shortened: false,
                         left_unknown: false,
-                        identity_known: false,
                         unread: false,
                         same_file_as: None,
                     }),
@@ -250,20 +247,21 @@ pub enum PreparedPayload {
     /// reports it through `record_failure`. Reasons start with
     /// `source:`.
     Skipped(FileFailure),
-    /// Resume: write `bytes` at `offset` into the existing file at
-    /// `dst_root.join(relative_path)`.
+    /// Resume: write `bytes` at `offset` into the existing file of the
+    /// entry `name` (manifest-key-display-text: its exact name, its bytes
+    /// where it is not text).
     FileBlock {
-        relative_path: String,
+        name: crate::entry_name::EntryName,
         offset: u64,
         bytes: Vec<u8>,
     },
-    /// Resume: finalize the file at `dst_root.join(relative_path)` by
+    /// Resume: finalize the file of the entry `name` by
     /// truncating to `total_size` and stamping mtime + perms.
     /// Metadata is carried inline so a "mtime touched, content
     /// identical" mirror correctly updates the destination's mtime
     /// even when zero blocks needed to be transferred.
     FileBlockComplete {
-        relative_path: String,
+        name: crate::entry_name::EntryName,
         total_size: u64,
         mtime_seconds: i64,
         permissions: u32,
@@ -307,9 +305,13 @@ pub fn plan_transfer_payloads(
         });
     }
 
-    let mut header_map: HashMap<String, FileHeader> = headers
+    // manifest-key-display-text: each header by its entry's exact name —
+    // the plan names a file by its path, whose bytes are that name — so two
+    // names that show as one text are two payloads (keyed by the text, one
+    // of them was dropped here and never sent).
+    let mut header_map: HashMap<crate::entry_name::EntryName, FileHeader> = headers
         .into_iter()
-        .map(|header| (header.relative_path.clone(), header))
+        .map(|header| (crate::entry_name::EntryName::of_header(&header), header))
         .collect();
 
     let tasks = transfer_plan::build_plan(&entries, source_root, options);
@@ -321,7 +323,7 @@ pub fn plan_transfer_payloads(
                 let mut shard_headers: Vec<FileHeader> = Vec::with_capacity(paths.len());
                 for path in paths {
                     let rel = normalize_relative_path(&path);
-                    if let Some(header) = header_map.remove(&rel) {
+                    if let Some(header) = header_map.remove(rel.as_slice()) {
                         shard_headers.push(header);
                     }
                 }
@@ -334,14 +336,14 @@ pub fn plan_transfer_payloads(
             TransferTask::RawBundle(paths) => {
                 for path in paths {
                     let rel = normalize_relative_path(&path);
-                    if let Some(header) = header_map.remove(&rel) {
+                    if let Some(header) = header_map.remove(rel.as_slice()) {
                         payloads.push(TransferPayload::File(header));
                     }
                 }
             }
             TransferTask::Large { path } => {
                 let rel = normalize_relative_path(&path);
-                if let Some(header) = header_map.remove(&rel) {
+                if let Some(header) = header_map.remove(rel.as_slice()) {
                     payloads.push(TransferPayload::File(header));
                 }
             }
@@ -383,11 +385,18 @@ pub fn payload_file_count(payloads: &[TransferPayload]) -> usize {
         .sum()
 }
 
-fn normalize_relative_path(path: &Path) -> String {
-    // Canonical POSIX form — see `crate::path_posix` for why a
-    // component-walk is correct on every platform and the historical
-    // string `replace('\\', "/")` was destructive on POSIX.
-    crate::path_posix::relative_path_to_posix(path)
+/// The exact name a planned path is the file of: its bytes where a part of
+/// it is not text (as the scan made them, `crate::raw_name::raw_relative_bytes`),
+/// its canonical POSIX text otherwise — see `crate::path_posix` for why a
+/// component-walk is correct on every platform and the historical string
+/// `replace('\\', "/")` was destructive on POSIX.
+fn normalize_relative_path(path: &Path) -> Vec<u8> {
+    if path.to_str().is_none() {
+        if let Some(raw) = crate::raw_name::raw_relative_bytes(path) {
+            return raw;
+        }
+    }
+    crate::path_posix::relative_path_to_posix(path).into_bytes()
 }
 
 pub fn prepared_payload_stream(
@@ -582,7 +591,6 @@ pub fn build_tar_shard_with(
                 left_in_place: false,
                 path_shortened: false,
                 left_unknown: false,
-                identity_known: false,
                 unread: false,
                 same_file_as: None,
             });

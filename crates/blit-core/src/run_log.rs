@@ -24,7 +24,7 @@ use crate::job_log::{
 use crate::remote::transfer::progress::{audit_lane, AuditSender, PlannedTotals, AUDIT_LANE_DEPTH};
 use crate::remote::transfer::sink::FileFailure;
 use crate::remote::transfer::ProgressEvent;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -326,9 +326,6 @@ struct State {
     /// cr-ecm43-3: the writer is taken: no lane is accepted after it, whose
     /// events no close would wait for. Cleared when the log starts again.
     closed: bool,
-    /// The closed log's non-UTF-8 names, kept for the run's record (review
-    /// cr-jl3a-3).
-    closed_raw_names: HashMap<String, String>,
 }
 
 /// cr-jlr1-3: one run's part of a [`RunLog`]: its open log, and everything
@@ -428,10 +425,6 @@ struct ActiveLog {
     /// cr-jl3afix2-1: two entries of one text are two files), so the
     /// summary's list adds only the rest.
     failed: HashSet<(String, Option<String>)>,
-    /// The exact bytes, escaped, of each name in this run that is not valid
-    /// UTF-8, by its text (review cr-jl1a-1). The first wins, as at both
-    /// ends of a transfer.
-    raw_names: HashMap<String, String>,
 }
 
 impl RunLog {
@@ -446,7 +439,6 @@ impl RunLog {
                 run: RunState::default(),
                 number: 0,
                 closed: false,
-                closed_raw_names: HashMap::new(),
             })),
         }
     }
@@ -538,20 +530,7 @@ impl RunLog {
             started: Instant::now(),
             deleting: false,
             failed: HashSet::new(),
-            raw_names: HashMap::new(),
         });
-    }
-
-    /// The exact bytes, escaped, of the name `path` stands for when it is
-    /// not valid UTF-8, as the run's log knows it — after the log closes,
-    /// every name its transfer reported (review cr-jl3a-3). `None` for a
-    /// UTF-8 name.
-    pub fn raw_name(&self, path: &str) -> Option<String> {
-        let state = self.state();
-        match &state.run.active {
-            Some(active) => active.raw_names.get(path).cloned(),
-            None => state.closed_raw_names.get(path).cloned(),
-        }
     }
 
     /// What became of what the run moves: a dry run or a null-sink run
@@ -609,13 +588,8 @@ impl RunLog {
                 Some(earlier) => Relay::settled(earlier).await == Some(true),
                 None => true,
             };
-            // cr-ecm39-4: the names this lane's pass heard, its own — one
-            // entry for each text, as its manifest grants — so a file is
-            // named by the bytes of its own pass, never another's.
-            let mut names: HashMap<String, String> = HashMap::new();
             while let Some(event) = receiver.recv().await {
-                log.observe_from(&event, end, Some(&mut names), Some(run))
-                    .await;
+                log.observe_from(&event, end, Some(run)).await;
             }
             // Cut or stopped before here, it says nothing: not drained.
             let _ = drained.send(Some(earlier_drained));
@@ -632,31 +606,20 @@ impl RunLog {
     /// sending end, sent — failed or deleted, and the phase changes. The
     /// event is from the end the log's role names.
     pub async fn observe(&self, event: &ProgressEvent) {
-        self.observe_from(event, None, None, None).await;
+        self.observe_from(event, None, None).await;
     }
 
     /// [`observe`](Self::observe) for an event from `end` of the transfer
     /// (`None`: the end the log's role names).
     ///
-    /// cr-ecm39-4: `names`, the names heard on the lane `event` came by — one
-    /// pass's — name its files; without a lane, the log's own (one
-    /// session's). Named by every pass's, a text-named file's failure was
-    /// logged as an earlier pass's byte-named sibling of its spelling.
+    /// cr-ecm39-4, manifest-key-display-text: each event names its file
+    /// exactly — its text, and its bytes where its name is not text — and
+    /// the log takes the name from it. (Named by a map of the text to the
+    /// bytes heard, a text-named file was logged as its byte-named twin.)
     ///
     /// cr-jlr1-3: `run`, the run the lane `event` came by was opened for; the
     /// event goes to that run's log, or to none.
-    async fn observe_from(
-        &self,
-        event: &ProgressEvent,
-        end: Option<End>,
-        mut names: Option<&mut HashMap<String, String>>,
-        run: Option<u64>,
-    ) {
-        if let (ProgressEvent::RawName { path, raw }, Some(names)) = (event, names.as_deref_mut()) {
-            names
-                .entry(path.clone())
-                .or_insert_with(|| crate::raw_name::escape_raw(raw));
-        }
+    async fn observe_from(&self, event: &ProgressEvent, end: Option<End>, run: Option<u64>) {
         let (sender, bodies) = {
             let mut state = self.state();
             let (planned_files, planned_bytes) = state
@@ -675,28 +638,25 @@ impl RunLog {
             let Some(active) = state.open_log(run) else {
                 return;
             };
-            let raw = |path: &str| match names.as_deref() {
-                Some(names) => names.get(path).cloned(),
-                None => active.raw_names.get(path).cloned(),
-            };
+            let escaped = |raw: &Option<Vec<u8>>| raw.as_deref().map(crate::raw_name::escape_raw);
             let bodies = match event {
                 // A run that writes nothing copies nothing.
                 ProgressEvent::FileComplete { .. } if disposition != Disposition::Written => {
                     vec![]
                 }
-                ProgressEvent::FileComplete { path } => {
+                ProgressEvent::FileComplete { path, raw } => {
                     vec![match end.unwrap_or(match active.role {
                         Role::Source => End::Sending,
                         _ => End::Receiving,
                     }) {
                         End::Sending => EventBody::FileSent {
                             path: path.clone(),
-                            raw: raw(path),
+                            raw: escaped(raw),
                         },
                         End::Receiving => EventBody::FileCopied {
                             path: path.clone(),
                             bytes: None,
-                            raw: raw(path),
+                            raw: escaped(raw),
                         },
                     }]
                 }
@@ -704,27 +664,21 @@ impl RunLog {
                     path,
                     reason,
                     left_in_place,
+                    raw,
                 } => {
                     let body = EventBody::FileFailed {
                         path: path.clone(),
                         reason: reason.clone(),
-                        raw: raw(path),
+                        raw: escaped(raw),
                         left_in_place: *left_in_place,
                     };
-                    active.failed.insert((path.clone(), raw(path)));
+                    active.failed.insert((path.clone(), escaped(raw)));
                     vec![body]
                 }
                 ProgressEvent::Deleted { path, raw } => vec![EventBody::FileDeleted {
                     path: path.clone(),
                     raw: raw.as_deref().map(crate::raw_name::escape_raw),
                 }],
-                ProgressEvent::RawName { path, raw } => {
-                    active
-                        .raw_names
-                        .entry(path.clone())
-                        .or_insert_with(|| crate::raw_name::escape_raw(raw));
-                    vec![]
-                }
                 ProgressEvent::DiffComplete => vec![EventBody::Diagnostic {
                     message: format!(
                         "compared the whole source list: {planned_files} file(s), {} to send",
@@ -891,7 +845,6 @@ impl RunLog {
             let run = std::mem::take(&mut state.run);
             state.number += 1;
             state.closed = true;
-            state.closed_raw_names = active.raw_names.clone();
             break (active, run, state.run_id.clone());
         };
         let RunState {
@@ -1177,7 +1130,7 @@ mod tests {
                 log.audit_lane_at(End::Receiving)
                     .expect("a lane before the place is known"),
             );
-            progress.report_file_complete("a.txt".into()).await;
+            progress.report_file_complete("a.txt").await;
             drop(progress);
             let report = log.close(Outcome::Ok, None, None).await;
             if !found {
@@ -1201,10 +1154,12 @@ mod tests {
         }
     }
 
-    /// Review cr-jl3a-3: a run's record can name a failed file exactly —
-    /// the log hands out a non-UTF-8 name's bytes, after it closes too.
+    /// Review cr-jl3a-3, manifest-key-display-text: a file is logged by the
+    /// exact name its event carries — a name that is not text by its bytes,
+    /// and the text name it shows as, another file, by its text alone.
     #[tokio::test]
-    async fn a_closed_log_still_names_a_raw_name_exactly() {
+    async fn a_logged_file_is_named_by_the_bytes_its_event_carries() {
+        use crate::job_log::{open_log, LogLine};
         let dir = tempfile::tempdir().unwrap();
         let log = RunLog::new(
             Some(LogPlace {
@@ -1225,16 +1180,33 @@ mod tests {
         );
         let lane = log.audit_lane_at(End::Receiving).expect("a lane");
         let progress = crate::remote::transfer::RemoteTransferProgress::audit_only(lane);
+        let text = "bad\u{FFFD}.txt";
         progress
-            .report_raw_name("bad\u{FFFD}.txt".into(), b"bad\xff.txt".to_vec())
+            .report_file_complete(crate::entry_name::EntryName::of(text, Some(b"bad\xff.txt")))
             .await;
+        progress.report_file_complete(text).await;
         drop(progress);
-        log.close(Outcome::Ok, None, None).await.expect("a report");
+        let report = log.close(Outcome::Ok, None, None).await.expect("a report");
+        let copied: Vec<(String, Option<String>)> = open_log(&report.path.expect("a log"))
+            .unwrap()
+            .filter_map(|line| match line.unwrap() {
+                LogLine::Event(event) => match event.body {
+                    EventBody::FileCopied { path, raw, .. } => Some((path, raw)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            log.raw_name("bad\u{FFFD}.txt"),
-            Some(crate::raw_name::escape_raw(b"bad\xff.txt"))
+            copied,
+            [
+                (
+                    text.to_string(),
+                    Some(crate::raw_name::escape_raw(b"bad\xff.txt"))
+                ),
+                (text.to_string(), None),
+            ]
         );
-        assert_eq!(log.raw_name("plain.txt"), None);
     }
     /// Review cr-jl3afix1-1: two entries whose names collapse to one text
     /// are two files — the log names each failure by its own bytes, not
@@ -1256,9 +1228,12 @@ mod tests {
         let progress = crate::remote::transfer::RemoteTransferProgress::audit_only(
             log.audit_lane_at(End::Receiving).expect("a lane"),
         );
-        // The first entry of the text, as the manifest reported it.
+        // Another entry of the text, by its own bytes, landed.
         progress
-            .report_raw_name("dup\u{FFFD}.bin".into(), b"dup\xfe.bin".to_vec())
+            .report_file_complete(crate::entry_name::EntryName::of(
+                "dup\u{FFFD}.bin",
+                Some(b"dup\xfe.bin"),
+            ))
             .await;
         drop(progress);
         let totals = RunTotals {
@@ -1271,7 +1246,6 @@ mod tests {
                 left_in_place: false,
                 path_shortened: false,
                 left_unknown: false,
-                identity_known: false,
                 unread: false,
                 same_file_as: None,
             }],
@@ -1586,7 +1560,6 @@ mod tests {
                 left_in_place: false,
                 path_shortened: false,
                 left_unknown: false,
-                identity_known: false,
                 unread: false,
                 same_file_as: None,
             }],
@@ -1644,9 +1617,6 @@ mod tests {
                 log.audit_lane_at(End::Receiving).expect("a lane"),
             );
             let text = "dup\u{FFFD}.bin".to_string();
-            progress
-                .report_raw_name(text.clone(), b"dup\xfe.bin".to_vec())
-                .await;
             drop(progress);
             let totals = RunTotals {
                 files_failed: 1,
@@ -1708,9 +1678,8 @@ mod tests {
             log.audit_lane_at(End::Receiving).expect("a lane"),
         );
         first
-            .report_raw_name(text.clone(), b"dup\xff".to_vec())
+            .report_file_complete(crate::entry_name::EntryName::of(&text, Some(b"dup\xff")))
             .await;
-        first.report_file_complete(text.clone()).await;
         drop(first);
         let second = crate::remote::transfer::RemoteTransferProgress::audit_only(
             log.audit_lane_at(End::Receiving).expect("a lane"),
@@ -1855,8 +1824,7 @@ mod tests {
             let held = crate::remote::transfer::RemoteTransferProgress::audit_only(
                 log.audit_lane_at(End::Receiving).expect("a lane"),
             );
-            held.report_file_failed("a.txt".into(), "denied".into())
-                .await;
+            held.report_file_failed("a.txt", "denied".into()).await;
             let first = tokio::time::timeout(
                 Duration::from_millis(1),
                 log.close(Outcome::Failed, None, Some(RunTotals::default())),
@@ -1978,8 +1946,7 @@ mod tests {
         let log = RunLog::new(place(), "5123456789abcdef0123456789abcdef");
         log.start(Role::Initiator, RunInfo::default(), None);
         let held = lane(&log);
-        held.report_file_failed("queued".into(), "denied".into())
-            .await;
+        held.report_file_failed("queued", "denied".into()).await;
         let (first, second) = (closing(&log), closing(&log));
         a_while().await;
         assert!(
@@ -2027,9 +1994,7 @@ mod tests {
             !close.is_finished(),
             "and for the one accepted while it waits"
         );
-        latest
-            .report_file_failed("late".into(), "denied".into())
-            .await;
+        latest.report_file_failed("late", "denied".into()).await;
         drop(latest);
         let report = close.await.unwrap().expect("a report");
         assert!(report.complete, "{report:?}");
@@ -2101,9 +2066,7 @@ mod tests {
         let lane = whole.audit_lane_at(End::Receiving).expect("a lane");
         whole.start(Role::Destination, RunInfo::default(), None);
         let after = crate::remote::transfer::RemoteTransferProgress::audit_only(lane);
-        after
-            .report_file_failed("one".into(), "denied".into())
-            .await;
+        after.report_file_failed("one", "denied".into()).await;
         drop(after);
         let report = whole
             .close(Outcome::Failed, None, Some(RunTotals::default()))
@@ -2218,9 +2181,7 @@ mod tests {
         let fresh = crate::remote::transfer::RemoteTransferProgress::audit_only(
             log.audit_lane().expect("a lane"),
         );
-        fresh
-            .report_file_failed("only".into(), "denied".into())
-            .await;
+        fresh.report_file_failed("only", "denied".into()).await;
         drop(fresh);
         let again = log
             .close(Outcome::Failed, None, Some(RunTotals::default()))
@@ -2303,9 +2264,7 @@ mod tests {
             RunInfo::default(),
             next_run("d223456789abcdef0123456789abcdef"),
         );
-        older
-            .report_file_failed("old.txt".into(), "denied".into())
-            .await;
+        older.report_file_failed("old.txt", "denied".into()).await;
         drop(older);
         // Under the paused clock, every task runs until it waits: the older
         // relay hands on what it was given before this returns.
@@ -2364,8 +2323,7 @@ mod tests {
             pending.await.is_none(),
             "the close left waiting ends nothing"
         );
-        live.report_file_failed("live.txt".into(), "denied".into())
-            .await;
+        live.report_file_failed("live.txt", "denied".into()).await;
         drop(live);
         let second = log
             .close(Outcome::Failed, None, Some(RunTotals::default()))
@@ -2517,8 +2475,9 @@ mod tests {
             log.audit_lane_at(End::Receiving).expect("a lane"),
         );
         let text = "dup\u{FFFD}".to_string();
+        // A sibling of its spelling, by its own bytes, was sent.
         progress
-            .report_raw_name(text.clone(), b"dup\xff".to_vec())
+            .report_file_complete(crate::entry_name::EntryName::of(&text, Some(b"dup\xff")))
             .await;
         drop(progress);
         let totals = RunTotals {
@@ -2569,12 +2528,12 @@ mod tests {
             log.audit_lane_at(End::Receiving).expect("a lane"),
         );
         let text = "dup\u{FFFD}.bin".to_string();
+        // The first entry fails during the transfer, by its own bytes.
         progress
-            .report_raw_name(text.clone(), b"dup\xfe.bin".to_vec())
-            .await;
-        // The first entry fails during the transfer.
-        progress
-            .report_file_failed(text.clone(), "denied".into())
+            .report_file_failed(
+                crate::entry_name::EntryName::of(&text, Some(b"dup\xfe.bin")),
+                "denied".into(),
+            )
             .await;
         drop(progress);
         let totals = RunTotals {
@@ -2590,7 +2549,6 @@ mod tests {
                     left_in_place: false,
                     path_shortened: false,
                     left_unknown: false,
-                    identity_known: false,
                     unread: false,
                     same_file_as: None,
                 },
@@ -2601,7 +2559,6 @@ mod tests {
                     left_in_place: false,
                     path_shortened: false,
                     left_unknown: false,
-                    identity_known: false,
                     unread: false,
                     same_file_as: None,
                 },

@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- Of two files whose names are not valid UTF-8 and show as the same text,
+  one was copied and the other refused as a duplicate. A file is now known
+  by its exact name through the whole transfer: both are copied, and one
+  that fails is reported and retried as itself. Protocol v38: a command or
+  daemon of v37 is refused.
 - A file a failed write had made was looked at and then removed by its
   path: a link put on the way between the two had another file of that
   name removed. It is removed in the folder that holds it.

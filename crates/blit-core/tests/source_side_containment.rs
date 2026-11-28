@@ -2251,9 +2251,11 @@ fn rewriting_source(
     })
 }
 
-/// A13: a second manifest entry for a text path already seen is reported
-/// as a lossy-name collision — the first wins and lands, nothing is
-/// overwritten, the session completes.
+/// A13, manifest-key-display-text: a manifest that names one exact name
+/// twice is still refused — the second entry is reported, the first wins and
+/// lands, nothing is overwritten, the session completes. (Two names that
+/// only show as one text are two entries: see
+/// `assert_two_headers_of_one_text_are_two_entries`.)
 async fn assert_duplicate_manifest_path_is_reported_once(carrier: Carrier) {
     let tmp = tempfile::tempdir().unwrap();
     let src_root = tmp.path().join("src");
@@ -2267,13 +2269,11 @@ async fn assert_duplicate_manifest_path_is_reported_once(carrier: Carrier) {
             ("ok.bin", patterned(BIG, 8), 1_600_000_012),
         ],
     );
-    // The duplicate names other bytes than the first (review
-    // cr-jl3afix1-1: two names that collapse to one text are two files);
-    // it is never granted, so they need not exist.
+    // The duplicate is the same name again, with other contents.
     let source = rewriting_source(src_root.clone(), |header| {
         if header.relative_path == "dup.bin" {
             let mut second = header.clone();
-            second.raw_relative_path = Some(b"dup\xff.bin".to_vec());
+            second.size += 1;
             vec![header, second]
         } else {
             vec![header]
@@ -2292,9 +2292,8 @@ async fn assert_duplicate_manifest_path_is_reported_once(carrier: Carrier) {
     let failures = failures_from_wire(&summary.failures);
     assert_eq!(failures[0].relative_path, "dup.bin");
     assert_eq!(
-        failures[0].raw_relative_path.as_deref(),
-        Some(&b"dup\xff.bin"[..]),
-        "the failure names the rejected entry by its own bytes"
+        failures[0].raw_relative_path, None,
+        "the failure names the entry by its exact name: its text"
     );
     assert!(
         failures[0]
@@ -2685,12 +2684,10 @@ fn a_shard_member_stat_failure_is_reported_as_a_metadata_failure() {
         .starts_with("source: cannot open: EACCES"));
 }
 
-/// cr-ssc5-1: a source that emits two manifest headers collapsing to one
-/// text path (two distinct files whose names differ only in bytes the
-/// text cannot represent). The destination keeps the first and reports
-/// the second; the source must resolve the granted need to the FIRST
-/// header too — never send the second file's bytes under the first's
-/// name.
+/// cr-ssc5-1, manifest-key-display-text: a source that emits two manifest
+/// headers of one text (two distinct files whose names differ in their
+/// bytes). They are two entries: the source resolves each need to its own
+/// header — never sends one file's bytes under the other's name.
 struct DuplicatingSource {
     inner: FsTransferSource,
 }
@@ -2750,7 +2747,7 @@ impl TransferSource for DuplicatingSource {
     }
 }
 
-async fn assert_first_header_wins_at_the_source(carrier: Carrier) {
+async fn assert_two_headers_of_one_text_are_two_entries(carrier: Carrier) {
     for initiator_role in [TransferRole::Source, TransferRole::Destination] {
         let tmp = tempfile::tempdir().unwrap();
         let src_root = tmp.path().join("src");
@@ -2780,36 +2777,45 @@ async fn assert_first_header_wins_at_the_source(carrier: Carrier) {
         let summary = sr.unwrap_or_else(|e| panic!("source must complete ({carrier:?}): {e:#}"));
         let dest = dr.unwrap_or_else(|e| panic!("destination must complete ({carrier:?}): {e:#}"));
         assert_eq!(summary, dest.summary);
-        assert_eq!(
-            summary.files_failed, 1,
-            "exactly the duplicate is reported ({carrier:?}): {:?}",
-            summary.failures
-        );
-        assert!(
-            summary.failures[0]
-                .reason
-                .starts_with("source: duplicate manifest path"),
-            "{:?}",
-            summary.failures
-        );
         let landed = collect_tree(&dst_root);
         assert_eq!(
             landed["dup.bin"], first,
-            "the FIRST header's bytes land under the text ({carrier:?}), never the second's"
+            "the first header's bytes land under its own name ({carrier:?})"
         );
         assert_eq!(landed["other.bin"], patterned(BIG, 3));
-        assert_eq!(landed.len(), 2, "{:?}", landed.keys());
+        if blit_core::raw_name::destination_can_store_raw_names() {
+            // The second is its own entry: its own bytes, at its own name.
+            assert_eq!(
+                summary.files_failed, 0,
+                "neither is refused as the other ({carrier:?}): {:?}",
+                summary.failures
+            );
+            assert_eq!(
+                landed["dup2.bin"], second,
+                "the second header's bytes land at its own name ({carrier:?})"
+            );
+            assert_eq!(landed.len(), 3, "{:?}", landed.keys());
+        } else {
+            // A destination that cannot make a name from bytes reports the
+            // second, as for any name given by its bytes.
+            assert_eq!(summary.files_failed, 1, "{:?}", summary.failures);
+            assert_eq!(
+                summary.failures[0].reason,
+                blit_core::raw_name::DESTINATION_CANNOT_STORE_REASON
+            );
+            assert_eq!(landed.len(), 2, "{:?}", landed.keys());
+        }
     }
 }
 
 #[tokio::test]
-async fn in_stream_first_header_wins_at_the_source_on_a_lossy_collision() {
-    assert_first_header_wins_at_the_source(Carrier::InStream).await;
+async fn in_stream_two_headers_of_one_text_are_two_entries_at_the_source() {
+    assert_two_headers_of_one_text_are_two_entries(Carrier::InStream).await;
 }
 
 #[tokio::test]
-async fn data_plane_first_header_wins_at_the_source_on_a_lossy_collision() {
-    assert_first_header_wins_at_the_source(Carrier::DataPlane).await;
+async fn data_plane_two_headers_of_one_text_are_two_entries_at_the_source() {
+    assert_two_headers_of_one_text_are_two_entries(Carrier::DataPlane).await;
 }
 
 /// cr-ssc5-2 (byte-keyed destinations only): a resume grant for a
@@ -2886,6 +2892,77 @@ async fn in_stream_resume_hashes_the_raw_named_destination_file() {
 #[tokio::test]
 async fn data_plane_resume_hashes_the_raw_named_destination_file() {
     assert_resume_hashes_the_raw_path(Carrier::DataPlane).await;
+}
+
+/// manifest-key-display-text (byte-keyed destinations only): two names
+/// that show as one text, both resumed from partials of their own, each
+/// compared a window at a time — the source asking for each later window
+/// by the file's exact name, the destination answering it by that name,
+/// every block and every completion naming it so — finish each with its own
+/// bytes, both counted resumed. Keyed by the text, the second was refused at
+/// intake; and a window, a block or a completion that named its file by the
+/// text alone found no grant, or its twin's.
+#[cfg(all(unix, not(target_os = "macos")))]
+async fn assert_twins_resume_each_from_its_own_partial(carrier: Carrier) {
+    use std::os::unix::ffi::OsStrExt as _;
+    // 40 blocks a file: past the first window of 16, so later windows are
+    // asked for; the partial is the first 36 of them.
+    const BLOCKS: usize = 40;
+    let size = BLOCKS * RESUME_BS as usize;
+    for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_root = tmp.path().join("src");
+        let dst_root = tmp.path().join("dst");
+        std::fs::create_dir_all(&src_root).unwrap();
+        std::fs::create_dir_all(&dst_root).unwrap();
+        let twins: [(&[u8], Vec<u8>); 2] = [
+            (b"t\x80.bin", patterned(size, 21)),
+            (b"t\x81.bin", patterned(size, 22)),
+        ];
+        for (name, content) in &twins {
+            let name = std::ffi::OsStr::from_bytes(name);
+            std::fs::write(src_root.join(name), content).unwrap();
+            // Its own partial: its first 36 blocks.
+            std::fs::write(
+                dst_root.join(name),
+                &content[..(BLOCKS - 4) * RESUME_BS as usize],
+            )
+            .unwrap();
+        }
+        let source: Arc<dyn TransferSource> = Arc::new(FsTransferSource::new(src_root.clone()));
+        let (sr, dr) = run_with(
+            resume_open_for(initiator_role, carrier),
+            carrier,
+            source,
+            dst_root.clone(),
+        )
+        .await;
+        let summary = sr.unwrap_or_else(|e| panic!("source must complete ({carrier:?}): {e:#}"));
+        let dest = dr.unwrap_or_else(|e| panic!("destination must complete ({carrier:?}): {e:#}"));
+        assert_eq!(summary, dest.summary);
+        assert_eq!(summary.files_failed, 0, "{:?}", summary.failures);
+        assert_eq!(summary.files_resumed, 2, "both resumed ({carrier:?})");
+        for (name, content) in &twins {
+            assert!(
+                std::fs::read(dst_root.join(std::ffi::OsStr::from_bytes(name))).unwrap()
+                    == *content,
+                "{:?} holds its own bytes ({carrier:?}, {initiator_role:?})",
+                std::ffi::OsStr::from_bytes(name)
+            );
+        }
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_stream_twins_resume_each_from_its_own_partial() {
+    assert_twins_resume_each_from_its_own_partial(Carrier::InStream).await;
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn data_plane_twins_resume_each_from_its_own_partial() {
+    assert_twins_resume_each_from_its_own_partial(Carrier::DataPlane).await;
 }
 
 /// cr-ssc5-5 (byte-keyed destinations only): a mirror of a raw-named

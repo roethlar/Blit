@@ -65,6 +65,8 @@ pub fn delegated_summary_from_session(
         left_in_place_raw: summary.left_in_place_raw.clone(),
         removed_incomplete: summary.removed_incomplete.clone(),
         removed_incomplete_truncated: summary.removed_incomplete_truncated,
+        // manifest-key-display-text: and those whose names are not text.
+        removed_incomplete_raw: summary.removed_incomplete_raw.clone(),
         // cr-uv3-1: the source daemon's ticket, for the CLI to present.
         source_ticket: summary.source_ticket.clone(),
         // cr-ecm13-3: the bytes of the failed names that are not text.
@@ -125,6 +127,7 @@ mod tests {
             left_in_place_raw: Vec::new(),
             removed_incomplete: Vec::new(),
             removed_incomplete_truncated: false,
+            removed_incomplete_raw: Vec::new(),
             failed_paths_unread: Vec::new(),
             clashes: Vec::new(),
             clashes_truncated: false,
@@ -288,6 +291,9 @@ mod tests {
             let raw = raw_name("k", at);
             contained.record_failure_leaving(text_of(&raw), Some(raw), reason.clone(), true);
             contained.mark_removed_incomplete(text_name("m", at));
+            // manifest-key-display-text: and the removed list's raw twin.
+            let raw = raw_name("q", at);
+            contained.mark_removed_incomplete(EntryName::owned(text_of(&raw), Some(raw)));
         }
         // Clashes, both names whole with their bytes.
         for at in 0..100 {
@@ -304,14 +310,13 @@ mod tests {
             });
         }
         // As the session's construction site does.
-        let contained = contained.named_raw(|_| None);
         let (failed_paths, failed_paths_raw, failed_paths_truncated) =
             contained.wire_failed_identities();
         let failed_paths_unread = contained.wire_failed_unread(&failed_paths, &failed_paths_raw);
         let failures = contained.wire_failures_linked(&failed_paths, &failed_paths_raw);
         let (left_in_place, left_in_place_raw, left_in_place_truncated) =
             contained.wire_left_account(&failures);
-        let (removed_incomplete, removed_incomplete_truncated) =
+        let (removed_incomplete, removed_incomplete_raw, removed_incomplete_truncated) =
             contained.wire_removed_incomplete();
         let (clashes, clashes_truncated) = contained.wire_clashes();
         // Every failed entry's place another name's, both of its names whole.
@@ -346,6 +351,7 @@ mod tests {
             clashes,
             clashes_truncated,
             failed_paths_place,
+            removed_incomplete_raw,
         };
         // Each list really is at its ceiling: cut by its own bound.
         assert!(summary.failed_paths_truncated, "the failed paths are cut");
@@ -391,7 +397,7 @@ mod tests {
         let part = |each: TransferSummary| each.encoded_len();
         eprintln!(
             "worst-case lists: failures {}, failed paths {} + raw {} + unread {}, left in place \
-             {} + raw {}, removed {}, clashes {}, places {}",
+             {} + raw {}, removed (with raw) {}, clashes {}, places {}",
             part(TransferSummary {
                 failures: summary.failures.clone(),
                 ..TransferSummary::default()
@@ -418,6 +424,7 @@ mod tests {
             }),
             part(TransferSummary {
                 removed_incomplete: summary.removed_incomplete.clone(),
+                removed_incomplete_raw: summary.removed_incomplete_raw.clone(),
                 ..TransferSummary::default()
             }),
             part(TransferSummary {

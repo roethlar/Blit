@@ -492,10 +492,10 @@ pub async fn execute_sink_pipeline_elastic(
                         .prepare_payload(payload)
                         .await
                         .context("preparing payload")?;
-                    let files: Vec<String> = match &prepared {
-                        PreparedPayload::File(h) => vec![h.relative_path.clone()],
+                    let files: Vec<EntryName> = match &prepared {
+                        PreparedPayload::File(h) => vec![EntryName::of_header(h)],
                         PreparedPayload::TarShard { headers, .. } => {
-                            headers.iter().map(|h| h.relative_path.clone()).collect()
+                            headers.iter().map(EntryName::of_header).collect()
                         }
                         // Raw resume-block payloads patch existing files;
                         // no file-completion event from one-block-at-a-
@@ -509,9 +509,9 @@ pub async fn execute_sink_pipeline_elastic(
                         // ssc-4: a skipped preparation completes nothing.
                         | PreparedPayload::Skipped(_) => Vec::new(),
                     };
-                    let resumed_file: Option<String> = match &prepared {
+                    let resumed_file: Option<EntryName> = match &prepared {
                         PreparedPayload::ResumeFile { header, .. } => {
-                            Some(header.relative_path.clone())
+                            Some(EntryName::of_header(header))
                         }
                         _ => None,
                     };
@@ -540,7 +540,7 @@ pub async fn execute_sink_pipeline_elastic(
                         // JOB_LOGS jl-2: a file this payload failed is
                         // reported as failed, with its reason, so a run's
                         // log names it as it happens on this lane too.
-                        for name in &files {
+                        for name in files {
                             p.report_file_outcome(name, &outcome).await;
                         }
                         // A resumed file finishes like any other (w6-1:
@@ -552,7 +552,7 @@ pub async fn execute_sink_pipeline_elastic(
                         // one phase, and reporting both would double it.
                         if let Some(name) = resumed_file {
                             p.report_payload(0, outcome.bytes_written);
-                            p.report_file_outcome(&name, &outcome).await;
+                            p.report_file_outcome(name, &outcome).await;
                         }
                     }
                     let mut t = total.lock().unwrap();
@@ -1221,6 +1221,7 @@ pub async fn execute_sink_pipeline_elastic(
 // Receive pipeline — symmetric counterpart of execute_sink_pipeline.
 // =====================================================================
 
+use crate::entry_name::EntryName;
 use crate::generated::FileHeader;
 use eyre::bail;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -1530,7 +1531,11 @@ pub(crate) async fn execute_receive_pipeline_with_phase<R: AsyncRead + Unpin + S
                 if let Some(p) = progress {
                     p.report_payload(0, outcome.bytes_written);
                     // A per-file failure is not a completion.
-                    p.report_file_outcome(&header.relative_path, &outcome).await;
+                    p.report_file_outcome(
+                        EntryName::owned(header.relative_path, header.raw_relative_path),
+                        &outcome,
+                    )
+                    .await;
                 }
                 total.merge(&outcome);
             }
@@ -1539,15 +1544,18 @@ pub(crate) async fn execute_receive_pipeline_with_phase<R: AsyncRead + Unpin + S
                 // file. The sink moves the need to Failed (a need that is
                 // not Granted is a protocol violation there) and reports
                 // the file; nothing else about the record exists.
-                let path = read_string(socket).await?;
+                // manifest-key-display-text: the record names its entry by
+                // its exact bytes.
+                let name = read_name(socket).await?;
+                let path = name.text.clone();
                 let reason = read_reason(socket)
                     .await
                     .map_err(|e| e.wrap_err(super::faulted_path::FaultedPath(path.clone())))?;
                 if let Some(p) = progress {
-                    p.report_file_failed(path.clone(), reason.clone()).await;
+                    p.report_file_failed(name.clone(), reason.clone()).await;
                 }
                 let outcome = sink
-                    .skip_record(&path, &reason)
+                    .skip_record(&name, &reason)
                     .await
                     .with_context(|| format!("skipping {path}"))?;
                 total.merge(&outcome);
@@ -1565,8 +1573,8 @@ pub(crate) async fn execute_receive_pipeline_with_phase<R: AsyncRead + Unpin + S
                 // Capture member paths for the per-file lane before the
                 // payload takes ownership; skip the allocation when no
                 // one is listening (the daemon receive path).
-                let member_paths: Option<Vec<String>> =
-                    progress.map(|_| headers.iter().map(|h| h.relative_path.clone()).collect());
+                let member_paths: Option<Vec<EntryName>> =
+                    progress.map(|_| headers.iter().map(EntryName::of_header).collect());
                 let payload = PreparedPayload::TarShard {
                     headers,
                     data,
@@ -1615,7 +1623,7 @@ pub(crate) async fn execute_receive_pipeline_with_phase<R: AsyncRead + Unpin + S
                     // were never transferred file content either.
                     p.report_payload(0, outcome.bytes_written);
                     for path in member_paths.unwrap_or_default() {
-                        p.report_file_outcome(&path, &outcome).await;
+                        p.report_file_outcome(path, &outcome).await;
                     }
                 }
                 total.merge(&outcome);
@@ -1632,9 +1640,9 @@ pub(crate) async fn execute_receive_pipeline_with_phase<R: AsyncRead + Unpin + S
                 // BLOCK_COMPLETE.
                 resume_open = true;
                 loop {
-                    let (path, offset, bytes) = block;
+                    let (name, offset, bytes) = block;
                     let payload = PreparedPayload::FileBlock {
-                        relative_path: path,
+                        name,
                         offset,
                         bytes,
                     };
@@ -1669,7 +1677,8 @@ pub(crate) async fn execute_receive_pipeline_with_phase<R: AsyncRead + Unpin + S
             }
             DATA_PLANE_RECORD_BLOCK_COMPLETE => {
                 resume_open = false;
-                let path = read_string(socket).await?;
+                let name = read_name(socket).await?;
+                let path = name.text.clone();
                 // otp-7b-2 (review G3): completion-metadata read failures
                 // name the file the record already identified.
                 let tag =
@@ -1695,20 +1704,20 @@ pub(crate) async fn execute_receive_pipeline_with_phase<R: AsyncRead + Unpin + S
                 // moves the resume grant to Failed).
                 if let Some(reason) = read_status(socket).await.map_err(tag)? {
                     let outcome = sink
-                        .fail_resume_record(&path, &reason)
+                        .fail_resume_record(&name, &reason)
                         .await
                         .with_context(|| format!("failing resume record {path}"))?;
                     // cr-ecm34-4: reported as the sink settled it — what
                     // the destination left goes with it.
                     if let Some(p) = progress {
-                        p.report_file_outcome(&path, &outcome).await;
+                        p.report_file_outcome(name, &outcome).await;
                     }
                     total.merge(&outcome);
                     continue;
                 }
-                let path_for_progress = progress.map(|_| path.clone());
+                let name_for_progress = progress.map(|_| name.clone());
                 let payload = PreparedPayload::FileBlockComplete {
-                    relative_path: path,
+                    name,
                     total_size,
                     mtime_seconds: mtime,
                     permissions: perms,
@@ -1725,10 +1734,10 @@ pub(crate) async fn execute_receive_pipeline_with_phase<R: AsyncRead + Unpin + S
                     if outcome.bytes_written > 0 {
                         p.report_payload(0, outcome.bytes_written);
                     }
-                    let path = path_for_progress.unwrap_or_default();
+                    let name = name_for_progress.unwrap_or_default();
                     // A finalization the sink refused (its patch failed, or
                     // the truncate/stamp did) is not a completion.
-                    p.report_file_outcome(&path, &outcome).await;
+                    p.report_file_outcome(name, &outcome).await;
                 }
                 total.merge(&outcome);
             }
@@ -1740,9 +1749,12 @@ pub(crate) async fn execute_receive_pipeline_with_phase<R: AsyncRead + Unpin + S
     Ok(total)
 }
 
-/// One BLOCK record after its tag: its path, offset and bytes.
-async fn read_block_body<R: AsyncRead + Unpin>(socket: &mut R) -> Result<(String, u64, Vec<u8>)> {
-    let path = read_string(socket).await?;
+/// One BLOCK record after its tag: its entry's name, offset and bytes.
+async fn read_block_body<R: AsyncRead + Unpin>(
+    socket: &mut R,
+) -> Result<(EntryName, u64, Vec<u8>)> {
+    let name = read_name(socket).await?;
+    let path = name.text.clone();
     // otp-7b-2 (review G3): once the record names its file, every failure
     // inside it does too.
     let offset = read_u64(socket)
@@ -1770,7 +1782,7 @@ async fn read_block_body<R: AsyncRead + Unpin>(socket: &mut R) -> Result<(String
             // otp-7b-2: a socket break mid-block names its file.
             e.wrap_err(super::faulted_path::FaultedPath(path.clone()))
         })?;
-    Ok((path, offset, bytes))
+    Ok((name, offset, bytes))
 }
 
 async fn read_u32<R: AsyncRead + Unpin>(socket: &mut R) -> Result<u32> {
@@ -1812,7 +1824,12 @@ const MAX_WIRE_TAR_SHARD_BYTES: usize =
 /// exceed what this receive-side bound accepts.
 pub(crate) const MAX_WIRE_BLOCK_BYTES: usize = 64 * 1024 * 1024;
 
-async fn read_string<R: AsyncRead + Unpin>(socket: &mut R) -> Result<String> {
+/// manifest-key-display-text (contract 38): an entry's name on a data-plane
+/// record — `[len:4][bytes]`, its exact bytes: the text's where its name is
+/// text, its own where it is not. Read as the name, never as a text that
+/// must decode: two names that show as one text are two entries. The
+/// receiver holds it to the name its manifest granted.
+async fn read_name<R: AsyncRead + Unpin>(socket: &mut R) -> Result<EntryName> {
     let len = read_u32(socket).await? as usize;
     if len > MAX_WIRE_PATH_LEN {
         bail!(
@@ -1825,27 +1842,32 @@ async fn read_string<R: AsyncRead + Unpin>(socket: &mut R) -> Result<String> {
     socket
         .read_exact(&mut buf)
         .await
-        .context("reading string bytes")?;
-    String::from_utf8(buf).context("invalid UTF-8 in data-plane string")
+        .context("reading name bytes")?;
+    Ok(EntryName::from_exact(buf))
+}
+
+/// A data-plane record's name as the header a sink takes: its text (the
+/// text nearest its bytes where it is not text) and its bytes.
+fn header_named(name: EntryName) -> FileHeader {
+    FileHeader {
+        relative_path: name.text,
+        raw_relative_path: name.raw,
+        ..FileHeader::default()
+    }
 }
 
 async fn read_file_header<R: AsyncRead + Unpin>(socket: &mut R) -> Result<FileHeader> {
-    let path = read_string(socket).await?;
+    let name = read_name(socket).await?;
+    let path = name.text.clone();
     // Validate at the wire boundary — rejects ../, absolute paths,
     // Windows drive prefixes, UNC, NUL bytes. Sinks re-validate via
     // `safe_join` (defense in depth), but failing here keeps unsafe
     // headers out of the FileHeader stream entirely.
     crate::path_safety::validate_wire_path(&path)
         .with_context(|| format!("rejecting wire file header path {:?}", path))?;
-    Ok(FileHeader {
-        relative_path: path,
-        size: 0, // populated by caller from the file_size field on the wire
-        mtime_seconds: 0,
-        permissions: 0,
-        checksum: vec![],
-        windows_metadata: None,
-        raw_relative_path: None,
-    })
+    // size, mtime and permissions are populated by the caller from the
+    // record's own fields.
+    Ok(header_named(name))
 }
 
 async fn read_tar_shard<R: AsyncRead + Unpin>(
@@ -1872,14 +1894,16 @@ async fn read_tar_shard_with_header_budget<R: AsyncRead + Unpin>(
         .checked_sub(std::mem::size_of::<u32>())
         .ok_or_else(|| eyre!("tar-shard aggregate header budget is too small"))?;
     for _ in 0..count {
-        let path = read_string(socket).await?;
+        let name = read_name(socket).await?;
+        let path = name.text.clone();
+        let name_len = name.exact().len();
         crate::path_safety::validate_wire_path(&path)
             .with_context(|| format!("rejecting wire tar shard header path {:?}", path))?;
         let size = read_u64(socket).await?;
         let mtime = read_i64(socket).await?;
         let permissions = read_u32(socket).await?;
         let fixed_bytes = std::mem::size_of::<u32>()
-            + path.len()
+            + name_len
             + std::mem::size_of::<u64>()
             + std::mem::size_of::<i64>()
             + std::mem::size_of::<u32>();
@@ -1893,13 +1917,11 @@ async fn read_tar_shard_with_header_budget<R: AsyncRead + Unpin>(
             .checked_sub(metadata_wire_bytes)
             .ok_or_else(|| eyre!("tar-shard headers exceed aggregate byte cap"))?;
         headers.push(FileHeader {
-            relative_path: path,
             size,
             mtime_seconds: mtime,
             permissions,
-            checksum: vec![],
             windows_metadata,
-            raw_relative_path: None,
+            ..header_named(name)
         });
     }
     let tar_size = read_u64(socket).await?;
@@ -2699,7 +2721,7 @@ mod tests {
             events[0]
         );
         assert!(
-            matches!(&events[1], ProgressEvent::FileComplete { path } if path == "dir/a.txt"),
+            matches!(&events[1], ProgressEvent::FileComplete { path, .. } if path == "dir/a.txt"),
             "second event must be the byteless completion: {:?}",
             events[1]
         );
@@ -2736,8 +2758,10 @@ mod tests {
             &events[0],
             ProgressEvent::Payload { files: 0, bytes: 7 }
         ));
-        assert!(matches!(&events[1], ProgressEvent::FileComplete { path } if path == "a.txt"));
-        assert!(matches!(&events[2], ProgressEvent::FileComplete { path } if path == "sub/b.txt"));
+        assert!(matches!(&events[1], ProgressEvent::FileComplete { path, .. } if path == "a.txt"));
+        assert!(
+            matches!(&events[2], ProgressEvent::FileComplete { path, .. } if path == "sub/b.txt")
+        );
 
         let mut totals = ProgressTotals::default();
         for event in &events {
@@ -2768,7 +2792,7 @@ mod tests {
             &events[0],
             ProgressEvent::Payload { files: 0, bytes: 4 }
         ));
-        assert!(matches!(&events[1], ProgressEvent::FileComplete { path } if path == "f.bin"));
+        assert!(matches!(&events[1], ProgressEvent::FileComplete { path, .. } if path == "f.bin"));
 
         let mut totals = ProgressTotals::default();
         for event in &events {

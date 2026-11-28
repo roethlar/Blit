@@ -109,6 +109,19 @@ pub struct ExtractedFile {
     pub windows_metadata: Option<WindowsFileMetadata>,
 }
 
+impl ExtractedFile {
+    /// manifest-key-display-text: the member's exact name — its text, and
+    /// its bytes where it is not text.
+    pub fn name(&self) -> crate::entry_name::EntryName {
+        crate::entry_name::EntryName::of(&self.rel, self.raw.as_deref())
+    }
+
+    /// [`Self::name`], taking the member's own text and bytes.
+    pub fn into_name(self) -> crate::entry_name::EntryName {
+        crate::entry_name::EntryName::owned(self.rel, self.raw)
+    }
+}
+
 /// Walk a tar-shard buffer and return validated `ExtractedFile`s
 /// ready to write. Does not touch the filesystem itself — callers
 /// invoke `write_extracted_file` (or roll their own write loop, e.g.
@@ -119,12 +132,28 @@ pub fn safe_extract_tar_shard(
     dst_root: &Path,
     options: &TarShardExtractOptions,
 ) -> Result<Vec<ExtractedFile>> {
-    let mut expected: HashMap<String, FileHeader> = expected_headers
-        .into_iter()
-        .map(|h| (h.relative_path.clone(), h))
-        .collect();
+    // manifest-key-display-text: an archive member is named by its text,
+    // and two names that show as one text are two members. Each text keeps
+    // its headers in the order they were packed — the packer appends the
+    // members of a shard in its header order — so the n-th member of a text
+    // is the n-th header of that text, with its own bytes.
+    // (`twins` holds a text's later headers, in order — kept apart so the
+    // common shard, every text once, pays nothing more than one map.)
+    let expected_count = expected_headers.len();
+    let mut expected: HashMap<String, FileHeader> = HashMap::with_capacity(expected_count);
+    let mut twins: HashMap<String, std::collections::VecDeque<FileHeader>> = HashMap::new();
+    for header in expected_headers {
+        if expected.contains_key(&header.relative_path) {
+            twins
+                .entry(header.relative_path.clone())
+                .or_default()
+                .push_back(header);
+        } else {
+            expected.insert(header.relative_path.clone(), header);
+        }
+    }
 
-    let mut out: Vec<ExtractedFile> = Vec::with_capacity(expected.len());
+    let mut out: Vec<ExtractedFile> = Vec::with_capacity(expected_count);
 
     let mut archive = Archive::new(Cursor::new(buffer));
     let entries = archive.entries().context("reading tar shard entries")?;
@@ -152,6 +181,14 @@ pub fn safe_extract_tar_shard(
         let header = expected.remove(&rel_string).ok_or_else(|| {
             eyre!("tar shard produced unexpected entry '{rel_string}' (not in manifest)")
         })?;
+        // The next header of this text, if there is one, is the next member
+        // of it.
+        if let Some(next) = twins
+            .get_mut(&rel_string)
+            .and_then(std::collections::VecDeque::pop_front)
+        {
+            expected.insert(rel_string.clone(), next);
+        }
         crate::windows_metadata::validate_payload(header.windows_metadata.as_ref())
             .with_context(|| format!("validating Windows metadata for {rel_string:?}"))?;
 
@@ -297,14 +334,17 @@ pub fn write_extracted_file(file: &ExtractedFile) -> Result<()> {
 /// and recovered before the shard finished would otherwise have its
 /// root-caused error reclassified as that one member's failure.
 pub fn write_extracted_shard(dst_root: &Path, files: &[ExtractedFile]) -> Result<SinkOutcome> {
-    let results: Vec<(String, super::sink::ClassifiedMember<()>)> = files
+    let results: Vec<(
+        crate::entry_name::EntryName,
+        super::sink::ClassifiedMember<()>,
+    )> = files
         .iter()
         .map(|file| {
             let written = write_extracted_file(file)
                 .map(|()| (file.size, ()))
                 .map_err(super::sink::FailedWrite::from);
             (
-                file.rel.clone(),
+                file.name(),
                 super::sink::classify_shard_member(dst_root, &file.rel, written),
             )
         })

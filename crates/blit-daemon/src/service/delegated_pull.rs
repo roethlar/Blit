@@ -726,7 +726,10 @@ mod tests {
         );
         byte_progress.report(1024);
         job_progress.report_destination_event(
-            &blit_core::remote::transfer::ProgressEvent::FileComplete { path: "a".into() },
+            &blit_core::remote::transfer::ProgressEvent::FileComplete {
+                path: "a".into(),
+                raw: None,
+            },
         );
         tokio::time::advance(Duration::from_millis(100)).await;
         tokio::task::yield_now().await;
@@ -742,7 +745,10 @@ mod tests {
 
         byte_progress.report(512);
         job_progress.report_destination_event(
-            &blit_core::remote::transfer::ProgressEvent::FileComplete { path: "b".into() },
+            &blit_core::remote::transfer::ProgressEvent::FileComplete {
+                path: "b".into(),
+                raw: None,
+            },
         );
         finish_tx.send("done").expect("finish relay");
         assert_eq!(relay.await.expect("relay task"), "done");

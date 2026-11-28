@@ -670,7 +670,7 @@ mod tests {
     }
 
     /// Review cr-jl1a-1: a name that is not valid UTF-8 is logged with its
-    /// exact bytes — from the manifest's raw name, the summary's own bytes,
+    /// exact bytes — from its event's own bytes, the summary's own bytes,
     /// and the mirror pass's own path — so two such names never read the
     /// same.
     #[tokio::test]
@@ -682,18 +682,10 @@ mod tests {
         log.start(Role::Destination, run_info(), None);
         let lossy = "caf\u{fffd}.txt".to_string();
         for event in [
-            ProgressEvent::RawName {
-                path: lossy.clone(),
-                raw: b"caf\xe9.txt".to_vec(),
-            },
-            // A second name collapsing to the same text never replaces the
-            // first, as at both ends.
-            ProgressEvent::RawName {
-                path: lossy.clone(),
-                raw: b"caf\xe8.txt".to_vec(),
-            },
+            // manifest-key-display-text: the event carries the name's bytes.
             ProgressEvent::FileComplete {
                 path: lossy.clone(),
+                raw: Some(b"caf\xe9.txt".to_vec()),
             },
             ProgressEvent::Deleted {
                 path: "old\u{fffd}/".into(),

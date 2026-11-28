@@ -42,6 +42,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch};
 
 use crate::copy::DEFAULT_BLOCK_SIZE;
+use crate::entry_name::EntryName;
 use crate::generated::transfer_frame::Frame;
 use crate::generated::{
     session_error, BlockHashList, BlockTransfer, BlockTransferComplete, CapacityProfile,
@@ -322,7 +323,23 @@ use transport::{FrameRx, FrameTransport, FrameTx};
 /// an entry's place since the comparison fails that entry alone, where it
 /// ended the session (tf-2b); and a mirror removes each entry by its name
 /// in the directory that holds it (tf-2c).
-pub const CONTRACT_VERSION: u32 = 37;
+/// v38: an entry is known by its exact name (manifest-key-display-text,
+/// D-2026-11-24-1: a display string is never an identity) — its text, and
+/// its bytes where its name is not text — from the manifest to the summary.
+/// Two names that are not text and show as one text (`x` + byte `80`, `x` +
+/// byte `81`) are two entries: the destination's manifest intake refuses
+/// only a name it has seen exactly, and every message that names an entry
+/// names it exactly — `NeedEntry`, `BlockHashList`, `ResumeWindowRequest`,
+/// `BlockTransfer` and `BlockTransferComplete` carry `raw_relative_path`
+/// where the name is not text, and every data-plane record (FILE, SKIP, a
+/// tar shard's members, BLOCK, BLOCK_COMPLETE) names its entry by its exact
+/// bytes, where it named it by its text; the summaries carry the
+/// removed-incomplete names that are not text by their bytes
+/// (`removed_incomplete_raw`). A peer of contract 37 refuses the second of
+/// two such names at intake, asks for an entry by its text alone, and reads
+/// a record's name as text that must decode: the two are refused each other
+/// before anything is written.
+pub const CONTRACT_VERSION: u32 = 38;
 
 /// cr-g3fix6-2: ceiling on one `ManifestPruned` frame's encoded paths. The
 /// pruned set scales with the excluded entries, so it rides as many frames
@@ -1734,6 +1751,25 @@ pub async fn run_source(
 /// A manifest entry's name by its own bytes (cr-ecm14-1): the exact ones
 /// when it is not text, its text's otherwise. Two entries of one text are
 /// two names here.
+/// manifest-key-display-text: the exact name a need names its entry by.
+fn entry_exact(entry: &NeedEntry) -> &[u8] {
+    crate::entry_name::exact_of(&entry.relative_path, entry.raw_relative_path.as_deref())
+}
+
+/// The exact name a list of a resumed file's hashes names its entry by.
+fn list_exact(list: &BlockHashList) -> &[u8] {
+    crate::entry_name::exact_of(&list.relative_path, list.raw_relative_path.as_deref())
+}
+
+/// How a message names an entry, for a person: its text, and its bytes
+/// where its name is not text (two such names can show as one text).
+fn shown_wire_name(text: &str, raw: Option<&[u8]>) -> String {
+    match raw {
+        Some(raw) => format!("{text} [bytes {}]", crate::raw_name::escape_raw(raw)),
+        None => text.to_string(),
+    }
+}
+
 fn own_name(header: &FileHeader) -> &[u8] {
     match header.raw_relative_path.as_deref() {
         Some(raw) if !raw.is_empty() => raw,
@@ -2091,7 +2127,7 @@ async fn drive_source(
     // grant it received instead. Take it here so the send half owns it.
     let responder_data_plane = negotiated.responder_data_plane.take();
     let (mut tx, rx) = transport.split();
-    let sent: Arc<StdMutex<HashMap<String, FileHeader>>> = Arc::default();
+    let sent: Arc<StdMutex<HashMap<EntryName, FileHeader>>> = Arc::default();
     // Set by the send half immediately before ManifestComplete is handed to
     // the ordered transport. FrameTx::send enqueues asynchronously, so the
     // peer can receive the frame and answer before the send future resumes;
@@ -2170,7 +2206,7 @@ async fn drive_source(
 /// half. Terminates on summary, error, close, or violation.
 async fn source_recv_half(
     mut rx: Box<dyn FrameRx>,
-    sent: Arc<StdMutex<HashMap<String, FileHeader>>>,
+    sent: Arc<StdMutex<HashMap<EntryName, FileHeader>>>,
     manifest_sent: Arc<AtomicBool>,
     resume_session: bool,
     progress: Option<RemoteTransferProgress>,
@@ -2224,7 +2260,7 @@ async fn source_recv_half(
                         let mut sent = sent.lock().expect("sent-manifest lock poisoned");
                         let wait = wait_started.elapsed();
                         let map_op_started = probe.start();
-                        let header = sent.remove(&entry.relative_path);
+                        let header = sent.remove(entry_exact(&entry));
                         let map_op = map_op_started.elapsed();
                         drop(sent);
                         probe.note_need_resolve(wait, map_op, header.is_some());
@@ -2232,22 +2268,13 @@ async fn source_recv_half(
                     } else {
                         sent.lock()
                             .expect("sent-manifest lock poisoned")
-                            .remove(&entry.relative_path)
+                            .remove(entry_exact(&entry))
                     };
                     match header {
                         Some(h) => {
-                            // Review cr-jl1a-1: a job log names a raw-named
-                            // file by its exact bytes. cr-ecm41-3: those of
-                            // the header granted, as it is asked for, and before the need is
-                            // counted. Told as the manifest went out, for whichever header of
-                            // a text was then first in the map, a sibling
-                            // listed after a request had taken the granted
-                            // one out was told too, and its bytes named the
-                            // file sent.
-                            if let (Some(p), Some(raw)) = (&progress, &h.raw_relative_path) {
-                                p.report_raw_name(h.relative_path.clone(), raw.clone())
-                                    .await;
-                            }
+                            // Review cr-jl1a-1, manifest-key-display-text: a
+                            // job log names a raw-named file by its exact
+                            // bytes — those each of its events carries.
                             // The need list is the transfer denominator. Report
                             // only after resolving the path to its retained
                             // manifest header, so both file and byte totals are
@@ -2278,7 +2305,10 @@ async fn source_recv_half(
                             let _ = events.send(SourceEvent::Fault(
                                 SessionFault::protocol_violation(format!(
                                     "need for unknown or already-needed path '{}'",
-                                    entry.relative_path
+                                    shown_wire_name(
+                                        &entry.relative_path,
+                                        entry.raw_relative_path.as_deref()
+                                    )
                                 )),
                             ));
                             return;
@@ -2390,10 +2420,10 @@ fn not_landed(summary: &TransferSummary) -> Option<Vec<Vec<u8>>> {
 /// comparing came to.
 #[derive(Default)]
 struct ResumeSendState {
-    held: HashMap<String, FileHeader>,
+    held: HashMap<EntryName, FileHeader>,
     /// Lists arrived and not yet compared: the header with a file's first.
     arrived: Vec<(Option<FileHeader>, BlockHashList)>,
-    comparing: HashMap<String, ResumeComparing>,
+    comparing: HashMap<EntryName, ResumeComparing>,
     ready: Vec<(FileHeader, crate::remote::transfer::resume_diff::ResumePlan)>,
 }
 
@@ -2503,7 +2533,7 @@ async fn source_send_half(
     responder_data_plane: Option<data_plane::ResponderDataPlane>,
     tx: &mut Box<dyn FrameTx>,
     source: Arc<dyn TransferSource>,
-    sent: Arc<StdMutex<HashMap<String, FileHeader>>>,
+    sent: Arc<StdMutex<HashMap<EntryName, FileHeader>>>,
     manifest_sent: &AtomicBool,
     mut events: mpsc::UnboundedReceiver<SourceEvent>,
     mut fault_signal: watch::Receiver<Option<SessionFault>>,
@@ -2803,10 +2833,12 @@ async fn source_send_half(
                     let wait = wait_started.elapsed();
                     let map_op_started = probe.start();
                     // cr-ssc5-1: first wins, as at the destination — a second
-                    // header collapsing to the same text is reported there and
-                    // never granted, so this end must keep resolving the text
-                    // to the header that was granted.
-                    sent.entry(header.relative_path.clone())
+                    // header of the same exact name is reported there and
+                    // never granted, so this end must keep resolving the name
+                    // to the header that was granted. manifest-key-display-text:
+                    // by the exact name, so two names that show as one text
+                    // are two entries here as there.
+                    sent.entry(EntryName::of_header(&header))
                         .or_insert_with(|| header.clone());
                     let map_op = map_op_started.elapsed();
                     drop(sent);
@@ -2814,7 +2846,7 @@ async fn source_send_half(
                 } else {
                     sent.lock()
                         .expect("sent-manifest lock poisoned")
-                        .entry(header.relative_path.clone())
+                        .entry(EntryName::of_header(&header))
                         .or_insert_with(|| header.clone());
                 }
                 // Review cr-jl1a-1: a job log names a raw-named file by its
@@ -3511,7 +3543,7 @@ async fn process_source_event(
             // HELD until its BlockHashList arrives; no duplicate is
             // possible (the receive half's sent-map removal already
             // faults a second need for the same path).
-            resume.held.insert(header.relative_path.clone(), header);
+            resume.held.insert(EntryName::of_header(&header), header);
             if let (Some(probe), Some(started)) = (small_file_probe, process_started) {
                 probe.note_need_handler_work(started.elapsed());
             }
@@ -3542,13 +3574,13 @@ async fn process_source_event(
                     ),
                 )));
             }
-            if let Some(header) = resume.held.remove(&list.relative_path) {
+            if let Some(header) = resume.held.remove(list_exact(&list)) {
                 resume.arrived.push((Some(header), list));
                 return Ok(());
             }
             // TRANSFER_RULINGS T3: a later window, only in answer to the
             // request this end made for it, and only once.
-            match resume.comparing.get_mut(&list.relative_path) {
+            match resume.comparing.get_mut(list_exact(&list)) {
                 Some(comparing) if comparing.awaiting => {
                     if list.block_size != comparing.block_size {
                         return Err(eyre::Report::new(SessionFault::protocol_violation(
@@ -4256,7 +4288,7 @@ async fn send_payload_records(
     // lanes against the destination's summary at close (pfc-4,
     // cr-pfc2-2) — do not add per-file filtering here, there is nothing
     // to filter against.
-    async fn report_files(progress: Option<&RemoteTransferProgress>, files: &[(String, u64)]) {
+    async fn report_files(progress: Option<&RemoteTransferProgress>, files: &[(EntryName, u64)]) {
         if let Some(p) = progress {
             for (name, size) in files {
                 p.report_payload(0, *size);
@@ -4415,7 +4447,7 @@ async fn send_payload_records(
                 report_files(
                     progress,
                     &[(
-                        header.relative_path.clone(),
+                        EntryName::of_header(&header),
                         header
                             .size
                             .saturating_add(crate::windows_metadata::payload_bytes(&header)),
@@ -4453,11 +4485,11 @@ async fn send_payload_records(
                     // Every member was skipped: no shard record at all.
                     continue;
                 }
-                let shard_files: Vec<(String, u64)> = headers
+                let shard_files: Vec<(EntryName, u64)> = headers
                     .iter()
                     .map(|h| {
                         (
-                            h.relative_path.clone(),
+                            EntryName::of_header(h),
                             h.size
                                 .saturating_add(crate::windows_metadata::payload_bytes(h)),
                         )
@@ -4558,7 +4590,8 @@ async fn advance_resume_comparison(
         resume_first_window_blocks, resume_next_window_blocks, resume_window_goes_on,
     };
     use crate::remote::transfer::resume_diff::{ResumeBlockDiff, ResumePlan};
-    let path = list.relative_path.clone();
+    let name = EntryName::of(&list.relative_path, list.raw_relative_path.as_deref());
+    let path = name.text.clone();
     let block_size = list.block_size as usize;
     let first = header.is_some();
     let mut comparing = match header {
@@ -4575,7 +4608,7 @@ async fn advance_resume_comparison(
             },
             Err(err) => {
                 if list.more {
-                    send_window_request(tx, &path, 0).await?;
+                    send_window_request(tx, &name, 0).await?;
                 }
                 resume.ready.push((
                     header,
@@ -4584,7 +4617,7 @@ async fn advance_resume_comparison(
                 return Ok(());
             }
         },
-        None => resume.comparing.remove(&path).ok_or_else(|| {
+        None => resume.comparing.remove(name.exact()).ok_or_else(|| {
             eyre::Report::new(SessionFault::internal(format!(
                 "no comparing for the window of '{path}'"
             )))
@@ -4639,7 +4672,7 @@ async fn advance_resume_comparison(
             .blocks_held
             .saturating_sub(comparing.diff.compared_blocks());
         let next = resume_next_window_blocks(comparing.asked, block_size).min(left.max(1));
-        send_window_request(tx, &path, next).await?;
+        send_window_request(tx, &name, next).await?;
         comparing.asked = next;
         comparing.awaiting = true;
         // The source's own next blocks are hashed while the destination
@@ -4647,11 +4680,11 @@ async fn advance_resume_comparison(
         if let Err(err) = comparing.diff.read_ahead(next).await {
             comparing.failed = Some(err.to_string());
         }
-        resume.comparing.insert(path, comparing);
+        resume.comparing.insert(name, comparing);
         return Ok(());
     }
     if list.more {
-        send_window_request(tx, &path, 0).await?;
+        send_window_request(tx, &name, 0).await?;
     }
     let tally = comparing.diff.tally();
     crate::remote::instrumentation::record_resume_source(
@@ -4670,11 +4703,16 @@ async fn advance_resume_comparison(
 }
 
 /// TRANSFER_RULINGS T3: ask the destination for the next `blocks` hashes of
-/// `path`, or — 0 — say this end has stopped comparing it.
-async fn send_window_request(tx: &mut Box<dyn FrameTx>, path: &str, blocks: u64) -> Result<()> {
+/// the entry `name`, or — 0 — say this end has stopped comparing it.
+async fn send_window_request(
+    tx: &mut Box<dyn FrameTx>,
+    name: &EntryName,
+    blocks: u64,
+) -> Result<()> {
     tx.send(frame(Frame::ResumeWindow(ResumeWindowRequest {
-        relative_path: path.to_string(),
+        relative_path: name.text.clone(),
         blocks: u32::try_from(blocks).unwrap_or(u32::MAX),
+        raw_relative_path: name.raw.clone(),
     })))
     .await
 }
@@ -4748,6 +4786,7 @@ async fn send_resume_block_records(
                     relative_path: header.relative_path.clone(),
                     offset,
                     content: bytes.to_vec(),
+                    raw_relative_path: header.raw_relative_path.clone(),
                 })))
                 .await?;
             }
@@ -4765,6 +4804,7 @@ async fn send_resume_block_records(
         windows_metadata: header.windows_metadata.clone(),
         ok,
         reason: failed.unwrap_or_default(),
+        raw_relative_path: header.raw_relative_path.clone(),
     })))
     .await?;
     if !ok {
@@ -4778,7 +4818,7 @@ async fn send_resume_block_records(
             0,
             stale_bytes.saturating_add(crate::windows_metadata::payload_bytes(header)),
         );
-        p.report_file_complete(header.relative_path.clone()).await;
+        p.report_file_complete(EntryName::of_header(header)).await;
     }
     Ok(())
 }
@@ -4828,19 +4868,30 @@ pub struct UnseenClash {
 
 /// The names a dry run would make where nothing stands, by folder and by
 /// their letters folded to one case ([`UnseenClash`]).
+///
+/// manifest-key-display-text: by the folder's exact bytes, and a leaf that is
+/// text by its letters folded; a leaf that is not text is folded by nothing
+/// (no filesystem folds bytes that are no text) and is not noted. By the
+/// text shown for them, `x` + byte `80` and `x` + byte `81` — one text,
+/// `x` + U+FFFD — were said to differ only in case.
 #[derive(Debug, Default)]
 struct UnseenFolds {
-    by_fold: HashMap<(String, String), Vec<crate::claims::EntryName>>,
+    by_fold: HashMap<(Vec<u8>, String), Vec<crate::claims::EntryName>>,
 }
 
 impl UnseenFolds {
     /// Note an entry the run would make where nothing stands.
     fn note(&mut self, name: crate::claims::EntryName) {
-        let (folder, leaf) = match name.text.rsplit_once('/') {
-            Some((folder, leaf)) => (folder.to_string(), leaf),
-            None => (String::new(), name.text.as_str()),
+        let exact = name.exact();
+        let (folder, leaf) = match exact.iter().rposition(|byte| *byte == b'/') {
+            Some(at) => (&exact[..at], &exact[at + 1..]),
+            None => (&exact[..0], exact),
         };
-        let names = self.by_fold.entry((folder, fold_case(leaf))).or_default();
+        let Ok(leaf) = std::str::from_utf8(leaf) else {
+            return;
+        };
+        let key = (folder.to_vec(), fold_case(leaf));
+        let names = self.by_fold.entry(key).or_default();
         if !names.contains(&name) {
             names.push(name);
         }
@@ -5853,10 +5904,12 @@ async fn destination_session_inner(
     // Contract 8 (cr-g3fix6-2): every entry the source's walk pruned because
     // an exclude named it, as the source spells it, for the deletion scope.
     let mut pruned_paths: Vec<String> = Vec::new();
-    // Contract v7 (D-F): every manifest text path seen, so a second header
-    // that collapses to the same text is reported instead of overwriting;
-    // and the raw bytes of every kept non-UTF-8 name, for the mirror pass.
-    let mut seen_manifest: HashSet<String> = HashSet::new();
+    // Contract v7 (D-F), manifest-key-display-text: every manifest name
+    // seen, by its exact name, so a second header of the same name is
+    // reported instead of overwriting — two names that only show as one
+    // text are two entries; and the raw bytes of every kept non-UTF-8 name,
+    // for the mirror pass.
+    let mut seen_manifest: HashSet<EntryName> = HashSet::new();
     let mut source_raw_files: Vec<crate::mirror_planner::RawNamedEntry> = Vec::new();
     let raw_names_storable = sink.can_store_raw_names();
 
@@ -5887,7 +5940,7 @@ async fn destination_session_inner(
     // The LOCAL carrier (otp-11) grants nothing on a wire: its apply
     // pipeline dedups manifest paths on this control-loop-local set
     // (`diff_chunk_and_apply_local`) and never enters the ledger.
-    let mut granted: HashSet<String> = HashSet::new();
+    let mut granted: HashSet<EntryName> = HashSet::new();
 
     // Data plane (otp-4b/5b): when a TCP data plane is in play, payload
     // bytes arrive on sockets (not the control lane). Set it up NOW —
@@ -6036,7 +6089,7 @@ async fn destination_session_inner(
     let mut needed_paths: Vec<String> = Vec::new();
     // TRANSFER_RULINGS T3: each resumed file whose source may still ask
     // for its next window of hashes, by path.
-    let mut resume_windows: HashMap<String, ResumeHasher> = HashMap::new();
+    let mut resume_windows: HashMap<EntryName, ResumeHasher> = HashMap::new();
     let mut manifest_complete = false;
     // unreadable-dir-exit-0: the source was not read whole, so a mirror
     // deletes nothing (set at `ManifestComplete`).
@@ -6051,11 +6104,6 @@ async fn destination_session_inner(
     // cr-uv3-1: the source's ticket for what it sent, handed on in the
     // summary to whoever will ask for the source to be removed.
     let mut source_ticket: Vec<u8> = Vec::new();
-    // Review cr-jl4fix2-1: the exact bytes of each granted entry whose name
-    // is not UTF-8, by its text — one per text, as a second entry of a text
-    // is refused at intake — to name the failures by at the end.
-    let mut granted_raw_names: std::collections::HashMap<String, Vec<u8>> =
-        std::collections::HashMap::new();
     let mut need_batch_seq = 0u64;
     // pfc-6: metadata-only attribute repair at the diff. Shared by both
     // carriers because the DESTINATION owns its filesystem in every
@@ -6182,47 +6230,25 @@ async fn destination_session_inner(
                         }
                     }
                 }
-                // Contract v7 (D-F, A13): two manifest entries that collapse
-                // to one text path are reported, never silently merged —
-                // the first header wins, the second is recorded here and
-                // never granted.
-                if !seen_manifest.insert(header.relative_path.clone()) {
+                // Contract v7 (D-F, A13), manifest-key-display-text: a
+                // manifest that names one exact name twice is reported,
+                // never silently merged — the first header wins, the second
+                // is recorded here, by that name, and never granted. Two
+                // names that only show as one text are two names: each is
+                // its own entry (they were refused here as one, the second
+                // never copied).
+                if !seen_manifest.insert(EntryName::of_header(&header)) {
                     let mut reason = crate::raw_name::DUPLICATE_MANIFEST_PATH_REASON.to_string();
                     if let Some(raw) = &header.raw_relative_path {
                         reason.push_str(": raw bytes ");
                         reason.push_str(&crate::raw_name::escape_raw(raw));
                     }
-                    // Review cr-jl3afix1-1: this entry's own bytes, not the
-                    // first one's that its text names.
-                    //
-                    // cr-ecm13-3: and ALWAYS its bytes — also where its
-                    // name is text. Two entries share this text, so the
-                    // text does not say which one failed: recorded by text
-                    // alone, the entry was named afterwards "from the
-                    // manifest, where a text names one granted entry"
-                    // (`named_raw`) — by the bytes of the OTHER one. A
-                    // retry then asked for the file that had landed, found
-                    // nothing to do, and the file that was refused here
-                    // was never sent.
-                    let own_bytes = header
-                        .raw_relative_path
-                        .clone()
-                        .unwrap_or_else(|| header.relative_path.clone().into_bytes());
                     contained_failures.record_named_failure(
                         &header.relative_path,
-                        Some(own_bytes),
+                        header.raw_relative_path.clone(),
                         reason,
                     );
                     continue;
-                }
-                // Review cr-jl1a-1: a job log names this entry by its exact
-                // bytes, not only the lossy text every key here uses.
-                if let Some(raw) = &header.raw_relative_path {
-                    granted_raw_names.insert(header.relative_path.clone(), raw.clone());
-                }
-                if let (Some(p), Some(raw)) = (&progress, &header.raw_relative_path) {
-                    p.report_raw_name(header.relative_path.clone(), raw.clone())
-                        .await;
                 }
                 // Contract v7 (D-F, A13): a name this destination cannot
                 // create from its bytes is reported at intake, whatever the
@@ -6439,11 +6465,13 @@ async fn destination_session_inner(
                 // grant may be satisfied ONLY by its block record (review
                 // F3); a path that is not Granted is named for what it is
                 // (announced twice, delivered, failed, never granted).
+                // manifest-key-display-text: the record names its entry by
+                // its exact name (`file_begin` is the manifest's header).
                 let manifest_header = {
                     let granted = ledger
                         .lock()
                         .expect("need ledger lock poisoned")
-                        .granted(&header.relative_path)
+                        .granted(&header)
                         .map(|(manifest, resume)| (manifest.clone(), resume));
                     match granted {
                         Some((manifest, false)) => manifest,
@@ -6453,7 +6481,7 @@ async fn destination_session_inner(
                             ledger
                                 .lock()
                                 .expect("need ledger lock poisoned")
-                                .activate_file(&header.relative_path, need_ledger::Lane::Control)?;
+                                .activate_file(&header, need_ledger::Lane::Control)?;
                             unreachable!("activate_file rejects every non-granted state")
                         }
                     }
@@ -6462,9 +6490,11 @@ async fn destination_session_inner(
                 // name — the record's raw bytes are taken from it, never
                 // from the wire record.
                 let header = FileHeader {
+                    relative_path: manifest_header.relative_path.clone(),
                     raw_relative_path: manifest_header.raw_relative_path.clone(),
                     ..header
                 };
+                let name = EntryName::of_header(&header);
                 crate::windows_metadata::validate_payload_against_manifest(
                     header.windows_metadata.as_ref(),
                     manifest_header.windows_metadata.as_ref(),
@@ -6493,7 +6523,7 @@ async fn destination_session_inner(
                 ledger
                     .lock()
                     .expect("need ledger lock poisoned")
-                    .activate_file(&header.relative_path, need_ledger::Lane::Control)?;
+                    .activate_file(&name, need_ledger::Lane::Control)?;
                 let outcome = receive_file_record(transport, sink.as_ref(), &header).await?;
                 // The record's terminator settles the need from the
                 // sink's own outcome: Completed if the writer committed,
@@ -6502,9 +6532,9 @@ async fn destination_session_inner(
                     .lock()
                     .expect("need ledger lock poisoned")
                     .settle_file(
-                        &header.relative_path,
+                        &name,
                         need_ledger::Lane::Control,
-                        outcome.file_failed(&header.relative_path),
+                        outcome.file_failed(&name),
                     )?;
                 files_written += outcome.files_written as u64;
                 bytes_written += outcome.bytes_written;
@@ -6516,7 +6546,7 @@ async fn destination_session_inner(
                 // this lane (D-2026-07-30-1).
                 if let Some(p) = &progress {
                     p.report_payload(0, outcome.bytes_written);
-                    p.report_file_outcome(&header.relative_path, &outcome).await;
+                    p.report_file_outcome(name, &outcome).await;
                 }
             }
             Some(Frame::FileSkipped(skipped)) => {
@@ -6538,31 +6568,30 @@ async fn destination_session_inner(
                         skipped.relative_path
                     )));
                 }
-                close_skipped_record(sink.as_ref(), &ledger, &skipped.relative_path)?;
+                // manifest-key-display-text: the skip names its entry by
+                // its exact name — its bytes where it is not text.
+                let name =
+                    EntryName::from_wire(&skipped.relative_path, &skipped.raw_relative_path);
+                close_skipped_record(sink.as_ref(), &ledger, &name)?;
                 if let Some(p) = &progress {
-                    p.report_file_failed(skipped.relative_path.clone(), skipped.reason.clone())
+                    p.report_file_failed(name.clone(), skipped.reason.clone())
                         .await;
                 }
-                // Review cr-jl3afix1-1: the skipped entry's own bytes.
-                let raw = (!skipped.raw_relative_path.is_empty())
-                    .then_some(skipped.raw_relative_path);
-                contained_failures.record_named_failure(skipped.relative_path, raw, skipped.reason);
+                contained_failures.record_failure(name, skipped.reason);
             }
             Some(Frame::Block(block)) => {
                 // otp-7a: a resume block record opens with its first
                 // BlockTransfer (no begin frame). Claim the need and run
                 // the strictly-serialized record to its completion frame.
                 let header = claim_resume_record(
-                    &block.relative_path,
+                    &EntryName::of(&block.relative_path, block.raw_relative_path.as_deref()),
                     resume_enabled,
                     data_plane_recv.is_some(),
                     manifest_complete,
                     &ledger,
                     true,
                 )?;
-                if let Some(raw) = header.raw_relative_path.as_deref() {
-                    sink.note_raw_name(&header.relative_path, raw);
-                }
+                let name = EntryName::of_header(&header);
                 let outcome =
                     receive_block_record(transport, sink.as_ref(), &header, block).await?;
                 files_written += outcome.files_written as u64;
@@ -6573,17 +6602,17 @@ async fn destination_session_inner(
                 // the sink contained it as a per-file failure or the
                 // source closed it failed: that is neither a resumed file
                 // nor a completion.
-                let resumed = !outcome.file_failed(&header.relative_path);
+                let resumed = !outcome.file_failed(&name);
                 ledger
                     .lock()
                     .expect("need ledger lock poisoned")
-                    .settle_resume(&header.relative_path, need_ledger::Lane::Control, !resumed)?;
+                    .settle_resume(&name, need_ledger::Lane::Control, !resumed)?;
                 if resumed {
                     files_resumed.fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(p) = &progress {
                     p.report_payload(0, outcome.bytes_written);
-                    p.report_file_outcome(&header.relative_path, &outcome).await;
+                    p.report_file_outcome(name, &outcome).await;
                 }
             }
             Some(Frame::BlockComplete(complete)) => {
@@ -6592,25 +6621,23 @@ async fn destination_session_inner(
                 // completion frame arrives with no blocks before it and
                 // finalization stamps size/mtime/perms.
                 let header = claim_resume_record(
-                    &complete.relative_path,
+                    &EntryName::of(&complete.relative_path, complete.raw_relative_path.as_deref()),
                     resume_enabled,
                     data_plane_recv.is_some(),
                     manifest_complete,
                     &ledger,
                     false,
                 )?;
-                if let Some(raw) = header.raw_relative_path.as_deref() {
-                    sink.note_raw_name(&header.relative_path, raw);
-                }
+                let name = EntryName::of_header(&header);
                 let outcome = close_zero_block_record(sink.as_ref(), &header, &complete).await?;
                 files_written += outcome.files_written as u64;
                 bytes_written += outcome.bytes_written;
                 contained_failures.merge_failures(&outcome);
-                let resumed = !outcome.file_failed(&header.relative_path);
+                let resumed = !outcome.file_failed(&name);
                 ledger
                     .lock()
                     .expect("need ledger lock poisoned")
-                    .settle_resume(&header.relative_path, need_ledger::Lane::Control, !resumed)?;
+                    .settle_resume(&name, need_ledger::Lane::Control, !resumed)?;
                 if resumed {
                     files_resumed.fetch_add(1, Ordering::Relaxed);
                 }
@@ -6621,7 +6648,7 @@ async fn destination_session_inner(
                     if outcome.bytes_written > 0 {
                         p.report_payload(0, outcome.bytes_written);
                     }
-                    p.report_file_outcome(&header.relative_path, &outcome).await;
+                    p.report_file_outcome(name, &outcome).await;
                 }
             }
             Some(Frame::TarShardHeader(shard)) => {
@@ -6646,7 +6673,9 @@ async fn destination_session_inner(
                     let mut ledger = ledger.lock().expect("need ledger lock poisoned");
                     let hold_started = small_file_probe.as_ref().map(|p| p.start());
                     for header in &shard.files {
-                        let Some((manifest, _)) = ledger.granted(&header.relative_path) else {
+                        // manifest-key-display-text: each member by its
+                        // exact name.
+                        let Some((manifest, _)) = ledger.granted(header) else {
                             return Err(violation_for(
                                 &header.relative_path,
                                 format!(
@@ -6701,21 +6730,17 @@ async fn destination_session_inner(
                 // before the record consumes the shard (the data-plane
                 // receive does the same); skip the allocation when no one
                 // is listening.
-                let member_paths: Option<Vec<String>> = progress.as_ref().map(|_| {
-                    shard
-                        .files
-                        .iter()
-                        .map(|h| h.relative_path.clone())
-                        .collect()
-                });
+                let member_paths: Option<Vec<EntryName>> = progress
+                    .as_ref()
+                    .map(|_| shard.files.iter().map(EntryName::of_header).collect());
                 let outcome =
                     receive_tar_record(transport, sink.as_ref(), shard, small_file_probe.as_ref())
                         .await?;
                 ledger
                     .lock()
                     .expect("need ledger lock poisoned")
-                    .settle_shard_members(&shard_members, need_ledger::Lane::Control, |path| {
-                        outcome.file_failed(path)
+                    .settle_shard_members(&shard_members, need_ledger::Lane::Control, |member| {
+                        outcome.file_failed(member)
                     })?;
                 files_written += outcome.files_written as u64;
                 bytes_written += outcome.bytes_written;
@@ -6727,7 +6752,7 @@ async fn destination_session_inner(
                     // outcome answers per member (the data-plane carrier
                     // filters the same way at `pipeline.rs`).
                     for path in member_paths.unwrap_or_default() {
-                        p.report_file_outcome(&path, &outcome).await;
+                        p.report_file_outcome(path, &outcome).await;
                     }
                 }
             }
@@ -6855,12 +6880,17 @@ async fn destination_session_inner(
                         request.relative_path
                     )));
                 }
-                let Some(hasher) = resume_windows.remove(&request.relative_path) else {
+                // manifest-key-display-text: by the exact name it gives.
+                let name = EntryName::of(
+                    &request.relative_path,
+                    request.raw_relative_path.as_deref(),
+                );
+                let Some(hasher) = resume_windows.remove(name.exact()) else {
                     return Err(violation_for(
                         &request.relative_path,
                         format!(
                             "ResumeWindowRequest for '{}' with no window of its hashes to follow",
-                            request.relative_path
+                            shown_wire_name(&name.text, name.raw())
                         ),
                     ));
                 };
@@ -6870,7 +6900,7 @@ async fn destination_session_inner(
                     ledger
                         .lock()
                         .expect("need ledger lock poisoned")
-                        .hashes_sent(&request.relative_path);
+                        .hashes_sent(&name);
                     continue;
                 }
                 let blocks = u64::from(request.blocks).min(MAX_RESUME_BLOCK_HASHES);
@@ -6880,7 +6910,7 @@ async fn destination_session_inner(
                     sink.as_ref(),
                     &ledger,
                     &mut resume_windows,
-                    &request.relative_path,
+                    &name,
                     resume_block_size,
                     window,
                     true,
@@ -6893,7 +6923,8 @@ async fn destination_session_inner(
                 }
                 // TRANSFER_RULINGS T3: the source answers every window that
                 // said there is more before it is done.
-                if let Some(path) = resume_windows.keys().next() {
+                if let Some(name) = resume_windows.keys().next() {
+                    let path = &name.text;
                     return Err(violation_for(
                         path,
                         format!(
@@ -7210,10 +7241,9 @@ async fn destination_session_inner(
                         refused.to_string(),
                     );
                 }
-                // Review cr-jl4fix2-1: each failure, and its left-in-place
-                // status, by the exact bytes the manifest granted its text.
-                let contained_failures =
-                    contained_failures.named_raw(|text| granted_raw_names.get(text).cloned());
+                // manifest-key-display-text: every failure was recorded by
+                // its exact name where it was made — none is named again
+                // from the manifest by its text.
                 let (retry_paths, failed_paths_raw, retry_paths_truncated) =
                     contained_failures.wire_failed_identities();
                 // cr-r49-1: and which of them the source's scan could not
@@ -7241,7 +7271,7 @@ async fn destination_session_inner(
                     contained_failures.wire_failures_linked(&retry_paths, &failed_paths_raw);
                 let (left_in_place, left_in_place_raw, left_in_place_truncated) =
                     contained_failures.wire_left_account(&failures);
-                let (removed_incomplete, removed_incomplete_truncated) =
+                let (removed_incomplete, removed_incomplete_raw, removed_incomplete_truncated) =
                     contained_failures.wire_removed_incomplete();
                 // TRANSFER_RULINGS T2: every clash, past the 64 sampled. And
                 // the run's claims are kept from now, for its next pass.
@@ -7276,6 +7306,7 @@ async fn destination_session_inner(
                     left_in_place_raw,
                     removed_incomplete,
                     removed_incomplete_truncated,
+                    removed_incomplete_raw,
                     source_ticket: std::mem::take(&mut source_ticket),
                     clashes,
                     clashes_truncated,
@@ -7390,7 +7421,7 @@ async fn diff_chunk_and_apply_local(
     dst_root: &Path,
     canonical_dst_root: Option<&Path>,
     compare_opts: &CompareOptions,
-    granted: &mut HashSet<String>,
+    granted: &mut HashSet<EntryName>,
     needed_paths: &mut Vec<String>,
     progress: Option<&RemoteTransferProgress>,
     repair: &Arc<AttributeRepair>,
@@ -7455,7 +7486,7 @@ async fn diff_chunk_and_apply_local(
     let fresh: Vec<FileHeader> = needed
         .into_iter()
         .map(|(header, _)| header)
-        .filter(|header| granted.insert(header.relative_path.clone()))
+        .filter(|header| granted.insert(EntryName::of_header(header)))
         .collect();
     if fresh.is_empty() {
         return Ok(refused);
@@ -7549,7 +7580,7 @@ async fn diff_chunk_and_send_needs(
     dir_stats: &Arc<dir_stat::DirStatCache>,
     // TRANSFER_RULINGS T3: the hashing of each resumed file whose source
     // may ask for its next window.
-    resume_windows: &mut HashMap<String, ResumeHasher>,
+    resume_windows: &mut HashMap<EntryName, ResumeHasher>,
 ) -> Result<Vec<(FileHeader, EntryRefused)>> {
     if chunk.is_empty() {
         return Ok(Vec::new());
@@ -7600,6 +7631,9 @@ async fn diff_chunk_and_send_needs(
             NeedEntry {
                 relative_path: header.relative_path.clone(),
                 resume: *resume,
+                // manifest-key-display-text: the need names its entry
+                // exactly, its bytes where its name is not text.
+                raw_relative_path: header.raw_relative_path.clone(),
             }
         })
         .collect();
@@ -7645,7 +7679,7 @@ async fn diff_chunk_and_send_needs(
             fresh
                 .iter()
                 .filter(|(_, resume)| !*resume)
-                .map(|(header, _)| header.relative_path.as_str()),
+                .map(|(header, _)| header),
         );
     if let Some(trace) = phase_trace {
         trace.event(
@@ -7686,7 +7720,7 @@ async fn diff_chunk_and_send_needs(
             sink,
             ledger,
             resume_windows,
-            &header.relative_path,
+            &EntryName::of_header(header),
             resume_block_size,
             window,
             false,
@@ -7708,34 +7742,35 @@ async fn send_resume_window(
     transport: &mut FrameTransport,
     sink: &dyn TransferSink,
     ledger: &need_ledger::SharedNeedLedger,
-    resume_windows: &mut HashMap<String, ResumeHasher>,
-    path: &str,
+    resume_windows: &mut HashMap<EntryName, ResumeHasher>,
+    name: &EntryName,
     block_size: usize,
     window: ResumeWindow,
     later: bool,
 ) -> Result<()> {
     let withdrawn = later && window.baseline.is_whole();
-    sink.note_resume_baseline(path, window.baseline);
+    sink.note_resume_baseline(name, window.baseline);
     let more = window.next.is_some();
     transport
         .send(frame(Frame::BlockHashes(BlockHashList {
-            relative_path: path.to_string(),
+            relative_path: name.text.clone(),
             block_size: block_size as u32,
             hashes: window.hashes,
             first_block: window.first_block,
             more,
             withdrawn,
             blocks_held: window.blocks_held,
+            raw_relative_path: name.raw.clone(),
         })))
         .await?;
     match window.next {
         Some(hasher) => {
-            resume_windows.insert(path.to_string(), hasher);
+            resume_windows.insert(name.clone(), hasher);
         }
         None => ledger
             .lock()
             .expect("need ledger lock poisoned")
-            .hashes_sent(path),
+            .hashes_sent(name),
     }
     Ok(())
 }
@@ -7847,10 +7882,10 @@ async fn diff_chunk_verdicts(
         };
 
         // cr-ls1-7b: same destination path twice in one chunk ⇒ sequential.
-        let mut seen: HashSet<&str> = HashSet::with_capacity(chunk.len());
+        let mut seen: HashSet<&[u8]> = HashSet::with_capacity(chunk.len());
         let has_duplicate_paths = chunk
             .iter()
-            .any(|header| !seen.insert(header.relative_path.as_str()));
+            .any(|header| !seen.insert(crate::entry_name::exact_of_header(header)));
 
         let started = std::time::Instant::now();
         let results: Vec<Result<Checked>> = match &pool {
@@ -9059,7 +9094,7 @@ fn after_the_hashed_look(_path: &Path) {
 /// exactly once (the header map and the outstanding set are both
 /// claimed here).
 fn claim_resume_record(
-    relative_path: &str,
+    name: &EntryName,
     resume_enabled: bool,
     data_plane_active: bool,
     manifest_complete: bool,
@@ -9070,6 +9105,7 @@ fn claim_resume_record(
     // accepted straight from Granted).
     first_block: bool,
 ) -> Result<FileHeader> {
+    let relative_path: &str = &name.text;
     if !resume_enabled {
         return Err(violation_for(
             relative_path,
@@ -9092,9 +9128,9 @@ fn claim_resume_record(
     }
     let mut ledger = ledger.lock().expect("need ledger lock poisoned");
     if first_block {
-        ledger.activate_resume(relative_path, need_ledger::Lane::Control)
+        ledger.activate_resume(name, need_ledger::Lane::Control)
     } else {
-        ledger.resume_completing(relative_path, need_ledger::Lane::Control)
+        ledger.resume_completing(name, need_ledger::Lane::Control)
     }
 }
 
@@ -9132,6 +9168,9 @@ async fn receive_block_record(
     // are the outcome-filtered lanes, and a patch block contributes zero
     // to the former by construction (`patch_file_block`).
     let mut record = crate::remote::transfer::SinkOutcome::default();
+    // manifest-key-display-text: the record's file by its exact name, and
+    // every frame of it held to that name.
+    let name = EntryName::of_header(header);
     let mut block = first;
     loop {
         let len = block.content.len() as u64;
@@ -9149,13 +9188,13 @@ async fn receive_block_record(
         // first block that carries bytes; one that carries nothing has
         // nothing.
         if !block.content.is_empty() {
-            sink.hold_resume_partial(&header.relative_path, header.size)
+            sink.hold_resume_partial(&name, header.size)
                 .await
                 .map_err(|e| tag_path(e, &header.relative_path))?;
         }
         let outcome = sink
             .write_payload(PreparedPayload::FileBlock {
-                relative_path: header.relative_path.clone(),
+                name: name.clone(),
                 offset: block.offset,
                 bytes: block.content,
             })
@@ -9181,11 +9220,19 @@ async fn receive_block_record(
             }
         };
         match received.frame {
-            Some(Frame::Block(next)) if next.relative_path == header.relative_path => {
+            Some(Frame::Block(next))
+                if crate::entry_name::exact_of(
+                    &next.relative_path,
+                    next.raw_relative_path.as_deref(),
+                ) == name.exact() =>
+            {
                 block = next;
             }
             Some(Frame::BlockComplete(complete))
-                if complete.relative_path == header.relative_path =>
+                if crate::entry_name::exact_of(
+                    &complete.relative_path,
+                    complete.raw_relative_path.as_deref(),
+                ) == name.exact() =>
             {
                 if !complete.ok {
                     // Contract v7: the source closed the record failed —
@@ -9194,7 +9241,7 @@ async fn receive_block_record(
                     // cr-ecm22-5: by the sink, told so, which lets go of
                     // the partial it holds: reported here, it never was.
                     let outcome = sink
-                        .fail_resume_record(&header.relative_path, &complete.reason)
+                        .fail_resume_record(&name, &complete.reason)
                         .await
                         .map_err(|e| tag_path(e, &header.relative_path))?;
                     record.merge(&outcome);
@@ -9239,13 +9286,13 @@ async fn receive_block_record(
 fn close_skipped_record(
     sink: &dyn TransferSink,
     ledger: &need_ledger::SharedNeedLedger,
-    relative_path: &str,
+    name: &EntryName,
 ) -> Result<()> {
     ledger
         .lock()
         .expect("need ledger lock poisoned")
-        .skip(relative_path)?;
-    sink.forget_resume(relative_path);
+        .skip(name)?;
+    sink.forget_resume(name);
     Ok(())
 }
 
@@ -9263,7 +9310,7 @@ async fn close_zero_block_record(
     if complete.ok {
         return finish_block_record(sink, header, complete).await;
     }
-    sink.fail_resume_record(&header.relative_path, &complete.reason)
+    sink.fail_resume_record(&EntryName::of_header(header), &complete.reason)
         .await
         .map_err(|e| tag_path(e, &header.relative_path))
 }
@@ -9296,7 +9343,7 @@ async fn finish_block_record(
         )
     })?;
     sink.write_payload(PreparedPayload::FileBlockComplete {
-        relative_path: header.relative_path.clone(),
+        name: EntryName::of_header(header),
         total_size: complete.total_bytes,
         mtime_seconds: header.mtime_seconds,
         permissions: header.permissions,
@@ -9944,10 +9991,10 @@ mod tests {
         assert_eq!(own_name(&entry), by_the_character.as_bytes());
     }
 
-    /// cr-ecm37-2, cr-ecm38-1: a retry scan's failure keeps the identity the
-    /// scan gave it when the rest are named from the manifest: a vanished
-    /// `dup` + U+FFFD is not given the bytes of `dup` + byte `FF`, a file of
-    /// that spelling the retry sent — and stays a text name, as given.
+    /// cr-ecm37-2, cr-ecm38-1, manifest-key-display-text: a retry scan's
+    /// failure keeps the identity the scan gave it — a vanished `dup` +
+    /// U+FFFD stays a text name, as given, beside a failure of `dup` + byte
+    /// `FF`, a file of that spelling: two entries, each its own.
     #[test]
     fn a_scan_failure_keeps_its_own_identity() {
         let mut contained = crate::remote::transfer::sink::SinkOutcome::default();
@@ -9957,13 +10004,19 @@ mod tests {
             ..Default::default()
         };
         record_scan_failures(&mut contained, &[missing]);
-        let named =
-            contained.named_raw(|text| (text == "dup\u{FFFD}").then(|| b"dup\xff".to_vec()));
-        let (paths, raw, truncated) = named.wire_failed_identities();
-        assert_eq!(paths, ["dup\u{FFFD}"]);
-        assert!(raw.is_empty(), "named by its text alone, as given: {raw:?}");
+        contained.record_failure(
+            EntryName::of("dup\u{FFFD}", Some(b"dup\xff")),
+            "destination: denied",
+        );
+        let (paths, raw, truncated) = contained.wire_failed_identities();
+        assert_eq!(paths, ["dup\u{FFFD}", "dup\u{FFFD}"]);
+        assert_eq!(
+            raw,
+            [Vec::new(), b"dup\xff".to_vec()],
+            "each by its own name"
+        );
         assert!(!truncated);
-        assert_eq!(named.failures[0].raw_relative_path, None);
+        assert_eq!(contained.failures[0].raw_relative_path, None);
     }
 
     /// cr-ecm36-4: two requested names of one text are two files: the scan's
@@ -17473,7 +17526,7 @@ mod own_incomplete_copy_tests {
             }
             async fn fail_resume_record(
                 &self,
-                path: &str,
+                path: &crate::entry_name::EntryName,
                 reason: &str,
             ) -> Result<crate::remote::transfer::SinkOutcome> {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -17491,6 +17544,7 @@ mod own_incomplete_copy_tests {
                 windows_metadata: None,
                 ok: false,
                 reason: "source: read error".to_string(),
+                raw_relative_path: None,
             },
         )))
         .await
@@ -17509,6 +17563,7 @@ mod own_incomplete_copy_tests {
                 relative_path: "r.bin".to_string(),
                 offset: 0,
                 content: b"1234".to_vec(),
+                raw_relative_path: None,
             },
         )
         .await
@@ -17533,7 +17588,7 @@ mod own_incomplete_copy_tests {
             }
             async fn fail_resume_record(
                 &self,
-                path: &str,
+                path: &crate::entry_name::EntryName,
                 reason: &str,
             ) -> Result<crate::remote::transfer::SinkOutcome> {
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -17558,6 +17613,7 @@ mod own_incomplete_copy_tests {
                 windows_metadata: None,
                 ok: false,
                 reason: "source: cannot open".to_string(),
+                raw_relative_path: None,
             },
         )
         .await
@@ -17580,7 +17636,7 @@ mod own_incomplete_copy_tests {
             ) -> Result<crate::remote::transfer::SinkOutcome> {
                 Ok(crate::remote::transfer::SinkOutcome::default())
             }
-            fn forget_resume(&self, _path: &str) {
+            fn forget_resume(&self, _path: &crate::entry_name::EntryName) {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
             fn root(&self) -> &Path {
@@ -17597,10 +17653,10 @@ mod own_incomplete_copy_tests {
             true,
         );
         let sink = Forgets(std::sync::atomic::AtomicUsize::new(0), PathBuf::new());
-        close_skipped_record(&sink, &ledger, "r.bin").unwrap();
+        close_skipped_record(&sink, &ledger, &EntryName::from("r.bin")).unwrap();
         assert_eq!(sink.0.load(Ordering::SeqCst), 1, "the sink forgets");
         assert!(
-            close_skipped_record(&sink, &ledger, "r.bin").is_err(),
+            close_skipped_record(&sink, &ledger, &EntryName::from("r.bin")).is_err(),
             "a second skip is a violation"
         );
     }

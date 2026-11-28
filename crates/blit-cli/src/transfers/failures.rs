@@ -258,12 +258,18 @@ pub(crate) fn failures_json(failures: &[FileFailure]) -> Value {
             .iter()
             .map(|failure| {
                 // cr-ecm37-5: a path the report could not link to its exact
-                // name is shortened, and says so.
-                json!({
+                // name is shortened, and says so. manifest-key-display-text:
+                // and a name that is not text carries its bytes, as a clash's
+                // names do — two such names can show as one text.
+                let mut entry = json!({
                     "relative_path": failure.relative_path,
                     "reason": failure.reason,
                     "path_shortened": failure.path_shortened,
-                })
+                });
+                if let Some(raw) = &failure.raw_relative_path {
+                    entry["bytes"] = json!(raw);
+                }
+                entry
             })
             .collect(),
     )
@@ -302,7 +308,6 @@ mod tests {
             left_in_place: false,
             path_shortened: false,
             left_unknown: false,
-            identity_known: false,
             unread: false,
             same_file_as: None,
         }

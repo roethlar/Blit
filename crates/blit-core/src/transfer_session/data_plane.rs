@@ -46,6 +46,7 @@ use crate::dial::{
     receiver_initial_streams, receiver_stream_ceiling, spawn_dial_tuner_with_resize,
     DialObservationEvent, DialObserver, ResizeProposal, TransferDial,
 };
+use crate::entry_name::EntryName;
 use crate::generated::{
     session_error::Code, CapacityProfile, DataPlaneGrant, DataPlaneResizeOp, FileHeader,
 };
@@ -2326,9 +2327,9 @@ impl NeedListSink {
 
     /// Validate a whole-file payload and move its need Granted → Active
     /// on this lane.
-    fn activate_file(&self, payload: &FileHeader) -> Result<Option<Vec<u8>>> {
+    fn activate_file(&self, payload: &FileHeader) -> Result<FileHeader> {
         let (wait_started, hold_started, mut ledger) = self.lock_for_claim();
-        let manifest = match ledger.granted(&payload.relative_path) {
+        let manifest = match ledger.granted(payload) {
             Some((manifest, false)) => manifest.clone(),
             Some((_, true)) => {
                 return Err(eyre::Report::new(
@@ -2343,17 +2344,22 @@ impl NeedListSink {
             None => {
                 // Not Granted: let the ledger word it (announced twice,
                 // already delivered, never granted).
-                ledger.activate_file(&payload.relative_path, self.lane)?;
+                ledger.activate_file(payload, self.lane)?;
                 unreachable!("activate_file on a non-granted need is a violation")
             }
         };
         Self::validate_against_grant(payload, &manifest)?;
-        ledger.activate_file(&payload.relative_path, self.lane)?;
+        ledger.activate_file(payload, self.lane)?;
         drop(ledger);
         self.note_claim(wait_started, hold_started, 1, 1);
-        // Contract v7 (D-F): the manifest is authoritative for the name;
-        // the data-plane record carries only the text.
-        Ok(manifest.raw_relative_path)
+        // Contract v7 (D-F), manifest-key-display-text: the record names
+        // its entry by its exact bytes, and the manifest is authoritative
+        // for the name — its text and its bytes are taken from the grant.
+        Ok(FileHeader {
+            relative_path: manifest.relative_path,
+            raw_relative_path: manifest.raw_relative_path,
+            ..payload.clone()
+        })
     }
 
     /// Validate every shard member against its grant and reserve them all
@@ -2364,10 +2370,12 @@ impl NeedListSink {
         let mut members = Vec::with_capacity(payloads.len());
         for payload in payloads {
             let mut member = payload.clone();
-            if let Some((manifest, _)) = ledger.granted(&payload.relative_path) {
+            if let Some((manifest, _)) = ledger.granted(payload) {
                 Self::validate_against_grant(payload, manifest)?;
-                // Contract v7 (D-F): the manifest is authoritative for the
-                // name; the data-plane shard header carries only the text.
+                // Contract v7 (D-F), manifest-key-display-text: the member
+                // is named by its exact bytes, and the manifest is
+                // authoritative for the name.
+                member.relative_path.clone_from(&manifest.relative_path);
                 member.raw_relative_path = manifest.raw_relative_path.clone();
             }
             members.push(member);
@@ -2420,12 +2428,10 @@ impl NeedListSink {
     /// block opens it) and the block must stay inside the manifested
     /// size. The grant is closed only by its completion.
     /// Returns the grant's manifested size.
-    fn check_block(&self, path: &str, offset: u64, len: u64) -> Result<u64> {
+    fn check_block(&self, name: &EntryName, offset: u64, len: u64) -> Result<u64> {
         self.require_resume()?;
-        let header = self.ledger().activate_resume(path, self.lane)?;
-        if let Some(raw) = header.raw_relative_path.as_deref() {
-            self.inner.note_raw_name(path, raw);
-        }
+        let path = name.text.as_str();
+        let header = self.ledger().activate_resume(name, self.lane)?;
         if offset.saturating_add(len) > header.size {
             return Err(eyre::Report::new(
                 SessionFault::protocol_violation(format!(
@@ -2445,17 +2451,15 @@ impl NeedListSink {
     /// The grant settles after the finalization write, from its outcome.
     fn check_block_complete(
         &self,
-        path: &str,
+        name: &EntryName,
         total_size: u64,
         mtime_seconds: i64,
         permissions: u32,
         windows_metadata: Option<&crate::generated::WindowsFileMetadata>,
     ) -> Result<()> {
         self.require_resume()?;
-        let header = self.ledger().resume_completing(path, self.lane)?;
-        if let Some(raw) = header.raw_relative_path.as_deref() {
-            self.inner.note_raw_name(path, raw);
-        }
+        let path = name.text.as_str();
+        let header = self.ledger().resume_completing(name, self.lane)?;
         if total_size != header.size {
             return Err(eyre::Report::new(
                 SessionFault::protocol_violation(format!(
@@ -2495,7 +2499,7 @@ impl NeedListSink {
 struct LedgerRecordWriter<'a> {
     inner: Box<dyn RecordWriter + 'a>,
     ledger: SharedNeedLedger,
-    path: String,
+    name: EntryName,
     lane: Lane,
 }
 
@@ -2521,14 +2525,14 @@ impl RecordWriter for LedgerRecordWriter<'_> {
             .inner
             .commit()
             .await
-            .map_err(|e| super::tag_path(e, &self.path))?;
+            .map_err(|e| super::tag_path(e, &self.name.text))?;
         // Completed if the writer committed; Failed if it was discarding
         // (a contained destination failure) — the ledger's final state
         // follows the sink outcome.
         self.ledger
             .lock()
             .expect("need ledger lock poisoned")
-            .settle_file(&self.path, self.lane, outcome.file_failed(&self.path))?;
+            .settle_file(&self.name, self.lane, outcome.file_failed(&self.name))?;
         Ok(outcome)
     }
 
@@ -2537,55 +2541,45 @@ impl RecordWriter for LedgerRecordWriter<'_> {
             .inner
             .abort(reason)
             .await
-            .map_err(|e| super::tag_path(e, &self.path))?;
+            .map_err(|e| super::tag_path(e, &self.name.text))?;
         self.ledger
             .lock()
             .expect("need ledger lock poisoned")
-            .settle_file(&self.path, self.lane, true)?;
+            .settle_file(&self.name, self.lane, true)?;
         Ok(outcome)
     }
 }
 
 #[async_trait]
 impl TransferSink for NeedListSink {
-    async fn hold_resume_partial(&self, relative_path: &str, total_size: u64) -> Result<()> {
-        self.inner
-            .hold_resume_partial(relative_path, total_size)
-            .await
+    async fn hold_resume_partial(&self, name: &EntryName, total_size: u64) -> Result<()> {
+        self.inner.hold_resume_partial(name, total_size).await
     }
 
     fn note_resume_baseline(
         &self,
-        relative_path: &str,
+        name: &EntryName,
         baseline: crate::remote::transfer::sink::ResumeBaseline,
     ) {
-        self.inner.note_resume_baseline(relative_path, baseline);
+        self.inner.note_resume_baseline(name, baseline);
     }
 
     fn can_store_raw_names(&self) -> bool {
         self.inner.can_store_raw_names()
     }
 
-    fn note_raw_name(&self, relative_path: &str, raw: &[u8]) {
-        self.inner.note_raw_name(relative_path, raw);
-    }
-
     async fn write_payload(&self, payload: PreparedPayload) -> Result<SinkOutcome> {
         match &payload {
             PreparedPayload::File(header) => {
-                let raw = self.activate_file(header)?;
-                let path = header.relative_path.clone();
-                let payload = PreparedPayload::File(FileHeader {
-                    raw_relative_path: raw,
-                    ..header.clone()
-                });
+                let named = self.activate_file(header)?;
+                let name = EntryName::of_header(&named);
                 let outcome = self
                     .inner
-                    .write_payload(payload)
+                    .write_payload(PreparedPayload::File(named))
                     .await
-                    .map_err(|e| super::tag_path(e, &path))?;
+                    .map_err(|e| super::tag_path(e, &name.text))?;
                 self.ledger()
-                    .settle_file(&path, self.lane, outcome.file_failed(&path))?;
+                    .settle_file(&name, self.lane, outcome.file_failed(&name))?;
                 return Ok(outcome);
             }
             PreparedPayload::TarShard { .. } => {
@@ -2607,7 +2601,9 @@ impl TransferSink for NeedListSink {
                     })
                     .await?;
                 self.ledger()
-                    .settle_shard_members(&members, self.lane, |p| outcome.file_failed(p))?;
+                    .settle_shard_members(&members, self.lane, |member| {
+                        outcome.file_failed(member)
+                    })?;
                 return Ok(outcome);
             }
             // otp-7b: resume block records ride the data plane. A
@@ -2618,40 +2614,38 @@ impl TransferSink for NeedListSink {
             // arms use inline. In a non-resume session both are
             // violations, never a silently-applied patch.
             PreparedPayload::FileBlock {
-                relative_path,
+                name,
                 offset,
                 bytes,
             } => {
-                let total_size = self.check_block(relative_path, *offset, bytes.len() as u64)?;
+                let total_size = self.check_block(name, *offset, bytes.len() as u64)?;
                 // cr-win-1: see `TransferSink::hold_resume_partial`.
                 // cr-ecm21-1: a block that carries nothing — a keep-alive —
                 // has nothing: the partial is had for bytes to land in it.
                 if !bytes.is_empty() {
-                    self.inner
-                        .hold_resume_partial(relative_path, total_size)
-                        .await?;
+                    self.inner.hold_resume_partial(name, total_size).await?;
                 }
             }
             PreparedPayload::FileBlockComplete {
-                relative_path,
+                name,
                 total_size,
                 mtime_seconds,
                 permissions,
                 windows_metadata,
             } => {
                 self.check_block_complete(
-                    relative_path,
+                    name,
                     *total_size,
                     *mtime_seconds,
                     *permissions,
                     windows_metadata.as_ref(),
                 )?;
-                let path = relative_path.clone();
+                let path = name.clone();
                 let outcome = self
                     .inner
                     .write_payload(payload)
                     .await
-                    .map_err(|e| super::tag_path(e, &path))?;
+                    .map_err(|e| super::tag_path(e, &path.text))?;
                 // Settle and count only after the finalization write
                 // landed — the same ordering the in-stream arms follow. A
                 // file the sink contained as a per-file failure never
@@ -2684,7 +2678,7 @@ impl TransferSink for NeedListSink {
         // Tag the inner write's failure with the file it concerned
         // (otp-7b-2) where the payload names exactly one file.
         let path = match &payload {
-            PreparedPayload::FileBlock { relative_path, .. } => relative_path.clone(),
+            PreparedPayload::FileBlock { name, .. } => name.text.clone(),
             _ => unreachable!("every other shape returned above"),
         };
         self.inner
@@ -2697,46 +2691,53 @@ impl TransferSink for NeedListSink {
     /// moves Granted → Active here; its terminator (through the returned
     /// writer) settles it.
     async fn begin_record<'a>(&'a self, header: &FileHeader) -> Result<Box<dyn RecordWriter + 'a>> {
-        let raw = self.activate_file(header)?;
-        let named = FileHeader {
-            raw_relative_path: raw,
-            ..header.clone()
-        };
+        let named = self.activate_file(header)?;
+        let name = EntryName::of_header(&named);
         let inner = self
             .inner
             .begin_record(&named)
             .await
-            .map_err(|e| super::tag_path(e, &header.relative_path))?;
+            .map_err(|e| super::tag_path(e, &name.text))?;
         Ok(Box::new(LedgerRecordWriter {
             inner,
             ledger: Arc::clone(&self.ledger),
-            path: header.relative_path.clone(),
+            name,
             lane: self.lane,
         }))
     }
 
     /// Contract v7: a SKIP record — Granted → Failed, or a violation.
-    async fn skip_record(&self, relative_path: &str, reason: &str) -> Result<SinkOutcome> {
-        self.ledger().skip(relative_path)?;
+    async fn skip_record(&self, name: &EntryName, reason: &str) -> Result<SinkOutcome> {
+        // manifest-key-display-text: the record names its entry by its
+        // exact bytes; the manifest's own name is the one reported.
+        let name = self
+            .ledger()
+            .granted(name)
+            .map_or_else(|| name.clone(), |(header, _)| EntryName::of_header(header));
+        self.ledger().skip(&name)?;
         // cr-ecm25-6, cr-ecm26-6: and the skip goes on to the sink it wraps,
         // whose own skip forgets what it noted for the file: settled here
         // alone, a resumed file's baseline stayed.
-        self.inner.skip_record(relative_path, reason).await
+        self.inner.skip_record(&name, reason).await
     }
 
-    fn forget_resume(&self, relative_path: &str) {
-        self.inner.forget_resume(relative_path);
+    fn forget_resume(&self, name: &EntryName) {
+        self.inner.forget_resume(name);
     }
 
     /// Contract v7: a failed BLOCK_COMPLETE — the resume grant (Granted,
     /// or Active on this lane) → Failed; the partial stays unstamped.
-    async fn fail_resume_record(&self, relative_path: &str, reason: &str) -> Result<SinkOutcome> {
+    async fn fail_resume_record(&self, name: &EntryName, reason: &str) -> Result<SinkOutcome> {
         self.require_resume()?;
-        self.ledger()
-            .settle_resume(relative_path, self.lane, true)?;
+        // manifest-key-display-text: the manifest's own name is reported.
+        let name = self
+            .ledger()
+            .resume_completing(name, self.lane)
+            .map(|header| EntryName::of_header(&header))?;
+        self.ledger().settle_resume(&name, self.lane, true)?;
         // cr-ecm22-5: and the sink it wraps is told, to let go of the
         // partial it holds: it never was, and kept it open.
-        self.inner.fail_resume_record(relative_path, reason).await
+        self.inner.fail_resume_record(&name, reason).await
     }
 
     fn for_lane(&self, epoch: u32, socket_id: u32) -> Option<Arc<dyn TransferSink>> {
@@ -3610,7 +3611,7 @@ mod tests {
         // Resume block records are rejected in a non-resume session.
         let _ = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "a.txt".to_string(),
+                name: crate::entry_name::EntryName::from("a.txt".to_string()),
                 total_size: 0,
                 mtime_seconds: 0,
                 permissions: 0,
@@ -3676,7 +3677,7 @@ mod tests {
         // A block for an ungranted path faults.
         let _ = sink
             .write_payload(PreparedPayload::FileBlock {
-                relative_path: "plain.txt".to_string(),
+                name: crate::entry_name::EntryName::from("plain.txt".to_string()),
                 offset: 0,
                 bytes: vec![0u8; 4],
             })
@@ -3686,7 +3687,7 @@ mod tests {
         // A block overrunning the manifested size faults.
         let _ = sink
             .write_payload(PreparedPayload::FileBlock {
-                relative_path: "part.bin".to_string(),
+                name: crate::entry_name::EntryName::from("part.bin".to_string()),
                 offset: 90,
                 bytes: vec![0u8; 20],
             })
@@ -3695,7 +3696,7 @@ mod tests {
 
         // In-bounds blocks pass and do NOT close the grant.
         sink.write_payload(PreparedPayload::FileBlock {
-            relative_path: "part.bin".to_string(),
+            name: crate::entry_name::EntryName::from("part.bin".to_string()),
             offset: 0,
             bytes: vec![0u8; 50],
         })
@@ -3712,7 +3713,7 @@ mod tests {
         // another socket is a violation at the first misplaced record.
         let cross = other_socket
             .write_payload(PreparedPayload::FileBlock {
-                relative_path: "part.bin".to_string(),
+                name: crate::entry_name::EntryName::from("part.bin".to_string()),
                 offset: 50,
                 bytes: vec![0u8; 10],
             })
@@ -3721,7 +3722,7 @@ mod tests {
         assert!(format!("{cross:#}").contains("socket 0"), "{cross:#}");
         let cross = other_socket
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "part.bin".to_string(),
+                name: crate::entry_name::EntryName::from("part.bin".to_string()),
                 total_size: 100,
                 mtime_seconds: 0,
                 permissions: 0,
@@ -3734,7 +3735,7 @@ mod tests {
         // A completion at the wrong size faults.
         let _ = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "part.bin".to_string(),
+                name: crate::entry_name::EntryName::from("part.bin".to_string()),
                 total_size: 99,
                 mtime_seconds: 0,
                 permissions: 0,
@@ -3744,7 +3745,7 @@ mod tests {
             .expect_err("completion at the wrong size must fault");
 
         sink.write_payload(PreparedPayload::FileBlockComplete {
-            relative_path: "part.bin".to_string(),
+            name: crate::entry_name::EntryName::from("part.bin".to_string()),
             total_size: 100,
             mtime_seconds: 0,
             permissions: 0,
@@ -3762,7 +3763,7 @@ mod tests {
         // A duplicate completion (no grant left) faults.
         let _ = sink
             .write_payload(PreparedPayload::FileBlockComplete {
-                relative_path: "part.bin".to_string(),
+                name: crate::entry_name::EntryName::from("part.bin".to_string()),
                 total_size: 100,
                 mtime_seconds: 0,
                 permissions: 0,
@@ -3783,7 +3784,11 @@ mod tests {
             async fn write_payload(&self, _payload: PreparedPayload) -> Result<SinkOutcome> {
                 Ok(SinkOutcome::default())
             }
-            async fn hold_resume_partial(&self, _path: &str, _size: u64) -> Result<()> {
+            async fn hold_resume_partial(
+                &self,
+                _path: &crate::entry_name::EntryName,
+                _size: u64,
+            ) -> Result<()> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
@@ -3814,7 +3819,7 @@ mod tests {
         )
         .with_lane(0, 3);
         let block = |bytes: Vec<u8>| PreparedPayload::FileBlock {
-            relative_path: "r.bin".to_string(),
+            name: crate::entry_name::EntryName::from("r.bin".to_string()),
             offset: 0,
             bytes,
         };
@@ -3841,7 +3846,7 @@ mod tests {
                 Ok(SinkOutcome::default())
             }
             // cr-ecm27-5: it only forgets; the skip it inherits tells it.
-            fn forget_resume(&self, _path: &str) {
+            fn forget_resume(&self, _path: &crate::entry_name::EntryName) {
                 self.0.fetch_add(1, Ordering::SeqCst);
             }
             fn root(&self) -> &Path {
@@ -3871,7 +3876,7 @@ mod tests {
         )
         .with_lane(0, 3);
         let outcome = sink
-            .skip_record("r.bin", "source: cannot open")
+            .skip_record(&EntryName::from("r.bin"), "source: cannot open")
             .await
             .unwrap();
         assert!(outcome.file_failed("r.bin"), "{outcome:?}");
@@ -3889,7 +3894,11 @@ mod tests {
             async fn write_payload(&self, _payload: PreparedPayload) -> Result<SinkOutcome> {
                 Ok(SinkOutcome::default())
             }
-            async fn fail_resume_record(&self, path: &str, reason: &str) -> Result<SinkOutcome> {
+            async fn fail_resume_record(
+                &self,
+                path: &crate::entry_name::EntryName,
+                reason: &str,
+            ) -> Result<SinkOutcome> {
                 self.0.fetch_add(1, Ordering::SeqCst);
                 Ok(SinkOutcome::failed(path, reason))
             }
@@ -3920,7 +3929,7 @@ mod tests {
         )
         .with_lane(0, 3);
         let outcome = sink
-            .fail_resume_record("r.bin", "source: read error")
+            .fail_resume_record(&EntryName::from("r.bin"), "source: read error")
             .await
             .unwrap();
         assert!(outcome.file_failed("r.bin"), "{outcome:?}");
@@ -3960,7 +3969,7 @@ mod tests {
         .with_lane(0, 3);
 
         sink.write_payload(PreparedPayload::FileBlockComplete {
-            relative_path: "zero.bin".to_string(),
+            name: crate::entry_name::EntryName::from("zero.bin".to_string()),
             total_size: 8,
             mtime_seconds: 0,
             permissions: 0,
@@ -3971,7 +3980,7 @@ mod tests {
         assert_eq!(resumed.load(Ordering::Relaxed), 1);
 
         let outcome = sink
-            .fail_resume_record("fail.bin", "source: read error")
+            .fail_resume_record(&EntryName::from("fail.bin"), "source: read error")
             .await
             .expect("a failed completion is contained");
         assert_eq!(outcome.files_failed_total, 1);
@@ -3982,16 +3991,16 @@ mod tests {
         );
 
         let outcome = sink
-            .skip_record("skip.txt", "source: cannot open")
+            .skip_record(&EntryName::from("skip.txt"), "source: cannot open")
             .await
             .expect("a skip for a granted need is contained");
         assert!(outcome.file_failed("skip.txt"));
         let _ = sink
-            .skip_record("skip.txt", "source: cannot open")
+            .skip_record(&EntryName::from("skip.txt"), "source: cannot open")
             .await
             .expect_err("a second skip is a violation");
         let _ = sink
-            .skip_record("never.txt", "source: cannot open")
+            .skip_record(&EntryName::from("never.txt"), "source: cannot open")
             .await
             .expect_err("a skip for an un-granted path is a violation");
         assert_eq!(ledger.lock().unwrap().open_count(), 0);

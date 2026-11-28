@@ -71,8 +71,10 @@ pub enum ProgressEvent {
     Payload { files: usize, bytes: u64 },
     /// Per-file lane: the file at the source-relative wire `path`
     /// finished. Deliberately carries no byte count — bytes ride
-    /// [`ProgressEvent::Payload`] only.
-    FileComplete { path: String },
+    /// [`ProgressEvent::Payload`] only. `raw` (manifest-key-display-text):
+    /// the name's exact bytes where it is not text — the file is known by
+    /// them, never by the text alone, which two names can share.
+    FileComplete { path: String, raw: Option<Vec<u8>> },
     /// Per-file lane, DESTINATION side (JOB_LOGS jl-1b): the file at the
     /// wire `path` did not land, and `reason` says why — so a job log can
     /// name every failed file as it fails. Moves no count: the
@@ -84,6 +86,9 @@ pub enum ProgressEvent {
         /// place — never read from `reason`. `None` (cr-ecm37-3): that is
         /// not known; the destination could not be looked at.
         left_in_place: Option<bool>,
+        /// manifest-key-display-text: the name's exact bytes where it is
+        /// not text.
+        raw: Option<Vec<u8>>,
     },
     /// DESTINATION side (JOB_LOGS jl-1b): the mirror-delete pass removed
     /// the entry at the wire `path`; a directory's path ends in `/`. `raw`
@@ -91,10 +96,6 @@ pub enum ProgressEvent {
     /// (review cr-jl1a-1). Moves no count: the summary's `entries_deleted`
     /// is authoritative.
     Deleted { path: String, raw: Option<Vec<u8>> },
-    /// Audit lane only (review cr-jl1a-1): the text `path` stands for a
-    /// name that is not valid UTF-8, whose exact bytes are `raw`, so a job
-    /// log can name it exactly. Never sent on the UI lane.
-    RawName { path: String, raw: Vec<u8> },
     /// Phase signal (clp-2): the DESTINATION has diffed the whole
     /// source manifest, so the `ManifestBatch` denominator is final.
     /// Zero needed files after this means "up to date", not "still
@@ -205,9 +206,7 @@ impl ProgressTotals {
             // Phase signals carry no counts by construction (clp-2).
             ProgressEvent::DiffComplete | ProgressEvent::DeleteBegin => {}
             // Names for a job log; the summary owns these counts.
-            ProgressEvent::FileFailed { .. }
-            | ProgressEvent::Deleted { .. }
-            | ProgressEvent::RawName { .. } => {}
+            ProgressEvent::FileFailed { .. } | ProgressEvent::Deleted { .. } => {}
         }
     }
 
@@ -322,6 +321,7 @@ mod progress_totals_tests {
         });
         totals.apply(&ProgressEvent::FileComplete {
             path: "doomed.txt".into(),
+            raw: None,
         });
         totals.apply(&ProgressEvent::SummaryReconciled {
             files_failed: 1,
@@ -345,6 +345,7 @@ mod progress_totals_tests {
         });
         totals.apply(&ProgressEvent::FileComplete {
             path: "f.txt".into(),
+            raw: None,
         });
         assert_eq!(totals.bytes, 1024);
         assert_eq!(totals.files, 1);
@@ -363,6 +364,7 @@ mod progress_totals_tests {
         }
         totals.apply(&ProgressEvent::FileComplete {
             path: "big.bin".into(),
+            raw: None,
         });
         assert_eq!(totals.bytes, 10192);
         assert_eq!(totals.files, 1);
@@ -381,6 +383,7 @@ mod progress_totals_tests {
             });
             totals.apply(&ProgressEvent::FileComplete {
                 path: format!("f{i}"),
+                raw: None,
             });
         }
         assert_eq!(totals.files, 3);
@@ -497,7 +500,10 @@ mod progress_totals_tests {
                 files: 0,
                 bytes: 10,
             });
-            totals.apply(&ProgressEvent::FileComplete { path: path.into() });
+            totals.apply(&ProgressEvent::FileComplete {
+                path: path.into(),
+                raw: None,
+            });
         }
         assert_eq!(totals.files, 3);
         assert_eq!(totals.bytes, 30);
@@ -521,7 +527,10 @@ mod progress_totals_tests {
     #[test]
     fn a_summary_reconciliation_saturates_at_zero() {
         let mut totals = ProgressTotals::default();
-        totals.apply(&ProgressEvent::FileComplete { path: "a".into() });
+        totals.apply(&ProgressEvent::FileComplete {
+            path: "a".into(),
+            raw: None,
+        });
         totals.apply(&ProgressEvent::Payload { files: 0, bytes: 7 });
         totals.apply(&ProgressEvent::SummaryReconciled {
             files_landed: 0,
@@ -566,6 +575,7 @@ mod progress_totals_tests {
         });
         totals.apply(&ProgressEvent::FileComplete {
             path: "landed.bin".into(),
+            raw: None,
         });
         // The skipped file announced nothing; the destination reports it
         // failed and exactly one file landed.
@@ -603,7 +613,9 @@ mod progress_totals_tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let progress = RemoteTransferProgress::new(tx);
         let outcome = crate::remote::transfer::sink::SinkOutcome::failed_unknown("u.bin", "unseen");
-        progress.report_file_outcome("u.bin", &outcome).await;
+        progress
+            .report_file_outcome(crate::entry_name::EntryName::from("u.bin"), &outcome)
+            .await;
         match rx.try_recv() {
             Ok(ProgressEvent::FileFailed { left_in_place, .. }) => assert_eq!(left_in_place, None),
             other => panic!("{other:?}"),
@@ -624,9 +636,7 @@ mod progress_totals_tests {
             for n in 0..3 {
                 progress.report_file_complete(format!("f{n}")).await;
             }
-            progress
-                .report_file_failed("g".into(), "denied".into())
-                .await;
+            progress.report_file_failed("g", "denied".into()).await;
             let deleting = progress.clone();
             tokio::task::spawn_blocking(move || deleting.report_deleted("old".into(), None))
                 .await
@@ -648,10 +658,10 @@ mod progress_totals_tests {
             audited,
             [
                 "DiffComplete",
-                r#"FileComplete { path: "f0" }"#,
-                r#"FileComplete { path: "f1" }"#,
-                r#"FileComplete { path: "f2" }"#,
-                r#"FileFailed { path: "g", reason: "denied", left_in_place: Some(false) }"#,
+                r#"FileComplete { path: "f0", raw: None }"#,
+                r#"FileComplete { path: "f1", raw: None }"#,
+                r#"FileComplete { path: "f2", raw: None }"#,
+                r#"FileFailed { path: "g", reason: "denied", left_in_place: Some(false), raw: None }"#,
                 r#"Deleted { path: "old", raw: None }"#,
             ]
         );
@@ -1180,12 +1190,16 @@ impl RemoteTransferProgress {
     /// Report one finished file on the per-file lane. `path` is the
     /// source-relative wire path. Carries no bytes by construction —
     /// report those via [`report_payload`](Self::report_payload).
-    pub async fn report_file_complete(&self, path: String) {
+    pub async fn report_file_complete(&self, name: impl Into<crate::entry_name::EntryName>) {
+        let name = name.into();
+        let event = ProgressEvent::FileComplete {
+            path: name.text,
+            raw: name.raw,
+        };
         if self.audit.is_some() {
-            self.audit(ProgressEvent::FileComplete { path: path.clone() })
-                .await;
+            self.audit(event.clone()).await;
         }
-        let _ = self.sender.send(ProgressEvent::FileComplete { path });
+        let _ = self.sender.send(event);
     }
 
     /// Report how one file's record ended on the DESTINATION: complete,
@@ -1193,29 +1207,41 @@ impl RemoteTransferProgress {
     /// the reason the outcome kept. A shard's outcome keeps at most
     /// [`super::sink::MAX_REPORTED_FILE_FAILURES`] reasons; a member past
     /// that is reported failed with [`REASON_NOT_KEPT`].
-    pub async fn report_file_outcome(&self, path: &str, outcome: &super::sink::SinkOutcome) {
-        if outcome.file_failed(path) {
-            let kept = outcome
-                .failures
-                .iter()
-                .find(|failure| failure.relative_path == path);
+    pub async fn report_file_outcome(
+        &self,
+        name: crate::entry_name::EntryName,
+        outcome: &super::sink::SinkOutcome,
+    ) {
+        // manifest-key-display-text: the outcome is asked of the entry by
+        // its exact name — a twin of its text is another entry.
+        if outcome.file_failed(&name) {
+            let kept = outcome.failures.iter().find(|failure| {
+                crate::entry_name::exact_of(
+                    &failure.relative_path,
+                    failure.raw_relative_path.as_deref(),
+                ) == name.exact()
+            });
             let reason = kept.map_or(REASON_NOT_KEPT, |failure| failure.reason.as_str());
             // cr-ecm37-3: and not known, where the destination could not tell.
-            let left = (!outcome.left_unknown_holds(path)).then(|| {
+            let left = (!outcome.left_unknown_holds(&name)).then(|| {
                 kept.is_some_and(|failure| failure.left_in_place)
-                    || outcome.left_in_place_holds(path)
+                    || outcome.left_in_place_holds(&name)
             });
-            self.report_file_failed_leaving(path.to_string(), reason.to_string(), left)
-                .await;
+            let reason = reason.to_string();
+            self.report_file_failed_leaving(name, reason, left).await;
         } else {
-            self.report_file_complete(path.to_string()).await;
+            self.report_file_complete(name).await;
         }
     }
 
     /// Report a file that did not land on the DESTINATION — see
     /// [`ProgressEvent::FileFailed`].
-    pub async fn report_file_failed(&self, path: String, reason: String) {
-        self.report_file_failed_leaving(path, reason, Some(false))
+    pub async fn report_file_failed(
+        &self,
+        name: impl Into<crate::entry_name::EntryName>,
+        reason: String,
+    ) {
+        self.report_file_failed_leaving(name, reason, Some(false))
             .await;
     }
 
@@ -1223,23 +1249,21 @@ impl RemoteTransferProgress {
     /// failure left this run's incomplete copy in place (D-2026-11-24-1).
     pub async fn report_file_failed_leaving(
         &self,
-        path: String,
+        name: impl Into<crate::entry_name::EntryName>,
         reason: String,
         left_in_place: Option<bool>,
     ) {
-        if self.audit.is_some() {
-            self.audit(ProgressEvent::FileFailed {
-                path: path.clone(),
-                reason: reason.clone(),
-                left_in_place,
-            })
-            .await;
-        }
-        let _ = self.sender.send(ProgressEvent::FileFailed {
-            path,
+        let name = name.into();
+        let event = ProgressEvent::FileFailed {
+            path: name.text,
             reason,
             left_in_place,
-        });
+            raw: name.raw,
+        };
+        if self.audit.is_some() {
+            self.audit(event.clone()).await;
+        }
+        let _ = self.sender.send(event);
     }
 
     /// Report an entry the mirror-delete pass removed — see
@@ -1253,12 +1277,6 @@ impl RemoteTransferProgress {
             });
         }
         let _ = self.sender.send(ProgressEvent::Deleted { path, raw });
-    }
-
-    /// Name the exact bytes `path` stands for, for a job log — see
-    /// [`ProgressEvent::RawName`]. Audit lane only.
-    pub async fn report_raw_name(&self, path: String, raw: Vec<u8>) {
-        self.audit(ProgressEvent::RawName { path, raw }).await;
     }
 
     /// Report that the destination's diff has consumed the whole source

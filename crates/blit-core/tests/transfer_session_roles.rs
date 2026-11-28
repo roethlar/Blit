@@ -1098,6 +1098,7 @@ async fn a_destination_sends_the_windows_it_is_asked_for_and_no_more() {
     peer.send(wire(Frame::ResumeWindow(ResumeWindowRequest {
         relative_path: "partial.bin".into(),
         blocks: 5,
+        raw_relative_path: None,
     })))
     .await
     .unwrap();
@@ -1121,6 +1122,7 @@ async fn a_destination_sends_the_windows_it_is_asked_for_and_no_more() {
     peer.send(wire(Frame::ResumeWindow(ResumeWindowRequest {
         relative_path: "partial.bin".into(),
         blocks: 0,
+        raw_relative_path: None,
     })))
     .await
     .unwrap();
@@ -1169,6 +1171,7 @@ async fn a_partial_changed_between_windows_withdraws_its_hashes() {
     peer.send(wire(Frame::ResumeWindow(ResumeWindowRequest {
         relative_path: "partial.bin".into(),
         blocks: 5,
+        raw_relative_path: None,
     })))
     .await
     .unwrap();
@@ -1209,6 +1212,7 @@ async fn a_window_asked_for_out_of_turn_or_never_answered_is_a_violation() {
                 peer.send(wire(Frame::ResumeWindow(ResumeWindowRequest {
                     relative_path: "partial.bin".into(),
                     blocks: 0,
+                    raw_relative_path: None,
                 })))
                 .await
                 .unwrap();
@@ -3194,6 +3198,84 @@ async fn a_peer_that_hashes_a_whole_partial_first_is_refused() {
     }
 }
 
+/// manifest-key-display-text: an entry is known by its exact name since
+/// contract 38 — two names that show as one text are two entries, each
+/// asked for and named on every record by its own bytes. A peer of contract
+/// 37 would refuse the second of them, ask for an entry by its text alone
+/// and read a record's name as text. At either end it is refused at HELLO,
+/// and nothing at the destination is touched.
+#[tokio::test]
+async fn a_peer_that_knows_an_entry_by_its_text_is_refused() {
+    let contract = std::hint::black_box(CONTRACT_VERSION);
+    assert!(
+        contract >= 38,
+        "an entry is known by its exact name since contract 38, not {contract}"
+    );
+    for older in [TransferRole::Source, TransferRole::Destination] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_root = tmp.path().join("src");
+        let dst_root = tmp.path().join("dst");
+        write_tree(
+            &src_root,
+            &[("a.txt", b"source, whole".to_vec(), 1_600_000_000)],
+        );
+        write_tree(&dst_root, &[("a.txt", b"source".to_vec(), 1_600_000_100)]);
+        let version_of = |end: TransferRole| if end == older { 37 } else { contract };
+        let source_cfg = SourceSessionConfig {
+            instruments: Default::default(),
+            hello: HelloConfig {
+                build_id: HelloConfig::default().build_id,
+                contract_version: version_of(TransferRole::Source),
+            },
+            endpoint: SessionEndpoint::initiator(resume_open(TransferRole::Source, RESUME_BS)),
+            plan_options: PlanOptions::default(),
+            data_plane_host: None,
+        };
+        let dest_cfg = DestinationSessionConfig {
+            hello: HelloConfig {
+                build_id: HelloConfig::default().build_id,
+                contract_version: version_of(TransferRole::Destination),
+            },
+            endpoint: SessionEndpoint::Responder,
+            data_plane_host: None,
+            receiver_capacity: None,
+            instruments: Default::default(),
+            local_apply: None,
+        };
+        let (a, b) = loopback_pair();
+        let source = Arc::new(FsTransferSource::new(src_root.clone()));
+        let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
+            tokio::join!(
+                run_source(source_cfg, a, source),
+                run_destination(dest_cfg, b, DestinationTarget::Fixed(dst_root.clone())),
+            )
+        })
+        .await
+        .unwrap();
+        for (end, err) in [
+            ("source", source_result.unwrap_err()),
+            ("destination", dest_result.err().unwrap()),
+        ] {
+            let fault = fault_of(&err);
+            assert_eq!(
+                fault.code,
+                session_error::Code::BuildMismatch,
+                "{end} refuses a peer of contract 37 (older end {older:?})"
+            );
+            assert!(
+                fault.message.contains("v37"),
+                "{end} names the older contract: {}",
+                fault.message
+            );
+        }
+        assert_eq!(
+            std::fs::read(dst_root.join("a.txt")).unwrap(),
+            b"source",
+            "the partial is not touched on a refused handshake"
+        );
+    }
+}
+
 /// TRANSFER_RULINGS T1: what the default comparison means changed at
 /// contract 35 — a destination of the source's size and another time,
 /// newer too, is copied, and every second is stamped, those at and before
@@ -4361,14 +4443,12 @@ impl TransferSource for ScriptedManifestSource {
     }
 }
 
-/// cr-ecm41-3: a sender names a file by its bytes from the header the
-/// destination asks for, and only then. A scripted destination asks for the
-/// first of a spelling — `dup` + U+FFFD — before its sibling, `dup` + byte
-/// `FF`, is listed, then reads on. Told as the manifest went out, for
-/// whichever header of a text was then first in the sender's map, the
-/// sibling was told once the request had taken the granted one out, and its
-/// bytes named the file sent. A name only its bytes spell, asked for too, is
-/// told. cr-ecm42-6: the order is the test's own (`ScriptedManifestSource`)
+/// cr-ecm41-3, manifest-key-display-text: a sender resolves each need to
+/// the header the destination asks for, by its exact name. A scripted
+/// destination asks for the first of a spelling — `dup` + U+FFFD — before
+/// its sibling, `dup` + byte `FF`, is listed, then for the sibling, and for a
+/// name only its bytes spell: each need is counted at the size of the very
+/// file it names (the three are of three sizes). cr-ecm42-6: the order is the test's own (`ScriptedManifestSource`)
 /// — the text spelling first, its sibling held back until the first is
 /// asked for — whatever order the files were made or are listed in; made in
 /// both orders here. Left to the filesystem's listing, the guard failed
@@ -4402,7 +4482,7 @@ async fn a_sender_names_a_file_by_the_header_asked_for() {
         std::fs::write(src_root.join("plain.txt"), b"plain").unwrap();
 
         let (ui_tx, mut ui_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (audit, audited) = audit_lane(1_000);
+        let (audit, _audited) = audit_lane(1_000);
         let release = Arc::new(tokio::sync::Semaphore::new(0));
         let source_cfg = SourceSessionConfig {
             instruments: SourceInstruments {
@@ -4437,23 +4517,31 @@ async fn a_sender_names_a_file_by_the_header_asked_for() {
                 _ => continue,
             };
             listed.push(own_name(&header));
-            let ask = header.relative_path == "dup\u{fffd}" && header.raw_relative_path.is_none()
-                || header.relative_path == "solo\u{fffd}";
-            if !ask {
+            if header.relative_path == "plain.txt" {
                 continue;
             }
             peer.send(wire(Frame::NeedBatch(NeedBatch {
                 entries: vec![NeedEntry {
                     relative_path: header.relative_path.clone(),
                     resume: false,
+                    raw_relative_path: header.raw_relative_path.clone(),
                 }],
             })))
             .await
             .unwrap();
-            // The sender has taken the header out once it counts the need.
+            // The sender has taken the header out once it counts the need —
+            // at the size of the file the need names, and no other.
             loop {
                 match ui_rx.recv().await {
-                    Some(ProgressEvent::ManifestBatch { files: 1, .. }) => break,
+                    Some(ProgressEvent::ManifestBatch { files: 1, bytes }) => {
+                        assert_eq!(
+                            bytes,
+                            header.size,
+                            "made bytes-first: {bytes_first}: {:?} is counted as itself",
+                            own_name(&header)
+                        );
+                        break;
+                    }
                     Some(_) => continue,
                     None => panic!("the sender's progress ended"),
                 }
@@ -4470,17 +4558,6 @@ async fn a_sender_names_a_file_by_the_header_asked_for() {
         assert_eq!(listed.last(), Some(&b"dup\xff".to_vec()), "{listed:?}");
         source_task.abort();
         let _ = source_task.await;
-        let mut told = Vec::new();
-        while let Some(event) = audited.recv().await {
-            if let ProgressEvent::RawName { path, raw } = event {
-                told.push((path, raw));
-            }
-        }
-        assert_eq!(
-            told,
-            [("solo\u{fffd}".to_string(), b"solo\xff".to_vec())],
-            "made bytes-first: {bytes_first}: only the asked-for name told by its bytes"
-        );
     }
 }
 
@@ -4521,6 +4598,7 @@ async fn need_for_unknown_path_faults_the_source() {
         entries: vec![NeedEntry {
             relative_path: "never-manifested.txt".into(),
             resume: false,
+            raw_relative_path: None,
         }],
     })))
     .await
@@ -4574,6 +4652,7 @@ async fn resume_flagged_need_is_refused_in_non_resume_session() {
         entries: vec![NeedEntry {
             relative_path: "real.txt".into(),
             resume: true,
+            raw_relative_path: None,
         }],
     })))
     .await

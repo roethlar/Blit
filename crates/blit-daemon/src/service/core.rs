@@ -1855,7 +1855,10 @@ mod tests {
             },
         );
         guard.progress().report_destination_event(
-            &blit_core::remote::transfer::ProgressEvent::FileComplete { path: "one".into() },
+            &blit_core::remote::transfer::ProgressEvent::FileComplete {
+                path: "one".into(),
+                raw: None,
+            },
         );
         let resp = svc
             .get_state(Request::new(GetStateRequest { recent_limit: 0 }))
@@ -2425,7 +2428,10 @@ mod tests {
             },
         );
         guard.progress().report_destination_event(
-            &blit_core::remote::transfer::ProgressEvent::FileComplete { path: "one".into() },
+            &blit_core::remote::transfer::ProgressEvent::FileComplete {
+                path: "one".into(),
+                raw: None,
+            },
         );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let samples = svc.active_jobs.snapshot_progress_samples();

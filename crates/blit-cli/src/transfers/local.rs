@@ -347,13 +347,13 @@ impl LiveRowState {
             }
             // Bytes are landing.
             ProgressEvent::Payload { .. } => LivePhase::Copying,
-            ProgressEvent::FileComplete { path } => {
+            ProgressEvent::FileComplete { path, .. } => {
                 self.current_file = Some(sanitize_row_text(path));
                 LivePhase::Copying
             }
             // A file that did not land names nothing to show as
             // copying; the row keeps its phase.
-            ProgressEvent::FileFailed { .. } | ProgressEvent::RawName { .. } => self.phase,
+            ProgressEvent::FileFailed { .. } => self.phase,
             // The mirror's delete pass — no longer "copying".
             ProgressEvent::DeleteBegin | ProgressEvent::Deleted { .. } => LivePhase::Deleting,
             // pfc-4: the summary reconciliation only corrects the
@@ -691,7 +691,7 @@ async fn drain_progress_lane_with(
             event = rx.recv() => match event {
                 Some(event) => {
                     if verbose {
-                        if let ProgressEvent::FileComplete { path } = &event {
+                        if let ProgressEvent::FileComplete { path, .. } = &event {
                             // Through the row's handle, never raw
                             // stderr: the line scrolls above the row and
                             // the row is redrawn intact underneath it.
@@ -1690,6 +1690,7 @@ mod live_row_tests {
                 },
                 ProgressEvent::FileComplete {
                     path: "deep/nested/directory/name/payload.bin".to_string(),
+                    raw: None,
                 },
             ]),
             fold(&[
@@ -1725,6 +1726,7 @@ mod live_row_tests {
             },
             ProgressEvent::FileComplete {
                 path: "a/b.txt".to_string(),
+                raw: None,
             },
         ]);
         let row = render_live_row_styled(&state, 80, Palette::disabled());
@@ -1875,6 +1877,7 @@ mod live_row_tests {
             },
             ProgressEvent::FileComplete {
                 path: "a.txt".into(),
+                raw: None,
             },
             ProgressEvent::Payload {
                 files: 0,
@@ -1882,6 +1885,7 @@ mod live_row_tests {
             },
             ProgressEvent::FileComplete {
                 path: "b.txt".into(),
+                raw: None,
             },
         ]);
         assert_eq!(state.phase, LivePhase::Copying);
@@ -1909,6 +1913,7 @@ mod live_row_tests {
             },
             ProgressEvent::FileComplete {
                 path: "ok.txt".into(),
+                raw: None,
             },
             ProgressEvent::Payload {
                 files: 0,
@@ -1937,6 +1942,7 @@ mod live_row_tests {
             },
             ProgressEvent::FileComplete {
                 path: "a.txt".into(),
+                raw: None,
             },
             ProgressEvent::Enumerated { files: 5 },
             ProgressEvent::ManifestBatch {
@@ -2015,6 +2021,7 @@ mod live_row_tests {
             },
             ProgressEvent::FileComplete {
                 path: "a.txt".into(),
+                raw: None,
             },
             ProgressEvent::DiffComplete,
             ProgressEvent::DeleteBegin,
@@ -2042,6 +2049,7 @@ mod live_row_tests {
             },
             ProgressEvent::FileComplete {
                 path: "deeply/nested/directory/tree/with/a/long/path/report.pdf".into(),
+                raw: None,
             },
         ]);
         let row = render_live_row(&state, ROW_COLUMNS);
@@ -2072,6 +2080,7 @@ mod live_row_tests {
             },
             ProgressEvent::FileComplete {
                 path: "x".repeat(500),
+                raw: None,
             },
         ]);
         for width in [0usize, 1, 8, 20, 40, 80, 200] {
@@ -2291,6 +2300,7 @@ mod live_row_loop_tests {
             .expect("send");
         tx.send(ProgressEvent::FileComplete {
             path: "evil\ndir/\x1b[31mname.txt".to_string(),
+            raw: None,
         })
         .expect("send");
         drop(tx);
@@ -2327,6 +2337,7 @@ mod live_row_loop_tests {
             },
             ProgressEvent::FileComplete {
                 path: "one.txt".into(),
+                raw: None,
             },
             ProgressEvent::Payload {
                 files: 0,
@@ -2334,6 +2345,7 @@ mod live_row_loop_tests {
             },
             ProgressEvent::FileComplete {
                 path: "two.txt".into(),
+                raw: None,
             },
         ] {
             tx.send(event).expect("the consumer is alive");
@@ -2366,9 +2378,11 @@ mod live_row_loop_tests {
             },
             ProgressEvent::FileComplete {
                 path: "one.txt".into(),
+                raw: None,
             },
             ProgressEvent::FileComplete {
                 path: "dir/two.txt".into(),
+                raw: None,
             },
         ] {
             tx.send(event).expect("the consumer is alive");
@@ -2454,6 +2468,7 @@ mod live_row_loop_tests {
         for i in 0..100 {
             tx.send(ProgressEvent::FileComplete {
                 path: format!("f{i}"),
+                raw: None,
             })
             .expect("send");
         }

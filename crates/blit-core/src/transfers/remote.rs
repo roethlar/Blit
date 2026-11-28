@@ -547,6 +547,13 @@ impl DelegatedPullOutcome {
             self.summary.removed_incomplete_truncated,
         )
     }
+
+    /// manifest-key-display-text: the removed entries whose names are not
+    /// text, by their exact bytes (see
+    /// `TransferSummary.removed_incomplete_raw`).
+    pub fn removed_incomplete_raw(&self) -> &[Vec<u8>] {
+        &self.summary.removed_incomplete_raw
+    }
 }
 
 /// Per-stream state tracked while consuming `BytesProgress`
@@ -1244,6 +1251,7 @@ mod tests {
             clashes: Vec::new(),
             clashes_truncated: false,
             failed_paths_place: Vec::new(),
+            removed_incomplete_raw: Vec::new(),
         };
         let endpoint = delegated_endpoint(RemotePath::Module {
             module: "mod".to_string(),

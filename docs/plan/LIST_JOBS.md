@@ -97,7 +97,7 @@ Each was measured on today's build, is older than every Active plan, and is a fa
 - **The source opens an entry by a path it rebuilds**, so a file or folder swapped for a link after resolving is followed. A list's job needs each entry opened beneath the source's root as what it was; that is the same rooted open every transfer needs.
 - **Two source names that are one name at the destination** — `A` and `a` where it folds case — lose a file, exit 0. Ruled 2026-11-27: the second is a reported failure, exit 2, for every transfer.
 - **A destination file's other hard-linked names, and a destination link's target, are written through.** Ruled 2026-11-27: kept, and said in the manual.
-- **Of two source names with one display text, one is delivered**, exit 2: the manifest is keyed by the text shown for a name. Admitted as `manifest-key-display-text` — grants, payloads and outcomes are to be known by a name's exact components — and a list's run waits for it.
+- **Of two source names with one display text, one is delivered**, exit 2: the manifest is keyed by the text shown for a name. Admitted as `manifest-key-display-text` — grants, payloads and outcomes are to be known by a name's exact components — and a list's run waited for it: **fixed 2026-11-29 (contract 38)**.
 - **No transfer carries an empty directory or a link.** Ruled (D-2026-11-26-1, D-2026-11-27-4): both are to be carried. Until they are: a listed link is skipped and said (rule 5). A listed folder is an entry whether or not it is empty — under `mirror` a root, which empties its counterpart; under `copy` an empty one has nothing to send and no skipped line, and its directory is made once directories are carried.
 
 ## Acceptance criteria

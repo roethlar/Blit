@@ -45,26 +45,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The exact name an entry is vouched for under: its text, and its bytes
-/// where its name is not text (contract v7, D-F).
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct EntryName {
-    pub text: String,
-    pub raw: Option<Vec<u8>>,
-}
-
-impl EntryName {
-    pub fn of(text: &str, raw: Option<&[u8]>) -> Self {
-        Self {
-            text: text.to_string(),
-            raw: raw.map(<[u8]>::to_vec),
-        }
-    }
-
-    /// How the name is shown to a person — never an identity.
-    pub fn shown(&self) -> &str {
-        crate::transfers::failures::shown_path(&self.text)
-    }
-}
+/// where its name is not text (contract v7, D-F) — the one key a transfer
+/// knows an entry by (manifest-key-display-text).
+pub use crate::entry_name::EntryName;
 
 /// Which file a destination file is: its device and its number there.
 pub type FileIdentity = (u64, u64);

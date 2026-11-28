@@ -2,8 +2,8 @@
 //! `FileHeader.raw_relative_path`; `docs/plan/SOURCE_SIDE_CONTAINMENT.md`
 //! D-F, owner ruling D-2026-09-29-3 — rsync parity).
 //!
-//! The manifest identity of every file is the lossy UTF-8 text in
-//! `FileHeader.relative_path`. When a source name has a component that is
+//! The text of every file's name is in `FileHeader.relative_path` — lossy
+//! where the name is not text. When a source name has a component that is
 //! not valid UTF-8, the scan ALSO carries the exact source bytes (with `/`
 //! separators) in `raw_relative_path`, and:
 //!
@@ -13,8 +13,10 @@
 //! * a destination that cannot reports the file at manifest intake with
 //!   [`DESTINATION_CANNOT_STORE_REASON`] and never grants it.
 //!
-//! The bytes are never a key: every map, need, record, skip and terminator
-//! stays keyed by the text.
+//! manifest-key-display-text (contract 38, D-2026-11-24-1): the bytes ARE
+//! the key where they are present — an entry is known by its exact name
+//! ([`crate::entry_name::EntryName`]) in every map, need, record, skip and
+//! terminator, so two names that show as one text are two entries.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -26,11 +28,12 @@ use crate::generated::FileHeader;
 pub const DESTINATION_CANNOT_STORE_REASON: &str =
     "source: filename is not valid UTF-8; the destination cannot store it (rename it to transfer)";
 
-/// Reason recorded for the second of two manifest entries that collapse
-/// to the same text path (A13). Exact prefix is pinned; the raw bytes of
-/// the rejected entry follow it when known.
+/// Reason recorded for the second of two manifest entries of one exact name
+/// (A13; manifest-key-display-text: two names that only show as one text are
+/// two entries, never this). Exact prefix is pinned; the raw bytes of the
+/// rejected entry follow it where its name is not text.
 pub const DUPLICATE_MANIFEST_PATH_REASON: &str =
-    "source: duplicate manifest path (lossy name collision)";
+    "source: duplicate manifest path (the source named this entry twice)";
 
 /// The exact bytes of `rel` (a relative path from the scan) joined with
 /// `/`, iff at least one component is not valid UTF-8. `None` for every

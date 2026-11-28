@@ -381,8 +381,7 @@ impl ActiveJobProgress {
             ProgressEvent::DiffComplete
             | ProgressEvent::DeleteBegin
             | ProgressEvent::FileFailed { .. }
-            | ProgressEvent::Deleted { .. }
-            | ProgressEvent::RawName { .. } => {}
+            | ProgressEvent::Deleted { .. } => {}
         }
     }
 
@@ -2215,7 +2214,10 @@ mod tests {
                 files: 0,
                 bytes: 10,
             });
-            progress.report_source_event(&ProgressEvent::FileComplete { path: "f".into() });
+            progress.report_source_event(&ProgressEvent::FileComplete {
+                path: "f".into(),
+                raw: None,
+            });
         }
         let snap = table.snapshot();
         assert_eq!(snap[0].files_completed, 3);
@@ -2251,7 +2253,10 @@ mod tests {
             "/".to_string(),
         );
         let progress = guard.progress();
-        progress.report_destination_event(&ProgressEvent::FileComplete { path: "f".into() });
+        progress.report_destination_event(&ProgressEvent::FileComplete {
+            path: "f".into(),
+            raw: None,
+        });
         guard.bytes_counter().report(4096);
 
         progress.report_destination_event(&ProgressEvent::SummaryReconciled {

@@ -1,19 +1,40 @@
-# manifest-key-display-text: an entry is known by the text shown for its name
+# manifest-key-display-text: an entry is known by its exact name from manifest to outcome
 
-**Severity**: MEDIUM — a file that could be delivered is not; the run says so (exit 2), so nothing is lost in silence.
-**Status**: Admitted — open
+**Severity**: MEDIUM
+**Status**: Fixed; awaiting review
 **Branch**: — (default-branch mode; fixes land on master)
-**Commit**: —
-**Reviewer**: none — measured 2026-11-27 while the list plans were reviewed; `list-jobs-plan-r5` (Codex) asked that it be owned by a slice; for the next openreview.
+**Commit**: this commit (`Fix manifest-key-display-text`)
+**Reviewer**: none — measured 2026-11-27 while the list plans were reviewed; built by an Opus 5.5 agent in a checkout of its own and checked by the working agent (D-2026-11-27-6); for the next openreview.
 
 ## Evidence
-Release build `c8d5bbb5`, Linux, a source holding two files whose names are not valid UTF-8 and show as one text (`x\x80`, `x\x81`): a whole-tree `copy` delivers one, fails the other, exit 2, `duplicate manifest path (lossy name collision)`. The receiver refuses the second at manifest intake, and a file request carries only the text shown (`crates/blit-core/src/transfer_session/mod.rs`, manifest intake; `crates/blit-core/proto/blit.proto`, the file request).
+Release build `c8d5bbb5`, Linux, a source holding two files whose names are not valid UTF-8 and show as one text (`x\x80`, `x\x81`): a whole-tree `copy` delivered one and failed the other, exit 2, "duplicate manifest path (lossy name collision)". The receiver refused the second at manifest intake, and a file request carried only the text shown.
 
 ## Intake
-Admitted. A display string is never an identity (D-2026-11-24-1): the name's bytes already travel in the manifest (`raw_relative_path`); the keys do not use them.
+Admitted. A display string is never an identity (D-2026-11-24-1): the name's bytes already travelled in the manifest (`raw_relative_path`); the keys did not use them.
 
-## The fix to be made
-From manifest to outcome — grants, requests, payloads, failures, a retry's list — an entry is known by its name's exact components. On a destination that can hold both names, both land with their own bytes, and a retry sends the one that failed. A contract change; `LIST_JOBS.md`'s second slice waits for it.
+## What
+- **One key.** `crates/blit-core/src/entry_name.rs`: `EntryName { text, raw }`, equal, ordered and hashed by the name's EXACT bytes — its raw bytes where it has them, its text's otherwise — and asked by bytes without building a name (`Named`). `claims::EntryName` is this type.
+- **Every place an entry was known by the text shown now knows it by that key**: manifest intake and its duplicate check; the need ledger; grants; the destination's resume windows; the diff's duplicate check; the source's maps of what it sent, holds and compares; the payload planner (keyed by text, it silently dropped one header of each pair); tar extraction (members of one text matched to their headers in the order packed); the sink's resume maps and every set in its outcome (failed, left in place, removed, unread); every write site that recorded a failure by text alone; progress events and the run's log, which name each event by its own bytes; the dry run's case note (it would have called the two names a case pair); a local copy into its own source (the destination's subtree left out by its bytes).
+- **On the wire (contract 38, spec 18)**, each new field `optional bytes`, present only where a name is not text: `NeedEntry.raw_relative_path` 3; `BlockHashList.raw_relative_path` 4 (5 and 6 still free); `ResumeWindowRequest.raw_relative_path` 3; `BlockTransfer.raw_relative_path` 4; `BlockTransferComplete.raw_relative_path` 6; `TransferSummary.removed_incomplete_raw` 21 and `DelegatedPullSummary.removed_incomplete_raw` 22. Every data-plane record — FILE, SKIP, each member of a pack, BLOCK, BLOCK_COMPLETE — names its entry by its exact bytes, and the destination holds it to the grant of that name. A peer of contract 37 knows an entry by its text: the two refuse each other before anything is written, on the daemon-to-daemon route too.
+- **The outcome**: `--json` `failures` carry a name's `bytes` where it is not text, as `clashes` did; under `--ignore-existing` a leftover is carried and retired by its exact name.
+- **What it gives**: two names of one text both land, each with its own bytes, exit 0 — on four routes, both carriers, packed and streamed, directories too; `mirror` keeps both and deletes by the exact name; `--resume` finishes each from its own partial; one that fails is failed, reported, retried (the run's own pass, and `blit jobs retry`) and recorded as ITSELF. A manifest that names one exact name twice is still refused ("the source named this entry twice").
+
+## Measured (FAST: a run whose names are all text pays nothing)
+46,000 small files, release build, a machine other agents were loading: local fresh 0.77–1.34 s before, 0.75–1.91 after; local with nothing to do 0.27–0.44 and 0.28–0.56 (0.275–0.36 and 0.26–0.28 in a quieter round); a push fresh 1.05–1.36 and 0.99–1.47 — every difference within the noise. Allocations, counted: local fresh 4.17 M before, 4.13 M after; nothing to do and the pushing command, equal.
+
+## Guard proof
+- With the real binaries (`crates/blit-cli/tests/names_that_are_not_text.rs`; Unix but macOS, where such names cannot be stored — each test first shows both ends can store them, and says so where not): `two_names_of_one_text_both_land_on_every_route_and_carrier`; `a_mirror_keeps_both_names_and_deletes_by_the_exact_name`; `a_resume_onto_partials_of_both_names_finishes_each_with_its_own_bytes`; `a_dry_run_says_nothing_of_case_for_two_names_of_one_text`; `one_of_two_names_that_fails_is_failed_reported_and_retried_as_itself`; `two_names_of_one_text_are_one_file_only_where_they_are_one_file`; `check_compares_each_name_with_its_own`. In the core: twins resumed each from its own partial and two headers of one text as two entries, on both carriers; one exact name twice still refused. The two version guards: `a_peer_that_knows_an_entry_by_its_text_is_refused`, `a_daemon_that_knows_an_entry_by_its_text_is_not_asked`.
+- The agent's nineteen mutations, each by hand and each red: intake by text; a FILE record named by text; pack members out of order; the planner by text; a need, a hash list, a window request, an in-stream block, a data-plane BLOCK without its bytes; the log without them; each version put back; the dry run folding the shown text; `--json` without bytes; a leftover kept or removed by its text; a retry asking by text; a claim taking a same-text name for the same name; `check` keying by the shown text.
+- The working agent's, on the tree rebased onto the held-parent work: no safety call removed (the diff was scanned for it); a skip on the data plane named by the text shown and not by its bytes — `one_of_two_names_that_fails_is_failed_reported_and_retried_as_itself` red. Restored: green. The whole suite on Btrfs at the rebased head: 2589 passed, none failed.
+- Renamed or rewritten tests (the total only grew): `run_log::a_closed_log_still_names_a_raw_name_exactly` → `a_logged_file_is_named_by_the_bytes_its_event_carries`; `sink::an_unnamed_failure_that_collapses_leaves_the_set_incomplete` → `one_name_failed_twice_leaves_the_set_incomplete_and_twins_do_not`; `sink::a_failure_recorded_by_its_bytes_is_not_named_again_from_the_manifest` → `a_failure_is_the_exact_name_it_was_recorded_with`; `{in_stream,data_plane}_first_header_wins_at_the_source_on_a_lossy_collision` → `…_two_headers_of_one_text_are_two_entries_at_the_source`; bodies rewritten to the rule in `run_log`, `sink`, `transfer_session`, `source_side_containment`, `transfer_session_roles`, `retry_pass` (`two_names_of_one_text_both_arrive`: both now land in the main pass), the daemon's `job_logs`, and the summary's size guard, which now fills the removed list's raw twin too (one budget for both: the 512 KiB to spare holds).
+
+## Files changed
+- `crates/blit-core/proto/blit.proto`; `src/entry_name.rs` (new), `claims.rs`, `transfer_session/mod.rs`, `need_ledger.rs`, `data_plane.rs`, `remote/transfer/sink.rs`, `payload.rs`, `pipeline.rs`, `data_plane.rs`, `tar_safety.rs`, `progress.rs`, `operation_spec.rs`, `run_log.rs` and their neighbours; `crates/blit-cli/src/transfers/`; `crates/blit-daemon/src/`; the guards.
+- `docs/TRANSFER_SESSION.md`, `docs/cli/blit.1.md`, `README.md`, `CHANGELOG.md`, `docs/DECISIONS.md` (D-2026-11-29-1), `docs/plan/LIST_JOBS.md` — the words.
 
 ## Known gaps
-- Not fixed.
+- **What a person is SHOWN for two such names is still one text** (`x�`) in the failure block, the warnings and `-v`: `--json`, the record and the log tell them apart by their bytes. Being closed with `names-raw-on-terminal` (one way to show a name, nothing lossy).
+- A pruned entry is named to the destination by text (`ManifestPruned`): it exists for spellings that differ, which bytes never do; the destination's own copy of the filter still bounds the delete pass.
+- The small-file probe's timing map (a diagnostic, off by default) is keyed by text.
+- macOS, by reading: such names cannot be stored there, and each is refused at intake by its own bytes (before: the first so, the second as a duplicate). Windows, by reading: ill-formed names travel as WTF-8 and two of one text are two entries; a Windows destination refuses both as it refused one. Neither was run.
+- The public API of `blit-core` changed widely (the outcome's sets hold names; the sink's resume methods take a name; `RawName` and `note_raw_name` are gone).
