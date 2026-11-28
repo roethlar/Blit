@@ -3760,4 +3760,211 @@ mod tests {
         assert_eq!(summary.files_failed, 1, "{summary:?}");
         assert_eq!(summary.failures[0].relative_path, "d/blob.bin");
     }
+
+    /// A mirror of `src_root` onto a fresh `dst_root` holding `stale.txt`
+    /// and `stale.bin`, both outside the source: what `filter` selects of
+    /// them is deleted only by a scan that is complete.
+    async fn mirror_onto_stale(
+        src_root: &Path,
+        dst_root: &Path,
+        filter: FileFilter,
+    ) -> LocalMirrorSummary {
+        let _ = std::fs::remove_dir_all(dst_root);
+        std::fs::create_dir_all(dst_root).expect("mkdir dst");
+        std::fs::write(dst_root.join("stale.txt"), b"stale").expect("write");
+        std::fs::write(dst_root.join("stale.bin"), b"stale").expect("write");
+        run_local_session(
+            src_root,
+            dst_root,
+            LocalMirrorOptions {
+                filter,
+                mirror: true,
+                perf_history: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the mirror completes")
+    }
+
+    fn including(pattern: &str) -> FileFilter {
+        let mut filter = FileFilter::default();
+        filter.include_files = vec![pattern.to_string()];
+        filter
+    }
+
+    /// unselected-vanished-blocks: a file gone between the walk and its open
+    /// fails the run, and makes its scan incomplete, only when the run
+    /// selects it — by what the walk's look found of it. With `--include
+    /// '*.txt'` an unselected `.bin` that vanished withheld a mirror's
+    /// deletions and failed the run.
+    #[tokio::test]
+    async fn only_a_selected_entry_that_vanished_withholds_a_mirrors_deletions() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+        std::fs::create_dir_all(src_root.join("d")).expect("mkdir src");
+        std::fs::write(src_root.join("note.txt"), b"selected").expect("write");
+        let blob = src_root.join("d/blob.bin");
+        let _gone = crate::remote::transfer::source::gone_at_scan_open(blob.clone());
+
+        std::fs::write(&blob, b"left out").expect("write");
+        let summary = mirror_onto_stale(&src_root, &dst_root, including("*.txt")).await;
+        assert_eq!(
+            (summary.copied_files, summary.files_failed),
+            (1, 0),
+            "an unselected entry fails nothing: {summary:?}"
+        );
+        assert!(
+            !dst_root.join("stale.txt").exists(),
+            "the scan is complete: the mirror deletes"
+        );
+        assert!(!blob.exists(), "it did vanish");
+
+        // `*.bin`: the one selected file is gone; the mirror keeps its own.
+        std::fs::write(&blob, b"selected now").expect("write");
+        let summary = mirror_onto_stale(&src_root, &dst_root, including("*.bin")).await;
+        assert_eq!(summary.files_failed, 1, "{summary:?}");
+        assert_eq!(summary.failures[0].relative_path, "d/blob.bin");
+        assert!(
+            dst_root.join("stale.bin").exists(),
+            "an incomplete scan deletes nothing"
+        );
+    }
+
+    /// unselected-vanished-blocks: an entry the walk lists and cannot look at
+    /// fails the run only when the run's rules take its name — the run's
+    /// includes, not the walk's excludes alone (scan-entry-look-ends-run
+    /// asked those). Its size and time are not known; a rule that needs them
+    /// takes it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_selected_entry_that_cannot_be_looked_at_withholds_a_mirrors_deletions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+        let half = src_root.join("half");
+        std::fs::create_dir_all(&half).expect("mkdir src");
+        std::fs::write(src_root.join("note.txt"), b"selected").expect("write");
+        std::fs::write(half.join("blob.bin"), b"cannot be looked at").expect("write");
+        // Listed, and not entered: every look below it is refused.
+        std::fs::set_permissions(&half, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(half.clone());
+        if std::fs::symlink_metadata(half.join("blob.bin")).is_ok() {
+            eprintln!("skipping: running privileged, a look below mode 644 is not refused");
+            return;
+        }
+
+        let summary = mirror_onto_stale(&src_root, &dst_root, including("*.txt")).await;
+        assert_eq!(
+            (summary.copied_files, summary.files_failed),
+            (1, 0),
+            "an unselected entry fails nothing: {summary:?}"
+        );
+        assert!(!dst_root.join("stale.txt").exists(), "the mirror deletes");
+
+        let mut sized = including("*.bin");
+        sized.max_size = Some(1);
+        let summary = mirror_onto_stale(&src_root, &dst_root, sized).await;
+        assert_eq!(summary.files_failed, 1, "selected by its name: {summary:?}");
+        assert_eq!(summary.failures[0].relative_path, "half/blob.bin");
+        assert!(dst_root.join("stale.bin").exists(), "nothing deleted");
+    }
+
+    /// unselected-vanished-blocks: a directory the walk cannot read, or
+    /// cannot look at, fails a run only when the run could select something
+    /// in it. Its contents are not known, so only a list can say it selects
+    /// nothing there: a copy `--files-from` naming `note.txt` failed over a
+    /// directory it never named. (And an entry whose look fails below a
+    /// directory that can be listed and not entered, by its name.)
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_directory_a_list_names_nothing_in_fails_nothing_when_it_cannot_be_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+        let locked = src_root.join("locked");
+        let half = src_root.join("half");
+        std::fs::create_dir_all(&locked).expect("mkdir src");
+        std::fs::create_dir_all(half.join("sub")).expect("mkdir src");
+        std::fs::write(src_root.join("note.txt"), b"listed").expect("write");
+        std::fs::write(locked.join("inside.txt"), b"unread").expect("write");
+        std::fs::write(half.join("f.txt"), b"not looked at").expect("write");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        // Listed, and not entered: the look at `half/sub` and `half/f.txt`
+        // is refused.
+        std::fs::set_permissions(&half, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        struct Restore(PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = (Restore(locked.clone()), Restore(half.clone()));
+        if std::fs::read_dir(&locked).is_ok() {
+            eprintln!("skipping: running privileged, a directory of mode 000 can be read");
+            return;
+        }
+        let listing = |names: &[&str]| {
+            let _ = std::fs::remove_dir_all(&dst_root);
+            run_local_session(
+                &src_root,
+                &dst_root,
+                LocalMirrorOptions {
+                    filter: {
+                        let mut filter = FileFilter::default();
+                        filter.files_from = Some(names.iter().map(PathBuf::from).collect());
+                        filter
+                    },
+                    perf_history: false,
+                    ..Default::default()
+                },
+            )
+        };
+
+        // A run scoped by a list already failed only what the list names
+        // (cr-ssc6-1); what the scan could not read is what made it
+        // incomplete — what a mirror or a move reads — and the job's log
+        // said "could not read during the scan" of each.
+        let summary = listing(&["note.txt"]).await.expect("the copy completes");
+        assert_eq!(
+            (summary.copied_files, summary.files_failed),
+            (1, 0),
+            "a directory the list names nothing in fails nothing: {summary:?}"
+        );
+        assert!(
+            summary.unreadable_paths.is_empty(),
+            "the scan is complete: {:?}",
+            summary.unreadable_paths
+        );
+
+        let summary = listing(&["note.txt", "locked/inside.txt"])
+            .await
+            .expect("the copy completes");
+        assert_eq!(
+            (summary.copied_files, summary.files_failed),
+            (1, 1),
+            "{summary:?}"
+        );
+        assert_eq!(
+            summary.failures[0].relative_path, "locked/inside.txt",
+            "the listed name in the directory that cannot be read fails"
+        );
+        assert_eq!(
+            summary.unreadable_paths.len(),
+            1,
+            "the directory it is in, and nothing the list does not name: {:?}",
+            summary.unreadable_paths
+        );
+    }
 }

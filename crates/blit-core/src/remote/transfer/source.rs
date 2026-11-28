@@ -789,7 +789,37 @@ fn spawn_manifest_task(
 /// cr-ecm32-3: without waiting, and only a regular file — a FIFO put in a
 /// file's place held the scan, waiting for a writer.
 fn open_for_scan(path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if GONE_AT_SCAN_OPEN_IN_TESTS
+        .lock()
+        .is_ok_and(|paths| paths.iter().any(|gone| gone == path))
+    {
+        let _ = std::fs::remove_file(path);
+    }
     crate::copy::open_regular(path).map(drop)
+}
+
+#[cfg(test)]
+static GONE_AT_SCAN_OPEN_IN_TESTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Test seam: while the guard lives, a scan finds the file at `path` gone
+/// when it opens it — the walk has looked at it, and it is removed then
+/// (unselected-vanished-blocks). No outside process can time that moment.
+#[cfg(test)]
+pub(crate) fn gone_at_scan_open(path: PathBuf) -> impl Drop {
+    struct Kept(PathBuf);
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            if let Ok(mut paths) = GONE_AT_SCAN_OPEN_IN_TESTS.lock() {
+                paths.retain(|gone| gone != &self.0);
+            }
+        }
+    }
+    GONE_AT_SCAN_OPEN_IN_TESTS
+        .lock()
+        .expect("gone-at-open paths")
+        .push(path.clone());
+    Kept(path)
 }
 
 /// cr-uv8-1: the moment between a move's walk looking at a file with
@@ -848,9 +878,11 @@ fn spawn_manifest_task_with(
 
     let (manifest_tx, manifest_rx) = mpsc::channel::<FileHeader>(64);
     let handle = tokio::task::spawn_blocking(move || -> Result<u64> {
-        // cr-r50-5: the run's selection, which an entry must pass before its
-        // time not being read can fail it (`FileFilter::selects_untimed`).
-        let untimed_rules = filter.clone_without_cache();
+        // cr-r50-5, unselected-vanished-blocks: the run's selection, which an
+        // entry must pass before anything of it that could not be read — its
+        // time, the file itself gone at its open, its Windows metadata — can
+        // fail it (`FileFilter::selects_file`).
+        let selection_rules = filter.clone_without_cache();
         let enumerator = FileEnumerator::new(filter).with_excluded_subtree(excluded_subtree);
         heartbeat.begin();
         let mut enumerated: u64 = 0;
@@ -900,16 +932,35 @@ fn spawn_manifest_task_with(
                 let raw_relative_path = crate::raw_name::raw_relative_bytes(&entry.relative_path);
                 let absolute = entry.absolute_path.clone();
 
+                // The time by the one conversion (TRANSFER_RULINGS T1), read
+                // before anything is failed: the run's selection is asked with
+                // it where it could be read.
+                let mtime = scanned_mtime_seconds(&absolute, &entry.metadata);
+                let selected = |mtime: Option<i64>| {
+                    selection_rules.selects_file(
+                        &entry.relative_path,
+                        &root,
+                        Some(size),
+                        mtime.map(crate::wire_metadata::system_time_of),
+                    )
+                };
                 if let Err(err) = scan_open(&absolute) {
                     match err.kind() {
+                        // unselected-vanished-blocks: a file gone since the
+                        // walk looked at it fails the run only when the run
+                        // selects it, by what that look found — an unselected
+                        // one made the scan incomplete, and a mirror withheld
+                        // its deletions over a file nobody asked for.
                         ErrorKind::NotFound => {
-                            record_unreadable_entry(
-                                &unreadable,
-                                &rel,
-                                raw_relative_path.clone(),
-                                UnreadableKind::Vanished,
-                                "not found",
-                            );
+                            if selected(mtime) {
+                                record_unreadable_entry(
+                                    &unreadable,
+                                    &rel,
+                                    raw_relative_path.clone(),
+                                    UnreadableKind::Vanished,
+                                    "not found",
+                                );
+                            }
                             return Ok(());
                         }
                         // win-2 (D-2026-09-28-2, D-2026-09-28-4): any other
@@ -940,15 +991,15 @@ fn spawn_manifest_task_with(
                     }
                 }
 
-                // TRANSFER_RULINGS T1: the time by the one conversion. One
-                // that cannot be read is no time, never 1970: the entry is
-                // failed as itself (reported with the run's failures, its
-                // destination left alone), and goes on no manifest and in
-                // no move's account. cr-r50-5: an entry the run selects —
-                // one it does not was failed too, before the selection
-                // (which runs on the headers) had seen it.
-                let Some(mtime) = scanned_mtime_seconds(&absolute, &entry.metadata) else {
-                    if !untimed_rules.selects_untimed(&entry.relative_path, &root, size) {
+                // TRANSFER_RULINGS T1: a time that cannot be read is no
+                // time, never 1970: the entry is failed as itself (reported
+                // with the run's failures, its destination left alone), and
+                // goes on no manifest and in no move's account. cr-r50-5: an
+                // entry the run selects — one it does not was failed too,
+                // before the selection (which runs on the headers) had seen
+                // it.
+                let Some(mtime) = mtime else {
+                    if !selected(None) {
                         return Ok(());
                     }
                     record_unreadable_entry(
@@ -1006,6 +1057,7 @@ fn spawn_manifest_task_with(
                     &unreadable,
                     preserve_windows_metadata,
                     crate::windows_metadata::read_manifest,
+                    || selected(Some(mtime)),
                 ) else {
                     return Ok(());
                 };
@@ -1084,6 +1136,7 @@ fn file_header_with_windows_metadata_policy(
     unreadable: &Arc<Mutex<Vec<crate::remote::transfer::source::Unreadable>>>,
     preserve_windows_metadata: bool,
     read_metadata: impl FnOnce(&Path) -> Result<Option<crate::generated::WindowsFileMetadata>>,
+    selected: impl FnOnce() -> bool,
 ) -> Option<FileHeader> {
     if !preserve_windows_metadata {
         return Some(FileHeader {
@@ -1104,9 +1157,15 @@ fn file_header_with_windows_metadata_policy(
         absolute_path,
         unreadable,
         read_metadata,
+        selected,
     )
 }
 
+/// The header of a file with its Windows metadata, or `None` when that
+/// cannot be read — the file's failure, recorded when the run `selected` it
+/// (unselected-vanished-blocks: an unselected file is passed over, as its
+/// header would have been).
+#[allow(clippy::too_many_arguments)]
 fn file_header_with_windows_metadata(
     relative_path: String,
     size: u64,
@@ -1115,9 +1174,11 @@ fn file_header_with_windows_metadata(
     absolute_path: &Path,
     unreadable: &Arc<Mutex<Vec<crate::remote::transfer::source::Unreadable>>>,
     read_metadata: impl FnOnce(&Path) -> Result<Option<crate::generated::WindowsFileMetadata>>,
+    selected: impl FnOnce() -> bool,
 ) -> Option<FileHeader> {
     let windows_metadata = match read_metadata(absolute_path) {
         Ok(metadata) => metadata,
+        Err(_) if !selected() => return None,
         Err(error) => {
             record_unreadable_entry(
                 unreadable,
@@ -2019,6 +2080,7 @@ mod filtered_source_tests {
             Path::new("bad.bin"),
             &unreadable,
             |_| Err(eyre::eyre!("oversized named stream")),
+            || true,
         );
         assert!(
             failed.is_none(),
@@ -2033,6 +2095,7 @@ mod filtered_source_tests {
             Path::new("good.bin"),
             &unreadable,
             |_| Ok(None),
+            || panic!("the selection is asked only of a file that fails"),
         )
         .expect("an unrelated readable file still enters the manifest");
         assert_eq!(neighbor.relative_path, "good.bin");
@@ -2040,6 +2103,32 @@ mod filtered_source_tests {
         assert_eq!(unreadable.len(), 1);
         assert_eq!(unreadable[0].path, "bad.bin");
         assert!(unreadable[0].reason.starts_with("Windows metadata:"));
+    }
+
+    /// unselected-vanished-blocks: a file whose Windows metadata cannot be
+    /// read and that the run does not select is passed over — on no
+    /// manifest, as the selection would have left it, and no failure: it
+    /// made the scan incomplete. (The reader is a stand-in here; the scan's
+    /// own reader reads metadata on Windows only.)
+    #[test]
+    fn an_unselected_file_fails_nothing_over_its_windows_metadata() {
+        let unreadable: Arc<Mutex<Vec<crate::remote::transfer::source::Unreadable>>> =
+            Arc::default();
+        let header = file_header_with_windows_metadata(
+            "left-out.bin".into(),
+            1,
+            0,
+            0,
+            Path::new("left-out.bin"),
+            &unreadable,
+            |_| Err(eyre::eyre!("oversized named stream")),
+            || false,
+        );
+        assert!(header.is_none(), "on no manifest");
+        assert!(
+            unreadable.lock().unwrap().is_empty(),
+            "an unselected file fails nothing"
+        );
     }
 
     #[test]
@@ -2055,6 +2144,7 @@ mod filtered_source_tests {
             &unreadable,
             false,
             |_| panic!("lossy source scan must not enumerate or hash named streams"),
+            || panic!("nothing failed to be read"),
         )
         .expect("the primary file still enters the manifest");
         assert_eq!(header.relative_path, "file.bin");

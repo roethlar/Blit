@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- A file the filters leave out could still stop `mirror` from deleting and
+  `move` from removing its source, when it vanished during the scan or
+  could not be looked at. Only what a run selects can make its scan
+  incomplete.
 - A daemon given a state directory kept its list of recent transfers in
   the configuration folder of the user it ran as all the same. It keeps it
   in the state directory with the rest; a list at the old place is not

@@ -107,8 +107,10 @@ pub struct FileFilter {
     /// cr-r50-5: the whole of the run's selection — set only on the rules a
     /// source walks with (`FilteredSource`), which apply its excludes
     /// alone. The walk asks it of an entry it must fail before it fails it
-    /// ([`Self::selects_untimed`]): an entry the run does not select fails
-    /// nothing. `None` everywhere else: every entry is selected.
+    /// ([`Self::selects_file`], [`Self::selects_below`]): an entry the run
+    /// does not select fails nothing, and leaves the scan complete
+    /// (unselected-vanished-blocks). `None` everywhere else: every entry is
+    /// selected.
     pub(crate) selection: Option<std::sync::Arc<FileFilter>>,
     /// The compiled patterns, taken at this filter's FIRST match and kept:
     /// the pattern fields are read once. To match other patterns, build
@@ -796,25 +798,53 @@ impl FileFilter {
         }
     }
 
-    /// cr-r50-5: whether the run selects the file at `rel_path` below
-    /// `root` (empty for a source that is that one file) of `size` bytes,
-    /// its time not known — asked by a walk of an entry whose time it could
-    /// not read, before that is made the entry's failure. The selection
-    /// ([`Self::selection`]) is asked as the scan's own filter asks of every
-    /// entry it is given, with no time: a rule that needs one (an age
-    /// bound) cannot decide without it, so the entry is selected — and
-    /// fails, as the run cannot tell it was not to be copied. Without a
-    /// selection every entry is selected.
-    pub(crate) fn selects_untimed(&self, rel_path: &Path, root: &Path, size: u64) -> bool {
+    /// cr-r50-5, unselected-vanished-blocks: whether the run selects the
+    /// file at `rel_path` below `root` (empty for a source that is that one
+    /// file) — asked by a walk of an entry it could not carry, before that
+    /// is made the entry's failure, with what the walk could read of it: its
+    /// `size` and `mtime`, either `None` where it could not be read. The
+    /// selection ([`Self::selection`]) is asked as the scan's own filter
+    /// asks of every entry it is given: a rule that needs what is not known
+    /// (a size bound without the size, an age bound without the time)
+    /// cannot decide without it, so the entry is selected — and fails, as
+    /// the run cannot tell it was not to be copied. Without a selection
+    /// every entry is selected.
+    pub(crate) fn selects_file(
+        &self,
+        rel_path: &Path,
+        root: &Path,
+        size: Option<u64>,
+        mtime: Option<SystemTime>,
+    ) -> bool {
         let Some(selection) = self.selection.as_deref() else {
             return true;
         };
         if rel_path.as_os_str().is_empty() {
             let root_name = root.file_name().map(Path::new);
-            selection.allows_root_file(root_name, root, size, None)
+            selection.allows_root(root_name, root, size, mtime)
         } else {
-            selection.allows_entry(Some(rel_path), rel_path, size, None)
+            selection.allows(Some(rel_path), rel_path, size, mtime)
         }
+    }
+
+    /// unselected-vanished-blocks: whether the run could select anything at
+    /// or below the directory `rel_dir`, which the walk could not read (or
+    /// not look at) — asked before that is made the directory's failure.
+    /// What is below it is not known, so only a list can say no: a list
+    /// naming nothing at or below it, and reading nothing again there
+    /// (cr-r49-1). Every other rule reads a name below it. Without a
+    /// selection, or without a list, it is selected.
+    pub(crate) fn selects_below(&self, rel_dir: &Path) -> bool {
+        let Some(selection) = self.selection.as_deref() else {
+            return true;
+        };
+        let Some(listed) = selection.files_from.as_ref() else {
+            return true;
+        };
+        selection.reread_at(rel_dir)
+            || listed
+                .iter()
+                .any(|path| !path.as_os_str().is_empty() && path.starts_with(rel_dir))
     }
 
     /// audit-19: the part of this filter a source's own directory walk may
@@ -1151,6 +1181,17 @@ impl FileFilter {
         size: u64,
         mtime: Option<SystemTime>,
     ) -> bool {
+        self.allows_root(name, abs_path, Some(size), mtime)
+    }
+
+    /// [`Self::allows_root_file`], with no size test when `size` is `None`.
+    fn allows_root(
+        &self,
+        name: Option<&Path>,
+        abs_path: &Path,
+        size: Option<u64>,
+        mtime: Option<SystemTime>,
+    ) -> bool {
         if self.lists_the_source_itself() {
             return true;
         }
@@ -1162,7 +1203,7 @@ impl FileFilter {
         if self.files_from.is_some() && self.files_from_exact {
             return false;
         }
-        self.allows_entry(name, abs_path, size, mtime)
+        self.allows(name, abs_path, size, mtime)
     }
 
     /// A list is in force and holds the mark for the source itself.

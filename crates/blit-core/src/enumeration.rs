@@ -296,6 +296,14 @@ impl FileEnumerator {
                         .and_then(|at| at.strip_prefix(root).ok())
                         .filter(|below| !below.as_os_str().is_empty())
                         .map(Path::to_path_buf);
+                    // unselected-vanished-blocks: a directory the run selects
+                    // nothing at or below is no failure of it, read or not.
+                    if let Some(below) = &relative_path {
+                        if !filter.selects_below(below) {
+                            filter.note_pruned(below);
+                            continue;
+                        }
+                    }
                     let cause = err
                         .io_error()
                         .map_or_else(|| err.to_string(), ToString::to_string);
@@ -393,15 +401,21 @@ impl FileEnumerator {
                 let metadata = match entry.metadata() {
                     Ok(metadata) => metadata,
                     Err(err) => {
-                        outcome
-                            .suppressed_errors
-                            .push(SuppressedScanError::look_failed(
-                                &rel,
-                                path,
-                                err.io_error().map(std::io::Error::kind),
-                                err.io_error()
-                                    .map_or_else(|| err.to_string(), ToString::to_string),
-                            ));
+                        // unselected-vanished-blocks: when the run selects
+                        // something at or below it.
+                        if filter.selects_below(&rel) {
+                            outcome
+                                .suppressed_errors
+                                .push(SuppressedScanError::look_failed(
+                                    &rel,
+                                    path,
+                                    err.io_error().map(std::io::Error::kind),
+                                    err.io_error()
+                                        .map_or_else(|| err.to_string(), ToString::to_string),
+                                ));
+                        } else {
+                            filter.note_pruned(&rel);
+                        }
                         walker.skip_current_dir();
                         continue;
                     }
@@ -417,11 +431,14 @@ impl FileEnumerator {
                 // scan-entry-look-ends-run: a file the walk listed and could
                 // not look at is that file's failure, when the rules that
                 // read a name take it (its size and time are not known); the
-                // walk goes on. It ended the whole scan.
+                // walk goes on. It ended the whole scan. unselected-vanished-
+                // blocks: the run's rules, not the walk's excludes alone.
                 let metadata = match entry.metadata() {
                     Ok(metadata) => metadata,
                     Err(err) => {
-                        if filter.allows_name(&rel, path) {
+                        if filter.allows_name(&rel, path)
+                            && filter.selects_file(&rel, root, None, None)
+                        {
                             outcome
                                 .suppressed_errors
                                 .push(SuppressedScanError::look_failed(
@@ -463,7 +480,9 @@ impl FileEnumerator {
                 let metadata = match fs::symlink_metadata(path) {
                     Ok(metadata) => metadata,
                     Err(err) => {
-                        if filter.allows_name(&rel, path) {
+                        if filter.allows_name(&rel, path)
+                            && filter.selects_file(&rel, root, None, None)
+                        {
                             outcome
                                 .suppressed_errors
                                 .push(SuppressedScanError::look_failed(
