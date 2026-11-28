@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- With `--resume`, a small file sent in a batch, and a transfer onto an
+  empty file, wrote through a destination file that had a second name (a
+  hard link), changing the other name's contents — where `--resume`
+  replaces such a file and leaves the other name alone. Every `--resume`
+  write now does.
 - A daemon-to-daemon transfer from a link-local IPv6 source
   (`[fe80::…%eth0]`) could not start: the destination daemon lost the
   interface between checking the source and connecting to it.

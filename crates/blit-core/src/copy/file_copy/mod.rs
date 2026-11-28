@@ -300,6 +300,33 @@ pub fn create_regular(dst: &Path) -> std::io::Result<File> {
 /// is removed only while that place still holds it, its handle held.
 #[cfg(unix)]
 pub fn create_regular_within(dst: &Path, within: Option<&Within>) -> std::io::Result<File> {
+    create_regular_with(dst, within, false)
+}
+
+/// resume-linked-dest-writers (D-2026-11-23-1): [`create_regular_within`] for
+/// a write under `--resume`, which does not write through a destination that
+/// has a second name. A regular file there with more than one name — a hard
+/// link — is removed, only while it is still the file opened, and a fresh
+/// private (600) file is made at the empty name by a creation that fails if
+/// the name is taken; the other name keeps its bytes. Anything come to the
+/// name meanwhile is left as it is, and the write fails. One name, or a file
+/// this write made, is written as [`create_regular_within`] writes it.
+#[cfg(unix)]
+pub fn create_regular_alone_within(dst: &Path, within: Option<&Within>) -> std::io::Result<File> {
+    create_regular_with(dst, within, true)
+}
+
+/// Off Unix: as [`create_regular_within`] — written through (Windows: the
+/// opener takes the file there whatever its links, as before; nothing here
+/// has been run on Windows to promise otherwise).
+#[cfg(not(unix))]
+pub fn create_regular_alone_within(dst: &Path, within: Option<&Within>) -> std::io::Result<File> {
+    create_regular_within(dst, within)
+}
+
+#[cfg(unix)]
+fn create_regular_with(dst: &Path, within: Option<&Within>, alone: bool) -> std::io::Result<File> {
+    use std::os::unix::fs::MetadataExt as _;
     let (file, made) = acquire_to_write(dst, within)?;
     // Which file was made, taken before anything else is asked of it: the
     // look below may be what fails.
@@ -307,19 +334,33 @@ pub fn create_regular_within(dst: &Path, within: Option<&Within>) -> std::io::Re
         .as_ref()
         .and_then(|_| file.metadata().ok())
         .map(|found| identity_of(&found));
-    let checked = create_look_fault(dst)
+    let looked = create_look_fault(dst)
         .and_then(|()| file.metadata())
         .and_then(|found| {
             if found.is_file() {
-                Ok(())
+                Ok(found)
             } else {
                 Err(std::io::Error::other(format!(
                     "{} is not a regular file",
                     dst.display()
                 )))
             }
-        })
-        .and_then(|()| file.set_len(0));
+        });
+    // resume-linked-dest-writers: a file that stood there with a second name
+    // is replaced, under `--resume`, before anything of it is changed.
+    if let Ok(found) = &looked {
+        if alone && made.is_none() && found.nlink() > 1 {
+            let seen = resume::Entry::of(found);
+            drop(file);
+            let resolved =
+                crate::copy::resolve_destination(dst, within).map_err(resume::system_error)?;
+            return resolved
+                .fresh(dst, 0, seen, |_| Ok(()))
+                .map(|(fresh, ())| fresh)
+                .map_err(fresh_failed);
+        }
+    }
+    let checked = looked.and_then(|_| file.set_len(0));
     if let Err(error) = checked {
         if let Some(at) = made {
             let removed = at.remove_if_mine(mine);
@@ -337,6 +378,19 @@ pub fn create_regular_within(dst: &Path, within: Option<&Within>) -> std::io::Re
         return Err(error);
     }
     Ok(file)
+}
+
+/// Why a fresh file made in place of a linked destination failed, as the
+/// system's error — and, where the fresh file was left behind, saying so by
+/// its type (D-2026-11-24-1), which the system's error alone would drop.
+#[cfg(unix)]
+fn fresh_failed(report: eyre::Report) -> std::io::Error {
+    if crate::remote::transfer::sink::leaves_in_place(&report) {
+        return std::io::Error::other(crate::remote::transfer::sink::LeftInPlace(format!(
+            "{report:#}"
+        )));
+    }
+    resume::system_error(report)
 }
 
 /// Off Unix: as before — made where nothing stands, else opened, a link

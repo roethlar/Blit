@@ -1771,6 +1771,9 @@ impl FsTransferSink {
         // and (cr-ecm15-1) touches nothing of what stands at the name
         // before the name is its own.
         let new_only = self.config.ignore_existing;
+        // resume-linked-dest-writers: under `--resume` a destination with a
+        // second name is replaced, not written through.
+        let resume = self.config.resume;
         if let Err(error) = prepare_to_write(dst, windows_metadata, new_only) {
             if let Some((parent, readiness)) = &parent_readiness {
                 self.invalidate_parent_readiness(parent, readiness);
@@ -1788,7 +1791,7 @@ impl FsTransferSink {
             let within = self.within.clone();
             async move {
                 tokio::task::spawn_blocking(move || -> std::io::Result<Made> {
-                    let file = create_to_write(&dst, new_only, within.as_deref())?;
+                    let file = create_to_write(&dst, new_only, resume, within.as_deref())?;
                     let identity = file.metadata().ok().as_ref().and_then(file_identity);
                     let made = Made {
                         file: Some(file),
@@ -3095,11 +3098,21 @@ pub const THE_NAME_IS_TAKEN: &str = "something stands at the destination that wa
 ///
 /// cr-ecm36-1: within the destination's root, `within` — made or opened
 /// beneath it, and a link at the name to nothing made only within it.
+///
+/// resume-linked-dest-writers (D-2026-11-23-1): with `resume`, a run that may
+/// write what exists does not write through a destination with a second name:
+/// it is replaced by a fresh file, and the other name keeps its bytes — the
+/// one rule every writer under `--resume` holds to, small files written
+/// together from one batch and a destination of no length among them.
 fn create_to_write(
     dst: &Path,
     new_only: bool,
+    resume: bool,
     within: Option<&crate::copy::Within>,
 ) -> std::io::Result<std::fs::File> {
+    if !new_only && resume {
+        return crate::copy::create_regular_alone_within(dst, within);
+    }
     if new_only {
         #[cfg(unix)]
         {
@@ -4416,7 +4429,7 @@ fn copy_and_stamp_opened(
     // truncated whatever another hand had put there in between.
     let made_here = config.ignore_existing;
     let made = if made_here {
-        let made = create_to_write(dst, true, within)
+        let made = create_to_write(dst, true, false, within)
             .map_err(|error| creation_failed(dst, error, true))?;
         // cr-ecm34-2 (Linux): and the cleanup HOLDS it — the handle the
         // copy writes through, still writable — as an ordinary copy's does
@@ -4775,6 +4788,9 @@ fn write_tar_shard_payload(
     // either way (matches the historical FsTransferSink policy).
     // cr-ecm14-2: whether a member is created, or fails if its name is taken.
     let new_only = config.ignore_existing;
+    // resume-linked-dest-writers: and under `--resume`, a member whose
+    // destination has a second name is not written through it.
+    let resume = config.resume;
     if config.preserve_times {
         restamp_local_tar_mtimes(src_root, &mut extracted);
     } else {
@@ -4798,7 +4814,8 @@ fn write_tar_shard_payload(
         let results: Vec<(String, ClassifiedMember<()>)> = extracted
             .into_par_iter()
             .map(|f: ExtractedFile| {
-                let written = write_shard_member(&f, new_only, within).map(|bytes| (bytes, ()));
+                let written =
+                    write_shard_member(&f, new_only, resume, within).map(|bytes| (bytes, ()));
                 let member = classify_shard_member(dst_root, &f.rel, written);
                 (f.rel, member)
             })
@@ -4832,7 +4849,7 @@ fn write_tar_shard_payload(
                 prepare_to_write(&f.dest_path, f.windows_metadata.as_ref(), new_only)?;
 
                 let open_started = std::time::Instant::now();
-                let mut file = create_to_write(&f.dest_path, new_only, within)
+                let mut file = create_to_write(&f.dest_path, new_only, resume, within)
                     .map_err(|error| creation_failed(&f.dest_path, error, new_only))?;
                 // cr-ecm19-2: which file it made, in any run.
                 let own = file.metadata().ok().as_ref().and_then(file_identity);
@@ -4905,6 +4922,7 @@ fn write_tar_shard_payload(
 fn write_shard_member(
     file: &super::tar_safety::ExtractedFile,
     new_only: bool,
+    resume: bool,
     within: Option<&crate::copy::Within>,
 ) -> std::result::Result<u64, FailedWrite> {
     if let Some(parent) = file.dest_path.parent() {
@@ -4914,7 +4932,7 @@ fn write_shard_member(
     prepare_to_write(&file.dest_path, file.windows_metadata.as_ref(), new_only)?;
     // cr-ecm14-2: a run that keeps what exists creates, or fails — and a
     // name it could not take is not its to settle.
-    let mut target = create_to_write(&file.dest_path, new_only, within)
+    let mut target = create_to_write(&file.dest_path, new_only, resume, within)
         .map_err(|error| creation_failed(&file.dest_path, error, new_only))?;
     // cr-ecm19-2: which file it made, in any run.
     let own = target.metadata().ok().as_ref().and_then(file_identity);
@@ -8506,7 +8524,7 @@ mod tests {
 
         // The real member writer, failing for the real reason.
         let member = shard_member(&dst_root, "deep/one.bin", b"payload");
-        let written = write_shard_member(&member, false, None).map(|bytes| (bytes, ()));
+        let written = write_shard_member(&member, false, false, None).map(|bytes| (bytes, ()));
         let chain = format!(
             "{:#}",
             written
@@ -8539,7 +8557,8 @@ mod tests {
 
         // One member lands while the root is alive.
         let landed = shard_member(&dst_root, "landed.bin", b"landed!");
-        let landed_result = write_shard_member(&landed, false, None).map(|bytes| (bytes, ()));
+        let landed_result =
+            write_shard_member(&landed, false, false, None).map(|bytes| (bytes, ()));
         assert!(
             landed_result.is_ok(),
             "the fixture's healthy member must actually land"
@@ -8549,7 +8568,8 @@ mod tests {
         // Then the root dies under a concurrent member.
         kill_root(&dst_root);
         let refused = shard_member(&dst_root, "refused.bin", b"refused");
-        let refused_result = write_shard_member(&refused, false, None).map(|bytes| (bytes, ()));
+        let refused_result =
+            write_shard_member(&refused, false, false, None).map(|bytes| (bytes, ()));
         assert!(
             refused_result.is_err(),
             "the member must fail against the dead root"
@@ -10026,9 +10046,13 @@ mod cr_win_1_tests {
             size: 3,
             windows_metadata: None,
         };
-        assert!(
-            write_shard_member(&member, false, Some(&crate::copy::Within::hold(&root))).is_err()
-        );
+        assert!(write_shard_member(
+            &member,
+            false,
+            false,
+            Some(&crate::copy::Within::hold(&root))
+        )
+        .is_err());
         assert!(!outside.join("member.bin").exists(), "nothing made outside");
     }
 
@@ -10056,7 +10080,7 @@ mod cr_win_1_tests {
             windows_metadata: None,
         };
         let within = crate::copy::Within::hold(&root).named(dst.clone(), PathBuf::new());
-        assert!(write_shard_member(&member, false, Some(&within)).is_err());
+        assert!(write_shard_member(&member, false, false, Some(&within)).is_err());
         assert!(!outside.join("x").exists(), "nothing made outside");
     }
 
@@ -10187,7 +10211,7 @@ mod cr_win_1_tests {
             let made = made.clone();
             std::thread::spawn(move || {
                 let _ = done.send((
-                    create_to_write(&made, false, None).is_err(),
+                    create_to_write(&made, false, false, None).is_err(),
                     crate::copy::create_regular(&made).is_err(),
                 ));
             });
@@ -12088,7 +12112,7 @@ mod cr_win_1_tests {
         };
         // Free: written, with its time and mode.
         assert_eq!(
-            write_shard_member(&member("free"), true, None).ok(),
+            write_shard_member(&member("free"), true, false, None).ok(),
             Some(3)
         );
         let landed = std::fs::metadata(tmp.path().join("free")).unwrap();
@@ -12120,8 +12144,8 @@ mod cr_win_1_tests {
                 }
                 Hooked(dest.clone())
             };
-            let failed =
-                write_shard_member(&member(name), true, None).expect_err("the name is taken");
+            let failed = write_shard_member(&member(name), true, false, None)
+                .expect_err("the name is taken");
             if !tail_fails {
                 assert!(
                     format!("{:#}", failed.error).contains(THE_NAME_IS_TAKEN),
@@ -12143,7 +12167,7 @@ mod cr_win_1_tests {
         }
         // A run that keeps nothing: as ever.
         assert_eq!(
-            write_shard_member(&member("plain"), false, None).ok(),
+            write_shard_member(&member("plain"), false, false, None).ok(),
             Some(3)
         );
         assert_eq!(std::fs::read(tmp.path().join("plain")).unwrap(), b"new");
@@ -12559,7 +12583,7 @@ mod cr_win_1_tests {
             ));
             Hooked(dest.clone())
         };
-        let failed = write_shard_member(&member, false, None).expect_err("replaced");
+        let failed = write_shard_member(&member, false, false, None).expect_err("replaced");
         assert!(
             format!("{:#}", failed.error).contains(REPLACED_WHILE_WRITTEN),
             "{:#}",
@@ -12638,8 +12662,8 @@ mod cr_win_1_tests {
         std::os::unix::fs::symlink("made", tmp.path().join("taken")).unwrap();
         std::fs::write(tmp.path().join("file"), b"old").unwrap();
         for name in ["taken", "file"] {
-            let refused =
-                write_shard_member(&member(name), true, None).expect_err("the name is taken");
+            let refused = write_shard_member(&member(name), true, false, None)
+                .expect_err("the name is taken");
             assert!(
                 format!("{:#}", refused.error).contains(THE_NAME_IS_TAKEN),
                 "{name}: {:#}",
@@ -12649,13 +12673,13 @@ mod cr_win_1_tests {
         assert!(tmp.path().join("taken").is_symlink() && !tmp.path().join("made").exists());
         assert_eq!(std::fs::read(tmp.path().join("file")).unwrap(), b"old");
         assert_eq!(
-            write_shard_member(&member("free"), true, None).ok(),
+            write_shard_member(&member("free"), true, false, None).ok(),
             Some(3)
         );
         assert_eq!(std::fs::read(tmp.path().join("free")).unwrap(), b"new");
         // Without the option the file that is there is written over.
         assert_eq!(
-            write_shard_member(&member("file"), false, None).ok(),
+            write_shard_member(&member("file"), false, false, None).ok(),
             Some(3)
         );
         assert_eq!(std::fs::read(tmp.path().join("file")).unwrap(), b"new");

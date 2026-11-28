@@ -652,7 +652,10 @@ contents match.
   compare the two in 1 MiB blocks by hash and write only the blocks that
   differ. A write that fails leaves its incomplete copy in place for the
   next `--resume` run. It works between local paths, to and from a daemon,
-  and between daemons.
+  and between daemons. On Linux and macOS, with `--resume` a destination
+  file that has a second name (a hard link) is not written through: it is
+  replaced by a fresh file, whatever its size, and the other name keeps
+  its contents. On Windows it is written through.
 - `-R`, `--retries N` — after the main pass, send again the files that
   failed — locked, gone, changed while read, refused at the destination —
   pass after pass, until a pass has no failure or N passes have run

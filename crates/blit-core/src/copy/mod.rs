@@ -7,6 +7,7 @@ pub use compare::{
     file_needs_copy, file_needs_copy_with_checksum_type, file_needs_copy_with_mode,
     file_needs_copy_with_mode_opened,
 };
+pub(crate) use file_copy::create_regular_alone_within;
 #[cfg(unix)]
 pub use file_copy::open_to_write;
 #[cfg(target_os = "linux")]

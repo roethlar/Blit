@@ -1815,7 +1815,7 @@ pub(crate) struct Entry {
 #[cfg(unix)]
 impl Entry {
     /// What `found` says of the file it was had of.
-    fn of(found: &std::fs::Metadata) -> Entry {
+    pub(crate) fn of(found: &std::fs::Metadata) -> Entry {
         use std::os::unix::fs::MetadataExt as _;
         Entry {
             mode: found.mode(),

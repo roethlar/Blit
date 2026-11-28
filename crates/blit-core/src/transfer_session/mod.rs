@@ -5106,7 +5106,13 @@ async fn destination_session_inner(
                     preserve_times: true,
                     dry_run: false,
                     checksum: None,
-                    resume: false,
+                    // resume-linked-dest-writers (D-2026-11-23-1): a resume
+                    // session's whole-file writers — single records, the
+                    // members of a batch of small files, a destination of no
+                    // length — hold to the resume's rule for a destination
+                    // with a second name: replaced, never written through.
+                    // The block phase has its own sink-level handling.
+                    resume: resume_negotiated(&negotiated.open),
                     compare_mode,
                     // cr-ecm15-1: a run that keeps what exists makes each
                     // destination by a creation that fails if its name
