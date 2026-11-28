@@ -293,7 +293,7 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
 | F40 | between two daemons the command's own connection to the destination daemon is not retried when it is reset | `d2d-cli-connection-kind-lost`, MEDIUM, fixed 2026-11-28 (not for a detached transfer) |
 | F41 | a connection lost in the middle of a message is not retried on any route; lost between messages, it is | `retry-not-on-mid-frame-loss`, MEDIUM, admitted |
 | F42 | the question before a deletion is asked again on each attempt `--retry` makes | `retry-asks-again`, MEDIUM, measured and fixed 2026-11-28 |
-| F43 | two daemons sharing a folder can tear the recent-transfers file | `recents-shared-temp-name`, LOW, admitted |
+| F43 | two daemons sharing a folder can tear the recent-transfers file | `recents-shared-temp-name`, LOW, fixed 2026-11-28 |
 | C43 | 141 when nobody reads | only where the command otherwise succeeded; the system's tools end 141 whatever came before — the batch's question on exit numbers |
 | C44 | a root `check` cannot read | exit 1, the status it also gives for "differences were found" — the same question |
 | C45 | a failure with nothing copied, locally | `Copy complete … Copied: 0 file(s)`, `"outcome": "transferred"`: no word there is true — the batch's question on one report |

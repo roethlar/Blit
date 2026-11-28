@@ -14,8 +14,9 @@
 //! **Format & durability.** One [`TransferRecord`] per line, oldest
 //! first (the ring's own order). The file is rewritten in full on each
 //! update — the ring is bounded ([`crate::active_jobs::DEFAULT_RECENT_LIMIT`]),
-//! so the file stays small — via a temp-file + atomic rename so a crash
-//! mid-write can never leave a torn file. Loading is tolerant: a missing
+//! so the file stays small — via a temp file of the write's own and an
+//! atomic rename, so neither a crash mid-write nor a second writer at once
+//! (two daemons sharing a folder) can leave a torn file. Loading is tolerant: a missing
 //! file yields an empty ring, and an unparseable line is skipped rather
 //! than failing the daemon (a hand-edited or partially-migrated file
 //! must never prevent startup).
@@ -73,13 +74,25 @@ pub fn load(path: &Path, limit: usize) -> Vec<TransferRecord> {
 /// object per line. Writes to a sibling temp file then renames over the
 /// target, so a reader (or a crash) never observes a partially-written
 /// store. Creates the parent directory if needed.
+///
+/// recents-shared-temp-name: the temp file is this write's own —
+/// `.recents.jsonl.<random id>.tmp`, made new, never opened over another's
+/// — and is removed if the write fails, as each run record is written
+/// (cr-jl3a-2, `blit_core::job_record::write_document`). Every write
+/// went through one fixed name, `recents.jsonl.tmp`: two daemons sharing
+/// a folder wrote into one file at once and renamed it into place torn,
+/// and a write that failed left it behind. Two writers at once now each
+/// put a whole file in place, the last one standing.
 pub fn write_atomic(path: &Path, records: &[TransferRecord]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("jsonl.tmp");
-    {
-        let mut file = std::fs::File::create(&tmp)?;
+    let tmp = staged_path(path)?;
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)?;
         for record in records {
             // `to_vec` can only fail on a non-string map key or a
             // custom Serialize that errors; TransferRecord has neither,
@@ -92,8 +105,28 @@ pub fn write_atomic(path: &Path, records: &[TransferRecord]) -> std::io::Result<
             file.write_all(b"\n")?;
         }
         file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)
+    written
+}
+
+/// recents-shared-temp-name: a temp file of this write's own, beside
+/// `path`: `.<file name>.<random id>.tmp`.
+fn staged_path(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} names no file", path.display()),
+        )
+    })?;
+    let mut staged = std::ffi::OsString::from(".");
+    staged.push(name);
+    staged.push(format!(".{}.tmp", blit_core::job_log::new_run_id()?));
+    Ok(path.with_file_name(staged))
 }
 
 #[cfg(test)]
@@ -192,9 +225,110 @@ mod tests {
         let loaded = load(&path, 50);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].transfer_id, "new");
-        assert!(
-            !path.with_extension("jsonl.tmp").exists(),
+        assert_eq!(
+            entries_of(dir.path()),
+            ["recents.jsonl"],
             "temp file is renamed away, not left behind"
         );
+    }
+
+    /// The names in `dir`, sorted.
+    fn entries_of(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// recents-shared-temp-name: many writers at once — as two daemons
+    /// sharing a folder are — each rewriting the store with a ring of its
+    /// own, while each reads it back after every write. Every read, and
+    /// the file afterwards, is one writer's whole ring, every line whole;
+    /// no temp file is left. Through the one fixed temp name the writers
+    /// wrote into one file at once: torn lines, rings mixed, renames that
+    /// found nothing to rename.
+    #[test]
+    fn writers_at_once_never_tear_the_store() {
+        const WRITERS: usize = 8;
+        const WRITES: usize = 40;
+        const RING: usize = 40;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recents.jsonl");
+        // A ring of writer `w`'s own: every record names it, and its place.
+        let ring = |w: usize| -> Vec<TransferRecord> {
+            (0..RING).map(|i| rec(&format!("w{w}-{i}"))).collect()
+        };
+        // Whether `text` is one writer's whole ring, line by line.
+        let whole = |text: &str| -> bool {
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.len() != RING {
+                return false;
+            }
+            let Some(writer) = serde_json::from_str::<TransferRecord>(lines[0])
+                .ok()
+                .and_then(|first| first.transfer_id.split('-').next().map(str::to_owned))
+            else {
+                return false;
+            };
+            lines.iter().enumerate().all(|(i, line)| {
+                serde_json::from_str::<TransferRecord>(line)
+                    .is_ok_and(|record| record.transfer_id == format!("{writer}-{i}"))
+            })
+        };
+        let failures = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for w in 0..WRITERS {
+                let (path, failures, ring) = (&path, &failures, ring(w));
+                scope.spawn(move || {
+                    for _ in 0..WRITES {
+                        if let Err(error) = write_atomic(path, &ring) {
+                            failures.lock().unwrap().push(format!("write: {error}"));
+                            continue;
+                        }
+                        match std::fs::read_to_string(path) {
+                            Ok(text) if whole(&text) => {}
+                            Ok(text) => failures.lock().unwrap().push(format!("torn: {text:?}")),
+                            Err(error) => failures.lock().unwrap().push(format!("read: {error}")),
+                        }
+                    }
+                });
+            }
+        });
+        let failures = failures.into_inner().unwrap();
+        // On Windows a rename may be refused while another replaces the
+        // same file; such a write fails whole, its temp file removed, and
+        // the store stays the other's. Anywhere, nothing is ever torn.
+        let failed: Vec<_> = failures
+            .iter()
+            .filter(|failure| cfg!(unix) || !failure.starts_with("write: "))
+            .collect();
+        assert!(
+            failed.is_empty(),
+            "{} of {} writes went wrong, the first: {}",
+            failed.len(),
+            WRITERS * WRITES,
+            failed[0]
+        );
+        assert!(whole(&std::fs::read_to_string(&path).unwrap()));
+        assert_eq!(load(&path, RING).len(), RING);
+        assert_eq!(
+            entries_of(dir.path()),
+            ["recents.jsonl"],
+            "no temp file is left"
+        );
+    }
+
+    /// recents-shared-temp-name: a write that fails leaves no temp file —
+    /// here its rename, over a directory where the store should be.
+    #[test]
+    fn a_write_that_fails_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recents.jsonl");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), b"x").unwrap();
+        write_atomic(&path, &[rec("a")]).expect_err("a directory stands there");
+        assert_eq!(entries_of(dir.path()), ["recents.jsonl"]);
     }
 }
