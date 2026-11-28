@@ -285,6 +285,21 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
 | C41 | a `move` kept by a failed file exits 1; a copy with failed files exits 2; since T2 a move kept by a clash exits 2 | the batch's question on exit numbers |
 | C42 | why a link out of the destination failed a file is a kind at the destination and words on the wire: a retry pass tries it again and it fails again | the batch's question on one report (a failure's kind in `--json`) |
 
+### Met while round two's fixes were made (2026-11-28)
+
+| # | What | Becomes |
+|---|---|---|
+| F39 | `check` does not report a destination file where the source has a directory | `check-dir-vs-file-missed`, MEDIUM, admitted |
+| F40 | between two daemons the command's own connection to the destination daemon is not retried when it is reset | `d2d-cli-connection-kind-lost`, MEDIUM, admitted |
+| F41 | a connection lost in the middle of a message is not retried on any route; lost between messages, it is | `retry-not-on-mid-frame-loss`, MEDIUM, admitted |
+| F42 | the question before a deletion is asked again on each attempt `--retry` makes | `retry-asks-again`, MEDIUM, admitted (to be measured) |
+| F43 | two daemons sharing a folder can tear the recent-transfers file | `recents-shared-temp-name`, LOW, admitted |
+| C43 | 141 when nobody reads | only where the command otherwise succeeded; the system's tools end 141 whatever came before — the batch's question on exit numbers |
+| C44 | a root `check` cannot read | exit 1, the status it also gives for "differences were found" — the same question |
+| C45 | a failure with nothing copied, locally | `Copy complete … Copied: 0 file(s)`, `"outcome": "transferred"`: no word there is true — the batch's question on one report |
+| C46 | `du`, `ls`, `find`, `completions`, `list-modules` for a daemon that is not there | a numbered report of several lines with a source location; `rm` and `df` one line (C27) |
+| C47 | a move's `left_at_source` | a kind on this machine and on a push; the daemon's words only on a pull and between daemons (a wire field, with the next raise that touches a move) |
+
 ## Still to sweep
 
 The second pass is made (Intake 3). Owed before the sweep is called made: Windows and macOS, where a host answers; progress output and the question on a real terminal; `jobs cancel` of a transfer still running; IPv6 daemons.
