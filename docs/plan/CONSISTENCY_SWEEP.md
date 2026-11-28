@@ -467,11 +467,23 @@ The third pass is made (Intake 4). Owed before the sweep is called made: Windows
 | C93 | the checker dial's warm start depends on the run history: up to 11% between two identical runs of 500,000 files | noted |
 | C94 | the directories to make are held in memory until the manifest is whole — one entry for each | noted |
 | C95 | this session's records dated what was done on 2026-11-28 as the day after — 42 places in the plans, the review list and two finding records: the working agent's count of days ran one ahead of the clock | corrected with this entry, by the commits' own dates; the decision's ID `D-2026-11-29-1` keeps the name it was given |
-| F90 | on the wire carrier a directory's entry costs a file's comparison: 20,000 directories with one file each push in 975 ms where they took 561 (pull 521 → 894); ordinary trees unchanged | `diff-resolve-uncached`; an agent has it |
+| F90 | on the wire carrier a directory's entry costs a file's comparison: 20,000 directories with one file each push in 975 ms where they took 561 (pull 521 → 894); ordinary trees unchanged | landed 2026-11-28 (`diff-resolve-uncached`) |
 | F91 | `tf-4c`: under a filter, `mirror` removes an empty destination directory whose source directory holds only what the filter leaves out, as it did before slice 3; `TREE_FIDELITY` D10 keeps it | with slice 4's protecting names; an agent has it |
 | F92 | `tf-4d`: a failed directory is counted in "N file(s) did not land" and warned of as a file | with slice 4 |
 | F93 | `tf-4e`: one file copied between two local paths to a place whose directories are not there makes them and counts none; through a daemon it counts them | with slice 4 |
 | F94 | a directory holding only links or special files is not carried, and `mirror` removes its counterpart with what is in it (as before) | slices 4 and 5 |
+
+### Met while the comparison's cost was fixed (2026-11-28)
+
+| # | What | Becomes |
+|---|---|---|
+| C96 | the agent's first cut held a proof of containment for the whole session on every system; on Windows nothing is held, and there the path check is the only line | sent back before landing: session-long only where the session holds its root; Windows keeps a proof for each directory, as before, by the code it had |
+| C97 | the timings of this fix were taken while other builds ran (load 6 to 34) | a measurement on a quiet machine is owed |
+| C98 | where the root is held and its path is given to another directory in the middle of a run, a file is written beneath the hold and its completion, which looks by the destination's path, finds another file there, removes the copy and fails that entry | noted: nothing outside, nothing left behind; the completion's look is one of the reads still made by path |
+| C99 | the first gate of this landing failed once: a test of the source's own error reporting, in the run where case folds, under another agent's load; 180 runs of it alone, with the fix and without, did not fail | read to its cause and fixed first as `send-worker-cause-lost`: the first asker to join a failed send pipeline was given the failure and the slot left empty; the main checkout was put back by reversing exactly the patch the landing tool had applied |
+| F95 | `checker-dial-cheap-checks`: between two local paths the comparison's checker pool settles at few checkers when each check is cheap (20,000 empty directories: 360 ms in half the runs, 275 with the walk), and `DirStatCache`'s one lock becomes the queue — so the local comparison does not use the cache | admitted; not scheduled |
+| F96 | `batch-member-walk-uncached`: the writers walk each member of a small-file batch from the filesystem's root | admitted; not scheduled |
+| F97 | on Windows a directory is made by its path with no containment check of its own | with every Windows half; blocked on a host |
 
 ## For the owner — the batch (drafted; not yet asked; none blocks work in hand)
 
