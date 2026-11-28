@@ -37,10 +37,26 @@
 //! `perf_seeds.json` in the same store directory as
 //! `perf_local.jsonl` (operator config dir, or the daemon's
 //! `$STATE_DIRECTORY`), schema-versioned, capped at
-//! [`MAX_SEED_KEYS`] entries (oldest evicted), written via
-//! temp-file + atomic rename so a torn write can never corrupt the
-//! map. Plain text on purpose — on-device and debuggable, like the
-//! history file.
+//! [`MAX_SEED_KEYS`] entries (oldest evicted), written whole to a temp
+//! file of the write's own and renamed over the store
+//! ([`SeedStore::store`]), so neither a crash mid-write nor two writers
+//! at once can leave a torn map. Plain text on purpose — on-device and
+//! debuggable, like the history file.
+//!
+//! ## Two settles at once
+//!
+//! A settle reads the store, folds its run in and writes the whole map
+//! back; nothing locks the read and the write together across processes
+//! (two `blit` commands closing at once, or the daemon and a command
+//! sharing a folder). Each write puts one whole document in place, and
+//! the later rename wins: the earlier settle's update is lost — its key's
+//! dial values and its `runs` count. That costs the planner nothing a
+//! transfer can see: a seed is a hint that is measured before it is
+//! adopted (ph-4 `seed_hint`, ph-5 `seed_streams`), so the next run on
+//! that route starts from the older seed or cold, at most one probing
+//! chunk slower, and its own settle teaches the key again. Closing it
+//! needs a lock shared between processes, the question already put to
+//! the owner for the history file (perf-history-shared-temp-name).
 
 use eyre::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -206,7 +222,26 @@ impl SeedStore {
             return Ok(false);
         };
 
-        let mut file = self.load()?;
+        // seed-store-shared-temp-name: a store that does not parse — torn
+        // by an older build's fixed-name write, cut short by a crash, or
+        // edited by hand — is replaced by this settle, with a warning. It
+        // failed every settle for good until someone removed the file; a
+        // seed is only a hint, and a fresh map is the honest cold start.
+        // A store that cannot be read at all is still an error: a write
+        // would meet the same refusal.
+        let mut file = match self.read()? {
+            None => SeedFile::default(),
+            Some(bytes) => match parse(&bytes) {
+                Ok(file) => file,
+                Err(err) => {
+                    log::warn!(
+                        "replacing the dial seed store {}, which does not parse: {err}",
+                        self.path().display()
+                    );
+                    SeedFile::default()
+                }
+            },
+        };
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
@@ -276,33 +311,53 @@ impl SeedStore {
             .max_by_key(|entry| entry.updated_ms))
     }
 
+    /// The store for a lookup: absent is an empty map; one that cannot be
+    /// read or does not parse is an error, which the session-open callers
+    /// take for a cold start.
     fn load(&self) -> Result<SeedFile> {
+        match self.read()? {
+            None => Ok(SeedFile::default()),
+            Some(bytes) => parse(&bytes)
+                .with_context(|| format!("parsing seed store {}", self.path().display())),
+        }
+    }
+
+    /// The store's bytes, or `None` when there is no store yet.
+    fn read(&self) -> Result<Option<Vec<u8>>> {
         let path = self.path();
         match std::fs::read(&path) {
-            Ok(bytes) => {
-                let parsed: SeedFile = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("parsing seed store {}", path.display()))?;
-                // Future schema bumps migrate here, keyed on
-                // `parsed.schema_version` like `migrate_record`.
-                Ok(parsed)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(SeedFile::default()),
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err).with_context(|| format!("reading seed store {}", path.display())),
         }
     }
 
+    /// Write `file` over the store whole.
+    ///
+    /// seed-store-shared-temp-name: staged in a temp file of this write's
+    /// own — `.perf_seeds.json.<random id>.tmp`, made by a creation that
+    /// fails if the name is taken — synced, renamed over the store, and
+    /// removed if anything fails, as the run records are written
+    /// ([`crate::job_record::write_document`]). Every write went through one
+    /// fixed name, `perf_seeds.json.tmp`, truncated and written in place:
+    /// two writers at once wrote into one file and renamed it into place
+    /// torn, or found it already renamed away, and a write that failed left
+    /// it behind. A rename replaces the file whole on all three systems;
+    /// on Windows one refused while another writer replaces the file fails
+    /// whole, and the other's document stands.
     fn store(&self, file: &SeedFile) -> Result<()> {
         std::fs::create_dir_all(&self.dir)
             .with_context(|| format!("creating seed store dir {}", self.dir.display()))?;
         let path = self.path();
-        let tmp = path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(file)?;
-        std::fs::write(&tmp, &bytes)
-            .with_context(|| format!("writing seed store temp {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path)
-            .with_context(|| format!("replacing seed store {}", path.display()))?;
-        Ok(())
+        crate::job_record::write_document(&path, file)
+            .with_context(|| format!("replacing seed store {}", path.display()))
     }
+}
+
+/// A store's document from its bytes. Future schema bumps migrate here,
+/// keyed on `schema_version` like `migrate_record`.
+fn parse(bytes: &[u8]) -> serde_json::Result<SeedFile> {
+    serde_json::from_slice(bytes)
 }
 
 /// Convenience used by the session close paths: fold a settled run
@@ -543,5 +598,164 @@ mod tests {
         assert!(store
             .lookup(&route(Some("/dst")), WorkloadClass::SmallFiles)
             .is_err());
+    }
+
+    /// The names in `dir`, sorted.
+    fn entries_of(dir: &std::path::Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// seed-store-shared-temp-name: many writers of one seed store at once,
+    /// as two commands settling at once are — threads stand in for them
+    /// here, for no lock is shared. Each writes a store of its own and reads
+    /// it back. Every read, and the file afterwards, is one writer's whole
+    /// document; no temp file is left. Through the one fixed name
+    /// `perf_seeds.json.tmp` the writers wrote into one file at once: torn
+    /// documents, and renames that found nothing to rename.
+    #[test]
+    fn writers_at_once_never_tear_the_seed_store() {
+        const WRITERS: u32 = 8;
+        const WRITES: usize = 40;
+        const KEYS: u32 = 40;
+        let (dir, store) = store();
+        // Writer `w`'s store: every key names the writer and its place.
+        let file_of = |w: u32| SeedFile {
+            schema_version: SEED_SCHEMA_VERSION,
+            seeds: (0..KEYS)
+                .map(|i| {
+                    let entry = SeedEntry {
+                        checkers: Some(w),
+                        workers: Some(i),
+                        runs: i,
+                        updated_ms: u64::from(i),
+                    };
+                    (format!("w{w}-{i:02}"), entry)
+                })
+                .collect(),
+        };
+        // Whether `bytes` is one writer's whole store.
+        let whole = |bytes: &[u8]| -> bool {
+            let Ok(file) = serde_json::from_slice::<SeedFile>(bytes) else {
+                return false;
+            };
+            let Some(writer) = file.seeds.values().next().and_then(|entry| entry.checkers) else {
+                return false;
+            };
+            file.seeds == file_of(writer).seeds
+        };
+        let failures = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for w in 0..WRITERS {
+                let (store, failures, file) = (&store, &failures, file_of(w));
+                scope.spawn(move || {
+                    for _ in 0..WRITES {
+                        if let Err(error) = store.store(&file) {
+                            failures.lock().unwrap().push(format!("write: {error:#}"));
+                            continue;
+                        }
+                        match std::fs::read(store.path()) {
+                            Ok(bytes) if whole(&bytes) => {}
+                            Ok(bytes) => failures
+                                .lock()
+                                .unwrap()
+                                .push(format!("torn: {:?}", String::from_utf8_lossy(&bytes))),
+                            Err(error) => failures.lock().unwrap().push(format!("read: {error}")),
+                        }
+                    }
+                });
+            }
+        });
+        let failures = failures.into_inner().unwrap();
+        // On Windows a rename may be refused while another replaces the
+        // same file; such a write fails whole, its temp file removed, and
+        // the store stays the other's. Anywhere, nothing is ever torn.
+        let failed: Vec<_> = failures
+            .iter()
+            .filter(|failure| cfg!(unix) || !failure.starts_with("write: "))
+            .collect();
+        assert!(
+            failed.is_empty(),
+            "{} of {} writes went wrong ({} read back torn), the first: {}",
+            failed.len(),
+            WRITERS as usize * WRITES,
+            failed.iter().filter(|f| f.starts_with("torn: ")).count(),
+            failed[0]
+        );
+        assert!(whole(&std::fs::read(store.path()).expect("read back")));
+        assert_eq!(
+            entries_of(dir.path()),
+            ["perf_seeds.json"],
+            "no temp file is left"
+        );
+    }
+
+    /// seed-store-shared-temp-name: a write that fails leaves no temp file —
+    /// here its rename, over a directory where the store should be. The
+    /// fixed-name write left `perf_seeds.json.tmp` behind.
+    #[test]
+    fn a_seed_write_that_fails_leaves_no_temp_file() {
+        let (dir, store) = store();
+        std::fs::create_dir(store.path()).expect("a directory where the store goes");
+        std::fs::write(store.path().join("inside"), b"x").expect("write inside");
+        let _ = store
+            .store(&SeedFile::default())
+            .expect_err("a directory stands there");
+        assert_eq!(entries_of(dir.path()), ["perf_seeds.json"]);
+    }
+
+    /// seed-store-shared-temp-name: a store that does not parse — not JSON,
+    /// a document cut short, an empty file — is replaced by the next settle,
+    /// which writes its own run into a new store. It failed every settle
+    /// for good, until someone removed the file.
+    #[test]
+    fn a_seed_store_that_does_not_parse_is_replaced_by_the_next_settle() {
+        let whole = serde_json::to_vec_pretty(&SeedFile {
+            schema_version: SEED_SCHEMA_VERSION,
+            seeds: [(
+                "local|source|cli|/elsewhere|small".to_string(),
+                SeedEntry {
+                    checkers: Some(64),
+                    workers: None,
+                    runs: 9,
+                    updated_ms: 1,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        })
+        .expect("serialize");
+        let cut = whole[..whole.len() / 2].to_vec();
+        for bad in [b"not json".to_vec(), cut, Vec::new()] {
+            let (dir, store) = store();
+            std::fs::write(store.path(), &bad).expect("write a bad store");
+            let r = route(Some("/dst"));
+            let dials = SettledDials {
+                checkers: Some(8),
+                workers: None,
+            };
+            assert!(
+                store
+                    .record_settled(&r, dials, 5_000, 1024)
+                    .expect("the settle replaces a store that does not parse"),
+                "{bad:?}: the settle wrote its seed"
+            );
+            let seed = store
+                .lookup(&r, WorkloadClass::SmallFiles)
+                .expect("the new store parses")
+                .expect("seed present");
+            assert_eq!((seed.checkers, seed.runs), (Some(8), 1), "{bad:?}");
+            assert_eq!(entries_of(dir.path()), ["perf_seeds.json"], "{bad:?}");
+        }
     }
 }

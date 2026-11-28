@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- The files blit keeps for itself — the planner's seeds, the performance
+  history and its settings, a daemon's recent transfers — could be torn or
+  emptied by two commands at once, by a killed writer's last line, or by
+  one byte that is not text. Each is now replaced whole or read a line at
+  a time.
 - Two commands trimming the performance history at once could tear it, and
   two finishing at once could tear each other's records.
 - `--retry` did not run a transfer again when the connection was closed

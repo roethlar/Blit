@@ -995,6 +995,9 @@ replaces it for one command.
 - `settings.json` — whether performance history is recorded, as set by
   `blit diagnostics perf --enable` or `--disable`.
 - `perf_local.jsonl` — the performance history.
+- `perf_seeds.json` — what the planner learned from earlier runs on each
+  route, to start the next run from; rewritten whole after a run, and one
+  that cannot be read is replaced by the next.
 - `machine-id` — this machine's identity, which a job is bound to.
 - `jobs/runs/` — each run: what was run (`ID.spec.json`) and how it went
   (`ID.run.json`).

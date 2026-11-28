@@ -161,7 +161,8 @@ on.
   directory of the user the daemon runs as, as `blit(1)` FILES names it.
   It holds `jobs/logs/` (a log for each part the daemon played in each
   transfer; `[jobs] keep` of them), `perf_local.jsonl` (the daemon's
-  performance history), `recents.jsonl` (the recent transfers that `blit
+  performance history), `perf_seeds.json` (what its planner learned, as
+  `blit(1)` FILES says), `recents.jsonl` (the recent transfers that `blit
   jobs list HOST` shows, kept across restarts) and `machine-id`. A
   `recents.jsonl` an earlier blit kept in the configuration directory is
   not read.
