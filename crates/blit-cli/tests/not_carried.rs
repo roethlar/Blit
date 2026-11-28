@@ -388,6 +388,152 @@ fn a_detached_job_that_did_not_carry_everything_did_not_succeed() {
     assert_eq!(record["detail"], "not carried: 1 (1 FIFO)", "{record}");
 }
 
+/// D9 (slice 4, mend 1), LIST_JOBS rule 5: a name a list asks for that is
+/// there and not carried — a FIFO, a link — is said once, as not carried,
+/// with its kind; it is no failed path, not "missing", and not retried. A
+/// name that is not there stays what it was: missing, and retried. Exit 2,
+/// on every route.
+#[test]
+fn a_listed_name_that_is_not_carried_is_said_once_and_not_retried_on_every_route() {
+    for route in ROUTES {
+        let rig = Rig::new(route);
+        let (src, dst, src_arg, dst_arg) = rig.case("listed");
+        fs::write(src.join("a.txt"), b"a").unwrap();
+        fifo(&src.join("p"));
+        std::os::unix::fs::symlink("a.txt", src.join("l")).unwrap();
+        let list = rig.config_dir.join("list.txt");
+        fs::write(&list, "a.txt\np\nl\ngone\n").unwrap();
+        let output = rig.blit(&[
+            "copy",
+            "--yes",
+            "--retries",
+            "1",
+            "--retry-wait",
+            "0",
+            "--files-from",
+            list.to_str().unwrap(),
+            &src_arg,
+            &dst_arg,
+        ]);
+        let what = rig.said(&output);
+        assert_eq!(output.status.code(), Some(EXIT_PARTIAL_FAILURE), "{what}");
+        assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"a", "{what}");
+        let said = String::from_utf8_lossy(&output.stdout);
+        let warned = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("Not carried: 2 (1 link, 1 FIFO)"), "{what}");
+        for name in ["p", "l"] {
+            for text in [&said, &warned] {
+                assert!(
+                    !text.contains(&format!("{name}: source: missing"))
+                        && !text.contains(&format!("{name} (source: missing")),
+                    "{name} is not missing: {what}"
+                );
+            }
+        }
+        // The one not there is missing, as before, and the only one retried.
+        assert!(
+            said.contains("1 file(s) did not land at the destination:")
+                && said.contains("\n  gone: source: missing at retry"),
+            "{what}"
+        );
+        assert!(
+            warned.contains("retrying 1 file(s) (pass 1 of 1)"),
+            "{what}"
+        );
+    }
+}
+
+/// D9 (slice 4, mend 1; the gap slice 4 left): a file that failed, and was
+/// a FIFO by the time its retry read it, is not carried — said, counted,
+/// exit 2 — and no longer a failure: the retry's own list is read as the
+/// first pass's is, and what the retry did not carry is the run's.
+#[test]
+fn a_failed_file_become_a_fifo_before_its_retry_is_not_carried_on_every_route() {
+    use std::io::{BufRead as _, Read as _};
+    for route in ROUTES {
+        let rig = Rig::new(route);
+        let (src, dst, src_arg, dst_arg) = rig.case("became");
+        fs::write(src.join("a.txt"), b"a").unwrap();
+        fs::write(src.join("b.txt"), b"b").unwrap();
+        // a.txt fails: a directory stands at its name.
+        fs::create_dir_all(dst.join("a.txt")).unwrap();
+        let mut child = std::process::Command::new(common::cli_bin())
+            .arg("--config-dir")
+            .arg(&rig.config_dir)
+            .args([
+                "copy",
+                "--yes",
+                "--retries",
+                "1",
+                "--retry-wait",
+                "3",
+                &src_arg,
+                &dst_arg,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let (waiting, waited) = std::sync::mpsc::channel();
+        let warned = std::thread::spawn(move || {
+            let mut all = String::new();
+            for line in std::io::BufReader::new(stderr)
+                .lines()
+                .map_while(Result::ok)
+            {
+                if line.contains("then retrying 1 file(s)") {
+                    let _ = waiting.send(());
+                }
+                all.push_str(&line);
+                all.push('\n');
+            }
+            all
+        });
+        let in_the_wait = waited.recv_timeout(std::time::Duration::from_secs(120));
+        if in_the_wait.is_ok() {
+            fs::remove_file(src.join("a.txt")).unwrap();
+            fifo(&src.join("a.txt"));
+        }
+        let started = std::time::Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > std::time::Duration::from_secs(180) {
+                let _ = child.kill();
+                break child.wait().unwrap();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        let mut said = String::new();
+        child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut said)
+            .unwrap();
+        let warned = warned.join().unwrap();
+        let what = format!("{route:?}: {status:?}\nstdout:\n{said}\nstderr:\n{warned}");
+        assert!(in_the_wait.is_ok(), "the retry waited: {what}");
+        assert_eq!(status.code(), Some(EXIT_PARTIAL_FAILURE), "{what}");
+        assert_eq!(fs::read(dst.join("b.txt")).unwrap(), b"b", "{what}");
+        assert!(said.contains("Not carried: 1 (1 FIFO)"), "{what}");
+        assert!(
+            !said.contains("did not land"),
+            "no longer a failure: {what}"
+        );
+        assert!(!warned.contains("missing at retry"), "not missing: {what}");
+        let record = rig.local_records().remove(0);
+        assert_eq!(record["outcome"], "failed", "{what}\n{record}");
+        assert_eq!(
+            record["detail"], "not carried: 1 (1 FIFO)",
+            "{what}\n{record}"
+        );
+    }
+}
+
 /// D9: a dry run says what a run would — the same counts, the same exit —
 /// and makes nothing.
 #[test]

@@ -607,7 +607,11 @@ apply to them.
 - Only files are taken. A directory in the list takes nothing: list the
   files in it.
 - A line that begins with `./`, `../` or `/` names nothing.
-- Each listed name the source does not have as a file — missing, a
+- A listed name the source has as a symbolic link, a FIFO, a socket or a
+  device is not carried: it is said once, with what it is, as WHAT A
+  TRANSFER CARRIES says (`Not carried: 2 (1 link, 1 FIFO)`), it is not
+  retried, and the exit status is 2.
+- Each other listed name the source does not have as a file — missing, a
   directory, or a line of the kind above — is reported as a file that did
   not land. The run then ends with exit status 2, after the retry passes
   (`--retries`, waiting `--retry-wait`, 30 seconds by default).

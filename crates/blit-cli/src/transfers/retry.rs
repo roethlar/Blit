@@ -974,6 +974,10 @@ pub(crate) struct PassResult {
     /// whose entry failed on an earlier pass among them.
     pub directories_made: u64,
     pub failures: PassFailures,
+    /// TREE_FIDELITY D9 (slice 4, mend 1): what the pass's walk met at a
+    /// name it was given and did not carry (a file that failed, become a
+    /// FIFO since) — no failure of the pass, and the run's.
+    pub not_carried: blit_core::not_carried::NotCarriedCounts,
     /// cr-ssc6-4: carrier and resume facts of the pass, folded into the
     /// final summary (OR / sum) so a retry that fell back to the
     /// in-stream carrier or resumed block-wise is reported as such.
@@ -992,6 +996,7 @@ impl PassResult {
             .saturating_add(other.bytes_transferred);
         self.directories_made = self.directories_made.saturating_add(other.directories_made);
         self.failures.merge(other.failures);
+        self.not_carried.add_all(&other.not_carried);
         self.in_stream_carrier_used |= other.in_stream_carrier_used;
         self.files_resumed = self.files_resumed.saturating_add(other.files_resumed);
     }
@@ -1005,6 +1010,9 @@ pub(crate) struct RetryOutcome {
     pub added_bytes: u64,
     /// TREE_FIDELITY D9 (slice 3): the directories the retries made.
     pub added_directories: u64,
+    /// TREE_FIDELITY D9 (slice 4, mend 1): what the retries' walks did not
+    /// carry, by kind.
+    pub added_not_carried: blit_core::not_carried::NotCarriedCounts,
     pub final_failures: PassFailures,
     pub passes_run: u32,
     /// cr-ssc6-4: true when any retry pass used the in-stream carrier.
@@ -1038,6 +1046,24 @@ pub(crate) const INTERRUPTED_DETAIL: &str =
 pub(crate) const INTERRUPTED_EXIT: u8 = 130;
 
 impl RetryOutcome {
+    /// TREE_FIDELITY D9 (slice 4, mend 1): what the retries did not carry,
+    /// added to a wire summary's counts — the run's, as the main pass's
+    /// are; the summary's sample of names stays the main pass's, so it is
+    /// said to be cut (every name is in the run's log).
+    fn fold_not_carried(
+        &self,
+        counts: &mut Vec<blit_core::generated::NotCarriedCount>,
+        named_truncated: &mut bool,
+    ) {
+        if self.added_not_carried.is_empty() {
+            return;
+        }
+        let mut all = blit_core::not_carried::NotCarriedCounts::from_wire(counts);
+        all.add_all(&self.added_not_carried);
+        *counts = all.to_wire();
+        *named_truncated = true;
+    }
+
     /// Fold the retries into a wire-shaped summary: files and bytes the
     /// retries landed are added once, and the failure report becomes the
     /// final state.
@@ -1050,6 +1076,10 @@ impl RetryOutcome {
         summary.directories_made = summary
             .directories_made
             .saturating_add(self.added_directories);
+        self.fold_not_carried(
+            &mut summary.not_carried,
+            &mut summary.not_carried_named_truncated,
+        );
         summary.in_stream_carrier_used |= self.in_stream_carrier_used;
         summary.files_resumed = summary.files_resumed.saturating_add(self.files_resumed);
         self.final_failures.apply_to_summary(summary);
@@ -1068,6 +1098,10 @@ impl RetryOutcome {
         summary.directories_made = summary
             .directories_made
             .saturating_add(self.added_directories);
+        self.fold_not_carried(
+            &mut summary.not_carried,
+            &mut summary.not_carried_named_truncated,
+        );
         // The delegated summary names the carrier fact `tcp_fallback_used`
         // and carries no resume count (cr-ssc6-4 known gap: a delegated
         // retry's block-wise resumes are not reported).
@@ -1174,6 +1208,7 @@ where
     let mut added_files = 0u64;
     let mut added_bytes = 0u64;
     let mut added_directories = 0u64;
+    let mut added_not_carried = blit_core::not_carried::NotCarriedCounts::default();
     let mut passes_run = 0u32;
     let mut in_stream_carrier_used = false;
     let mut files_resumed = 0u64;
@@ -1299,6 +1334,7 @@ where
         added_files = added_files.saturating_add(result.files_transferred);
         added_bytes = added_bytes.saturating_add(result.bytes_transferred);
         added_directories = added_directories.saturating_add(result.directories_made);
+        added_not_carried.add_all(&result.not_carried);
         in_stream_carrier_used |= result.in_stream_carrier_used;
         files_resumed = files_resumed.saturating_add(result.files_resumed);
         current = current.after_pass(&given, truncated, result.failures);
@@ -1311,6 +1347,7 @@ where
         added_files,
         added_bytes,
         added_directories,
+        added_not_carried,
         final_failures: current,
         passes_run,
         in_stream_carrier_used,
@@ -1365,6 +1402,7 @@ mod tests {
             );
             async move {
                 Ok(PassResult {
+                    not_carried: Default::default(),
                     files_transferred: 1,
                     bytes_transferred: 1,
                     failures: PassFailures::default(),
@@ -1393,6 +1431,7 @@ mod tests {
     fn a_delegated_retry_links_its_report() {
         let long = format!("{}/name.bin", "d".repeat(4500));
         let out = RetryOutcome {
+            added_not_carried: Default::default(),
             carried: false,
             added_files: 0,
             added_bytes: 0,
@@ -1581,6 +1620,7 @@ mod tests {
                 );
                 async move {
                     Ok(PassResult {
+                        not_carried: Default::default(),
                         files_transferred: 2,
                         bytes_transferred: 2,
                         failures: PassFailures::default(),
@@ -1626,6 +1666,7 @@ mod tests {
                         place_to_wire(Some(&Place::Own(Some((1, 2))))),
                     );
                     Ok(PassResult {
+                        not_carried: Default::default(),
                         files_transferred: 0,
                         bytes_transferred: 0,
                         failures: next,
@@ -1705,6 +1746,7 @@ mod tests {
             assert!(pass_args.size_only && !pass_args.ignore_times && !pass_args.force);
             async move {
                 Ok(PassResult {
+                    not_carried: Default::default(),
                     files_transferred: 1,
                     bytes_transferred: 1,
                     failures: PassFailures::default(),
@@ -1720,6 +1762,7 @@ mod tests {
 
     fn clean(files: u64) -> PassResult {
         PassResult {
+            not_carried: Default::default(),
             files_transferred: files,
             bytes_transferred: files * 5,
             failures: PassFailures::default(),
@@ -1800,6 +1843,7 @@ mod tests {
             let again = again.clone();
             async move {
                 Ok(PassResult {
+                    not_carried: Default::default(),
                     files_transferred: 1,
                     bytes_transferred: 1,
                     failures: again,
@@ -1935,6 +1979,7 @@ mod tests {
             async move {
                 if pass == 1 {
                     Ok(PassResult {
+                        not_carried: Default::default(),
                         files_transferred: 0,
                         bytes_transferred: 0,
                         failures: failures(&["left"]),
@@ -2020,6 +2065,7 @@ mod tests {
                     let mut failed = failures(&["left"]);
                     failed.removed_incomplete = vec!["left".to_string()];
                     Ok(PassResult {
+                        not_carried: Default::default(),
                         files_transferred: 0,
                         bytes_transferred: 0,
                         failures: failed,
@@ -2059,6 +2105,7 @@ mod tests {
                 let mut failed = failures(&["left"]);
                 failed.removed_incomplete_truncated = true;
                 Ok(PassResult {
+                    not_carried: Default::default(),
                     files_transferred: 0,
                     bytes_transferred: 0,
                     failures: failed,
@@ -2192,6 +2239,7 @@ mod tests {
             async move {
                 assert_eq!(set.len(), 2);
                 Ok(PassResult {
+                    not_carried: Default::default(),
                     files_transferred: 2,
                     bytes_transferred: 10,
                     failures: PassFailures::default(),
@@ -2217,6 +2265,7 @@ mod tests {
             assert_eq!(pass_args.retry_pass, Some((calls, 2, 1)));
             async move {
                 Ok(PassResult {
+                    not_carried: Default::default(),
                     files_transferred: 0,
                     bytes_transferred: 0,
                     failures: failures(&["a"]),
@@ -2249,6 +2298,7 @@ mod tests {
                 let mut failed = failures(&[name.as_str()]);
                 failed.failures[0].reason = format!("source: cannot open {name}");
                 Ok(PassResult {
+                    not_carried: Default::default(),
                     files_transferred: 0,
                     bytes_transferred: 0,
                     failures: failed,
@@ -2327,6 +2377,7 @@ mod tests {
             async move {
                 assert_eq!(set.len(), 2, "only the named report is retried");
                 Ok(PassResult {
+                    not_carried: Default::default(),
                     files_transferred: 2,
                     bytes_transferred: 0,
                     failures: PassFailures::default(),
@@ -2370,6 +2421,7 @@ mod tests {
     async fn unretried_remainder_survives_a_clean_pass_only_when_truncated() {
         let out = run_retry_passes(&args(1), failures(&["a", "b"]), |_| async {
             Ok(PassResult {
+                not_carried: Default::default(),
                 files_transferred: 1,
                 bytes_transferred: 0,
                 failures: failures(&["b"]),
@@ -2414,6 +2466,7 @@ mod tests {
             let pass = pass_args.retry_pass.map(|(k, _, _)| k).unwrap_or(0);
             async move {
                 Ok(PassResult {
+                    not_carried: Default::default(),
                     files_transferred: 1,
                     bytes_transferred: 0,
                     failures: if pass == 1 {
@@ -2514,6 +2567,7 @@ mod cr_fix2_2_tests {
             async move {
                 // The named file converges; nothing else was given.
                 Ok(PassResult {
+                    not_carried: Default::default(),
                     files_transferred: 1,
                     bytes_transferred: 0,
                     failures: PassFailures::default(),

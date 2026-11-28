@@ -54,6 +54,14 @@ fn fold_local_retry(
     summary.directories_made = summary
         .directories_made
         .saturating_add(retry.added_directories);
+    // TREE_FIDELITY D9 (slice 4, mend 1): what a retry pass found it could
+    // not carry — a file that failed and became a FIFO before its retry —
+    // is the run's too: counted, its names in the log (the sample here is
+    // the first pass's).
+    if !retry.added_not_carried.is_empty() {
+        summary.not_carried.add_all(&retry.added_not_carried);
+        summary.not_carried_named_truncated = true;
+    }
     retry.final_failures.apply_to_local(summary);
     if retry.added_files > 0 || retry.added_directories > 0 {
         summary.outcome = blit_core::transfer_session::local::TransferOutcome::Transferred;
@@ -981,6 +989,7 @@ async fn run_transfer_inner(
                             bytes_transferred: pass.total_bytes,
                             directories_made: pass.directories_made,
                             failures: retry::PassFailures::from_local(&pass),
+                            not_carried: pass.not_carried,
                             in_stream_carrier_used: false,
                             files_resumed: 0,
                         })
@@ -1059,6 +1068,9 @@ async fn run_transfer_inner(
                             bytes_transferred: pass.summary.bytes_transferred,
                             directories_made: pass.summary.directories_made,
                             failures: retry::PassFailures::from_summary(&pass.summary),
+                            not_carried: blit_core::not_carried::NotCarriedCounts::from_wire(
+                                &pass.summary.not_carried,
+                            ),
                             in_stream_carrier_used: pass.summary.in_stream_carrier_used,
                             files_resumed: pass.summary.files_resumed,
                         })
@@ -1123,6 +1135,9 @@ async fn run_transfer_inner(
                             bytes_transferred: pass.summary.bytes_transferred,
                             directories_made: pass.summary.directories_made,
                             failures: retry::PassFailures::from_summary(&pass.summary),
+                            not_carried: blit_core::not_carried::NotCarriedCounts::from_wire(
+                                &pass.summary.not_carried,
+                            ),
                             in_stream_carrier_used: pass.summary.in_stream_carrier_used,
                             files_resumed: pass.summary.files_resumed,
                         })
@@ -1196,6 +1211,9 @@ async fn run_transfer_inner(
                                 bytes_transferred: pass.summary.bytes_transferred,
                                 directories_made: pass.summary.directories_made,
                                 failures: retry::PassFailures::from_delegated(&pass),
+                                not_carried: blit_core::not_carried::NotCarriedCounts::from_wire(
+                                    &pass.summary.not_carried,
+                                ),
                                 // The delegated wire carries the carrier fact as
                                 // `tcp_fallback_used` and no resume count.
                                 in_stream_carrier_used: pass.summary.tcp_fallback_used,
@@ -1364,6 +1382,7 @@ async fn run_move_inner(
                             bytes_transferred: pass.total_bytes,
                             directories_made: pass.directories_made,
                             failures: retry::PassFailures::from_local(&pass),
+                            not_carried: pass.not_carried,
                             in_stream_carrier_used: false,
                             files_resumed: 0,
                         })
@@ -1500,6 +1519,9 @@ async fn run_move_inner(
                             bytes_transferred: pass.summary.bytes_transferred,
                             directories_made: pass.summary.directories_made,
                             failures: retry::PassFailures::from_summary(&pass.summary),
+                            not_carried: blit_core::not_carried::NotCarriedCounts::from_wire(
+                                &pass.summary.not_carried,
+                            ),
                             in_stream_carrier_used: pass.summary.in_stream_carrier_used,
                             files_resumed: pass.summary.files_resumed,
                         })
@@ -1615,6 +1637,9 @@ async fn run_move_inner(
                             bytes_transferred: pass.summary.bytes_transferred,
                             directories_made: pass.summary.directories_made,
                             failures: retry::PassFailures::from_summary(&pass.summary),
+                            not_carried: blit_core::not_carried::NotCarriedCounts::from_wire(
+                                &pass.summary.not_carried,
+                            ),
                             in_stream_carrier_used: pass.summary.in_stream_carrier_used,
                             files_resumed: pass.summary.files_resumed,
                         })
@@ -1721,6 +1746,9 @@ async fn run_move_inner(
                             bytes_transferred: pass.summary.bytes_transferred,
                             directories_made: pass.summary.directories_made,
                             failures: retry::PassFailures::from_delegated(&pass),
+                            not_carried: blit_core::not_carried::NotCarriedCounts::from_wire(
+                                &pass.summary.not_carried,
+                            ),
                             // The delegated wire carries the carrier fact as
                             // `tcp_fallback_used` and no resume count.
                             in_stream_carrier_used: pass.summary.tcp_fallback_used,

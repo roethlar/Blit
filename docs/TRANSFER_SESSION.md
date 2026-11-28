@@ -539,6 +539,12 @@ size.
 - A daemon's `TransferComplete` event carries `not_carried` (7), as
   `TransferRecord` does (21); a job that ran to its end (`ok`) with any not
   carried did not succeed, as one whose files failed did not.
+- A name a list asks for (`--files-from`, or a retry pass's own list) that
+  the SOURCE's walk met there and did not carry is accounted for as not
+  carried: it is not among the requested names reported as not found
+  (`ManifestComplete`'s scan failures), so it is no failed path and no retry
+  asks for it again. What a retry pass's walk did not carry is the run's:
+  the initiator adds it to the run's counts.
 - Spec version 20 carries the same to a daemon-to-daemon request.
 
 ### `TransferSummary` per-file failure report (contract v6)

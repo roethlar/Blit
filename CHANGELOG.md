@@ -736,6 +736,10 @@ it.
 - `blit jobs retry` of a run that failed nothing and left what it did not
   carry says so, and that a retry cannot carry it (exit 0); `blit jobs
   watch` of such a job exits 1.
+- A `--files-from` line naming a link, a FIFO, a socket or a device is said
+  once, as not carried — it was reported as a file "missing at retry", and
+  retried; and a file that failed and became one before its retry is not
+  carried, no longer "missing".
 - **Both ends must be this build or later.** The wire contract is 40 and
   the daemon-to-daemon request is version 20: an older or newer peer is
   refused before anything changes.

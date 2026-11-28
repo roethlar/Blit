@@ -2216,8 +2216,9 @@ fn not_carried_json(r: &blit_core::generated::TransferRecord) -> serde_json::Val
 }
 
 /// `jobs watch`'s exit for a finished job: 0 only when it ran to its end
-/// with no file failed; 1 otherwise (jl-1c — before, a job whose files
-/// failed one by one exited 0, defect (c) of 2026-10-07).
+/// with no file failed and nothing left not carried ([`finished_ok`]); 1
+/// otherwise (jl-1c — before, a job whose files failed one by one exited 0,
+/// defect (c) of 2026-10-07).
 fn finished_exit(r: &blit_core::generated::TransferRecord) -> ExitCode {
     if finished_ok(r) {
         ExitCode::SUCCESS

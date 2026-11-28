@@ -1992,6 +1992,35 @@ fn unread_entries(complete: &ManifestComplete) -> String {
     }
 }
 
+/// TREE_FIDELITY D9 (slice 4, mend 1): `scope`, the names a list asked for,
+/// without those the walk met there and did not carry — each by its exact
+/// bytes, as [`requested_but_unscanned`] reads a requested name. Those are
+/// accounted for: said as what is not carried, never as missing (LIST_JOBS
+/// rule 5: skipped, said why, exit 2).
+fn without_what_was_not_carried(
+    mut scope: HashSet<PathBuf>,
+    not_carried: &[crate::generated::NotCarriedEntry],
+) -> HashSet<PathBuf> {
+    if not_carried.is_empty() {
+        return scope;
+    }
+    let passed_over: HashSet<&[u8]> = not_carried
+        .iter()
+        .map(|entry| {
+            entry
+                .raw_relative_path
+                .as_deref()
+                .unwrap_or(entry.relative_path.as_bytes())
+        })
+        .collect();
+    scope.retain(|requested| {
+        let own = crate::raw_name::raw_relative_bytes(requested)
+            .unwrap_or_else(|| crate::path_posix::relative_path_to_posix(requested).into_bytes());
+        !passed_over.contains(own.as_slice())
+    });
+    scope
+}
+
 #[allow(clippy::too_many_arguments)]
 fn requested_but_unscanned(
     scope: Option<&HashSet<PathBuf>>,
@@ -3013,8 +3042,18 @@ async fn source_send_half(
         let sole_name = sole_name_of(scan_source.root(), scan_source.files_from_exact());
         // cr-r49-4: what the walk said of the entries a retry reads again.
         let reread_seen = scan.reread_seen();
+        // TREE_FIDELITY D9 (slice 4, mend 1): what the walk did not carry,
+        // taken before what a list asked for is accounted: a name the list
+        // asked for that the walk met and did not carry is said once — as
+        // not carried, with its kind — never as missing, and so never a
+        // failed path a retry waits for and asks for again. A retry's own
+        // list is read the same way.
+        let (not_carried, mut kept_directories) = scan.take_passed_over();
+        let files_from_scope = scan_source
+            .files_from_scope()
+            .map(|scope| without_what_was_not_carried(scope, &not_carried));
         let (scan_failures, scan_failures_dropped) = requested_but_unscanned(
-            scan_source.files_from_scope().as_ref(),
+            files_from_scope.as_ref(),
             &scan_source.files_from_unread(),
             &scan_source.files_from_unnamed(),
             &names_found,
@@ -3034,7 +3073,6 @@ async fn source_send_half(
         // the destination to count, to say, and on a mirror to keep what
         // stands at each name. The directories the source has and does not
         // carry go to a mirror only.
-        let (not_carried, mut kept_directories) = scan.take_passed_over();
         if !negotiated.open.mirror_enabled {
             kept_directories.clear();
         }
