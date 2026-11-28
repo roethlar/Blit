@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- `blit jobs watch`, `blit jobs list HOST` and `blit jobs cancel` printed a
+  daemon's words for a failure, and a transfer's ID, as they were; such
+  words can hold a file's name. They are shown escaped, as every name is.
 - `blit jobs cancel` refused by the daemon exited 1 with a wire message
   and printed nothing under `--json`. It exits 2, says who may cancel a
   transfer, and prints its outcome as JSON.

@@ -1996,7 +1996,7 @@ async fn run_jobs_watch(args: JobsWatchArgs) -> Result<ExitCode> {
                         // told as one seen after — by its kind.
                         emit_human_finished(&active_snapshot.to_finished_error(&e));
                     } else {
-                        eprintln!("blit: transfer '{}' failed: {}", e.transfer_id, e.message);
+                        eprintln!("{}", watch_failed_line(&e.transfer_id, &e.message));
                         print_other_passes(&remote, &args.remote, &e.transfer_id).await;
                     }
                     return Ok(ExitCode::from(1));
@@ -2114,7 +2114,8 @@ fn finished_status(r: &blit_core::generated::TransferRecord) -> String {
     if r.cancelled {
         "CANCELLED".to_string()
     } else if !r.ok {
-        format!("FAILED: {}", r.error_message)
+        // jobs-daemon-words-raw: a daemon's words can hold a file's name.
+        format!("FAILED: {}", shown_text(&r.error_message))
     } else if r.files_failed > 0 {
         format!("FAILED: {} file(s) did not land", r.files_failed)
     } else {
@@ -2422,32 +2423,50 @@ fn print_cancel_json(outcome: &CancelJobOutcome) {
 }
 
 fn print_cancel_human(remote: &RemoteEndpoint, outcome: &CancelJobOutcome) {
+    let line = cancel_line(&remote.display(), outcome);
+    match outcome {
+        CancelJobOutcome::Cancelled { .. } => outln!("{line}"),
+        _ => eprintln!("{line}"),
+    }
+}
+
+/// names-raw-on-terminal, jobs-daemon-words-raw: what `jobs cancel` says of
+/// each outcome — the host, the ID and a daemon's words shown as every text
+/// for people is. Three of the four printed them as they were.
+fn cancel_line(host: &str, outcome: &CancelJobOutcome) -> String {
+    let host = shown_text(host);
     match outcome {
         CancelJobOutcome::Cancelled { transfer_id } => {
-            outln!("Cancelled transfer {transfer_id} on {}", remote.display());
+            format!("Cancelled transfer {} on {host}", shown_text(transfer_id))
         }
-        CancelJobOutcome::NotFound { transfer_id } => {
-            eprintln!(
-                "No active transfer with id '{transfer_id}' on {}",
-                remote.display()
-            );
-        }
+        CancelJobOutcome::NotFound { transfer_id } => format!(
+            "No active transfer with id '{}' on {host}",
+            shown_text(transfer_id)
+        ),
         CancelJobOutcome::Unsupported {
             transfer_id,
             message,
-        } => {
-            eprintln!("blit: cannot cancel transfer '{transfer_id}': {message}");
-        }
-        CancelJobOutcome::Refused { transfer_id } => {
-            // names-raw-on-terminal: the host and the ID as every text for
-            // people is shown.
-            eprintln!(
-                "blit: {} did not cancel transfer '{}': {CANCEL_REFUSED}",
-                shown_text(&remote.display()),
-                shown_text(transfer_id)
-            );
-        }
+        } => format!(
+            "blit: cannot cancel transfer '{}': {}",
+            shown_text(transfer_id),
+            shown_text(message)
+        ),
+        CancelJobOutcome::Refused { transfer_id } => format!(
+            "blit: {host} did not cancel transfer '{}': {CANCEL_REFUSED}",
+            shown_text(transfer_id)
+        ),
     }
+}
+
+/// jobs-daemon-words-raw: a transfer's failure as a watch says it when it
+/// sees it happen — the daemon's ID and its words, which can hold a file's
+/// name, shown as every text for people is.
+fn watch_failed_line(transfer_id: &str, message: &str) -> String {
+    format!(
+        "blit: transfer '{}' failed: {}",
+        shown_text(transfer_id),
+        shown_text(message)
+    )
 }
 
 /// cancel-refusal-wrong-exit: why a daemon refuses a cancel, in words.
@@ -4483,6 +4502,61 @@ mod tests {
         assert_eq!(merged.files, 2);
         assert!(!merged.ok);
         assert_eq!(merged.error_message, "module not found");
+    }
+
+    /// jobs-daemon-words-raw: what a daemon sends — a transfer's ID, the
+    /// words of its failure, which can hold a file's name — reaches no
+    /// terminal as it is. `jobs cancel`'s four lines, a watch's line for a
+    /// failure it sees happen, and a finished transfer's status in `jobs
+    /// list HOST` and `jobs watch` show an escape sequence; they do not send
+    /// it. All but the refusal's line printed it as it was.
+    #[test]
+    fn a_daemons_words_are_shown_not_obeyed() {
+        let hostile = "t1\u{1b}[7m";
+        let words = "cannot open a\u{1b}]0;owned\u{7}b\rc";
+        let mut lines = vec![watch_failed_line(hostile, words)];
+        for outcome in [
+            CancelJobOutcome::Cancelled {
+                transfer_id: hostile.to_string(),
+            },
+            CancelJobOutcome::NotFound {
+                transfer_id: hostile.to_string(),
+            },
+            CancelJobOutcome::Unsupported {
+                transfer_id: hostile.to_string(),
+                message: words.to_string(),
+            },
+            CancelJobOutcome::Refused {
+                transfer_id: hostile.to_string(),
+            },
+        ] {
+            lines.push(cancel_line("host\u{1b}[7m:9031", &outcome));
+        }
+        let failed = blit_core::generated::TransferRecord {
+            ok: false,
+            error_message: words.to_string(),
+            ..Default::default()
+        };
+        lines.push(finished_status(&failed));
+        for line in &lines {
+            assert!(
+                !line.chars().any(char::is_control),
+                "a control character reaches the terminal: {line:?}"
+            );
+            assert!(
+                line.contains("\\u{1b}"),
+                "the escape sequence is shown: {line:?}"
+            );
+        }
+        assert_eq!(
+            lines[0],
+            "blit: transfer 't1\\u{1b}[7m' failed: cannot open a\\u{1b}]0;owned\\u{7}b\\rc"
+        );
+        assert_eq!(
+            lines[2],
+            "No active transfer with id 't1\\u{1b}[7m' on host\\u{1b}[7m:9031"
+        );
+        assert_eq!(lines[5], "FAILED: cannot open a\\u{1b}]0;owned\\u{7}b\\rc");
     }
 
     #[test]
