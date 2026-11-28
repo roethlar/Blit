@@ -8608,6 +8608,43 @@ pub(crate) struct ResumeHasher {
     block_size: usize,
     /// The index of the next block to hash.
     next_block: u64,
+    /// Where what stands there ends, for its hashing: its size, or the
+    /// first hole in it ([`data_end`]).
+    held_end: u64,
+}
+
+/// TRANSFER_RULINGS T3: where the data of a partial ends — at a hole that
+/// runs to its end, rounded down to a whole block of `block_size`, or at
+/// its `size`. An unfinished resume leaves its partial one byte longer than
+/// its source, the length set at once (`set_len`), so all it has not yet
+/// written is one hole to the end: none of it is the source's, and hashed,
+/// it cost both ends a read and a hash of the whole partial. What lies past
+/// it is not hashed, and is sent as the rest — no more than a fresh copy
+/// sends. A hole that data follows (a sparse file) is hashed as any block
+/// is. (A system that keeps no holes, or cannot say, gives the size; and
+/// only Linux is asked — the others are as they were, not run here.)
+fn data_end(file: &std::fs::File, size: u64, block_size: usize) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        let fd = file.as_raw_fd();
+        // SAFETY: the descriptor is open; lseek moves only its offset, set
+        // back to the start below for the first window's reads.
+        let hole = unsafe { libc::lseek(fd, 0, libc::SEEK_HOLE) };
+        let after = (hole >= 0 && (hole as u64) < size).then(|| {
+            // SAFETY: as above.
+            let data = unsafe { libc::lseek(fd, hole, libc::SEEK_DATA) };
+            (data, std::io::Error::last_os_error().raw_os_error())
+        });
+        // SAFETY: as above.
+        let back = unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
+        if let (Some((-1, Some(libc::ENXIO))), 0) = (after, back) {
+            let block = block_size.max(1) as u64;
+            return hole as u64 / block * block;
+        }
+    }
+    let _ = (file, block_size);
+    size
 }
 
 impl ResumeHasher {
@@ -8674,7 +8711,7 @@ impl ResumeHasher {
         };
         let first_block = self.next_block;
         let done = first_block.saturating_mul(self.block_size as u64);
-        let mut bounded = Read::take(&mut file, self.before.size.saturating_sub(done));
+        let mut bounded = Read::take(&mut file, self.held_end.saturating_sub(done));
         let mut hashes = Vec::new();
         let mut buf = vec![0u8; self.block_size];
         let mut ended = false;
@@ -8721,8 +8758,7 @@ impl ResumeHasher {
             return self.whole_at(crate::moved::Version::of(&after));
         }
         self.next_block = first_block + hashes.len() as u64;
-        let more =
-            !ended && self.next_block.saturating_mul(self.block_size as u64) < self.before.size;
+        let more = !ended && self.next_block.saturating_mul(self.block_size as u64) < self.held_end;
         // Kept for the next window only where no system makes a version
         // that tells one file from another (identity, change time): Unix
         // opens the name again, and drops this one now.
@@ -8737,7 +8773,7 @@ impl ResumeHasher {
             hashes,
             baseline: crate::remote::transfer::sink::ResumeBaseline::Hashed(self.before),
             first_block,
-            blocks_held: self.before.size.div_ceil(self.block_size as u64),
+            blocks_held: self.held_end.div_ceil(self.block_size as u64),
             next: more.then_some(self),
         }
     }
@@ -8920,6 +8956,7 @@ async fn resume_hash_first_window(
         // writer then found unchanged, and the source skipped the block.
         // TRANSFER_RULINGS T3: and so for every window — each is looked at
         // again after it is read, against this one look.
+        let held_end = data_end(&file, found.len(), block_size);
         let hasher = ResumeHasher {
             file: Some(file),
             dst,
@@ -8928,6 +8965,7 @@ async fn resume_hash_first_window(
             place,
             block_size,
             next_block: 0,
+            held_end,
         };
         Ok(hasher.window(blocks))
     })
@@ -13235,6 +13273,73 @@ mod tests {
             most > 0 && most <= MAX_RESUMES_IN_HAND,
             "{most} resumed files in hand at once"
         );
+    }
+
+    /// TRANSFER_RULINGS T3: what an unfinished resume leaves — the
+    /// source's beginning written, the rest of its length a hole — is hashed
+    /// to where its data ends and no further: the destination says it holds
+    /// those blocks alone, and the rest is sent.
+    #[tokio::test]
+    async fn a_partial_is_hashed_to_its_first_hole() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let bs = MIN_RESUME_BLOCK_SIZE;
+        let partial = root.join("r.bin");
+        std::fs::write(&partial, vec![7u8; 3 * bs]).unwrap();
+        // One byte longer than a source of 40 blocks, as a resume leaves it.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&partial)
+            .unwrap()
+            .set_len(40 * bs as u64 + 1)
+            .unwrap();
+        // Whether this filesystem says where the hole is, asked of the file
+        // (on Linux, the one system asked).
+        #[cfg(target_os = "linux")]
+        let says = {
+            use std::os::unix::io::AsRawFd as _;
+            let file = std::fs::File::open(&partial).unwrap();
+            // SAFETY: the descriptor is open for the call.
+            let hole = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_HOLE) };
+            hole >= 0 && (hole as u64) < 40 * bs as u64
+        };
+        #[cfg(not(target_os = "linux"))]
+        let says = false;
+        if !says {
+            eprintln!(
+                "could not run: holes are asked of Linux alone, or this filesystem keeps none"
+            );
+            return;
+        }
+        let window =
+            resume_hash_first_window(&root, None, "r.bin", None, Some(0o100644), bs, u64::MAX)
+                .await
+                .expect("a first window");
+        assert_eq!(window.hashes.len(), 3, "to where the data ends");
+        assert_eq!(window.blocks_held, 3);
+        assert!(window.next.is_none(), "and no more to come");
+    }
+
+    /// A hole that data follows — a sparse file, not an unfinished one — is
+    /// hashed as any block is: the whole file is held.
+    #[tokio::test]
+    async fn a_sparse_partial_is_hashed_whole() {
+        use std::io::{Seek, SeekFrom, Write};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let bs = MIN_RESUME_BLOCK_SIZE;
+        let partial = root.join("r.bin");
+        let mut file = std::fs::File::create(&partial).unwrap();
+        file.write_all(&vec![7u8; bs]).unwrap();
+        file.seek(SeekFrom::Start(20 * bs as u64)).unwrap();
+        file.write_all(&vec![9u8; bs]).unwrap();
+        drop(file);
+        let window =
+            resume_hash_first_window(&root, None, "r.bin", None, Some(0o100644), bs, u64::MAX)
+                .await
+                .expect("a first window");
+        assert_eq!(window.blocks_held, 21);
+        assert_eq!(window.hashes.len(), 21);
     }
 
     /// TRANSFER_RULINGS T3, the destination's half: between two windows of

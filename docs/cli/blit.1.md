@@ -679,8 +679,10 @@ contents match.
   that differ are written. What a resume wrote is flushed to disk before
   the file is called finished, which a copy without `--resume` does not
   wait for: where a resume writes much, it takes longer than starting
-  over by that flush. Between local paths on Linux a resume is first a
-  clone where the filesystem makes one (Btrfs, XFS): nothing is copied. A write that
+  over by that flush. A file left by an unfinished resume is compared
+  only as far as it was written (Linux). Between local paths on Linux a
+  resume is first a clone where the filesystem makes one (Btrfs, XFS):
+  nothing is copied. A write that
   fails leaves its incomplete copy in place for the next `--resume` run.
   It works between local paths, to and from a daemon, and between
   daemons. On Linux and macOS, with `--resume` a destination
