@@ -96,9 +96,17 @@ pub fn print_deferred_delegated_result(
     args: &TransferArgs,
     state: &DeferredDelegatedState,
     unretried: u64,
+    // move-leftover-no-report: what a move adds to the document.
+    move_fields: Option<&serde_json::Map<String, serde_json::Value>>,
 ) {
     if args.json {
-        print_delegated_json(&state.summary, &state.src, &state.dst, unretried);
+        print_delegated_json(
+            &state.summary,
+            &state.src,
+            &state.dst,
+            unretried,
+            move_fields,
+        );
     } else {
         describe_delegated_result(&state.summary, &state.src, &state.dst);
         // pfc-5 / cr-pfc4-1: the delegated re-encode carries the same
@@ -261,7 +269,7 @@ async fn run_remote_to_remote_direct_inner(
     let state = outcome?;
     if !defer_output {
         super::render_result(lifecycle_trace, || {
-            print_deferred_delegated_result(args, &state, 0);
+            print_deferred_delegated_result(args, &state, 0, None);
             Ok(())
         })?;
     }
@@ -290,6 +298,7 @@ fn print_delegated_json(
     src: &RemoteEndpoint,
     dst: &RemoteEndpoint,
     unretried: u64,
+    move_fields: Option<&serde_json::Map<String, serde_json::Value>>,
 ) {
     use serde_json::json;
     // pfc-5: same two fields, same shape, as every other route's document.
@@ -313,6 +322,7 @@ fn print_delegated_json(
         ),
         "files_not_retried": unretried,
     });
+    let body = super::left_at_source::with_move_fields(body, move_fields);
     println!("{}", serde_json::to_string_pretty(&body).unwrap());
 }
 

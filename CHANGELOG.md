@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- A `move` that left anything at its source — a link, an empty directory,
+  or all of it because a file failed — printed one error and no summary,
+  and with `--json` nothing at all, though files had been copied and
+  removed. It now prints its summary (or its one JSON document, with
+  `left_at_source`) and then names what stayed.
 - A `move` whose source it could never remove — one in a directory you may
   not write (Linux) — copied everything and then failed; and a move of a
   source it refuses saved the job first. Both are refused before the

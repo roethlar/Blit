@@ -893,6 +893,128 @@ fn a_move_leaves_a_directory_nothing_was_carried_into_on_every_route() {
     }
 }
 
+/// move-leftover-no-report: a move that leaves something at its source —
+/// here an empty directory beside a directory of one file — reports the
+/// transfer it made as a copy does, and then what it left and why, on
+/// every route: the summary on standard output and the entry named on
+/// standard error; under `--json` the one document, with what was left in
+/// `left_at_source`, by its path and a kind for why — the kind where this
+/// machine removed (a local move, a push), the daemon's words alone where
+/// a daemon did (a pull, daemon to daemon). The exit status is as it was
+/// (1). It printed no summary, and under `--json` nothing on standard
+/// output, though it had copied the file and removed it.
+#[test]
+fn a_move_that_leaves_an_entry_reports_what_it_moved_on_every_route() {
+    let ctx = TestContext::builder().delegation(true).build();
+    let host = format!("127.0.0.1:{}:/test", ctx.daemon_port);
+    for json in [false, true] {
+        let case = if json { "json" } else { "text" };
+        let here = ctx.workspace.join(format!("here-{case}"));
+        let routes = [
+            (
+                "local",
+                here.join("local-src"),
+                format!("{}/", here.join("local-src").display()),
+                format!("{}/", here.join("local-dst").display()),
+                here.join("local-dst"),
+                true,
+            ),
+            (
+                "push",
+                here.join("push-src"),
+                format!("{}/", here.join("push-src").display()),
+                format!("{host}/{case}-pushed/"),
+                ctx.module_dir.join(format!("{case}-pushed")),
+                true,
+            ),
+            (
+                "pull",
+                ctx.module_dir.join(format!("{case}-pull-src")),
+                format!("{host}/{case}-pull-src/"),
+                format!("{}/", here.join("pulled").display()),
+                here.join("pulled"),
+                false,
+            ),
+            (
+                "daemon to daemon",
+                ctx.module_dir.join(format!("{case}-d2d-src")),
+                format!("{host}/{case}-d2d-src/"),
+                format!("{host}/{case}-between/"),
+                ctx.module_dir.join(format!("{case}-between")),
+                false,
+            ),
+        ];
+        for (route, source, from, to, lands, kinds_known) in routes {
+            fs::create_dir_all(source.join("emptyd")).expect("tree");
+            fs::create_dir_all(source.join("full")).expect("tree");
+            fs::write(source.join("full/f.txt"), "f").expect("file");
+            let mut args = vec!["move", "-y"];
+            if json {
+                args.push("--json");
+            }
+            args.extend([from.as_str(), to.as_str()]);
+            let mut cmd = Command::new(&ctx.cli_bin);
+            cmd.arg("--config-dir").arg(&ctx.config_dir).args(&args);
+            let output = run_with_timeout(cmd, Duration::from_secs(60));
+            let (stdout, stderr) = (
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            );
+            let what = format!(
+                "{route} ({case}): move {from} -> {to}\nexit {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status.code()
+            );
+            assert_eq!(output.status.code(), Some(1), "as it was\n{what}");
+            assert_eq!(
+                fs::read_to_string(lands.join("full/f.txt")).unwrap(),
+                "f",
+                "{what}"
+            );
+            assert!(
+                !source.join("full").exists(),
+                "what it carried went\n{what}"
+            );
+            assert!(
+                source.join("emptyd").is_dir(),
+                "the empty one stays\n{what}"
+            );
+            assert!(
+                stderr.contains(&format!("emptyd': {NOT_CARRIED}")),
+                "what stayed is named, after the summary\n{what}"
+            );
+            if json {
+                let document: serde_json::Value = serde_json::from_str(&stdout)
+                    .unwrap_or_else(|error| panic!("one document ({error})\n{what}"));
+                assert_eq!(document["files_transferred"], 1, "{what}");
+                assert_eq!(document["files_failed"], 0, "{what}");
+                let left = document["left_at_source"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("a list of what was left\n{what}"));
+                assert_eq!(left.len(), 1, "{what}");
+                assert!(
+                    left[0]["path"]
+                        .as_str()
+                        .is_some_and(|path| path.ends_with("emptyd")),
+                    "{what}"
+                );
+                assert_eq!(left[0]["reason"], NOT_CARRIED, "{what}");
+                let kind = if kinds_known {
+                    serde_json::json!("not_carried")
+                } else {
+                    serde_json::Value::Null
+                };
+                assert_eq!(left[0]["kind"], kind, "{what}");
+                assert_eq!(document["left_at_source_not_named"], 0, "{what}");
+            } else {
+                assert!(
+                    stdout.contains("1 file(s)"),
+                    "the summary of what it moved\n{what}"
+                );
+            }
+        }
+    }
+}
+
 /// local-move-loses-uncarried: a move FROM this machine to a daemon is
 /// held to the rule a move from a daemon follows. Its source end is this
 /// process, and it removed the source whole (`remove_dir_all`) once the

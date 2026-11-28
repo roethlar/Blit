@@ -79,6 +79,8 @@ pub fn print_local_transfer_summary(
     src_path: &Path,
     dest_path: &Path,
     unretried: u64,
+    // move-leftover-no-report: what a move adds to the document.
+    move_fields: Option<&serde_json::Map<String, serde_json::Value>>,
 ) -> Result<()> {
     // Only presentation fields are read here; the compare mode (and
     // thus the move_verb flag) is irrelevant to printing.
@@ -91,6 +93,7 @@ pub fn print_local_transfer_summary(
         src_path,
         dest_path,
         unretried,
+        move_fields,
     );
     Ok(())
 }
@@ -105,6 +108,7 @@ pub fn print_local_transfer_summary(
 /// empty-source outcomes, and a run whose only planned file failed
 /// classifies as up-to-date (zero copied files) — exactly the run that must
 /// not report a clean summary and nothing else.
+#[allow(clippy::too_many_arguments)]
 fn emit_summary(
     json_output: bool,
     options: SummaryOptions,
@@ -113,6 +117,7 @@ fn emit_summary(
     src_path: &Path,
     dest_path: &Path,
     unretried: u64,
+    move_fields: Option<&serde_json::Map<String, serde_json::Value>>,
 ) {
     if json_output {
         print_summary_json(
@@ -122,6 +127,7 @@ fn emit_summary(
             src_path,
             dest_path,
             unretried,
+            move_fields,
         );
     } else {
         print_summary(options, summary, elapsed);
@@ -206,6 +212,7 @@ async fn run_local_transfer_inner(
                     src_path,
                     dest_path,
                     0,
+                    None,
                 );
                 Ok(())
             },
@@ -1204,6 +1211,7 @@ fn print_summary_json(
     src: &Path,
     dst: &Path,
     unretried: u64,
+    move_fields: Option<&serde_json::Map<String, serde_json::Value>>,
 ) {
     use serde_json::json;
     let duration = if summary.duration.is_zero() {
@@ -1238,6 +1246,7 @@ fn print_summary_json(
         "files_not_retried": unretried,
         "files_repaired": summary.files_repaired,
     });
+    let output = super::left_at_source::with_move_fields(output, move_fields);
     println!("{}", serde_json::to_string_pretty(&output).unwrap());
 }
 

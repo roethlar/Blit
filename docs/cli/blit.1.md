@@ -148,7 +148,10 @@ a special file, and a directory that held no carried file — an empty one
 among them — are not carried: each stays where it was, is named, and
 makes the exit status 1; so does a file or directory that changed or
 arrived after the source was read, and a source that was itself replaced
-by something else.
+by something else. Whatever became of its source, a move first prints the
+summary of what it copied, as `copy` does — with `--json` the one document,
+whose `left_at_source` lists what stayed there, each with its `path`, a
+`kind` and its `reason` — and then names what stayed.
 
 `move` refuses `--dry-run`, `--detach`, `--null`, `--ignore-existing`,
 `--force`, `--ignore-times`, `--size-only`, `--ignore-case`, `--match-case`

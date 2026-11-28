@@ -253,6 +253,66 @@ fn move_keeps_its_source_when_a_directory_cannot_be_read() {
     }
 }
 
+/// move-leftover-no-report: a move kept whole by a directory it could not
+/// read reports the transfer it made as a copy does — the summary and the
+/// block of what did not land, or under `--json` the one document, which
+/// names the source as left, kept because a delivery failed — and then
+/// refuses, on every route, with the status it had. It printed nothing on
+/// standard output.
+#[test]
+fn a_move_kept_whole_reports_what_it_moved_on_every_route() {
+    let routes = Routes::new();
+    for json in [false, true] {
+        for route in ROUTES {
+            let case = format!("kept-{}", if json { "json" } else { "text" });
+            let (src, src_named, dst, dst_named) = routes.ends(route, &case);
+            let Some(unlock) = tree_with_a_locked_directory(&src) else {
+                return;
+            };
+            let mut args = vec!["move", "--yes", "--retries", "0"];
+            if json {
+                args.push("--json");
+            }
+            args.extend([src_named.as_str(), dst_named.as_str()]);
+            let output = blit(&args);
+            let at = format!("{route}, {case}");
+            assert_eq!(output.status.code(), Some(1), "{at}: {}", said(&output));
+            assert_eq!(fs::read(dst.join("ok/a")).unwrap(), b"a", "{at}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if json {
+                let summary = json_of(&output);
+                assert_eq!(summary["files_failed"], 1, "{at}: {summary}");
+                assert_eq!(failed_paths(&summary), ["locked"], "{at}: {summary}");
+                let left = summary["left_at_source"].as_array().expect("a list");
+                assert_eq!(left.len(), 1, "{at}: {summary}");
+                assert_eq!(left[0]["kind"], "deliveries_failed", "{at}: {summary}");
+                assert!(
+                    left[0]["path"].as_str().is_some_and(|path| path
+                        .trim_end_matches('/')
+                        .ends_with(&format!("{case}-src"))),
+                    "{at}: {summary}"
+                );
+            } else {
+                assert!(
+                    stdout.contains("1 file(s) did not land at the destination:")
+                        && stdout.contains("locked: "),
+                    "{at}: the summary, and what did not land\n{}",
+                    said(&output)
+                );
+            }
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("refusing to remove source"),
+                "{at}: {}",
+                said(&output)
+            );
+            drop(unlock);
+            for kept in ["ok/a", "top", "locked/b"] {
+                assert!(src.join(kept).exists(), "{at}: {kept} kept");
+            }
+        }
+    }
+}
+
 /// The count is exact past the report's cap on names: three directories,
 /// one named, three failed — and the exit status is the same.
 #[test]

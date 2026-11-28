@@ -209,7 +209,9 @@ pub async fn delete_remote_path(
                 let below = String::from_utf8_lossy(failure.path.bytes());
                 format!("{}/{below}", rel_path.trim_end_matches('/'))
             };
-            left.add(entry, failure.reason);
+            // move-leftover-no-report: a daemon says why in words alone
+            // (`RmFailure.reason`); no kind crosses the wire.
+            left.add(entry, None, failure.reason);
         },
     )
     .await;
@@ -276,7 +278,17 @@ pub fn delete_local_path(source: &Path, sent_tickets: &[Vec<u8>]) -> Result<u64>
         } else {
             source.join(&failure.relative_path).display().to_string()
         };
-        left.add(entry, crate::disk_usage::os_reason(&failure.error));
+        // move-leftover-no-report: and why, as a kind — the removal's own
+        // reason (`Stays`), or the system's error.
+        let why = match crate::moved::Stays::of(&failure.error) {
+            Some(stays) => LeftWhy::Stays(stays),
+            None => LeftWhy::Os(failure.error.kind()),
+        };
+        left.add(
+            entry,
+            Some(why),
+            crate::disk_usage::os_reason(&failure.error),
+        );
         Ok(())
     };
     let removed = if crate::moved::is_the_current_directory(source) {
@@ -325,14 +337,14 @@ const NAMED_LEFT: usize = crate::remote::transfer::MAX_REPORTED_FILE_FAILURES;
 /// counted. It named the first and counted the rest.
 #[derive(Debug, Default)]
 struct LeftBehind {
-    named: Vec<(String, String)>,
+    named: Vec<LeftEntry>,
     more: u64,
 }
 
 impl LeftBehind {
-    fn add(&mut self, entry: String, reason: String) {
+    fn add(&mut self, path: String, why: Option<LeftWhy>, reason: String) {
         if self.named.len() < NAMED_LEFT {
-            self.named.push((entry, reason));
+            self.named.push(LeftEntry { path, why, reason });
         } else {
             self.more += 1;
         }
@@ -344,26 +356,76 @@ impl LeftBehind {
 
     /// The source was not removed whole: every entry named, the count of
     /// those past the bound, and what was removed — or why that is not
-    /// known.
+    /// known. move-leftover-no-report: as a [`LeftAtSource`], so that a
+    /// front end reads what was left by its fields; the words are its
+    /// `Display`, as they were.
     fn refusal(self, removed: std::result::Result<u64, String>) -> eyre::Report {
+        eyre::Report::new(LeftAtSource {
+            left: self.named,
+            more: self.more,
+            removed,
+        })
+    }
+}
+
+/// move-leftover-no-report: one entry a move's removal left where it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftEntry {
+    /// The entry, by the path the source was named by and its place below
+    /// it.
+    pub path: String,
+    /// Why it stays, as a kind, where the removal was made on this machine.
+    /// `None` for a daemon's removal, which says why in words alone
+    /// (`RmFailure.reason`).
+    pub why: Option<LeftWhy>,
+    /// Why, in words: for people, never read for a decision.
+    pub reason: String,
+}
+
+/// Why a move's removal left an entry, as a kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftWhy {
+    /// The removal's own reason for keeping it.
+    Stays(crate::moved::Stays),
+    /// The system refused to remove it.
+    Os(std::io::ErrorKind),
+}
+
+/// move-leftover-no-report: what a move's removal left where it was — the
+/// error [`delete_local_path`] and [`delete_remote_path`] end with when
+/// the source was not removed whole: each entry named (up to the bound
+/// the per-file failure report names), the count of those past it, and
+/// how many entries were removed — or why that is not known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftAtSource {
+    pub left: Vec<LeftEntry>,
+    /// Entries left past the named ones.
+    pub more: u64,
+    pub removed: std::result::Result<u64, String>,
+}
+
+impl std::fmt::Display for LeftAtSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut lines: Vec<String> = self
-            .named
-            .into_iter()
-            .map(|(entry, reason)| format!("cannot remove '{entry}': {reason}"))
+            .left
+            .iter()
+            .map(|entry| format!("cannot remove '{}': {}", entry.path, entry.reason))
             .collect();
         let more = match self.more {
             0 => String::new(),
             n => format!(" (and {n} more)"),
         };
-        let removed = match removed {
+        let removed = match &self.removed {
             Ok(removed) => format!("{removed} entries were removed"),
-            Err(error) => error,
+            Err(error) => error.clone(),
         };
         let last = lines.pop().unwrap_or_default();
         lines.push(format!("{last}{more}; {removed}"));
-        eyre::eyre!(lines.join("\n"))
+        formatter.write_str(&lines.join("\n"))
     }
 }
+
+impl std::error::Error for LeftAtSource {}
 
 /// Pull the (module, rel_path) pair out of a `RemoteEndpoint`,
 /// rejecting bare-host (`Discovery`) variants with an rm-specific

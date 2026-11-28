@@ -136,9 +136,10 @@ fn a_local_move_removes_what_it_carried_and_leaves_what_it_did_not() {
         b"out of the tree",
         "nothing is removed through a link\n{what}"
     );
-    // No success-looking summary before the refusal (R49-F3).
+    // move-leftover-no-report: the summary of what it moved comes first,
+    // and the entries left are named after it. It printed none.
     assert!(
-        !String::from_utf8_lossy(&output.stdout).contains("Copy complete"),
+        String::from_utf8_lossy(&output.stdout).contains("Copied: 1 file(s)"),
         "{what}"
     );
 }
@@ -813,9 +814,15 @@ fn local_move_rejects_filter_args() {
 /// the summary inline before returning to run_move, so a partial
 /// scan caused exit 1 while stdout contained an `"operation":
 /// "copy"` success document.
+///
+/// move-leftover-no-report: and it prints one document, which says what
+/// did not land and that the source was left, kept whole because a
+/// delivery failed — no document at all said nothing of what it moved.
+/// (It was `local_move_json_no_premature_success_output_on_refusal`, and
+/// asserted that standard output held no document.)
 #[cfg(unix)]
 #[test]
-fn local_move_json_no_premature_success_output_on_refusal() {
+fn local_move_json_on_refusal_is_one_document_that_says_the_source_stayed() {
     use std::os::unix::fs::PermissionsExt;
 
     let tmp = tempdir().expect("tempdir");
@@ -858,12 +865,18 @@ fn local_move_json_no_premature_success_output_on_refusal() {
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        !stdout.contains("\"operation\""),
-        "stdout must NOT contain a success JSON document when move \
-         refused source-delete; pre-R49-F3 it did. Got stdout:\n{}",
-        stdout
+    let document: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|error| panic!("one document ({error}); stdout:\n{stdout}"));
+    assert_eq!(document["files_failed"], 1, "{document}");
+    assert_eq!(
+        document["failures"][0]["relative_path"], "blocked",
+        "{document}"
     );
+    assert_eq!(
+        document["left_at_source"][0]["kind"], "deliveries_failed",
+        "the source stayed, and the document says so: {document}"
+    );
+    assert!(src.join("readable.txt").exists(), "the source stayed whole");
 }
 
 /// R51-F1 regression: `blit move --ignore-existing` must refuse.

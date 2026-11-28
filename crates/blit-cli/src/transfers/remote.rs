@@ -404,9 +404,15 @@ pub struct DeferredPushState {
     pub destination: String,
 }
 
-pub fn print_deferred_push_result(args: &TransferArgs, state: &DeferredPushState, unretried: u64) {
+pub fn print_deferred_push_result(
+    args: &TransferArgs,
+    state: &DeferredPushState,
+    unretried: u64,
+    // move-leftover-no-report: what a move adds to the document.
+    move_fields: Option<&serde_json::Map<String, serde_json::Value>>,
+) {
     if args.json {
-        print_push_json(&state.summary, &state.destination, unretried);
+        print_push_json(&state.summary, &state.destination, unretried, move_fields);
     } else {
         describe_push_result(&state.summary, &state.destination);
         // pfc-5: the end-of-operation block follows the summary, never
@@ -564,7 +570,7 @@ async fn run_remote_push_transfer_inner(
     };
     if !defer_output {
         super::render_result(lifecycle_trace, || {
-            print_deferred_push_result(args, &state, 0);
+            print_deferred_push_result(args, &state, 0, None);
             Ok(())
         })?;
     }
@@ -600,9 +606,15 @@ pub async fn run_remote_pull_transfer_deferred(
     .await
 }
 
-pub fn print_deferred_pull_result(args: &TransferArgs, state: &DeferredPullState, unretried: u64) {
+pub fn print_deferred_pull_result(
+    args: &TransferArgs,
+    state: &DeferredPullState,
+    unretried: u64,
+    // move-leftover-no-report: what a move adds to the document.
+    move_fields: Option<&serde_json::Map<String, serde_json::Value>>,
+) {
     if args.json {
-        print_pull_json(&state.summary, &state.dest_root, unretried);
+        print_pull_json(&state.summary, &state.dest_root, unretried, move_fields);
     } else {
         describe_pull_result(&state.summary, &state.dest_root);
         // pfc-5: the end-of-operation block follows the summary, never
@@ -726,7 +738,7 @@ async fn run_remote_pull_transfer_inner(
     // never leaves a success-looking JSON document on stdout.
     if !defer_output {
         super::render_result(lifecycle_trace, || {
-            print_deferred_pull_result(args, &state, 0);
+            print_deferred_pull_result(args, &state, 0, None);
             Ok(())
         })?;
     }
@@ -738,6 +750,7 @@ fn print_pull_json(
     summary: &blit_core::generated::TransferSummary,
     dest_root: &Path,
     unretried: u64,
+    move_fields: Option<&serde_json::Map<String, serde_json::Value>>,
 ) {
     use serde_json::json;
     // otp-10b-2: the pull verb reports the session's
@@ -768,6 +781,7 @@ fn print_pull_json(
         ),
         "files_not_retried": unretried,
     });
+    let summary = super::left_at_source::with_move_fields(summary, move_fields);
     println!("{}", serde_json::to_string_pretty(&summary).unwrap());
 }
 
@@ -775,6 +789,7 @@ fn print_push_json(
     summary: &blit_core::generated::TransferSummary,
     destination: &str,
     unretried: u64,
+    move_fields: Option<&serde_json::Map<String, serde_json::Value>>,
 ) {
     use serde_json::json;
     // otp-10a: the push verb reports the session's destination-computed
@@ -799,6 +814,7 @@ fn print_push_json(
         ),
         "files_not_retried": unretried,
     });
+    let summary = super::left_at_source::with_move_fields(summary, move_fields);
     println!("{}", serde_json::to_string_pretty(&summary).unwrap());
 }
 

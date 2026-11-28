@@ -1,5 +1,6 @@
 mod endpoints;
 pub(crate) mod failures;
+mod left_at_source;
 mod local;
 mod remote;
 mod remote_remote_direct;
@@ -43,6 +44,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use failures::{exit_for_failures, refuse_source_delete_on_failures};
+use left_at_source::SourceOutcome;
 
 use crate::rm::delete_remote_path;
 use blit_core::fs_enum::FileFilter;
@@ -888,6 +890,7 @@ async fn run_transfer_inner(
                     &src,
                     &dst,
                     retry.final_failures.unretried,
+                    None,
                 )
             })?;
             if retry.interrupted {
@@ -945,7 +948,12 @@ async fn run_transfer_inner(
                 retry.interrupted,
             );
             render_result(lifecycle_trace, || {
-                remote::print_deferred_push_result(args, &state, retry.final_failures.unretried);
+                remote::print_deferred_push_result(
+                    args,
+                    &state,
+                    retry.final_failures.unretried,
+                    None,
+                );
                 Ok(())
             })?;
             if retry.interrupted {
@@ -1000,7 +1008,12 @@ async fn run_transfer_inner(
                 retry.interrupted,
             );
             render_result(lifecycle_trace, || {
-                remote::print_deferred_pull_result(args, &state, retry.final_failures.unretried);
+                remote::print_deferred_pull_result(
+                    args,
+                    &state,
+                    retry.final_failures.unretried,
+                    None,
+                );
                 Ok(())
             })?;
             if retry.interrupted {
@@ -1070,6 +1083,7 @@ async fn run_transfer_inner(
                         args,
                         &state,
                         retry.final_failures.unretried,
+                        None,
                     );
                     Ok(())
                 })?;
@@ -1248,26 +1262,35 @@ async fn run_move_inner(
             // its own, read past the retries: an entry a retry landed kept
             // the source, exit 1, and one whose time could not be read was
             // called "scan was incomplete".
-            refuse_source_delete_on_failures(
-                &src_path.display().to_string(),
+            let source = src_path.display().to_string();
+            let outcome = match refuse_source_delete_on_failures(
+                &source,
                 summary.files_failed,
                 &summary.failures,
                 &summary.clashes,
-            )?;
+            ) {
+                Err(kept) => SourceOutcome::Kept(kept),
+                // local-move-loses-uncarried: of what stands at the source,
+                // only what the sessions sent — by the account they kept,
+                // and the rule a daemon's removal follows. It was
+                // `remove_dir_all` of the whole source: links, special files
+                // and empty directories went with the files that were
+                // copied, and the move ended well.
+                Ok(()) => match remove_local_source(&src_path, sent_tickets).await {
+                    Ok(_) => {
+                        note_source_removed(args, &source);
+                        SourceOutcome::Removed
+                    }
+                    Err(left) => SourceOutcome::Left(left),
+                },
+            };
 
-            // local-move-loses-uncarried: of what stands at the source,
-            // only what the sessions sent — by the account they kept, and
-            // the rule a daemon's removal follows. It was `remove_dir_all`
-            // of the whole source: links, special files and empty
-            // directories went with the files that were copied, and the
-            // move ended well.
-            remove_local_source(&src_path, sent_tickets).await?;
-            note_source_removed(args, &src_path.display().to_string());
-
-            // R49-F3: source-delete succeeded, emit the deferred
-            // summary now so JSON consumers see one self-contained
-            // success document (or no output at all on the failure
-            // path above).
+            // R49-F3: the deferred summary comes once the source's fate is
+            // known. move-leftover-no-report: and it comes whatever that
+            // is — the transfer the move made, as a copy reports it, with
+            // what it left at its source in the one document — and then
+            // the error that names what stayed. A move that left anything
+            // printed no summary, and no document at all.
             render_result(lifecycle_trace, || {
                 local::print_local_transfer_summary(
                     ctx,
@@ -1278,9 +1301,10 @@ async fn run_move_inner(
                     &src_path,
                     &dst_path,
                     retry.final_failures.unretried,
+                    Some(&outcome.fields(&source)),
                 )
             })?;
-            Ok(ExitCode::SUCCESS)
+            outcome.finish()
         }
         TransferRoute::RemoteToLocal {
             src: remote,
@@ -1355,26 +1379,42 @@ async fn run_move_inner(
             );
 
             // pfc-5 / Q1(b): refuse before the remote source is touched.
-            refuse_source_delete_on_failures(
-                &format_remote_endpoint(&remote),
+            let source = format_remote_endpoint(&remote);
+            let outcome = match refuse_source_delete_on_failures(
+                &source,
                 state.summary.files_failed,
                 &failures::failures_of(&state.summary),
                 &blit_core::remote::transfer::sink::clashes_from_wire(&state.summary.clashes),
-            )?;
-
-            // Delete remote source: the path the session read (cr-uv2-1),
-            // and of what stands there only what the sessions sent
-            // (cr-uv3-1).
-            let sent_tickets = sent_tickets
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            delete_remote_path(&remote, sent_tickets).await?;
-            note_source_removed(args, &format_remote_endpoint(&remote));
+            ) {
+                Err(kept) => SourceOutcome::Kept(kept),
+                // Delete remote source: the path the session read
+                // (cr-uv2-1), and of what stands there only what the
+                // sessions sent (cr-uv3-1).
+                Ok(()) => {
+                    let sent_tickets = sent_tickets
+                        .into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match delete_remote_path(&remote, sent_tickets).await {
+                        Ok(_) => {
+                            note_source_removed(args, &source);
+                            SourceOutcome::Removed
+                        }
+                        Err(left) => SourceOutcome::Left(left),
+                    }
+                }
+            };
+            // move-leftover-no-report: the summary whatever became of the
+            // source, then the error that names what stayed.
             render_result(lifecycle_trace, || {
-                remote::print_deferred_pull_result(args, &state, retry.final_failures.unretried);
+                remote::print_deferred_pull_result(
+                    args,
+                    &state,
+                    retry.final_failures.unretried,
+                    Some(&outcome.fields(&source)),
+                );
                 Ok(())
             })?;
-            Ok(ExitCode::SUCCESS)
+            outcome.finish()
         }
         TransferRoute::LocalToRemote {
             src: src_path,
@@ -1453,23 +1493,37 @@ async fn run_move_inner(
             );
 
             // pfc-5 / Q1(b): refuse before the local source is removed.
-            refuse_source_delete_on_failures(
-                &src_path.display().to_string(),
+            let source = src_path.display().to_string();
+            let outcome = match refuse_source_delete_on_failures(
+                &source,
                 state.summary.files_failed,
                 &failures::failures_of(&state.summary),
                 &blit_core::remote::transfer::sink::clashes_from_wire(&state.summary.clashes),
-            )?;
-
-            // Delete the local source: what the sessions sent, and nothing
-            // else (local-move-loses-uncarried — it was `remove_dir_all`,
-            // as on the local route).
-            remove_local_source(&src_path, sent_tickets).await?;
-            note_source_removed(args, &src_path.display().to_string());
+            ) {
+                Err(kept) => SourceOutcome::Kept(kept),
+                // Delete the local source: what the sessions sent, and
+                // nothing else (local-move-loses-uncarried — it was
+                // `remove_dir_all`, as on the local route).
+                Ok(()) => match remove_local_source(&src_path, sent_tickets).await {
+                    Ok(_) => {
+                        note_source_removed(args, &source);
+                        SourceOutcome::Removed
+                    }
+                    Err(left) => SourceOutcome::Left(left),
+                },
+            };
+            // move-leftover-no-report: the summary whatever became of the
+            // source, then the error that names what stayed.
             render_result(lifecycle_trace, || {
-                remote::print_deferred_push_result(args, &state, retry.final_failures.unretried);
+                remote::print_deferred_push_result(
+                    args,
+                    &state,
+                    retry.final_failures.unretried,
+                    Some(&outcome.fields(&source)),
+                );
                 Ok(())
             })?;
-            Ok(ExitCode::SUCCESS)
+            outcome.finish()
         }
         TransferRoute::RemoteToRemoteDelegated { src, dst, .. } => {
             // pull-move-unread-dir-copies-nothing: what the source could
@@ -1548,30 +1602,42 @@ async fn run_move_inner(
             // pfc-5 / Q1(b): refuse before the remote source is touched.
             // The delegated re-encode is a second summary message, so the
             // report is read through cr-pfc4-1's accessors.
-            refuse_source_delete_on_failures(
-                &format_remote_endpoint(&src),
+            let source = format_remote_endpoint(&src);
+            let outcome = match refuse_source_delete_on_failures(
+                &source,
                 state.files_failed(),
                 &state.contained_failures(),
                 &blit_core::remote::transfer::sink::clashes_from_wire(&state.summary.clashes),
-            )?;
-
-            // Delete remote source: the path the session read (cr-uv2-1),
-            // and of what stands there only what the sessions sent
-            // (cr-uv3-1).
-            let sent_tickets = sent_tickets
-                .into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            delete_remote_path(&src, sent_tickets).await?;
-            note_source_removed(args, &format_remote_endpoint(&src));
+            ) {
+                Err(kept) => SourceOutcome::Kept(kept),
+                // Delete remote source: the path the session read
+                // (cr-uv2-1), and of what stands there only what the
+                // sessions sent (cr-uv3-1).
+                Ok(()) => {
+                    let sent_tickets = sent_tickets
+                        .into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    match delete_remote_path(&src, sent_tickets).await {
+                        Ok(_) => {
+                            note_source_removed(args, &source);
+                            SourceOutcome::Removed
+                        }
+                        Err(left) => SourceOutcome::Left(left),
+                    }
+                }
+            };
+            // move-leftover-no-report: the summary whatever became of the
+            // source, then the error that names what stayed.
             render_result(lifecycle_trace, || {
                 remote_remote_direct::print_deferred_delegated_result(
                     args,
                     &state,
                     retry.final_failures.unretried,
+                    Some(&outcome.fields(&source)),
                 );
                 Ok(())
             })?;
-            Ok(ExitCode::SUCCESS)
+            outcome.finish()
         }
     }
 }
