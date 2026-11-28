@@ -227,7 +227,6 @@ pub async fn run_find(args: FindArgs) -> Result<ExitCode> {
             "-y",
         )?
     {
-        println!("Aborted.");
         return Ok(ExitCode::SUCCESS);
     }
     let query = FindQuery {

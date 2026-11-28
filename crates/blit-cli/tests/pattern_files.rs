@@ -361,8 +361,10 @@ fn the_line_about_capital_letters_is_one_sentence_for_patterns_from_a_file() {
         &from,
         &to,
     ]);
+    // question-on-stdout: the question, and the line said with it, are
+    // asked on standard error.
     assert!(
-        ran.stdout
+        ran.stderr
             .contains(&format!("{SENTENCE}\nMirror will delete")),
         "{}",
         ran.all()

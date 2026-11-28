@@ -119,7 +119,7 @@ A measuring agent ran the built program (the tree of `47a0ba0f`, Linux, Btrfs; d
 | F25 | `check-unread-dir-silent`, HIGH, fixed 2026-11-27 (measured again by the working agent) |
 | F12 | `retry-pull-lands-deeper`, HIGH, fixed 2026-11-28 |
 | F26 | `move-leftover-no-report`, MEDIUM, fixed 2026-11-28 (its exit status is the owner's, with the batch) |
-| F27 | `question-on-stdout`, MEDIUM, admitted 2026-11-27 |
+| F27 | `question-on-stdout`, MEDIUM, fixed 2026-11-28 |
 | F9, F28 | `closed-output-endings`, MEDIUM, admitted 2026-11-27 |
 | F20 | `jobs-watch-other-pass`, MEDIUM, admitted 2026-11-27 |
 | F21 | `move-refusal-late`, MEDIUM, fixed 2026-11-28 for what can be told on this machine (Linux); a read-only module is `cr-r50-3`, fixed |

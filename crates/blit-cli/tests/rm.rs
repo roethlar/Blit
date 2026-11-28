@@ -975,6 +975,10 @@ fn rm_removes_a_name_that_is_not_text() {
 /// nobody to answer it stops with nothing removed, exit 1, and names the
 /// options that skip the question; "yes" goes ahead. `-y` skips the
 /// question and so does `-f`, as `rm -f` never asks.
+///
+/// question-on-stdout: the question and `Aborted.` are said on standard
+/// error; standard output is the command's answer alone — for `rm`,
+/// nothing.
 #[test]
 fn rm_asks_once_before_anything_is_sent() {
     let ctx = TestContext::new();
@@ -986,23 +990,26 @@ fn rm_asks_once_before_anything_is_sent() {
 
     let no = blit(&ctx, &["rm", "-r", &file, &dir], Some("n\n"));
     assert_eq!(no.code, Some(0), "{}", no.all());
-    assert_eq!(no.stdout, format!("{question}Aborted.\n"), "{}", no.all());
+    assert_eq!(no.stderr, format!("{question}Aborted.\n"), "{}", no.all());
+    assert_eq!(no.stdout, "", "{}", no.all());
     assert!(untouched(), "no: nothing removed");
 
     let nobody = blit(&ctx, &["rm", "-r", &file, &dir], None);
     assert_eq!(nobody.code, Some(1), "{}", nobody.all());
-    assert!(nobody.stdout.starts_with(&question), "{}", nobody.all());
-    assert!(!nobody.stdout.contains("Aborted."), "{}", nobody.all());
+    assert!(nobody.stderr.starts_with(&question), "{}", nobody.all());
+    assert!(!nobody.all().contains("Aborted."), "{}", nobody.all());
     assert!(
         nobody.stderr.contains("no answer could be read") && nobody.stderr.contains("-y (or -f)"),
         "{}",
         nobody.all()
     );
+    assert_eq!(nobody.stdout, "", "{}", nobody.all());
     assert!(untouched(), "nobody to answer: nothing removed");
 
     let yes = blit(&ctx, &["rm", "-r", &file, &dir], Some("y\n"));
     assert_eq!(yes.code, Some(0), "{}", yes.all());
-    assert_eq!(yes.stdout, question, "{}", yes.all());
+    assert_eq!(yes.stderr, question, "{}", yes.all());
+    assert_eq!(yes.stdout, "", "{}", yes.all());
     assert!(!t.join("file.txt").exists() && !t.join("dir").exists());
 
     // Neither option leaves a question to answer.
@@ -1045,14 +1052,17 @@ fn mirror_and_move_fail_when_nobody_can_answer() {
                 "{verb}, {answer:?}: nothing copied, deleted or moved\n{}",
                 ran.all()
             );
+            // question-on-stdout: all of it said on standard error, and
+            // standard output holds no answer — nothing was done.
+            assert_eq!(ran.stdout, "", "{verb}, {answer:?}\n{}", ran.all());
             match answer {
                 Some(_) => {
                     assert_eq!(ran.code, Some(0), "{verb}\n{}", ran.all());
-                    assert!(ran.stdout.contains("Aborted."), "{verb}\n{}", ran.all());
+                    assert!(ran.stderr.contains("Aborted."), "{verb}\n{}", ran.all());
                 }
                 None => {
                     assert_eq!(ran.code, Some(1), "{verb}\n{}", ran.all());
-                    assert!(!ran.stdout.contains("Aborted."), "{verb}\n{}", ran.all());
+                    assert!(!ran.all().contains("Aborted."), "{verb}\n{}", ran.all());
                     assert!(
                         ran.stderr.contains("no answer could be read")
                             && ran.stderr.contains("pass -y"),
@@ -1062,6 +1072,92 @@ fn mirror_and_move_fail_when_nobody_can_answer() {
                 }
             }
         }
+    }
+}
+
+/// question-on-stdout, on every OS: each command that asks — `mirror`,
+/// `move`, `rm` and `find -delete` — asks on standard error, and its
+/// standard output carries its answer alone: with `--json` one document
+/// that can be read, without it no word of the question. The question used
+/// to be written on standard output, first in the `--json` document (which
+/// then could not be read: `printf 'y\n' | blit mirror --json … | python3
+/// -c 'import json,sys; json.load(sys.stdin)'` failed) and into any file
+/// or pipe the answer was sent to.
+#[test]
+fn the_question_is_asked_on_standard_error_and_standard_output_is_the_answer() {
+    let ctx = TestContext::new();
+    let local = ctx.workspace.join("local");
+    let slashed = |path: &Path| format!("{}/", path.display());
+    for json in [false, true] {
+        let _ = fs::remove_dir_all(&local);
+        let (src, dst, moved_from, moved_to) = (
+            local.join("src"),
+            local.join("dst"),
+            local.join("moved-from"),
+            local.join("moved-to"),
+        );
+        write(&src, "new.txt");
+        write(&dst, "only-here.txt");
+        write(&moved_from, "carried.txt");
+        tree(&ctx.module_dir);
+        write(&ctx.module_dir, "found/a.txt");
+        write(&ctx.module_dir, "found/b.txt");
+        let (removed, found) = (remote(&ctx, "t/dir"), remote(&ctx, "found"));
+
+        let (mirror_from, mirror_to) = (slashed(&src), slashed(&dst));
+        let (move_from, move_to) = (slashed(&moved_from), slashed(&moved_to));
+        let cases: [(&str, Vec<&str>, &str); 4] = [
+            (
+                "mirror",
+                vec!["mirror", &mirror_from, &mirror_to],
+                "Mirror will delete extraneous files at destination '",
+            ),
+            (
+                "move",
+                vec!["move", &move_from, &move_to],
+                "Move will transfer '",
+            ),
+            ("rm", vec!["rm", "-r", &removed], "Remove '"),
+            (
+                "find -delete",
+                vec!["find", &found, "-name", "*.txt", "-delete"],
+                "Delete every entry this finds under '",
+            ),
+        ];
+        for (what, mut args, question) in cases {
+            if json {
+                args.insert(1, "--json");
+            }
+            let ran = blit(&ctx, &args, Some("y\n"));
+            let what = format!("{what}, --json {json}");
+            assert_eq!(ran.code, Some(0), "{what}\n{}", ran.all());
+            assert!(
+                ran.stderr.contains(question) && ran.stderr.contains("? [y/N]: "),
+                "{what}: asked on standard error\n{}",
+                ran.all()
+            );
+            assert!(
+                !ran.stdout.contains("[y/N]") && !ran.stdout.contains(question),
+                "{what}: no word of the question on standard output\n{}",
+                ran.all()
+            );
+            if json {
+                let document: Result<serde_json::Value, _> = serde_json::from_str(&ran.stdout);
+                assert!(
+                    document.is_ok_and(|document| document.is_object()),
+                    "{what}: standard output is one JSON document\n{}",
+                    ran.all()
+                );
+            }
+        }
+        // What each was asked to do, it did.
+        assert!(dst.join("new.txt").exists() && !dst.join("only-here.txt").exists());
+        assert!(moved_to.join("carried.txt").exists() && !moved_from.join("carried.txt").exists());
+        assert!(!ctx.module_dir.join("t/dir").exists());
+        assert!(
+            !ctx.module_dir.join("found/a.txt").exists()
+                && !ctx.module_dir.join("found/b.txt").exists()
+        );
     }
 }
 
@@ -1601,7 +1697,7 @@ fn rm_removes_what_was_typed_and_nothing_tidier() {
     let ran = blit(&ctx, &["rm", "-r", &remote(&ctx, "work/..")], None);
     assert_eq!(ran.code, Some(1), "{}", ran.all());
     assert!(
-        ran.stderr.contains("skipping") && !ran.stdout.contains("Remove"),
+        ran.stderr.contains("skipping") && !ran.all().contains("Remove"),
         "{}",
         ran.all()
     );
@@ -1627,7 +1723,7 @@ fn rm_removes_what_was_typed_and_nothing_tidier() {
     // The question names what was typed, to the letter.
     let ran = blit(&ctx, &["rm", &slash], Some("n\n"));
     assert!(
-        ran.stdout.contains(&format!("Remove '{slash}'?")),
+        ran.stderr.contains(&format!("Remove '{slash}'?")),
         "{}",
         ran.all()
     );

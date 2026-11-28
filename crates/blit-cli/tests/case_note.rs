@@ -122,7 +122,7 @@ fn no_example(ran: &Ran, what: &str) {
 /// it, and said nothing else of capital letters.
 fn asked_with_the_sentence(ran: &Ran, what: &str) {
     assert!(
-        ran.stdout.contains(&format!("{SENTENCE}\n{QUESTION}")),
+        ran.stderr.contains(&format!("{SENTENCE}\n{QUESTION}")),
         "{what}: the sentence, then the question:\n{}",
         ran.all()
     );
@@ -192,10 +192,10 @@ fn mirror_shows_the_line_in_its_question_before_any_delete() {
         assert!(!ran.all().contains("*Cache"), "not echoed: {}", ran.all());
         assert!(untouched(&dst), "{answer:?}: nothing copied or deleted");
         if answer.is_some() {
-            assert!(ran.stdout.contains("Aborted."), "{}", ran.all());
+            assert!(ran.stderr.contains("Aborted."), "{}", ran.all());
             assert_eq!(ran.code, Some(0), "{}", ran.all());
         } else {
-            assert!(!ran.stdout.contains("Aborted."), "{}", ran.all());
+            assert!(!ran.stderr.contains("Aborted."), "{}", ran.all());
             assert!(
                 ran.stderr.contains("no answer could be read") && ran.stderr.contains("-y"),
                 "{}",
@@ -249,7 +249,7 @@ fn mirror_with_a_case_mode_typed_asks_its_question_alone() {
             Some("n\n"),
         );
         assert_eq!(ran.code, Some(0), "{mode}: {}", ran.all());
-        assert!(ran.stdout.contains(QUESTION), "{mode}: {}", ran.all());
+        assert!(ran.stderr.contains(QUESTION), "{mode}: {}", ran.all());
         assert!(!ran.all().contains(MARK), "{mode}: {}", ran.all());
         assert!(untouched(&dst), "{mode}");
     }
@@ -301,7 +301,7 @@ fn the_line_is_one_line_or_none() {
         ],
         Some("n\n"),
     );
-    assert!(ran.stdout.contains(QUESTION), "{}", ran.all());
+    assert!(ran.stderr.contains(QUESTION), "{}", ran.all());
     silent(&ran, "no letter");
     assert!(untouched(&dst));
 
@@ -748,7 +748,7 @@ fn the_line_is_said_of_the_filter_the_run_uses() {
         alone.all()
     );
     silent(&alone, "unmatchable alone");
-    assert!(alone.stdout.contains(QUESTION), "{}", alone.all());
+    assert!(alone.stderr.contains(QUESTION), "{}", alone.all());
     let beside = blit(
         tmp.path(),
         &[
@@ -785,7 +785,7 @@ fn the_line_is_said_of_the_filter_the_run_uses() {
         &["mirror", "--exclude", digits, &from, &to],
         Some("n\n"),
     );
-    assert!(no_letter.stdout.contains(QUESTION), "{}", no_letter.all());
+    assert!(no_letter.stderr.contains(QUESTION), "{}", no_letter.all());
     silent(&no_letter, "absolute, naming 123");
 }
 
@@ -805,7 +805,7 @@ fn delete_scope_all_says_a_filter_protects_nothing_at_the_destination() {
 
     let asked = blit(tmp.path(), &[&all[..], &[&from, &to]].concat(), Some("n\n"));
     assert!(
-        asked.stdout.contains(&format!("{SCOPE_LINE}\n{QUESTION}")),
+        asked.stderr.contains(&format!("{SCOPE_LINE}\n{QUESTION}")),
         "the line, then the question:\n{}",
         asked.all()
     );
@@ -834,7 +834,7 @@ fn delete_scope_all_says_a_filter_protects_nothing_at_the_destination() {
         ],
         Some("n\n"),
     );
-    assert!(sized.stdout.contains(SCOPE_LINE), "{}", sized.all());
+    assert!(sized.stderr.contains(SCOPE_LINE), "{}", sized.all());
     let unfiltered = blit(
         tmp.path(),
         &["mirror", "--delete-scope", "all", &from, &to],
@@ -845,7 +845,7 @@ fn delete_scope_all_says_a_filter_protects_nothing_at_the_destination() {
         "{}",
         unfiltered.all()
     );
-    assert!(unfiltered.stdout.contains(QUESTION), "{}", unfiltered.all());
+    assert!(unfiltered.stderr.contains(QUESTION), "{}", unfiltered.all());
     let subset = blit(
         tmp.path(),
         &["mirror", "--exclude", "*Cache", &from, &to],
@@ -1273,7 +1273,7 @@ fn an_exclude_whose_rule_does_not_compile_is_refused_before_the_question() {
             ran.all()
         );
         assert!(
-            !ran.stdout.contains(QUESTION),
+            !ran.stderr.contains(QUESTION),
             "refused before it asks\n{}",
             ran.all()
         );
@@ -1390,12 +1390,13 @@ fn the_filter_resolved_before_the_question_is_the_filter_that_runs() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn blit mirror");
+    // question-on-stdout: the question is asked where messages go.
     let shown = Arc::new(Mutex::new(Vec::new()));
     let reader = {
-        let (mut stdout, shown) = (child.stdout.take().unwrap(), Arc::clone(&shown));
+        let (mut stderr, shown) = (child.stderr.take().unwrap(), Arc::clone(&shown));
         std::thread::spawn(move || {
             let mut chunk = [0u8; 4096];
-            while let Ok(read) = stdout.read(&mut chunk) {
+            while let Ok(read) = stderr.read(&mut chunk) {
                 if read == 0 {
                     break;
                 }
@@ -1403,10 +1404,10 @@ fn the_filter_resolved_before_the_question_is_the_filter_that_runs() {
             }
         })
     };
-    let mut stderr = child.stderr.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
     let said = std::thread::spawn(move || {
         let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text);
+        let _ = stdout.read_to_string(&mut text);
         text
     });
     let text_shown = || String::from_utf8_lossy(&shown.lock().unwrap()).into_owned();

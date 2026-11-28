@@ -874,7 +874,9 @@ Every command:
   together. Nothing was done. (Some commands also use 2 for their own
   meaning, below.)
 
-The question asked by `mirror`, `move`, `rm` and `find -delete`: `y` or
+The question asked by `mirror`, `move`, `rm` and `find -delete` is written
+on standard error, as is `Aborted.`; standard output carries only the
+command's answer — with `--json`, its one document. To the question, `y` or
 `yes`, in any case, goes ahead. Anything else typed is no: the command
 prints `Aborted.`, does nothing and exits 0. When no answer can be read
 (standard input is closed, as under a scheduler or in a script without the

@@ -807,7 +807,6 @@ async fn run_transfer_inner(
             dst_display
         );
         if !confirm_destructive_operation(case_note.as_deref(), &prompt, args.yes)? {
-            println!("Aborted.");
             return Ok(ExitCode::SUCCESS);
         }
     } else if let Some(note) = &case_note {
@@ -1152,7 +1151,6 @@ async fn run_move_inner(
         src_display, dst_display
     );
     if !confirm_destructive_operation(None, &prompt, args.yes)? {
-        println!("Aborted.");
         return Ok(ExitCode::SUCCESS);
     }
 

@@ -89,7 +89,6 @@ pub async fn run_rm(args: RmArgs) -> Result<ExitCode> {
             "-y (or -f)",
         )?
     {
-        println!("Aborted.");
         return Ok(ExitCode::SUCCESS);
     }
 

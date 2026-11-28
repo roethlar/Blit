@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- The question `mirror`, `move`, `rm` and `find -delete` ask before deleting
+  was written on standard output: `--json` could not be parsed, and output
+  sent to a file took the question with it. It is asked on standard error.
 - A `move` that left anything at its source — a link, an empty directory,
   or all of it because a file failed — printed one error and no summary,
   and with `--json` nothing at all, though files had been copied and
