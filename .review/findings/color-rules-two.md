@@ -1,21 +1,26 @@
-# color-rules-two: colour is switched off in half of what blit prints
+# color-rules-two: one rule for every colour blit prints, the error report's among them
 
 **Severity**: LOW
-**Status**: Admitted — open
+**Status**: Fixed; awaiting review
 **Branch**: — (default-branch mode; fixes land on master)
-**Commit**: —
-**Reviewer**: none — measured by the consistency sweep's third pass (an Opus 5.5 agent that ran the program and changed nothing), 2026-11-28, build `b319a4ac`, Linux; for the next openreview once fixed.
+**Commit**: this commit (`Fix color-rules-two`)
+**Reviewer**: none — measured by the consistency sweep's third pass, 2026-11-28; fixed by an Opus 5.5 agent in a checkout of its own, brought by it onto what had landed meanwhile, and checked by the working agent (D-2026-11-27-6); for the next openreview.
 
 ## Evidence
-Summaries and failure blocks are coloured (24-bit or 256-colour codes, even under `TERM=vt100`); error reports are coloured by another rule. `NO_COLOR=1` and `TERM=dumb` remove the summary's colours and not the error report's; `NO_COLOR=` (set and empty) removes them too, against the convention it comes from ("present and not an empty string"); `CLICOLOR=0` does nothing. The manual says nothing of colour.
-
-(Scripts and transcripts of the measuring: `target/agents/sweep4-target/scripts/` and `transcripts/` on the machine that made them — not in the repository.)
+Summaries and failure blocks dropped their colours under `NO_COLOR` and `TERM=dumb`; the error report kept its own, on the terminal and into files. `NO_COLOR=` (set and empty) counted as set, against the convention's own words.
 
 ## Intake
 Admitted.
 
-## The fix to be made
-One rule for every colour blit prints — on a terminal only; off under `NO_COLOR` set to anything but nothing, and under `TERM=dumb` — and the manual says it.
+## What
+- **The rule**: blit colours what it prints only on a terminal, and there not when `NO_COLOR` is present and not empty, nor under `TERM=dumb`. Summaries, the failure block, the row and the error report all ask it.
+
+## Guard proof
+- `crates/blit-cli/tests/colour_rule.rs` (Linux, a pseudo-terminal), for a failure block and for an error report: plain — coloured; `NO_COLOR=1` — none; `NO_COLOR=` — coloured; `TERM=dumb` — none; through pipes — none. The agent's mutations: the report always coloured; an empty `NO_COLOR` counting — each red. Changed in place: `style::no_color_wins_over_everything`.
+
+## Files changed
+- `crates/blit-cli/src/style.rs`, `report.rs`, the printers; the guard.
+- `docs/cli/blit.1.md`, `README.md`, `docs/plan/CONSISTENCY_SWEEP.md` — the words.
 
 ## Known gaps
-- Not fixed.
+- `CLICOLOR` is not read.

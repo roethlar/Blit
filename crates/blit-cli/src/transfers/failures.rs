@@ -214,7 +214,7 @@ pub(crate) fn print_failure_block_of(
     unretried: u64,
     clashes: Clashes,
 ) {
-    let palette = Palette::detect(console::Term::stdout().features().colors_supported());
+    let palette = Palette::for_stdout();
     if let Some(block) =
         failure_block_of(dry_run, files_failed, failures, unretried, clashes, palette)
     {

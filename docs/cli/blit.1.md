@@ -1035,6 +1035,15 @@ These are taken by every command.
 - `-V`, `--version` — print `blit` and its version, `1.0.0+` followed by
   the commit it was built from.
 
+## ENVIRONMENT
+- `NO_COLOR` — when it is set to anything but the empty string, `blit`
+  prints no colour.
+- `TERM` — under `TERM=dumb`, `blit` prints no colour and draws no
+  progress line in place.
+
+`blit` colours what it prints only on a terminal: never into a pipe or a
+file.
+
 ## DIAGNOSTICS
 `blit diagnostics` and `blit profile` are under COMMANDS.
 

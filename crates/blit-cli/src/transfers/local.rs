@@ -1182,7 +1182,7 @@ impl LiveProgressRow {
         // stderr. Reaching here already means the bar can draw — a hidden
         // bar returns None above — so the terminal question is settled and
         // `detect` only adds the colour-specific conventions.
-        let palette = Palette::detect(console::Term::stderr().features().colors_supported());
+        let palette = Palette::for_stderr();
         let consumer = tokio::spawn(drain_progress_lane_with(
             rx,
             threaded,
@@ -1394,7 +1394,7 @@ impl SummaryOptions {
 /// colour spent on the transient and withheld from the permanent.
 /// The palette is resolved against stdout, which is where it prints.
 fn print_summary(options: SummaryOptions, summary: &LocalMirrorSummary, elapsed: Duration) {
-    let palette = Palette::detect(console::Term::stdout().features().colors_supported());
+    let palette = Palette::for_stdout();
     for line in summary_lines(options, summary, elapsed, palette) {
         outln!("{line}");
     }

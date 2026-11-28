@@ -984,3 +984,105 @@ pub fn entry_below(typed: &str, name: &str) -> PathBuf {
     name.split('/')
         .fold(PathBuf::from(typed), |at, part| at.join(part))
 }
+
+// ---------------------------------------------------------------
+// A pseudo-terminal, to see what a person at a terminal sees.
+// ---------------------------------------------------------------
+
+/// What a run wrote to its terminal, and how it ended.
+#[cfg(target_os = "linux")]
+pub struct OnTerminal {
+    pub bytes: Vec<u8>,
+    pub status: std::process::ExitStatus,
+}
+
+/// Run `cmd` on a new pseudo-terminal of `cols` columns — standard input,
+/// output and error, the terminal its controlling one, so Ctrl-C written
+/// to it interrupts as a key does — with `TERM` set to `term`. Each of
+/// `input` is written to the terminal `after` the start, as typed.
+#[cfg(target_os = "linux")]
+pub fn on_terminal(
+    mut cmd: Command,
+    cols: u16,
+    term: &str,
+    input: &[(Duration, &[u8])],
+) -> OnTerminal {
+    use std::io::Write;
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    let (mut master, mut slave) = (0, 0);
+    let size = libc::winsize {
+        ws_row: 50,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: openpty writes two descriptors it opened; `size` outlives it.
+    let opened = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            &size,
+        )
+    };
+    assert_eq!(opened, 0, "openpty");
+    // SAFETY: both descriptors were just opened for us and are owned here.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    cmd.stdin(Stdio::from(slave.try_clone().expect("slave")))
+        .stdout(Stdio::from(slave.try_clone().expect("slave")))
+        .stderr(Stdio::from(slave))
+        .env("TERM", term)
+        .env_remove("COLUMNS");
+    // SAFETY: only async-signal-safe calls, in the child before exec: a
+    // session of its own, whose controlling terminal is its standard input.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().expect("spawn on the terminal");
+    drop(cmd);
+    let mut reading = fs::File::from(master);
+    let mut writing = reading.try_clone().expect("the terminal");
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut buffer = [0u8; 65536];
+        // EIO once the last writer is gone: the run is over.
+        while let Ok(read @ 1..) = reading.read(&mut buffer) {
+            bytes.extend_from_slice(&buffer[..read]);
+        }
+        bytes
+    });
+    let started = std::time::Instant::now();
+    let mut pending: Vec<(Duration, Vec<u8>)> = input
+        .iter()
+        .map(|(after, bytes)| (*after, bytes.to_vec()))
+        .collect();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        pending.retain(|(after, bytes)| {
+            if started.elapsed() < *after {
+                return true;
+            }
+            writing.write_all(bytes).expect("type on the terminal");
+            false
+        });
+        assert!(
+            started.elapsed() < Duration::from_secs(180),
+            "the run did not end"
+        );
+        thread::sleep(Duration::from_millis(10));
+    };
+    drop(writing);
+    OnTerminal {
+        bytes: reader.join().expect("read the terminal"),
+        status,
+    }
+}

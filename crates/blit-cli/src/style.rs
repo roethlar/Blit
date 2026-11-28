@@ -129,19 +129,33 @@ impl Palette {
         Self { depth }
     }
 
+    /// color-rules-two: the one rule for every colour blit prints — the
+    /// summaries, the failure block, the live row and the error report:
+    /// colour on a terminal only, and there not when `NO_COLOR` is present
+    /// and not an empty string (the convention's own words: an empty one
+    /// asks for nothing) nor under `TERM=dumb`. `COLORTERM` then says
+    /// whether the terminal takes 24-bit colour or 256.
+    pub(crate) fn for_stdout() -> Self {
+        Self::detect(console::Term::stdout().is_term())
+    }
+
+    /// [`Palette::for_stdout`], for what is written on standard error.
+    pub(crate) fn for_stderr() -> Self {
+        Self::detect(console::Term::stderr().is_term())
+    }
+
     /// Resolve from the environment.
     ///
-    /// `colors_allowed` is the caller's own gate — for the live row it is
-    /// "the bar can actually draw", which already accounts for a
-    /// non-terminal stderr. This function adds the colour-specific
-    /// conventions on top of it and never overrides a `false`.
+    /// `colors_allowed` is the caller's own gate — the stream is a
+    /// terminal. This function adds the colour-specific conventions on
+    /// top of it and never overrides a `false`.
     pub(crate) fn detect(colors_allowed: bool) -> Self {
         Self::detect_with(colors_allowed, |name| std::env::var(name).ok())
     }
 
     fn detect_with(colors_allowed: bool, mut read: impl FnMut(&str) -> Option<String>) -> Self {
-        // NO_COLOR: set to ANY value, including empty, means no colour.
-        if !colors_allowed || read("NO_COLOR").is_some() {
+        // NO_COLOR: present and not an empty string means no colour.
+        if !colors_allowed || read("NO_COLOR").is_some_and(|value| !value.is_empty()) {
             return Self::disabled();
         }
         if read("TERM").is_some_and(|term| term.eq_ignore_ascii_case("dumb")) {
@@ -325,13 +339,25 @@ mod tests {
         }
     }
 
+    /// color-rules-two: `NO_COLOR` set to anything but the empty string
+    /// wins over everything; set and empty it asks for nothing — the
+    /// convention's own words, "present and not an empty string".
     #[test]
     fn no_color_wins_over_everything() {
-        // Set to empty string, which is the case implementations most often
-        // get wrong — the convention is "set at all", not "set to a value".
+        for value in ["1", "0", "no", " "] {
+            let palette = Palette::detect_with(
+                true,
+                env(&[("NO_COLOR", value), ("COLORTERM", "truecolor")]),
+            );
+            assert!(!palette.is_enabled(), "NO_COLOR={value:?}");
+        }
         let palette =
             Palette::detect_with(true, env(&[("NO_COLOR", ""), ("COLORTERM", "truecolor")]));
-        assert!(!palette.is_enabled());
+        assert_eq!(
+            palette.depth(),
+            ColorDepth::TrueColor,
+            "NO_COLOR set and empty"
+        );
     }
 
     #[test]

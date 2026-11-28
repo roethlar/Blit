@@ -12,76 +12,16 @@
 
 use std::fs;
 use std::io::Read;
-use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 mod common;
 use common::TestContext;
 
-/// What a run wrote to its terminal, and how it ended.
-struct OnTerminal {
-    bytes: Vec<u8>,
-    success: bool,
-}
-
-/// Run `cmd` with standard output and standard error on a new
-/// pseudo-terminal of `cols` columns, standard input empty.
-fn on_terminal(mut cmd: Command, cols: u16, term: &str) -> OnTerminal {
-    let (mut master, mut slave) = (0, 0);
-    let size = libc::winsize {
-        ws_row: 50,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    // SAFETY: openpty writes two descriptors it opened; `size` outlives it.
-    let opened = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            &size,
-        )
-    };
-    assert_eq!(opened, 0, "openpty");
-    // SAFETY: both descriptors were just opened for us and are owned here.
-    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::from(slave.try_clone().expect("slave")))
-        .stderr(Stdio::from(slave))
-        .env("TERM", term)
-        .env_remove("NO_COLOR")
-        .env_remove("COLUMNS");
-    let mut child = cmd.spawn().expect("spawn on the terminal");
-    drop(cmd);
-    let mut master = fs::File::from(master);
-    let reader = std::thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let mut buffer = [0u8; 65536];
-        // EIO once the last writer is gone: the run is over.
-        while let Ok(read @ 1..) = master.read(&mut buffer) {
-            bytes.extend_from_slice(&buffer[..read]);
-        }
-        bytes
-    });
-    let started = Instant::now();
-    let status = loop {
-        if let Some(status) = child.try_wait().expect("wait") {
-            break status;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(180),
-            "the run did not end"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    };
-    OnTerminal {
-        bytes: reader.join().expect("read the terminal"),
-        success: status.success(),
-    }
+/// Run `cmd` on a new pseudo-terminal of `cols` columns, as `TERM`.
+fn on_terminal(cmd: Command, cols: u16, term: &str) -> common::OnTerminal {
+    common::on_terminal(cmd, cols, term, &[])
 }
 
 /// A terminal of `cols` columns, enough of one to see what a person would:
@@ -279,9 +219,12 @@ const ROW_WORDS: [&str; 7] = [
     "[progress]",
 ];
 
-fn assert_fitted_and_gone(route: &str, cols: u16, run: &OnTerminal) {
+fn assert_fitted_and_gone(route: &str, cols: u16, run: &common::OnTerminal) {
     let text = String::from_utf8_lossy(&run.bytes);
-    assert!(run.success, "{route} at {cols}: the run failed:\n{text}");
+    assert!(
+        run.status.success(),
+        "{route} at {cols}: the run failed:\n{text}"
+    );
     let mut screen = Screen::new(usize::from(cols));
     screen.feed(&text);
     let shown = screen.text();
@@ -400,7 +343,7 @@ fn a_dumb_terminal_gets_plain_lines() {
     for (route, cmd) in [("local", local), ("push", push)] {
         let run = on_terminal(cmd, 80, "dumb");
         let text = String::from_utf8_lossy(&run.bytes);
-        assert!(run.success, "{route}: {text}");
+        assert!(run.status.success(), "{route}: {text}");
         assert!(!text.contains('\u{1b}'), "{route}: an escape\n{text:?}");
         assert!(
             !text.replace("\r\n", "\n").contains('\r'),

@@ -13,9 +13,13 @@ use std::error::Error;
 use std::fmt;
 
 /// Install the report for this process: panics as `color_eyre` reports
-/// them, errors as above.
+/// them, errors as above — coloured by the one rule for every colour blit
+/// prints (color-rules-two, [`crate::style::Palette::for_stderr`]), and
+/// plain where it says none.
 pub(crate) fn install() -> eyre::Result<()> {
-    let (panic_hook, eyre_hook) = color_eyre::config::HookBuilder::default().into_hooks();
+    let (panic_hook, eyre_hook) = color_eyre::config::HookBuilder::default()
+        .theme(theme(crate::style::Palette::for_stderr().is_enabled()))
+        .into_hooks();
     panic_hook.install();
     let report = eyre_hook.into_eyre_hook();
     eyre::set_hook(Box::new(move |error| {
@@ -24,6 +28,15 @@ pub(crate) fn install() -> eyre::Result<()> {
         })
     }))?;
     Ok(())
+}
+
+/// The report's colours: `color_eyre`'s own, or none.
+fn theme(colour: bool) -> color_eyre::config::Theme {
+    if colour {
+        color_eyre::config::Theme::dark()
+    } else {
+        color_eyre::config::Theme::new()
+    }
 }
 
 /// `color_eyre`'s handler, given each message of the chain as people are

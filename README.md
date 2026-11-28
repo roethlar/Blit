@@ -29,7 +29,7 @@ Blit delivers a high-performance, extensible file enumeration, planning, transfe
 - **Admin Utilities**
   Built into `blit`: daemon inspection and maintenance via mDNS discovery, module listing, remote `ls`/`find`/`du`/`df`/`rm`, shell completions, and performance profiling.
 - **Developer Experience**
-  Robust test suite, clear repo organization, scripting-friendly `--json` output on most commands, and colour that honours `NO_COLOR` and non-TTY output.
+  Robust test suite, clear repo organization, scripting-friendly `--json` output on most commands, and colour that honours `NO_COLOR`, `TERM=dumb` and non-TTY output.
 - **Extensive Documentation**
   Agent collaboration (`AGENTS.md`), process docs, session logs (`DEVLOG.md`), and roadmap (`TODO.md`).
 
