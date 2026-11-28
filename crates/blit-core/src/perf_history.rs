@@ -8,7 +8,7 @@ use crate::config;
 use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -350,7 +350,9 @@ impl PerformanceRecord {
 static WRITER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Append `record` to the history at `path` as one line, in ONE write of
-/// the whole line with its newline, on a handle opened for appending.
+/// the whole line with its newline — and a newline before it when the
+/// history ends in a cut line ([`record_line`]) — on a handle opened for
+/// appending.
 ///
 /// perf-history-append-two-writes: the record went out as `writeln!` — the
 /// line, then its newline, two writes — and nothing serialises the writes
@@ -384,10 +386,55 @@ fn append_record_line(path: &Path, record: &PerformanceRecord) -> Result<()> {
         .append(true)
         .open(path)
         .with_context(|| format!("failed to open performance history file {}", path.display()))?;
-    let mut line = serde_json::to_string(record).context("serialize performance record")?;
-    line.push('\n');
+    let line = record_line(path, record)?;
     file.write_all(line.as_bytes())
         .context("write performance record")
+}
+
+/// What one append writes: `record` and its newline, and before them a
+/// newline when the history at `path` ends inside a line.
+///
+/// perf-append-after-cut-line: a writer killed in the middle of a record
+/// leaves a last line with no end, and the next record was written straight
+/// after it: the two were one line no reader can parse, and the new record
+/// was lost. Ending the cut line first — in the same single write as the
+/// record, so [`append_record_line`]'s one-write rule holds — leaves it a
+/// line of its own, which the reader passes over, as the job log ends a
+/// torn line (`job_log::close_interrupted`).
+///
+/// The last byte is read through a handle of its own, so the appending
+/// handle is never moved. Two appenders that find the same cut line at once
+/// both begin with a newline, and an empty line stands between their
+/// records, which the reader and the trim pass over; one that looks while
+/// another's record is going in may do the same.
+fn record_line(path: &Path, record: &PerformanceRecord) -> Result<String> {
+    let mut line = String::new();
+    if ends_inside_a_line(path)
+        .with_context(|| format!("failed to read performance history file {}", path.display()))?
+    {
+        line.push('\n');
+    }
+    line.push_str(&serde_json::to_string(record).context("serialize performance record")?);
+    line.push('\n');
+    Ok(line)
+}
+
+/// Whether the file at `path` has bytes after its last newline: a last
+/// line with no end. No file, or an empty one, has none.
+fn ends_inside_a_line(path: &Path) -> std::io::Result<bool> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let len = file.metadata()?.len();
+    if len == 0 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(len - 1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
 }
 
 /// One performance-history store rooted at a directory (ph-1).
@@ -1651,6 +1698,12 @@ mod tests {
     /// and none is lost. Through `writeln!` the line and its newline went out
     /// apart: another record landed between them, the two came out as one
     /// line no reader can parse, and an empty line followed.
+    ///
+    /// Empty lines are passed over here: an appender that looks at the end
+    /// of the history while another's record is going in may take it for a
+    /// cut line and begin with a newline (perf-append-after-cut-line,
+    /// [`record_line`]). The reader and the trim pass an empty line over; a
+    /// record joined to another is what this guards against.
     #[test]
     fn appenders_at_once_never_tear_a_record() {
         const WRITERS: usize = 8;
@@ -1670,7 +1723,7 @@ mod tests {
         let text = fs::read_to_string(&path).expect("read back");
         let mut appended = Vec::new();
         let mut torn = Vec::new();
-        for line in text.lines() {
+        for line in text.lines().filter(|line| !line.is_empty()) {
             match serde_json::from_str::<PerformanceRecord>(line) {
                 Ok(record) => appended.push(record.file_count),
                 Err(_) => torn.push(line),
@@ -1682,6 +1735,115 @@ mod tests {
             torn.len(),
             torn[0]
         );
+        appended.sort_unstable();
+        let every: Vec<usize> = (0..WRITERS)
+            .flat_map(|w| (0..RECORDS).map(move |i| w * 100_000 + i))
+            .collect();
+        assert_eq!(appended, every, "every record is there, once");
+    }
+
+    /// perf-append-after-cut-line: a writer killed in the middle of a record
+    /// leaves a last line with no end. The next record is a line of its
+    /// own: the cut line is passed over alone, and the new record and every
+    /// whole record before it are read. A history that ends in a line's end,
+    /// or is empty, gets no empty line. The record was written straight
+    /// after the cut, the two were one line no reader can parse, and the new
+    /// record was lost with it.
+    #[test]
+    fn a_record_appended_after_a_cut_line_is_whole() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("perf_local.jsonl");
+        // Records with timestamps of their own, so their lines can be
+        // compared byte for byte.
+        let record = |n: usize| {
+            let mut record = sample_record(n);
+            record.timestamp_epoch_ms = n as u128;
+            record
+        };
+        let line = |n: usize| serde_json::to_string(&record(n)).expect("serialize");
+        let read = |path: &Path| -> Vec<usize> {
+            read_records_from_path(path, 0)
+                .expect("read")
+                .iter()
+                .map(|record| record.file_count)
+                .collect()
+        };
+
+        append_record_line(&path, &record(1)).expect("append to no history");
+        assert_eq!(
+            fs::read_to_string(&path).expect("read"),
+            format!("{}\n", line(1))
+        );
+
+        let cut = line(2);
+        let cut = &cut[..cut.len() / 2];
+        fs::write(&path, format!("{}\n{cut}", line(1))).expect("write a cut line");
+        append_record_line(&path, &record(3)).expect("append after the cut");
+        assert_eq!(read(&path), [1, 3]);
+        append_record_line(&path, &record(4)).expect("append after a whole line");
+        assert_eq!(
+            fs::read_to_string(&path).expect("read"),
+            format!("{}\n{cut}\n{}\n{}\n", line(1), line(3), line(4))
+        );
+    }
+
+    /// perf-append-after-cut-line: appenders meeting one cut line at once,
+    /// on handles of their own — threads stand in for commands. Each may
+    /// find the history ending inside a line and begin its record with a
+    /// line's end; two that do leave an empty line between their records,
+    /// which the reader passes over. Afterwards the cut line is a line of
+    /// its own, every other line is one whole record or empty, and every
+    /// record is there once.
+    #[test]
+    fn appenders_meeting_one_cut_line_lose_no_record() {
+        const WRITERS: usize = 8;
+        const RECORDS: usize = 200;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("perf_local.jsonl");
+        let cut = serde_json::to_string(&sample_record(1)).expect("serialize");
+        let cut = &cut[..cut.len() / 2];
+
+        // Two appenders that both looked before either wrote: both begin
+        // with a line's end, and an empty line stands between them.
+        fs::write(&path, cut).expect("write a cut line");
+        let first = record_line(&path, &sample_record(10)).expect("first line");
+        let second = record_line(&path, &sample_record(11)).expect("second line");
+        let mut file = OpenOptions::new().append(true).open(&path).expect("open");
+        file.write_all(first.as_bytes()).expect("write first");
+        file.write_all(second.as_bytes()).expect("write second");
+        drop(file);
+        let text = fs::read_to_string(&path).expect("read");
+        assert_eq!(text.lines().nth(2), Some(""), "{text:?}");
+        let read: Vec<usize> = read_records_from_path(&path, 0)
+            .expect("read")
+            .iter()
+            .map(|record| record.file_count)
+            .collect();
+        assert_eq!(read, [10, 11]);
+
+        fs::write(&path, cut).expect("write a cut line");
+        let start = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|scope| {
+            for w in 0..WRITERS {
+                let (path, start) = (&path, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    for i in 0..RECORDS {
+                        append_record_line(path, &sample_record(w * 100_000 + i)).expect("append");
+                    }
+                });
+            }
+        });
+        let text = fs::read_to_string(&path).expect("read back");
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some(cut), "the cut line stands alone");
+        let mut appended = Vec::new();
+        for line in lines.filter(|line| !line.is_empty()) {
+            match serde_json::from_str::<PerformanceRecord>(line) {
+                Ok(record) => appended.push(record.file_count),
+                Err(_) => panic!("a line is not one whole record: {line:?}"),
+            }
+        }
         appended.sort_unstable();
         let every: Vec<usize> = (0..WRITERS)
             .flat_map(|w| (0..RECORDS).map(move |i| w * 100_000 + i))
