@@ -32,17 +32,19 @@ pub enum TransferPayload {
         total_size: u64,
     },
     /// otp-7b: one resume-flagged file's WHOLE block phase as a single
-    /// work item — the manifest header plus the destination's block
-    /// hashes. Choreography-originated only (the session's send half
-    /// queues it once the file's `BlockHashList` has arrived); the
-    /// outbound planner never emits it. One work item ⇒ one pipeline
-    /// worker ⇒ one socket, which is what keeps the record strictly
-    /// serialized (every `BLOCK` before its `BLOCK_COMPLETE`, no
-    /// cross-socket reorder hazard against the truncate+stamp).
+    /// work item — the manifest header plus what its comparing came to
+    /// (TRANSFER_RULINGS T3: the source compares the destination's hashes a
+    /// window at a time before the record; the plan holds the diff it
+    /// compared, with the source opened for it, or the reason it is not
+    /// sent). Choreography-originated only (the session's send half queues
+    /// it once the file's comparing has ended); the outbound planner never
+    /// emits it. One work item ⇒ one pipeline worker ⇒ one socket, which is
+    /// what keeps the record strictly serialized (every `BLOCK` before its
+    /// `BLOCK_COMPLETE`, no cross-socket reorder hazard against the
+    /// truncate+stamp).
     ResumeFile {
         header: FileHeader,
-        block_size: u32,
-        dest_hashes: Vec<Vec<u8>>,
+        plan: crate::remote::transfer::resume_diff::ResumePlan,
     },
 }
 
@@ -176,19 +178,11 @@ pub async fn prepare_payload_beneath(
         // otp-7b: nothing to prepare — the block-diff streams the source
         // file inside the sink write (DataPlaneSink), where the record's
         // strict serialization lives. Pass through.
-        TransferPayload::ResumeFile {
-            header,
-            block_size,
-            dest_hashes,
-        } => {
+        TransferPayload::ResumeFile { header, plan } => {
             let hydrate_one = move |mut header: FileHeader| {
                 let source_path = source_path_for_header(&source_root, &header);
                 match hydrate(&source_path, &mut header) {
-                    Ok(()) => PreparedPayload::ResumeFile {
-                        header,
-                        block_size,
-                        dest_hashes,
-                    },
+                    Ok(()) => PreparedPayload::ResumeFile { header, plan },
                     Err(err) => PreparedPayload::Skipped(FileFailure {
                         relative_path: header.relative_path,
                         reason: hydration_failure_reason(&err),
@@ -277,14 +271,13 @@ pub enum PreparedPayload {
     },
     /// otp-7b: a resume-flagged file's whole block phase, send-side only
     /// (see [`TransferPayload::ResumeFile`]). Consumed by `DataPlaneSink`,
-    /// which runs the block-diff against `dest_hashes` and emits the
+    /// which sends what the plan's comparing found and emits the
     /// `BLOCK*`/`BLOCK_COMPLETE` wire records; every receive-side sink
     /// rejects it (the wire never carries this composite shape — the
     /// receive pipeline decodes per-block `FileBlock`/`FileBlockComplete`).
     ResumeFile {
         header: FileHeader,
-        block_size: u32,
-        dest_hashes: Vec<Vec<u8>>,
+        plan: crate::remote::transfer::resume_diff::ResumePlan,
     },
 }
 

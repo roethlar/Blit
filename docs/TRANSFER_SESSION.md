@@ -2,7 +2,15 @@
 
 **Status**: Active (contract; the session is the ONLY remote transfer
 path since cutover, otp-10c-2)
-**Contract version**: 36 (v36 = one destination file is never accounted to
+**Contract version**: 37 (v37 = a resume's comparing is bounded: the
+destination's hashes of what stands at a resumed file's name come a window
+at a time — the first with the need, each later one only when the source
+asks (`ResumeWindowRequest`) — and the source stops where a window shows the
+partial is not the file's and sends the rest whole; and the same raise marks
+what changed after 36 was set — a failed entry's place recorded as a session
+ends and a retry held to it (`failed_paths_place`, `FilterSpec.retry_places`),
+the summary's budgets, the rooted read and the writers' refusals — named
+where the number is defined; v36 = one destination file is never accounted to
 two source names: a second name that meets a file the run has vouched for
 fails in a kind of its own that carries both names (`FileFailure.same_file`
 and the summaries' `clashes`); and the same raise marks what changed after
@@ -145,9 +153,12 @@ INITIATOR                                RESPONDER
   |  SOURCE resize:   ResizeRequest -> DEST ResizeAck (per epoch)  |
   |                                                                 |
   |  resume exception (RELIABLE): a NeedBatch entry flagged         |
-  |  `resume=true` is followed by DEST's BlockHashList for that     |
-  |  file BEFORE SOURCE may send any byte of that file; stale or    |
-  |  mismatched partials fall back to full-file transfer.           |
+  |  `resume=true` is followed by the FIRST WINDOW of DEST's        |
+  |  BlockHashList for that file BEFORE SOURCE may send any byte    |
+  |  of it; each later window only on SOURCE's                      |
+  |  ResumeWindowRequest (blocks 0: stop, the rest goes whole).     |
+  |  A partial that changed between windows withdraws its           |
+  |  hashes and is sent whole (contract v37).                       |
   |                                                                 |
   |  mirror: DEST computes deletions LOCALLY from the completed     |
   |  source manifest (filter-scoped, scan-complete-guarded) and     |
@@ -268,7 +279,7 @@ a daemon-to-daemon request.
 | 5 | `ManifestComplete manifest_complete` | SOURCE | streaming |
 | 6 | `NeedBatch need_batch` | DESTINATION | streaming |
 | 7 | `NeedComplete need_complete` | DESTINATION | streaming |
-| 8 | `BlockHashList block_hashes` | DESTINATION | resume, per flagged file |
+| 8 | `BlockHashList block_hashes` | DESTINATION | resume, per flagged file: one window of hashes (`first_block`, `more`, `withdrawn`, `blocks_held`; contract v37) |
 | 9 | `FileHeader file_begin` | SOURCE | in-stream carrier |
 | 10 | `FileData file_data` | SOURCE | in-stream carrier |
 | 11 | `TarShardHeader tar_shard_header` | SOURCE | in-stream carrier |
@@ -284,6 +295,7 @@ a daemon-to-daemon request.
 | 21 | `FileFailure file_skipped` | SOURCE | payload phase (contract v7) |
 | 22 | `RecordEnd file_end` | SOURCE | in-stream carrier, closes every file record (contract v7) |
 | 23 | `ManifestPruned manifest_pruned` | SOURCE | streaming, before `ManifestComplete`; filtered-subset mirror only (contract v8) |
+| 27 | `ResumeWindowRequest resume_window` | SOURCE | resume, after a `BlockHashList` that says `more`: the next window's blocks, or 0 to stop (contract v37; 24 to 26 are unused) |
 
 Shared messages (`FileHeader`, `FileData`, `TarShard*`,
 `BlockTransfer*`, `BlockHashList`, `ManifestComplete`,
@@ -615,9 +627,12 @@ push/pull-specific message.
   the CARRIER's ceiling — 2 MiB in-stream (tonic frame limit,
   D-2026-07-10-1), 64 MiB data plane (the wire block record bound,
   D-2026-07-10-2) — with a shared 64 KiB floor and 65_536-hash list
-  cap; both ends read the carrier from grant presence. In-stream metadata
-  hydration moves that destination hash vector into the block diff without a
-  second allocation.
+  cap; both ends read the carrier from grant presence. Since contract v37
+  the hashes come a window at a time: of what was compared, the blocks
+  that differ travel first, adjoining ones as one piece; then everything
+  after what was compared, unhashed, in pieces of 4 MiB (2 MiB in-stream).
+  No keep-alive block is sent. What a resume wrote is flushed to disk
+  before its `BLOCK_COMPLETE` brings the file to its length.
   **Windows metadata records (contract v4):** every binary FILE and each
   TAR_SHARD member carries the payload form of `WindowsFileMetadata` after its
   existing path/size/mtime/permissions fields. BLOCK_COMPLETE carries the
@@ -665,8 +680,9 @@ push/pull-specific message.
   one delete pass at SourceDone, the destination-computed summary. No
   NeedBatch is sent and nothing enters the outstanding set — a
   payload record arriving anyway is `PROTOCOL_VIOLATION`. Resume on
-  this carrier is the sink-level block phase (`resume_copy_file`:
-  hash the partial, rewrite differing blocks, full-file fallback) —
+  this carrier is the sink-level block phase (`resume_copy_file`: a
+  clone first where Linux's filesystem makes one; else the bytes compared
+  a window at a time, differing blocks rewritten, the rest copied) —
   the same resume semantic without serializing block records the
   same process would immediately deserialize. Strategy selection
   (tar-shard vs file vs block) stays planner-owned and reads workload

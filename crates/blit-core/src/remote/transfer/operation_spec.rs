@@ -152,7 +152,19 @@ use crate::generated::{
 ///     (cr-r49-1, cr-r49-4, scan-entry-look-ends-run); and why a
 ///     daemon-to-daemon transfer could not start crosses as a field
 ///     (`DelegatedPullError.transport_failure`, cr-r49-5).
-pub const SUPPORTED_SPEC_VERSION: u32 = 16;
+///   - 17: the resume exchange changed (TRANSFER_RULINGS T3): on the
+///     daemon-to-daemon route too, comparing is bounded — the destination's
+///     hashes of what stands at a resumed file's name come a window at a
+///     time, each later one only when the source asks for it, and the
+///     destination hashes nothing it is not asked for. A version-16
+///     daemon, asked by a newer CLI, would hash the whole partial first and
+///     neither send nor answer a window; the request names the version of
+///     the exchange it expects, and each refuses the other's number. The
+///     same raise marks what the spec gained after 16 was set: a retry's
+///     places, `FilterSpec.retry_places` — what stood at each failed
+///     entry's place as the run it retries ended, which the destination
+///     holds the entry to (tr-t2c).
+pub const SUPPORTED_SPEC_VERSION: u32 = 17;
 
 /// Normalized, internal-friendly view of a transfer operation. Folds
 /// proto-`Unspecified` into concrete defaults, converts `FilterSpec`
@@ -1335,6 +1347,31 @@ mod tests {
             "one destination file has one source name since version 16, not {version}"
         );
         for other in [15, version + 1] {
+            let mut spec = empty_spec();
+            spec.spec_version = other;
+            let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();
+            let said = error.to_string();
+            assert!(
+                said.contains(&format!("spec_version {other}"))
+                    && said.contains(&format!("expected {version}")),
+                "{said}"
+            );
+        }
+    }
+
+    /// TRANSFER_RULINGS T3: the resume exchange changed at version 17 —
+    /// comparing is bounded, a window of hashes at a time, each asked for.
+    /// A daemon of version 16, which would hash a whole partial first and
+    /// could neither send nor answer a window, is not asked by this build,
+    /// and does not answer it: each refuses the other's number, naming both.
+    #[test]
+    fn a_daemon_that_hashes_a_whole_partial_first_is_not_asked() {
+        let version = std::hint::black_box(SUPPORTED_SPEC_VERSION);
+        assert!(
+            version >= 17,
+            "a resume's comparing is bounded since version 17, not {version}"
+        );
+        for other in [16, version + 1] {
             let mut spec = empty_spec();
             spec.spec_version = other;
             let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();

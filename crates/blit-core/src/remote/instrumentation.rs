@@ -110,6 +110,56 @@ pub(crate) fn record_resume_clone_refused(errno: i32) {
     record("resume_clone_refused", u64::from(errno.unsigned_abs()));
 }
 
+/// TRANSFER_RULINGS T3: a local `--resume` that compared — the `windows` it
+/// compared in, the blocks it `compared` and `reused`, the bytes it wrote
+/// of the blocks that differed, and the `rest` it copied as a fresh copy
+/// does once it stopped comparing (`resume_local_windows <n>`, …).
+pub(crate) fn record_resume_local(
+    windows: u64,
+    compared: u64,
+    reused: u64,
+    written: u64,
+    rest: u64,
+) {
+    record("resume_local_windows", windows);
+    record("resume_local_compared_blocks", compared);
+    record("resume_local_reused_blocks", reused);
+    record("resume_local_written_bytes", written);
+    record("resume_local_rest_bytes", rest);
+}
+
+/// TRANSFER_RULINGS T3, a resume's flush: a resumed file that was written to
+/// was flushed to disk before it was brought to its length (`resume_flush 1`,
+/// one line a file; locally, and at the destination of a wire resume).
+pub(crate) fn record_resume_flush() {
+    record("resume_flush", 1);
+}
+
+/// TRANSFER_RULINGS T3: a resumed file's comparing at its SOURCE, once it
+/// ended — the `windows` of hashes compared, the `received` hashes (each
+/// 32 bytes on the wire), the source's own blocks `hashed`, the blocks
+/// `compared` and those `reused` (`resume_source_windows <n>`, …).
+pub(crate) fn record_resume_source(
+    windows: u64,
+    received: u64,
+    hashed: u64,
+    compared: u64,
+    reused: u64,
+) {
+    record("resume_source_windows", windows);
+    record("resume_source_hashes_received", received);
+    record("resume_source_hashed_blocks", hashed);
+    record("resume_source_compared_blocks", compared);
+    record("resume_source_reused_blocks", reused);
+}
+
+/// TRANSFER_RULINGS T3: one window of a resumed file's hashes its
+/// DESTINATION made and sent — the blocks of what stands there it hashed
+/// (`resume_dest_hashed_blocks <n>`, one line a window).
+pub(crate) fn record_resume_dest_window(hashed: u64) {
+    record("resume_dest_hashed_blocks", hashed);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

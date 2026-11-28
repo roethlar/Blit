@@ -1445,16 +1445,24 @@ pub(crate) async fn execute_receive_pipeline_with_phase<R: AsyncRead + Unpin + S
     // A resume record is a run of BLOCK records closed by its
     // BLOCK_COMPLETE; between two of them it is still in flight.
     let mut resume_open = false;
+    // TRANSFER_RULINGS T3: the tag after a run of BLOCK records, read while
+    // the run's last block was written.
+    let mut pending_tag: Option<u8> = None;
 
     loop {
         if let Some(record) = record {
             record.set(resume_open);
         }
         let mut tag = [0u8; 1];
-        socket
-            .read_exact(&mut tag)
-            .await
-            .context("reading data-plane record tag")?;
+        match pending_tag.take() {
+            Some(read) => tag[0] = read,
+            None => {
+                socket
+                    .read_exact(&mut tag)
+                    .await
+                    .context("reading data-plane record tag")?;
+            }
+        }
         if let Some(record) = record {
             record.set(tag[0] != DATA_PLANE_RECORD_END);
         }
@@ -1613,51 +1621,51 @@ pub(crate) async fn execute_receive_pipeline_with_phase<R: AsyncRead + Unpin + S
                 total.merge(&outcome);
             }
             DATA_PLANE_RECORD_BLOCK => {
-                let path = read_string(socket).await?;
-                // otp-7b-2 (review G3): once the record names its file,
-                // every failure inside it does too.
-                let offset = read_u64(socket)
-                    .await
-                    .context("reading block offset")
-                    .map_err(|e| e.wrap_err(super::faulted_path::FaultedPath(path.clone())))?;
-                let len = read_u32(socket)
-                    .await
-                    .context("reading block length")
-                    .map_err(|e| e.wrap_err(super::faulted_path::FaultedPath(path.clone())))?
-                    as usize;
-                if len > MAX_WIRE_BLOCK_BYTES {
-                    bail!(
-                        "wire block payload {} bytes exceeds max {} (rejecting to avoid OOM)",
-                        len,
-                        MAX_WIRE_BLOCK_BYTES
-                    );
-                }
-                let mut bytes = vec![0u8; len];
-                socket
-                    .read_exact(&mut bytes)
-                    .await
-                    .context("reading block bytes")
-                    .map_err(|e| {
-                        // otp-7b-2: a socket break mid-block names its file.
-                        e.wrap_err(super::faulted_path::FaultedPath(path.clone()))
-                    })?;
-                let payload = PreparedPayload::FileBlock {
-                    relative_path: path,
-                    offset,
-                    bytes,
-                };
-                let outcome = sink
-                    .write_payload(payload)
-                    .await
-                    .context("writing payload")?;
-                if let Some(p) = progress {
-                    p.report_payload(0, outcome.bytes_written);
-                }
-                total.merge(&outcome);
+                // TRANSFER_RULINGS T3: a resume record's blocks are written
+                // behind its socket — each block lands while the next
+                // record is read off the wire, one write at a time and in
+                // order — so a resumed file's rest, sent as a fresh copy
+                // sends it, is taken as fast as a file record's body is.
+                // The tag after the run is kept for the loop.
+                let mut block = read_block_body(socket).await?;
                 // The resume record stays in flight until its
-                // BLOCK_COMPLETE (the source's keepalive BLOCKs keep a
-                // long matching scan from reading as a stall).
+                // BLOCK_COMPLETE.
                 resume_open = true;
+                loop {
+                    let (path, offset, bytes) = block;
+                    let payload = PreparedPayload::FileBlock {
+                        relative_path: path,
+                        offset,
+                        bytes,
+                    };
+                    let next = async {
+                        let mut tag = [0u8; 1];
+                        socket
+                            .read_exact(&mut tag)
+                            .await
+                            .context("reading data-plane record tag")?;
+                        if tag[0] == DATA_PLANE_RECORD_BLOCK {
+                            return Ok::<_, eyre::Report>((
+                                tag[0],
+                                Some(read_block_body(socket).await?),
+                            ));
+                        }
+                        Ok((tag[0], None))
+                    };
+                    let (outcome, next) = tokio::join!(sink.write_payload(payload), next);
+                    let outcome = outcome.context("writing payload")?;
+                    if let Some(p) = progress {
+                        p.report_payload(0, outcome.bytes_written);
+                    }
+                    total.merge(&outcome);
+                    match next? {
+                        (_, Some(following)) => block = following,
+                        (tag, None) => {
+                            pending_tag = Some(tag);
+                            break;
+                        }
+                    }
+                }
             }
             DATA_PLANE_RECORD_BLOCK_COMPLETE => {
                 resume_open = false;
@@ -1730,6 +1738,39 @@ pub(crate) async fn execute_receive_pipeline_with_phase<R: AsyncRead + Unpin + S
 
     sink.finish().await.context("finalising sink")?;
     Ok(total)
+}
+
+/// One BLOCK record after its tag: its path, offset and bytes.
+async fn read_block_body<R: AsyncRead + Unpin>(socket: &mut R) -> Result<(String, u64, Vec<u8>)> {
+    let path = read_string(socket).await?;
+    // otp-7b-2 (review G3): once the record names its file, every failure
+    // inside it does too.
+    let offset = read_u64(socket)
+        .await
+        .context("reading block offset")
+        .map_err(|e| e.wrap_err(super::faulted_path::FaultedPath(path.clone())))?;
+    let len = read_u32(socket)
+        .await
+        .context("reading block length")
+        .map_err(|e| e.wrap_err(super::faulted_path::FaultedPath(path.clone())))?
+        as usize;
+    if len > MAX_WIRE_BLOCK_BYTES {
+        bail!(
+            "wire block payload {} bytes exceeds max {} (rejecting to avoid OOM)",
+            len,
+            MAX_WIRE_BLOCK_BYTES
+        );
+    }
+    let mut bytes = vec![0u8; len];
+    socket
+        .read_exact(&mut bytes)
+        .await
+        .context("reading block bytes")
+        .map_err(|e| {
+            // otp-7b-2: a socket break mid-block names its file.
+            e.wrap_err(super::faulted_path::FaultedPath(path.clone()))
+        })?;
+    Ok((path, offset, bytes))
 }
 
 async fn read_u32<R: AsyncRead + Unpin>(socket: &mut R) -> Result<u32> {

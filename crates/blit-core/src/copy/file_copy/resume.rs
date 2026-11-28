@@ -1,11 +1,15 @@
-//! Resumable file copy with block-level hash comparison.
+//! Resumable file copy with block-level comparison.
 //!
-//! Compares existing destination content block-by-block with source using Blake3 hashes,
+//! Compares existing destination content block-by-block with the source,
 //! only transferring blocks that differ. This allows resuming interrupted transfers
 //! and efficiently updating files with partial changes.
 //!
-//! Using hash comparison (vs raw bytes) enables the same logic for remote transfers
-//! where only hashes are exchanged over the network.
+//! TRANSFER_RULINGS T3: where both files are here the blocks' bytes are
+//! compared themselves (a remote resume exchanges Blake3 hashes instead), a
+//! window at a time, and the comparing stops where a window shows that what
+//! stands there is not the file's ([`resume_window_goes_on`]); on Linux a
+//! resume is first a clone where the filesystem makes one
+//! ([`resume_clone_through`]).
 
 use eyre::{Context, Result};
 use std::fs::File;
@@ -35,20 +39,70 @@ pub struct ResumeCopyOutcome {
     /// source's bytes, none of them moved but a short end
     /// ([`resume_clone_through`]).
     pub cloned: bool,
+    /// TRANSFER_RULINGS T3: the blocks compared before the copy stopped
+    /// comparing (`blocks_skipped` of them matched); every block after them
+    /// was copied as a fresh copy copies it.
+    pub blocks_compared: u64,
+    /// The windows those blocks were compared in ([`resume_window_goes_on`]).
+    pub windows: u64,
 }
 
-/// Compute Blake3 hash of a data block.
-#[inline]
-fn hash_block(data: &[u8]) -> blake3::Hash {
-    blake3::hash(data)
+/// TRANSFER_RULINGS T3: comparing is bounded. What stands at a resume's
+/// destination is compared with the source a window of blocks at a time,
+/// and after each window the comparing goes on only while the window shows
+/// it is this file's: at least [`RESUME_KEEP_SHARE`] of its blocks match.
+/// Otherwise the rest is sent as a fresh copy would send it. The first
+/// window is [`RESUME_FIRST_WINDOW_BLOCKS`]; each window after one that
+/// matched is [`RESUME_WINDOW_GROWTH`] times the one before, to at most
+/// [`RESUME_MAX_WINDOW_BLOCKS`] and [`RESUME_MAX_WINDOW_BYTES`] — a partial
+/// that is the file's is compared in few steps (each step over the wire is
+/// a round trip), and one that is not costs one small window. The numbers
+/// are the program's own, fixed from measurement (`TRANSFER_RULINGS` T3);
+/// the wire carries the windows (contract 37), not the numbers.
+pub const RESUME_FIRST_WINDOW_BLOCKS: u64 = 16;
+/// See [`RESUME_FIRST_WINDOW_BLOCKS`].
+pub const RESUME_WINDOW_GROWTH: u64 = 2;
+/// See [`RESUME_FIRST_WINDOW_BLOCKS`].
+pub const RESUME_MAX_WINDOW_BLOCKS: u64 = 1024;
+/// See [`RESUME_FIRST_WINDOW_BLOCKS`].
+pub const RESUME_MAX_WINDOW_BYTES: u64 = 1024 * 1024 * 1024;
+/// The share of a window's blocks that must match for the comparing to go
+/// on, as (numerator, denominator): a half.
+pub const RESUME_KEEP_SHARE: (u64, u64) = (1, 2);
+
+/// The first window's length in blocks of `block_size` bytes.
+pub fn resume_first_window_blocks(block_size: usize) -> u64 {
+    RESUME_FIRST_WINDOW_BLOCKS.min(resume_most_window_blocks(block_size))
 }
 
-/// Copy a file with resume capability using block-level hash comparison.
+/// The most blocks of `block_size` bytes a window holds.
+fn resume_most_window_blocks(block_size: usize) -> u64 {
+    (RESUME_MAX_WINDOW_BYTES / block_size.max(1) as u64).clamp(1, RESUME_MAX_WINDOW_BLOCKS)
+}
+
+/// The window after one of `blocks` blocks that matched.
+pub fn resume_next_window_blocks(blocks: u64, block_size: usize) -> u64 {
+    blocks
+        .saturating_mul(RESUME_WINDOW_GROWTH)
+        .clamp(1, resume_most_window_blocks(block_size))
+}
+
+/// Whether a window of `compared` blocks, `matched` of which matched,
+/// shows what stands there is this file's, so the comparing goes on. A
+/// window with nothing in it shows nothing: it stops.
+pub fn resume_window_goes_on(matched: u64, compared: u64) -> bool {
+    let (keep, of) = RESUME_KEEP_SHARE;
+    compared > 0 && matched.saturating_mul(of) >= compared.saturating_mul(keep)
+}
+
+/// Copy a file with resume capability using block-level comparison.
 ///
-/// Compares source and destination block-by-block using Blake3 hashes:
-/// - Matching blocks (same hash) are skipped
+/// Compares source and destination block-by-block, a window at a time
+/// ([`resume_window_goes_on`]):
+/// - Matching blocks are skipped
 /// - Mismatched blocks are overwritten from source
-/// - If source is longer, remaining bytes are appended
+/// - Past what was compared — the destination's end, or the window that
+///   showed it is not this file — the rest is copied as a fresh copy would
 /// - If source is shorter, destination is truncated
 ///
 /// This is efficient for:
@@ -2223,80 +2277,104 @@ pub fn resume_copy_through(
     let mut bytes_transferred = 0u64;
     let mut blocks_skipped = 0u64;
     let mut blocks_transferred = 0u64;
+    let mut blocks_compared = 0u64;
+    let mut windows = 0u64;
     // audit-14: track the destination cursor so we only `seek` when it
     // isn't already at the target offset. The source is read purely
-    // sequentially (offset advances by exactly this_block each iteration),
-    // so it never needs a seek at all. Both files are opened with their
-    // cursor at 0, matching `offset == 0` / `dst_cursor_pos == 0` on the
-    // first iteration.
+    // sequentially while the blocks are compared (offset advances by
+    // exactly this_block each iteration), so it never needs a seek there.
     let mut dst_cursor_pos = 0u64;
-    // cr-ecm26-3: once a destination block cannot be read, the rest of the
-    // file is written: it cannot be compared. Read with `?`, such a block
-    // failed the copy, a readable source and a writable file notwithstanding.
-    let mut unreadable = false;
 
-    while offset < src_len {
-        let remaining = src_len - offset;
-        let this_block = remaining.min(block_size as u64) as usize;
-
-        // Read source block and compute hash. No seek: src is sequential.
-        src_file.read_exact(&mut src_buf[..this_block])?;
-        let src_hash = hash_block(&src_buf[..this_block]);
-
-        // Check if we can compare with destination
-        let should_write = if offset < dst_len {
-            let dst_available = (dst_len - offset).min(this_block as u64) as usize;
-
-            if dst_available == this_block && !unreadable {
-                // Full block available, read and hash (seek only if the
-                // dst cursor isn't already aligned to this offset).
-                let read = dst_read_fault(dst, offset).and_then(|()| {
-                    if dst_cursor_pos != offset {
-                        dst_file.seek(SeekFrom::Start(offset))?;
-                    }
-                    dst_file.read_exact(&mut dst_buf[..this_block])
-                });
-                match read {
-                    Ok(()) => {
-                        dst_cursor_pos = offset + this_block as u64;
-                        src_hash != hash_block(&dst_buf[..this_block])
-                    }
-                    Err(_) => {
-                        unreadable = true;
-                        dst_cursor_pos = u64::MAX;
-                        true
-                    }
+    // TRANSFER_RULINGS T3: comparing is bounded. The blocks are compared a
+    // window at a time — the bytes themselves, both files being here — and
+    // after each window the copy chooses: go on comparing, or stop and copy
+    // the rest as a fresh copy would ([`resume_window_goes_on`]). A block
+    // that differs in a window compared is written where it stands. It
+    // stops, too, where what stands there ends — a block it does not hold
+    // whole cannot be compared — and, cr-ecm26-3, at a block of it that
+    // cannot be read: that block is copied with the rest. Compared to its
+    // end, a partial that is not the source's cost a full read of both and
+    // was then written whole.
+    let mut window = resume_first_window_blocks(block_size);
+    'windows: while offset < src_len {
+        let mut in_window = 0u64;
+        let mut matched = 0u64;
+        while in_window < window && offset < src_len {
+            let this_block = (src_len - offset).min(block_size as u64) as usize;
+            if offset + this_block as u64 > dst_len {
+                break 'windows;
+            }
+            let read = dst_read_fault(dst, offset).and_then(|()| {
+                if dst_cursor_pos != offset {
+                    dst_file.seek(SeekFrom::Start(offset))?;
                 }
-            } else if unreadable {
-                true
-            } else {
-                // Partial block at end of dest, need to write
-                true
+                dst_file.read_exact(&mut dst_buf[..this_block])
+            });
+            if read.is_err() {
+                break 'windows;
             }
-        } else {
-            // Beyond destination, definitely need to write
-            true
-        };
-
-        if should_write {
-            // The preceding read_exact (or a jump past dst_len) may have
-            // left the cursor off `offset`; seek back only if so.
-            if dst_cursor_pos != offset {
-                dst_file.seek(SeekFrom::Start(offset))?;
-            }
-            dst_file.write_all(&src_buf[..this_block])?;
             dst_cursor_pos = offset + this_block as u64;
-            bytes_transferred += this_block as u64;
-            blocks_transferred += 1;
-        } else {
-            blocks_skipped += 1;
+            src_file.read_exact(&mut src_buf[..this_block])?;
+            blocks_compared += 1;
+            in_window += 1;
+            if in_window == 1 {
+                windows += 1;
+            }
+            if src_buf[..this_block] == dst_buf[..this_block] {
+                blocks_skipped += 1;
+                matched += 1;
+            } else {
+                // The read above left the cursor past this block.
+                dst_file.seek(SeekFrom::Start(offset))?;
+                dst_file.write_all(&src_buf[..this_block])?;
+                dst_cursor_pos = offset + this_block as u64;
+                bytes_transferred += this_block as u64;
+                blocks_transferred += 1;
+            }
+            offset += this_block as u64;
         }
-
-        offset += this_block as u64;
+        if !resume_window_goes_on(matched, in_window) {
+            break;
+        }
+        window = resume_next_window_blocks(window, block_size);
     }
 
+    // The rest, as a fresh copy would: on Linux the kernel's copy of the
+    // range, from the source's bytes at the same place.
+    let rest = src_len - offset;
+    if rest > 0 {
+        copy_range_into(src_file, dst_file, offset, rest, &mut src_buf)
+            .with_context(|| format!("copying the rest of {}", dst.display()))?;
+        bytes_transferred += rest;
+        blocks_transferred += rest.div_ceil(block_size as u64);
+    }
+    crate::remote::instrumentation::record_resume_local(
+        windows,
+        blocks_compared,
+        blocks_skipped,
+        bytes_transferred - rest,
+        rest,
+    );
+
+    // TRANSFER_RULINGS T3, a resume's flush: what this resume wrote is on
+    // disk before the file is called finished. A resume writes into blocks
+    // and holes that already lie inside the file's length — the partial is
+    // one byte longer than its source while it is unfinished — and it is
+    // called finished by metadata alone: the cut of that one byte, then the
+    // source's mode and time. A journal can commit those before the data
+    // pages are written, so after a power cut the file would have its
+    // source's length and time and hold old blocks or zeros, and the next
+    // run would take it for up to date. (A fresh copy is cut to nothing
+    // first and grows: after a power cut it is short, and copied again.)
+    // Flushed first, the mark is lifted only from bytes that are there. A
+    // resume that wrote nothing — every block it compared matched — has
+    // nothing to flush, and makes no flush.
+    if bytes_transferred > 0 {
+        flush_resumed(dst_file, dst)?;
+    }
     // Truncate to the source's length: an older destination that was
     // longer, or the one-byte unfinished mark set above.
+    finish_step(dst, "length");
     dst_file.set_len(src_len)?;
 
     // cr-ecm16-1: the source's mode, through this writer's own handle,
@@ -2316,16 +2394,78 @@ pub fn resume_copy_through(
         }
     }
 
-    // Sync to disk
-    dst_file.sync_all()?;
-
     Ok(ResumeCopyOutcome {
         total_bytes: src_len,
         bytes_transferred,
         blocks_skipped,
         blocks_transferred,
         cloned: false,
+        blocks_compared,
+        windows,
     })
+}
+
+/// `len` bytes of `src` from `offset` written at the same place in `dst`,
+/// as a fresh copy writes them: on Linux by the kernel's copy of the range
+/// (`copy_file_range`; within one Btrfs or XFS volume it shares the
+/// source's blocks), elsewhere, or where the kernel declines, read and
+/// written through `buf`. A source shorter than promised fails the copy.
+fn copy_range_into(
+    src: &mut File,
+    dst: &mut File,
+    offset: u64,
+    len: u64,
+    buf: &mut [u8],
+) -> std::io::Result<()> {
+    let mut done = 0u64;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd as _;
+        while done < len {
+            let mut off_in = (offset + done) as libc::loff_t;
+            let mut off_out = off_in;
+            let want = (len - done).min(1 << 30) as usize;
+            // SAFETY: both descriptors are open; the offsets are ours.
+            let copied = unsafe {
+                libc::copy_file_range(
+                    src.as_raw_fd(),
+                    &mut off_in,
+                    dst.as_raw_fd(),
+                    &mut off_out,
+                    want,
+                    0,
+                )
+            };
+            if copied > 0 {
+                done += copied as u64;
+                continue;
+            }
+            if copied == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "the source ended before its length",
+                ));
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            // Declined (another filesystem it will not copy between, a
+            // kernel without it): the rest goes through the buffer below.
+            break;
+        }
+    }
+    if done < len {
+        src.seek(SeekFrom::Start(offset + done))?;
+        dst.seek(SeekFrom::Start(offset + done))?;
+        while done < len {
+            let want = (len - done).min(buf.len() as u64) as usize;
+            src.read_exact(&mut buf[..want])?;
+            dst.write_all(&buf[..want])?;
+            done += want as u64;
+        }
+    }
+    Ok(())
 }
 
 /// TRANSFER_RULINGS T3: where the copy can be a clone, it is one. A resume
@@ -2338,8 +2478,9 @@ pub fn resume_copy_through(
 /// into the file that is there and is refused before it changes anything
 /// ([`super::clone::attempt_ficlone_into_linux`]). It is finished as any
 /// resume is: marked unfinished first (one byte longer than its source, as
-/// [`resume_copy_through`] marks it), brought to the source's length — a
-/// clone leaves that byte — given the source's mode, and synced.
+/// [`resume_copy_through`] marks it), flushed to disk, brought to the
+/// source's length — a clone leaves that byte — and given the source's
+/// mode.
 ///
 /// `None` where it was refused: the partial is as it was (its bytes, and
 /// its length if that already marked it unfinished), and the caller
@@ -2371,6 +2512,17 @@ pub fn resume_clone_through(
                 return Ok(None);
             }
         };
+        // TRANSFER_RULINGS T3, a resume's flush: the clone moved no byte —
+        // the kernel wrote the source's dirty pages back, and waited, before
+        // it shared their blocks (`generic_remap_file_range_prep`; Btrfs's
+        // and XFS's own preparation besides) — but what the clone changed in
+        // this file is journaled metadata the ioctl does not make durable
+        // (Btrfs and XFS sync it only for a file opened `O_SYNC`), and its
+        // short end was written here as data. Both reach the disk before the
+        // one byte of the unfinished mark is cut, as any resume's writes do
+        // ([`resume_copy_through`]).
+        flush_resumed(dst_file, dst)?;
+        finish_step(dst, "length");
         dst_file
             .set_len(src_len)
             .with_context(|| format!("bringing {} to its length", dst.display()))?;
@@ -2384,7 +2536,6 @@ pub fn resume_clone_through(
                 log::debug!("Could not preserve permissions for {}", dst.display());
             }
         }
-        dst_file.sync_all()?;
         crate::remote::instrumentation::record_resume_clone(cloned);
         Ok(Some(ResumeCopyOutcome {
             total_bytes: src_len,
@@ -2392,6 +2543,8 @@ pub fn resume_clone_through(
             blocks_skipped: 0,
             blocks_transferred: 0,
             cloned: true,
+            blocks_compared: 0,
+            windows: 0,
         }))
     }
     #[cfg(not(target_os = "linux"))]
@@ -2399,6 +2552,47 @@ pub fn resume_clone_through(
         let _ = (src_file, src_len, dst_file, dst_len, dst);
         Ok(None)
     }
+}
+
+/// TRANSFER_RULINGS T3, a resume's flush: what a resume wrote to `dst`,
+/// through `file`, reaches the disk — before the file is brought to its
+/// length and stamped ([`resume_copy_through`]).
+pub(crate) fn flush_resumed(file: &File, dst: &Path) -> Result<()> {
+    finish_step(dst, "flush");
+    file.sync_all()
+        .with_context(|| format!("flushing {} to disk", dst.display()))?;
+    crate::remote::instrumentation::record_resume_flush();
+    Ok(())
+}
+
+/// Test seam (TRANSFER_RULINGS T3): each step that finishes a resumed file
+/// — `flush`, `length` — in the order it is made, by path. Production
+/// records nothing.
+pub(crate) fn finish_step(_dst: &Path, _step: &'static str) {
+    #[cfg(test)]
+    if let Ok(mut steps) = RESUME_FINISH_STEPS.lock() {
+        steps.push((_dst.to_path_buf(), _step));
+    }
+}
+
+/// The steps [`finish_step`] saw.
+#[cfg(test)]
+pub(crate) static RESUME_FINISH_STEPS: std::sync::Mutex<Vec<(std::path::PathBuf, &'static str)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The steps that finished `dst`, in order (tests).
+#[cfg(test)]
+pub(crate) fn finish_steps_of(dst: &Path) -> Vec<&'static str> {
+    RESUME_FINISH_STEPS
+        .lock()
+        .map(|steps| {
+            steps
+                .iter()
+                .filter(|(at, _)| at == dst)
+                .map(|(_, step)| *step)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Test seam (TRANSFER_RULINGS T3): the clone into `dst` asks the kernel
@@ -3904,6 +4098,11 @@ mod clone_tests {
         drop(held);
         assert!(outcome.cloned, "{outcome:?}");
         assert_eq!(
+            finish_steps_of(&dst),
+            ["flush", "length"],
+            "the clone and its short end flushed before the mark is cut"
+        );
+        assert_eq!(
             outcome.bytes_transferred, 5,
             "only the short end is written"
         );
@@ -4000,5 +4199,212 @@ mod clone_tests {
         assert!(!outcome.cloned);
         assert_eq!(std::fs::read(&dst)?, data);
         Ok(())
+    }
+}
+
+/// TRANSFER_RULINGS T3, comparing is bounded, locally: the five measured
+/// distributions, at a small block. Every system.
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    const BS: usize = 1024;
+
+    /// A source of `blocks` blocks no two of which are alike, and bytes of
+    /// the same length that match none of them.
+    fn source_and_other(blocks: usize) -> (Vec<u8>, Vec<u8>) {
+        let source = (0..blocks * BS)
+            .map(|i: usize| (i.wrapping_mul(2_654_435_761) >> 11) as u8)
+            .collect();
+        let other = (0..blocks * BS)
+            .map(|i: usize| (i.wrapping_mul(40_503) >> 7) as u8 ^ 0x5A)
+            .collect();
+        (source, other)
+    }
+
+    /// Resume `partial` toward `source`; the outcome, and the file made is
+    /// the source byte for byte.
+    fn resumed(source: &[u8], partial: &[u8]) -> ResumeCopyOutcome {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::write(&src, source).unwrap();
+        std::fs::write(&dst, partial).unwrap();
+        let mut held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&dst)
+            .unwrap();
+        let outcome = resume_copy_through(
+            &mut File::open(&src).unwrap(),
+            source.len() as u64,
+            &mut held,
+            partial.len() as u64,
+            &dst,
+            BS,
+        )
+        .unwrap();
+        drop(held);
+        assert_eq!(std::fs::read(&dst).unwrap(), source, "{outcome:?}");
+        outcome
+    }
+
+    fn first() -> u64 {
+        resume_first_window_blocks(BS)
+    }
+
+    /// A partial that is the source's beginning — what an interrupted copy
+    /// leaves — three quarters of it: compared to its end, and only the
+    /// missing quarter is written.
+    #[test]
+    fn a_partial_that_is_the_sources_beginning_is_compared_to_its_end() {
+        let (source, _) = source_and_other(256);
+        let outcome = resumed(&source, &source[..192 * BS]);
+        assert_eq!(outcome.blocks_compared, 192, "{outcome:?}");
+        assert_eq!(outcome.blocks_skipped, 192);
+        assert_eq!(
+            outcome.bytes_transferred,
+            64 * BS as u64,
+            "the missing quarter"
+        );
+    }
+
+    /// The first block matches and nothing after: the first window shows
+    /// what stands there is not this file's, the comparing stops there, and
+    /// the rest is copied whole. No more is written than a fresh copy.
+    #[test]
+    fn a_first_window_that_is_not_the_files_stops_the_comparing() {
+        let (source, other) = source_and_other(256);
+        let mut partial = other.clone();
+        partial[..BS].copy_from_slice(&source[..BS]);
+        let outcome = resumed(&source, &partial);
+        assert_eq!(outcome.blocks_compared, first(), "{outcome:?}");
+        assert_eq!(outcome.windows, 1);
+        assert_eq!(
+            outcome.blocks_skipped, 1,
+            "the block compared and matched is kept"
+        );
+        assert_eq!(outcome.bytes_transferred, 255 * BS as u64);
+        // Every block different: the same.
+        let outcome = resumed(&source, &other);
+        assert_eq!(outcome.blocks_compared, first(), "{outcome:?}");
+        assert_eq!(outcome.bytes_transferred, source.len() as u64);
+        // The first quarter different, the last three quarters the
+        // source's: the first window differs, and the rest is copied whole,
+        // matching or not.
+        let mut partial = source.clone();
+        partial[..64 * BS].copy_from_slice(&other[..64 * BS]);
+        let outcome = resumed(&source, &partial);
+        assert_eq!(outcome.blocks_compared, first(), "{outcome:?}");
+        assert_eq!(outcome.bytes_transferred, source.len() as u64);
+    }
+
+    /// The first block differs and everything after matches: the first
+    /// window is the file's, so the comparing goes on to the end, and only
+    /// the one block is written.
+    #[test]
+    fn a_first_block_that_differs_does_not_stop_the_comparing() {
+        let (source, other) = source_and_other(256);
+        let mut partial = source.clone();
+        partial[..BS].copy_from_slice(&other[..BS]);
+        let outcome = resumed(&source, &partial);
+        assert_eq!(outcome.blocks_compared, 256, "{outcome:?}");
+        assert_eq!(outcome.bytes_transferred, BS as u64);
+        assert!(outcome.windows > 1 && outcome.windows < 8, "{outcome:?}");
+    }
+
+    /// A partial whose beginning matches and whose next window does not:
+    /// the comparing stops at the window that shows it, and no block past
+    /// it is compared.
+    #[test]
+    fn the_comparing_stops_at_the_window_that_is_not_the_files() {
+        let (source, other) = source_and_other(512);
+        let kept = (first() + resume_next_window_blocks(first(), BS)) as usize;
+        let mut partial = other.clone();
+        partial[..kept * BS].copy_from_slice(&source[..kept * BS]);
+        let outcome = resumed(&source, &partial);
+        let third = resume_next_window_blocks(resume_next_window_blocks(first(), BS), BS);
+        assert_eq!(outcome.windows, 3, "{outcome:?}");
+        assert_eq!(outcome.blocks_compared, kept as u64 + third, "{outcome:?}");
+        assert_eq!(outcome.blocks_skipped, kept as u64);
+        assert_eq!(outcome.bytes_transferred, (512 - kept as u64) * BS as u64);
+    }
+
+    /// TRANSFER_RULINGS T3, a resume's flush, locally: a resume that wrote
+    /// flushes the file before it is brought to its length; one that wrote
+    /// nothing — every block matched — makes no flush. Every system.
+    ///
+    /// The case that matters most is the one with nothing to copy after
+    /// what was compared: one block that differs, rewritten where it lies,
+    /// in a file already at its length. That is the write a journal can
+    /// leave behind a finished-looking file — and a flush made only where a
+    /// rest was copied passed every other case here.
+    #[test]
+    fn a_resume_is_flushed_before_its_length_only_where_it_wrote() {
+        let (source, other) = source_and_other(64);
+        let one_block_differs = {
+            let mut partial = source.clone();
+            for byte in &mut partial[20 * BS..21 * BS] {
+                *byte ^= 0xFF;
+            }
+            partial
+        };
+        for (what, partial, flushed) in [
+            ("the beginning", source[..48 * BS].to_vec(), true),
+            ("every block different", other, true),
+            (
+                "one block different, nothing after",
+                one_block_differs,
+                true,
+            ),
+            ("the source itself", source.clone(), false),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src = tmp.path().join("src");
+            let dst = tmp.path().join("dst");
+            std::fs::write(&src, &source).unwrap();
+            std::fs::write(&dst, &partial).unwrap();
+            let mut held = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&dst)
+                .unwrap();
+            resume_copy_through(
+                &mut File::open(&src).unwrap(),
+                source.len() as u64,
+                &mut held,
+                partial.len() as u64,
+                &dst,
+                BS,
+            )
+            .unwrap();
+            drop(held);
+            assert_eq!(std::fs::read(&dst).unwrap(), source, "{what}");
+            let expected: &[&str] = if flushed {
+                &["flush", "length"]
+            } else {
+                &["length"]
+            };
+            assert_eq!(finish_steps_of(&dst), expected, "{what}");
+        }
+    }
+
+    /// The rule's numbers: a window goes on with half of it matching, not
+    /// with less, and not empty; windows grow to a bound.
+    #[test]
+    fn the_rules_numbers() {
+        assert!(resume_window_goes_on(8, 16));
+        assert!(!resume_window_goes_on(7, 16));
+        assert!(!resume_window_goes_on(0, 0));
+        assert_eq!(
+            resume_first_window_blocks(1024 * 1024),
+            RESUME_FIRST_WINDOW_BLOCKS
+        );
+        assert_eq!(resume_next_window_blocks(16, 1024 * 1024), 32);
+        assert_eq!(
+            resume_next_window_blocks(1024, 1024 * 1024),
+            RESUME_MAX_WINDOW_BLOCKS
+        );
+        assert_eq!(resume_next_window_blocks(1024, 64 * 1024 * 1024), 16);
     }
 }

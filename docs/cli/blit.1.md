@@ -667,10 +667,20 @@ before all of them.
 contents match.
 
 ### Partial files and retries
-- `--resume` — when a file is sent and a copy of it is at the destination,
-  compare the two in 1 MiB blocks by hash and write only the blocks that
-  differ. Between local paths on Linux a resume is first a clone where
-  the filesystem makes one (Btrfs, XFS): nothing is copied. A write that
+- `--resume` — when a file is sent and a copy of it, or part of one, is
+  at the destination, compare the two in 1 MiB blocks — by hash between
+  two machines, by the bytes between local paths — a window at a time: 16
+  blocks, then twice as many after each window that matched, up to 1024.
+  Where fewer than half of a window's blocks match, what stands there is
+  taken not to be this file: the comparing stops and the rest is sent
+  whole, as a copy without `--resume` sends it, so a resume sends no more
+  than starting over. (A file whose beginning differs and whose rest
+  matches is therefore sent whole.) Of what was compared, only the blocks
+  that differ are written. What a resume wrote is flushed to disk before
+  the file is called finished, which a copy without `--resume` does not
+  wait for: where a resume writes much, it takes longer than starting
+  over by that flush. Between local paths on Linux a resume is first a
+  clone where the filesystem makes one (Btrfs, XFS): nothing is copied. A write that
   fails leaves its incomplete copy in place for the next `--resume` run.
   It works between local paths, to and from a daemon, and between
   daemons. On Linux and macOS, with `--resume` a destination

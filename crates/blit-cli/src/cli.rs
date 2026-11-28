@@ -493,9 +493,11 @@ pub struct TransferArgs {
     pub delete_scope: String,
 
     // -- Reliability options: recovery + retries.
-    /// Continue eligible partial files by block-level comparison — between
-    /// local paths on Linux, by a clone where the filesystem makes one — for
-    /// local, push, pull, and remote-to-remote transfers
+    /// Continue eligible partial files by block-level comparison, a window at
+    /// a time — stopping where what stands at the destination is not the
+    /// file's, and sending the rest whole — or, between local paths on Linux,
+    /// by a clone where the filesystem makes one; for local, push, pull, and
+    /// remote-to-remote transfers
     #[arg(long, help_heading = "Reliability")]
     pub resume: bool,
     /// Discard Windows file attributes and named data streams.

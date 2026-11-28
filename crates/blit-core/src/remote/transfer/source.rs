@@ -400,6 +400,29 @@ impl OpenedSourceFile {
         }
     }
 
+    /// TRANSFER_RULINGS T3: whether the handle can go back to a block it
+    /// has read — a resume sends again the blocks it compared and found
+    /// differing. A virtual reader (a test's) cannot.
+    pub fn can_seek(&self) -> bool {
+        matches!(self, Self::Fs { .. })
+    }
+
+    /// Stand the handle at `offset` ([`Self::can_seek`]).
+    pub async fn seek_to(&mut self, offset: u64) -> std::io::Result<()> {
+        match self {
+            Self::Fs { file, .. } => {
+                use tokio::io::AsyncSeekExt as _;
+                file.seek(std::io::SeekFrom::Start(offset))
+                    .await
+                    .map(|_| ())
+            }
+            Self::Virtual { .. } => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "a virtual reader cannot go back",
+            )),
+        }
+    }
+
     /// The path the handle was opened by, when there is one.
     pub fn path(&self) -> Option<&Path> {
         match self {

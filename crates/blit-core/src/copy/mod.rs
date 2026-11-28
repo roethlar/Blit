@@ -12,11 +12,19 @@ pub(crate) use file_copy::create_regular_claimed;
 pub use file_copy::open_to_write;
 #[cfg(target_os = "linux")]
 pub(crate) use file_copy::openat2_resolving;
+pub(crate) use file_copy::resume::finish_step;
+#[cfg(test)]
+pub(crate) use file_copy::resume::finish_steps_of;
 #[cfg(target_os = "linux")]
 pub(crate) use file_copy::resume::lies_within;
 pub(crate) use file_copy::resume::open_resume_partial_claimed;
 #[cfg(unix)]
 pub(crate) use file_copy::resume::{effective_user, is_link, resolve_destination, Resolved};
+pub use file_copy::resume::{
+    resume_first_window_blocks, resume_next_window_blocks, resume_window_goes_on,
+    RESUME_FIRST_WINDOW_BLOCKS, RESUME_KEEP_SHARE, RESUME_MAX_WINDOW_BLOCKS,
+    RESUME_MAX_WINDOW_BYTES, RESUME_WINDOW_GROWTH,
+};
 pub use file_copy::resume::{Place, DEFAULT_BLOCK_SIZE, MAX_BLOCK_SIZE};
 #[cfg(all(test, unix))]
 pub(crate) use file_copy::resume::{

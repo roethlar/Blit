@@ -1776,6 +1776,9 @@ pub struct FsTransferSink {
     /// its completion: every block, the completion and a failure's
     /// cleanup go through it.
     resume_files: std::sync::Mutex<std::collections::HashMap<String, HeldPartial>>,
+    /// TRANSFER_RULINGS T3, a resume's flush: each resumed file a block has
+    /// been written to, until its completion — which flushes only those.
+    resume_written: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Successful parent-directory readiness, shared by every receive
     /// worker that owns this session sink. The map lock only protects
     /// lookup/insertion; each parent has its own async once-cell so first
@@ -1852,6 +1855,7 @@ impl FsTransferSink {
             resume_held: std::sync::Mutex::new(std::collections::HashSet::new()),
             resume_baselines: std::sync::Mutex::new(std::collections::HashMap::new()),
             resume_files: std::sync::Mutex::new(std::collections::HashMap::new()),
+            resume_written: std::sync::Mutex::new(std::collections::HashSet::new()),
             raw_names: std::sync::Mutex::new(std::collections::HashMap::new()),
             ready_parents: std::sync::Mutex::new(std::collections::HashMap::new()),
             containment: crate::path_safety::ContainedPathCache::new(),
@@ -2161,6 +2165,7 @@ impl FsTransferSink {
         permissions: u32,
         windows_metadata: Option<crate::generated::WindowsFileMetadata>,
         held: Option<HeldPartial>,
+        wrote: bool,
     ) -> Result<SinkOutcome> {
         crate::windows_metadata::prepare_destination(dst, windows_metadata.as_ref())?;
         // cr-ecm20-1, cr-ecm21-4: the file the hold holds, and no other, is
@@ -2178,13 +2183,29 @@ impl FsTransferSink {
                 None,
             ),
         };
+        // TRANSFER_RULINGS T3, a resume's flush: the blocks this record
+        // wrote are on disk before the file is cut to its length and
+        // stamped. They went into blocks and holes inside the partial's
+        // length — one byte longer than its source while unfinished — and
+        // the file is called finished by metadata alone (that byte cut, its
+        // time and mode), which a journal can commit before the data pages:
+        // after a power cut the file would have its source's length and
+        // time, hold old blocks or zeros, and be taken for up to date. (A
+        // fresh copy's record is cut to nothing first and grows, so after a
+        // power cut it is short and sent again; it is not flushed.) A record
+        // that wrote nothing — every block matched — flushes nothing.
         let finalized = async {
+            if wrote {
+                crate::copy::finish_step(dst, "flush");
+                file.sync_all()
+                    .await
+                    .with_context(|| format!("flushing {} to disk", dst.display()))?;
+                crate::remote::instrumentation::record_resume_flush();
+            }
+            crate::copy::finish_step(dst, "length");
             file.set_len(total_size)
                 .await
                 .with_context(|| format!("truncating {} to {}", dst.display(), total_size))?;
-            file.sync_all()
-                .await
-                .with_context(|| format!("syncing {}", dst.display()))?;
             Ok::<_, eyre::Report>(())
         }
         .await;
@@ -2467,6 +2488,10 @@ impl TransferSink for FsTransferSink {
             .lock()
             .expect("resume-baselines lock poisoned")
             .remove(relative_path);
+        self.resume_written
+            .lock()
+            .expect("resume-written lock poisoned")
+            .remove(relative_path);
         let _ = self.take_resume_block_failure(relative_path);
         self.forget_record(relative_path);
     }
@@ -2538,7 +2563,15 @@ impl TransferSink for FsTransferSink {
                     None => patch_file_block(&dst, offset, bytes).await,
                 };
                 match patched {
-                    Ok(outcome) => outcome,
+                    Ok(outcome) => {
+                        // TRANSFER_RULINGS T3: written to — flushed at its
+                        // completion.
+                        self.resume_written
+                            .lock()
+                            .expect("resume-written lock poisoned")
+                            .insert(relative_path.clone());
+                        outcome
+                    }
                     Err(error)
                         if !failure_is_containable(&self.dst_root, &relative_path, &error) =>
                     {
@@ -2651,6 +2684,11 @@ impl TransferSink for FsTransferSink {
                         None => SinkOutcome::failed_leaving(&relative_path, reason, left),
                     }
                 } else {
+                    let wrote = self
+                        .resume_written
+                        .lock()
+                        .expect("resume-written lock poisoned")
+                        .remove(&relative_path);
                     match self
                         .finalize_resumed_file(
                             &dst,
@@ -2659,6 +2697,7 @@ impl TransferSink for FsTransferSink {
                             permissions,
                             windows_metadata,
                             held,
+                            wrote,
                         )
                         .await
                     {
@@ -5966,43 +6005,36 @@ impl<P: Probe> TransferSink for DataPlaneSink<P> {
             // from its single control lane. The complete record carries
             // mtime+perms from the manifest header so a zero-block
             // resume still stamps metadata at the destination.
-            PreparedPayload::ResumeFile {
-                header,
-                block_size,
-                dest_hashes,
-            } => {
-                use crate::remote::transfer::resume_diff::{ResumeBlockDiff, ResumeDiffEvent};
+            PreparedPayload::ResumeFile { header, plan } => {
+                use crate::remote::transfer::resume_diff::ResumeSend;
                 let path = header.relative_path.clone();
                 let record = async {
-                    // review otp-7b-1 F1: a mostly-matching scan is a
-                    // long SILENT read+hash — arm keepalive ticks well
-                    // inside the receiver's stall window and answer each
-                    // with a zero-length BLOCK (a no-op in-place write),
-                    // so a healthy scan never reads as a stalled peer.
-                    // cr-ssc1-4 (contract v7, the in-stream carrier's
-                    // rule): a source that cannot open the file skips it
-                    // before any BLOCK goes out — a SKIP record and a
-                    // failed-file outcome, never a pipeline failure.
-                    let mut diff = match ResumeBlockDiff::open(
-                        &self.source,
-                        &header,
-                        block_size as usize,
-                        dest_hashes,
-                    )
-                    .await
-                    {
-                        Ok(diff) => diff.with_keepalive(
-                            crate::remote::transfer::stall_guard::TRANSFER_STALL_TIMEOUT / 3,
-                        ),
-                        Err(err) => {
-                            let reason = ResumeBlockDiff::skip_reason(&err);
+                    // TRANSFER_RULINGS T3: the comparing ended before this
+                    // record (the session's send half compared the
+                    // destination's hashes a window at a time, and nothing
+                    // of the file was sent meanwhile — so no long silent
+                    // scan rides this socket). cr-ssc1-4 (contract v7, the
+                    // in-stream carrier's rule): a source that could not
+                    // open or read the file skips it before any BLOCK goes
+                    // out — a SKIP record and a failed-file outcome, never a
+                    // pipeline failure.
+                    let mut diff = match plan.take() {
+                        Some(ResumeSend::Compared(diff)) => diff,
+                        Some(ResumeSend::Skipped(reason)) => {
                             session
                                 .send_skip(&header.relative_path, &reason)
                                 .await
                                 .context("sending resume skip record")?;
                             return Ok(SinkOutcome::failed(header.relative_path.clone(), reason));
                         }
+                        None => eyre::bail!(
+                            "the resume plan for '{}' was taken twice",
+                            header.relative_path
+                        ),
                     };
+                    diff.send_rest_in(
+                        crate::remote::transfer::resume_diff::RESUME_REST_PIECE_DATA_PLANE,
+                    );
                     let mut bytes_written: u64 = 0;
                     // ssc-3 (A10): a source read error or short read
                     // mid-diff closes the record FAILED (the destination
@@ -6010,20 +6042,21 @@ impl<P: Probe> TransferSink for DataPlaneSink<P> {
                     // instead of ending the session; the diff's errors are
                     // `source:`-prefixed by construction.
                     let mut failed: Option<String> = None;
+                    // TRANSFER_RULINGS T3: the next piece is read while this
+                    // one is sent, as a file record's body is.
+                    let mut spare = Vec::new();
+                    let mut current = diff.next_into(Vec::new()).await;
                     loop {
-                        match diff.next_event().await {
-                            Ok(Some(ResumeDiffEvent::Stale { offset, bytes })) => {
-                                session
-                                    .send_block(&header.relative_path, offset, bytes)
-                                    .await
-                                    .context("sending resume block")?;
+                        match current {
+                            Ok(Some((offset, bytes))) => {
+                                let (sent, next) = tokio::join!(
+                                    session.send_block(&header.relative_path, offset, &bytes),
+                                    diff.next_into(std::mem::take(&mut spare)),
+                                );
+                                sent.context("sending resume block")?;
                                 bytes_written += bytes.len() as u64;
-                            }
-                            Ok(Some(ResumeDiffEvent::KeepAlive { offset })) => {
-                                session
-                                    .send_block(&header.relative_path, offset, &[])
-                                    .await
-                                    .context("sending resume keepalive block")?;
+                                spare = bytes;
+                                current = next;
                             }
                             Ok(None) => break,
                             Err(err) => {
@@ -9880,6 +9913,74 @@ mod cr_win_1_tests {
             .unwrap();
         assert_eq!(outcome.files_failed_total, 1, "{outcome:?}");
         assert_eq!(std::fs::read(&at).unwrap(), b"somebody's", "not marked");
+    }
+
+    /// TRANSFER_RULINGS T3, a resume's flush, on the wire: a record that
+    /// wrote blocks flushes its file to disk before it is cut to its length
+    /// (and so before it is stamped); one that wrote nothing — every block
+    /// matched — makes no flush.
+    #[tokio::test]
+    async fn a_wire_resume_is_flushed_before_its_length_only_where_it_wrote() {
+        let tmp = tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let sink = FsTransferSink::new(
+            tmp.path().to_path_buf(),
+            dst.clone(),
+            FsSinkConfig {
+                resume: true,
+                ..FsSinkConfig::default()
+            },
+        );
+        let complete = |name: &str| PreparedPayload::FileBlockComplete {
+            relative_path: name.to_string(),
+            total_size: 10,
+            mtime_seconds: 1_600_000_000,
+            permissions: 0o100600,
+            windows_metadata: None,
+        };
+        // Written: one block, then the completion.
+        let written = dst.join("written.bin");
+        std::fs::write(&written, b"0123456789").unwrap();
+        sink.note_resume_baseline("written.bin", ResumeBaseline::Whole);
+        sink.hold_resume_partial("written.bin", 10).await.unwrap();
+        sink.write_payload(PreparedPayload::FileBlock {
+            relative_path: "written.bin".to_string(),
+            offset: 0,
+            bytes: b"abcdefghij".to_vec(),
+        })
+        .await
+        .unwrap();
+        let outcome = sink.write_payload(complete("written.bin")).await.unwrap();
+        assert_eq!(outcome.files_failed_total, 0, "{outcome:?}");
+        assert_eq!(std::fs::read(&written).unwrap(), b"abcdefghij");
+        assert_eq!(
+            crate::copy::finish_steps_of(&written),
+            ["flush", "length"],
+            "flushed before it is cut to its length"
+        );
+        // Nothing written: every block matched, the completion alone.
+        let matched = dst.join("matched.bin");
+        std::fs::write(&matched, b"0123456789").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&matched, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        sink.note_resume_baseline(
+            "matched.bin",
+            ResumeBaseline::Hashed(crate::moved::Version::of(
+                &std::fs::metadata(&matched).unwrap(),
+            )),
+        );
+        let outcome = sink.write_payload(complete("matched.bin")).await.unwrap();
+        assert_eq!(outcome.files_failed_total, 0, "{outcome:?}");
+        assert_eq!(std::fs::read(&matched).unwrap(), b"0123456789");
+        assert_eq!(
+            crate::copy::finish_steps_of(&matched),
+            ["length"],
+            "nothing written, nothing flushed"
+        );
     }
 
     /// cr-ecm26-6: the sink's own skip — as the public receive pipeline calls

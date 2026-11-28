@@ -18,10 +18,10 @@ use std::time::Duration;
 use blit_core::dial::DIAL_DEFAULT_STREAM_LIMIT;
 use blit_core::generated::transfer_frame::Frame;
 use blit_core::generated::{
-    session_error, BlockHashList, CapacityProfile, ComparisonMode, FileData, FileHeader,
-    FilterSpec, ManifestComplete, MirrorMode, NeedBatch, NeedComplete, NeedEntry, ResumeSettings,
-    SessionError, SessionHello, SessionOpen, SourceDone, TransferFrame, TransferRole,
-    TransferSummary,
+    session_error, BlockHashList, CapacityProfile, ComparisonMode, FileData, FileFailure,
+    FileHeader, FilterSpec, ManifestComplete, MirrorMode, NeedBatch, NeedComplete, NeedEntry,
+    ResumeSettings, ResumeWindowRequest, SessionError, SessionHello, SessionOpen, SourceDone,
+    TransferFrame, TransferRole, TransferSummary,
 };
 use blit_core::remote::transfer::source::{
     FsTransferSource, OpenedSourceFile, SourceScan, TransferSource,
@@ -954,6 +954,291 @@ async fn file_record_for_resume_flagged_path_is_protocol_violation() {
     );
 }
 
+/// TRANSFER_RULINGS T3: the five measured distributions of what stands at
+/// a resumed file's destination, at the fixtures' block, on both carriers
+/// and under both initiators: each ends byte for byte the source's, and
+/// sends no more than a fresh copy — the partial that is the source's
+/// beginning only its missing quarter, the one whose first block alone
+/// differs only that block; where the first window is not the file's, the
+/// rest goes whole.
+#[tokio::test]
+async fn a_resume_compares_a_window_at_a_time_and_sends_no_more_than_a_fresh_copy() {
+    let bs = RESUME_BS as usize;
+    let blocks = 64usize;
+    let window = blit_core::copy::resume_first_window_blocks(bs) as usize;
+    assert!(window < blocks / 2, "the fixture spans several windows");
+    let source = make_patterned(blocks * bs);
+    // Bytes that match no block of the source.
+    let other: Vec<u8> = (0..blocks * bs).map(|i| (i % 241) as u8 ^ 0xA5).collect();
+    let mut first_only = other.clone();
+    first_only[..bs].copy_from_slice(&source[..bs]);
+    let mut all_but_first = source.clone();
+    all_but_first[..bs].copy_from_slice(&other[..bs]);
+    let mut last_three_quarters = source.clone();
+    last_three_quarters[..blocks / 4 * bs].copy_from_slice(&other[..blocks / 4 * bs]);
+    let cases: Vec<(&str, Vec<u8>, u64)> = vec![
+        // What an interrupted copy leaves: the source's beginning.
+        (
+            "beginning",
+            source[..blocks * 3 / 4 * bs].to_vec(),
+            (blocks / 4 * bs) as u64,
+        ),
+        ("first block only", first_only, ((blocks - 1) * bs) as u64),
+        ("all but the first block", all_but_first, bs as u64),
+        (
+            "last three quarters",
+            last_three_quarters,
+            (blocks * bs) as u64,
+        ),
+        ("every block different", other, (blocks * bs) as u64),
+    ];
+    for (what, standing, sent) in cases {
+        for data_plane in [false, true] {
+            let src = vec![("f.bin", source.clone(), 1_600_002_000)];
+            let dst = vec![("f.bin", standing.clone(), 1_600_001_000)];
+            let (summary, _) = if data_plane {
+                assert_resume_data_plane_invariant_across_roles(&src, &dst, RESUME_BS).await
+            } else {
+                assert_resume_invariant_across_roles(&src, &dst, RESUME_BS).await
+            };
+            assert_eq!(summary.files_resumed, 1, "{what}, data plane {data_plane}");
+            assert_eq!(
+                summary.bytes_transferred, sent,
+                "{what}, data plane {data_plane}: what is sent"
+            );
+        }
+    }
+}
+
+/// A scripted SOURCE against a real destination, in a resume session over
+/// the in-stream carrier, one partial of `blocks` blocks of the source's
+/// own bytes: the peer, after the HELLO, the open, the manifest, the need
+/// and its first window.
+async fn a_destination_with_one_window_sent(
+    blocks: usize,
+) -> (
+    FrameTransport,
+    tokio::task::JoinHandle<eyre::Result<DestinationOutcome>>,
+    BlockHashList,
+    tempfile::TempDir,
+) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dst_root = tmp.path().join("dst");
+    std::fs::create_dir_all(&dst_root).unwrap();
+    let bs = RESUME_BS as usize;
+    let content = make_patterned(blocks * bs);
+    write_tree(
+        &dst_root,
+        &[("partial.bin", content.clone(), 1_600_001_500)],
+    );
+    let dest_cfg = DestinationSessionConfig {
+        hello: HelloConfig::default(),
+        endpoint: SessionEndpoint::Responder,
+        data_plane_host: None,
+        receiver_capacity: None,
+        instruments: Default::default(),
+        local_apply: None,
+    };
+    let (mut peer, dest_transport) = loopback_pair();
+    let dest = tokio::spawn(run_destination(
+        dest_cfg,
+        dest_transport,
+        DestinationTarget::Fixed(dst_root),
+    ));
+    peer.send(hello_frame()).await.unwrap();
+    assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
+    peer.send(wire(Frame::Open(resume_open(
+        TransferRole::Source,
+        RESUME_BS,
+    ))))
+    .await
+    .unwrap();
+    assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
+    let header = FileHeader {
+        relative_path: "partial.bin".into(),
+        size: (blocks * bs) as u64 + 1,
+        mtime_seconds: 1_600_001_600,
+        permissions: 0o644,
+        ..Default::default()
+    };
+    peer.send(wire(Frame::ManifestEntry(header))).await.unwrap();
+    peer.send(wire(Frame::ManifestComplete(ManifestComplete {
+        scan_complete: true,
+        ..Default::default()
+    })))
+    .await
+    .unwrap();
+    let first = loop {
+        match recv_or_panic(&mut peer).await {
+            Frame::NeedBatch(_) | Frame::NeedComplete(_) => continue,
+            Frame::BlockHashes(list) => break list,
+            other => panic!("expected need choreography, got {other:?}"),
+        }
+    };
+    (peer, dest, first, tmp)
+}
+
+/// TRANSFER_RULINGS T3: the destination's hashes come a window at a time.
+/// The first comes with the need and says there is more; a window asked
+/// for comes with the blocks asked for, from where the last ended, and no
+/// more; once the source says it has stopped, nothing more of the file is
+/// hashed or sent, and the session ends as any does.
+#[tokio::test]
+async fn a_destination_sends_the_windows_it_is_asked_for_and_no_more() {
+    let blocks = 64usize;
+    let (mut peer, dest, first, _tmp) = a_destination_with_one_window_sent(blocks).await;
+    let window = blit_core::copy::resume_first_window_blocks(RESUME_BS as usize);
+    assert_eq!(first.first_block, 0);
+    assert_eq!(
+        first.hashes.len() as u64,
+        window,
+        "the first window, no more"
+    );
+    assert!(first.more && !first.withdrawn);
+    peer.send(wire(Frame::ResumeWindow(ResumeWindowRequest {
+        relative_path: "partial.bin".into(),
+        blocks: 5,
+    })))
+    .await
+    .unwrap();
+    let second = loop {
+        match recv_or_panic(&mut peer).await {
+            Frame::BlockHashes(list) => break list,
+            Frame::NeedComplete(_) => continue,
+            other => panic!("expected the window asked for, got {other:?}"),
+        }
+    };
+    assert_eq!(second.first_block, window, "from where the last ended");
+    assert_eq!(second.hashes.len(), 5, "the blocks asked for, no more");
+    assert!(second.more && !second.withdrawn);
+    let bs = RESUME_BS as usize;
+    let content = make_patterned(blocks * bs);
+    for (i, hash) in second.hashes.iter().enumerate() {
+        let at = (window as usize + i) * bs;
+        assert_eq!(&hash[..], blake3::hash(&content[at..at + bs]).as_bytes());
+    }
+    // Stopped: the file is skipped, and the session closes.
+    peer.send(wire(Frame::ResumeWindow(ResumeWindowRequest {
+        relative_path: "partial.bin".into(),
+        blocks: 0,
+    })))
+    .await
+    .unwrap();
+    peer.send(wire(Frame::FileSkipped(FileFailure {
+        relative_path: "partial.bin".into(),
+        reason: "source: a test's".into(),
+        ..Default::default()
+    })))
+    .await
+    .unwrap();
+    peer.send(wire(Frame::SourceDone(SourceDone {})))
+        .await
+        .unwrap();
+    let summary = loop {
+        match recv_or_panic(&mut peer).await {
+            Frame::Summary(summary) => break summary,
+            Frame::NeedComplete(_) => continue,
+            other => panic!("expected the summary, got {other:?}"),
+        }
+    };
+    assert_eq!(summary.files_failed, 1);
+    dest.await.unwrap().expect("the destination completes");
+}
+
+/// TRANSFER_RULINGS T3: every window is of the file as it was looked at
+/// once, before the first was read. One changed between two windows — here
+/// written to past where the hashing stands — has its hashes withdrawn:
+/// the next list carries none, says there is no more, and that every block
+/// is to be sent.
+#[tokio::test]
+async fn a_partial_changed_between_windows_withdraws_its_hashes() {
+    let (mut peer, dest, first, tmp) = a_destination_with_one_window_sent(64).await;
+    assert!(first.more);
+    let partial = tmp.path().join("dst/partial.bin");
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&partial)
+            .unwrap();
+        file.seek(SeekFrom::Start(40 * RESUME_BS as u64)).unwrap();
+        file.write_all(b"written meanwhile").unwrap();
+        let later = filetime::FileTime::from_unix_time(1_600_009_000, 0);
+        filetime::set_file_handle_times(&file, None, Some(later)).unwrap();
+    }
+    peer.send(wire(Frame::ResumeWindow(ResumeWindowRequest {
+        relative_path: "partial.bin".into(),
+        blocks: 5,
+    })))
+    .await
+    .unwrap();
+    let second = loop {
+        match recv_or_panic(&mut peer).await {
+            Frame::BlockHashes(list) => break list,
+            Frame::NeedComplete(_) => continue,
+            other => panic!("expected the window asked for, got {other:?}"),
+        }
+    };
+    assert!(second.withdrawn, "{second:?}");
+    assert!(second.hashes.is_empty() && !second.more, "{second:?}");
+    assert_eq!(second.first_block, first.hashes.len() as u64);
+    dest.abort();
+}
+
+/// TRANSFER_RULINGS T3, fail-fast: a window asked for of a file none is
+/// awaited for, and a source done with a window it never answered, are
+/// each the peer's violation.
+#[tokio::test]
+async fn a_window_asked_for_out_of_turn_or_never_answered_is_a_violation() {
+    for never_answered in [false, true] {
+        let (mut peer, dest, first, _tmp) = a_destination_with_one_window_sent(64).await;
+        assert!(first.more);
+        if never_answered {
+            peer.send(wire(Frame::FileSkipped(FileFailure {
+                relative_path: "partial.bin".into(),
+                reason: "source: a test's".into(),
+                ..Default::default()
+            })))
+            .await
+            .unwrap();
+            peer.send(wire(Frame::SourceDone(SourceDone {})))
+                .await
+                .unwrap();
+        } else {
+            for _ in 0..2 {
+                peer.send(wire(Frame::ResumeWindow(ResumeWindowRequest {
+                    relative_path: "partial.bin".into(),
+                    blocks: 0,
+                })))
+                .await
+                .unwrap();
+            }
+        }
+        let refusal = tokio::time::timeout(SUITE_TIMEOUT, async {
+            loop {
+                match recv_or_panic(&mut peer).await {
+                    Frame::Error(e) => break e,
+                    Frame::NeedComplete(_) => continue,
+                    other => panic!("expected SessionError, got {other:?}"),
+                }
+            }
+        })
+        .await
+        .expect("the violation is answered promptly");
+        assert_eq!(
+            refusal.code,
+            session_error::Code::ProtocolViolation as i32,
+            "never answered {never_answered}: {}",
+            refusal.message
+        );
+        let dest_err = dest.await.unwrap().unwrap_err();
+        assert_eq!(
+            fault_of(&dest_err).code,
+            session_error::Code::ProtocolViolation
+        );
+    }
+}
+
 /// otp-7a fault injection: a source whose reader for one path yields
 /// only the first `limit` bytes and then EOF, provably short of the
 /// manifested size — the session's mid-record fault (the same EOF-short
@@ -1008,7 +1293,12 @@ async fn mid_resume_source_fault_is_contained_and_reported_at_both_ends() {
     // is closed FAILED instead of faulting the session. Both ends
     // COMPLETE, agree on one summary that names the file with the
     // source's reason, the partial stays partially patched in place
-    // (in-place model) and is NOT stamped as converged.
+    // (in-place model) and is NOT stamped as converged. TRANSFER_RULINGS
+    // T3: the source compares before it sends, so the fault is made to come
+    // while it SENDS — what stands there is block 0 alone, compared and
+    // stale, and blocks 1 and 2 are sent after it as a fresh copy sends
+    // them (a fault while it compares skips the file, untouched:
+    // `source_side_containment`'s resume guards).
     let bs = RESUME_BS as usize;
     let content = make_patterned(3 * bs);
     for initiator_role in [TransferRole::Source, TransferRole::Destination] {
@@ -1021,12 +1311,9 @@ async fn mid_resume_source_fault_is_contained_and_reported_at_both_ends() {
             &src_root,
             &[("partial.bin", content.clone(), 1_600_001_100)],
         );
-        // Every dest block is stale, so the source starts sending block
-        // records immediately; its reader dies mid-block-2.
-        write_tree(
-            &dst_root,
-            &[("partial.bin", vec![0x11; content.len()], 1_600_001_000)],
-        );
+        // The one dest block is stale, so the source's record sends it and
+        // then the rest; its reader dies mid-block-2.
+        write_tree(&dst_root, &[("partial.bin", vec![0x11; bs], 1_600_001_000)]);
 
         let open = resume_open(initiator_role, RESUME_BS);
         let (source_endpoint, dest_endpoint) = match initiator_role {
@@ -1095,8 +1382,8 @@ async fn mid_resume_source_fault_is_contained_and_reported_at_both_ends() {
             "the first stale block must have landed before the fault \
              (initiator {initiator_role:?})"
         );
-        assert_eq!(
-            patched[bs], 0x11,
+        assert!(
+            patched[bs..].iter().all(|&b| b == 0),
             "no byte past the faulted block may land (initiator {initiator_role:?})"
         );
         let stamped = std::fs::metadata(&partial)
@@ -1151,6 +1438,7 @@ async fn block_hashes_without_a_held_resume_need_fault_the_source() {
         relative_path: "real.txt".into(),
         block_size: RESUME_BS,
         hashes: Vec::new(),
+        ..Default::default()
     })))
     .await
     .unwrap();
@@ -2824,6 +3112,84 @@ async fn a_peer_that_writes_one_file_under_two_names_is_refused() {
             std::fs::read(dst_root.join("a.txt")).unwrap(),
             b"theirs",
             "nothing is written on a refused handshake"
+        );
+    }
+}
+
+/// TRANSFER_RULINGS T3: the resume exchange changed at contract 37 —
+/// comparing is bounded, the destination's hashes coming a window at a
+/// time, each later one only when the source asks for it. A peer of contract
+/// 36 would hash a whole partial before the source sent anything, and could
+/// neither send nor answer a window. At either end it is refused at HELLO,
+/// and nothing at the destination is touched.
+#[tokio::test]
+async fn a_peer_that_hashes_a_whole_partial_first_is_refused() {
+    let contract = std::hint::black_box(CONTRACT_VERSION);
+    assert!(
+        contract >= 37,
+        "a resume's comparing is bounded since contract 37, not {contract}"
+    );
+    for older in [TransferRole::Source, TransferRole::Destination] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_root = tmp.path().join("src");
+        let dst_root = tmp.path().join("dst");
+        write_tree(
+            &src_root,
+            &[("a.txt", b"source, whole".to_vec(), 1_600_000_000)],
+        );
+        write_tree(&dst_root, &[("a.txt", b"source".to_vec(), 1_600_000_100)]);
+        let version_of = |end: TransferRole| if end == older { 36 } else { contract };
+        let source_cfg = SourceSessionConfig {
+            instruments: Default::default(),
+            hello: HelloConfig {
+                build_id: HelloConfig::default().build_id,
+                contract_version: version_of(TransferRole::Source),
+            },
+            endpoint: SessionEndpoint::initiator(resume_open(TransferRole::Source, RESUME_BS)),
+            plan_options: PlanOptions::default(),
+            data_plane_host: None,
+        };
+        let dest_cfg = DestinationSessionConfig {
+            hello: HelloConfig {
+                build_id: HelloConfig::default().build_id,
+                contract_version: version_of(TransferRole::Destination),
+            },
+            endpoint: SessionEndpoint::Responder,
+            data_plane_host: None,
+            receiver_capacity: None,
+            instruments: Default::default(),
+            local_apply: None,
+        };
+        let (a, b) = loopback_pair();
+        let source = Arc::new(FsTransferSource::new(src_root.clone()));
+        let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
+            tokio::join!(
+                run_source(source_cfg, a, source),
+                run_destination(dest_cfg, b, DestinationTarget::Fixed(dst_root.clone())),
+            )
+        })
+        .await
+        .unwrap();
+        for (end, err) in [
+            ("source", source_result.unwrap_err()),
+            ("destination", dest_result.err().unwrap()),
+        ] {
+            let fault = fault_of(&err);
+            assert_eq!(
+                fault.code,
+                session_error::Code::BuildMismatch,
+                "{end} refuses a peer of contract 36 (older end {older:?})"
+            );
+            assert!(
+                fault.message.contains("v36"),
+                "{end} names the older contract: {}",
+                fault.message
+            );
+        }
+        assert_eq!(
+            std::fs::read(dst_root.join("a.txt")).unwrap(),
+            b"source",
+            "the partial is not touched on a refused handshake"
         );
     }
 }

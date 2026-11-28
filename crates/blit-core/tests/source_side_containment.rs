@@ -1824,87 +1824,111 @@ fn resume_open_for(initiator_role: TransferRole, carrier: Carrier) -> SessionOpe
     }
 }
 
+/// TRANSFER_RULINGS T3: the source compares before it sends, so a fault is
+/// met in one of two places, and both are this file's alone. While it
+/// COMPARES (what stands there is the file's length, every block stale, the
+/// fault inside block 1): nothing of the file has been sent — it is skipped,
+/// and the partial is left exactly as it was. While it SENDS (what stands
+/// there is block 0 alone, compared and stale, so blocks 1 and 2 are sent
+/// as a fresh copy sends them and the fault comes among them): the record
+/// is closed FAILED — block 0 landed, nothing past the faulted block, the
+/// partial held one byte longer than its source and not stamped. (It was
+/// one case, the record's, before T3.)
 async fn assert_resume_fault_contained(carrier: Carrier, fault: Fault, reason_prefix: &str) {
     let bs = RESUME_BS as usize;
     let content = patterned(3 * bs, 9);
     const DST_MTIME: i64 = 1_600_001_000;
     const SRC_MTIME: i64 = 1_600_001_100;
-    for initiator_role in [TransferRole::Source, TransferRole::Destination] {
-        let tmp = tempfile::tempdir().unwrap();
-        let src_root = tmp.path().join("src");
-        let dst_root = tmp.path().join("dst");
-        std::fs::create_dir_all(&src_root).unwrap();
-        std::fs::create_dir_all(&dst_root).unwrap();
-        write_tree(
-            &src_root,
-            &[
-                ("partial.bin", content.clone(), SRC_MTIME),
-                ("ok1.bin", patterned(BIG, 1), 1_600_000_001),
-            ],
-        );
-        // Every dest block is stale, so the source sends block records
-        // immediately; its reader fails inside block 2.
-        write_tree(
-            &dst_root,
-            &[("partial.bin", vec![0x11; content.len()], DST_MTIME)],
-        );
-        let source: Arc<dyn TransferSource> = Arc::new(FaultySource {
-            inner: FsTransferSource::new(src_root.clone()),
-            faults: HashMap::from([("partial.bin", fault)]),
-        });
-        let (sr, dr) = run_with(
-            resume_open_for(initiator_role, carrier),
-            carrier,
-            source,
-            dst_root.clone(),
-        )
-        .await;
-        let summary = sr.unwrap_or_else(|e| {
-            panic!("source must complete ({carrier:?}, init {initiator_role:?}): {e:#}")
-        });
-        let dest = dr.unwrap_or_else(|e| {
-            panic!("destination must complete ({carrier:?}, init {initiator_role:?}): {e:#}")
-        });
-        assert_eq!(summary, dest.summary, "both ends agree ({carrier:?})");
-        assert_eq!(summary.files_failed, 1, "the resumed file fails once");
-        assert_eq!(summary.files_resumed, 0, "a failed resume is not a resume");
-        assert_eq!(summary.files_transferred, 1, "the other file lands");
-        assert_eq!(summary.failures[0].relative_path, "partial.bin");
-        assert!(
-            summary.failures[0].reason.starts_with(reason_prefix),
-            "reason must be the source's ({carrier:?}): {}",
-            summary.failures[0].reason
-        );
-        // In-place model: block 0 landed before the fault, nothing past
-        // it, and the partial is NOT stamped as converged.
-        let partial = dst_root.join("partial.bin");
-        let patched = std::fs::read(&partial).unwrap();
-        assert_eq!(
-            &patched[..bs],
-            &content[..bs],
-            "block 0 landed ({carrier:?})"
-        );
-        assert_eq!(
-            patched[bs], 0x11,
-            "nothing past the faulted block lands ({carrier:?})"
-        );
-        // cr-win-1: the partial is the source's size here and its mtime
-        // the write time, so at the source's size every later compare
-        // would take it for finished. It is held one byte longer.
-        assert_eq!(
-            patched.len(),
-            content.len() + 1,
-            "the interrupted partial is held off the source's size ({carrier:?}, init {initiator_role:?})"
-        );
-        // The in-place block write itself bumps the OS mtime; what must
-        // NOT happen is the finalisation stamp that would make the next
-        // compare call this partial converged (the source's mtime).
-        assert_ne!(
-            mtime_seconds(&partial),
-            SRC_MTIME,
-            "a failed resume must not stamp the partial as converged ({carrier:?}, init {initiator_role:?})"
-        );
-        assert_eq!(collect_tree(&dst_root)["ok1.bin"], patterned(BIG, 1));
+    for while_comparing in [true, false] {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let what = format!(
+                "{carrier:?}, init {initiator_role:?}, {}",
+                if while_comparing {
+                    "comparing"
+                } else {
+                    "sending"
+                }
+            );
+            let tmp = tempfile::tempdir().unwrap();
+            let src_root = tmp.path().join("src");
+            let dst_root = tmp.path().join("dst");
+            std::fs::create_dir_all(&src_root).unwrap();
+            std::fs::create_dir_all(&dst_root).unwrap();
+            write_tree(
+                &src_root,
+                &[
+                    ("partial.bin", content.clone(), SRC_MTIME),
+                    ("ok1.bin", patterned(BIG, 1), 1_600_000_001),
+                ],
+            );
+            let standing = if while_comparing {
+                vec![0x11; content.len()]
+            } else {
+                vec![0x11; bs]
+            };
+            write_tree(&dst_root, &[("partial.bin", standing.clone(), DST_MTIME)]);
+            let source: Arc<dyn TransferSource> = Arc::new(FaultySource {
+                inner: FsTransferSource::new(src_root.clone()),
+                faults: HashMap::from([("partial.bin", fault)]),
+            });
+            let (sr, dr) = run_with(
+                resume_open_for(initiator_role, carrier),
+                carrier,
+                source,
+                dst_root.clone(),
+            )
+            .await;
+            let summary = sr.unwrap_or_else(|e| panic!("source must complete ({what}): {e:#}"));
+            let dest = dr.unwrap_or_else(|e| panic!("destination must complete ({what}): {e:#}"));
+            assert_eq!(summary, dest.summary, "both ends agree ({what})");
+            assert_eq!(
+                summary.files_failed, 1,
+                "the resumed file fails once ({what})"
+            );
+            assert_eq!(summary.files_resumed, 0, "a failed resume is not a resume");
+            assert_eq!(
+                summary.files_transferred, 1,
+                "the other file lands ({what})"
+            );
+            assert_eq!(summary.failures[0].relative_path, "partial.bin");
+            assert!(
+                summary.failures[0].reason.starts_with(reason_prefix),
+                "reason must be the source's ({what}): {}",
+                summary.failures[0].reason
+            );
+            let partial = dst_root.join("partial.bin");
+            let patched = std::fs::read(&partial).unwrap();
+            if while_comparing {
+                assert_eq!(patched, standing, "nothing of the file was sent ({what})");
+                assert_eq!(mtime_seconds(&partial), DST_MTIME, "untouched ({what})");
+            } else {
+                // In-place model: block 0 landed before the fault, nothing
+                // past it, and the partial is NOT stamped as converged.
+                assert_eq!(&patched[..bs], &content[..bs], "block 0 landed ({what})");
+                assert!(
+                    patched[bs..].iter().all(|&b| b == 0),
+                    "nothing past the faulted block lands ({what})"
+                );
+                // cr-win-1: the partial is the source's size here and its
+                // mtime the write time, so at the source's size every later
+                // compare would take it for finished. It is held one byte
+                // longer.
+                assert_eq!(
+                    patched.len(),
+                    content.len() + 1,
+                    "the interrupted partial is held off the source's size ({what})"
+                );
+                // The in-place block write itself bumps the OS mtime; what
+                // must NOT happen is the finalisation stamp that would make
+                // the next compare call this partial converged.
+                assert_ne!(
+                    mtime_seconds(&partial),
+                    SRC_MTIME,
+                    "a failed resume must not stamp the partial as converged ({what})"
+                );
+            }
+            assert_eq!(collect_tree(&dst_root)["ok1.bin"], patterned(BIG, 1));
+        }
     }
 }
 

@@ -672,6 +672,12 @@ holding one entry.
 
 ### Fixes
 
+- `--resume` hashed all of what stood at the destination before anything
+  was sent — and where that was not the file's, sent everything anyway. It
+  now compares a window at a time and stops where a window is not the
+  file's, sending the rest whole: a resume sends no more than starting
+  over. A file whose beginning differs and whose rest matches is now sent
+  whole. Protocol v37: a command or daemon of v36 is refused.
 - A local `--resume` compared and rewrote where a plain copy cloned, and
   took twenty times as long on a filesystem that clones. On Linux a
   resume is now first a clone where the filesystem makes one.

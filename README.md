@@ -13,7 +13,7 @@ Blit delivers a high-performance, extensible file enumeration, planning, transfe
 - **Nothing a single file does ends the run**
   A file that fails on its own — locked, vanished, changed while being read, or not writable at the destination — is reported by name and the rest of the run lands. `--retries N` (`-R`, default 1) re-scans and retries exactly those files at the end of the run after `--retry-wait S` seconds (`-W`, default 30), robocopy-style. A run that completes with per-file failures exits `2` and names them; `--retry N`/`--wait S` re-run the whole transfer after a transient failure, re-applying the selected comparison so complete files skip.
 - **Resumable Transfers**
-  With `--resume`, eligible partial files continue through block-level Blake3 comparison across local, push, pull, and remote-to-remote transfers.
+  With `--resume`, eligible partial files continue: compared a window of blocks at a time, stopping where what stands at the destination is not the file's and sending the rest whole, so a resume sends no more than starting over — across local, push, pull, and remote-to-remote transfers; a local resume on Linux is a clone where the filesystem makes one.
 - **Job logs, run records and saved jobs**
   Every run writes a compressed JSON log and a run record on each machine involved, under one job ID. `blit jobs list|log|watch|cancel|save|export|run|retry|delete` read, re-run and retry them; `--save <name>`, `--export <file>` and `--detach` on transfers. Each machine keeps its newest 50 (`[jobs] keep`).
 - **Comparison you choose**
@@ -96,7 +96,7 @@ The 1.0.0 crates.io packages are published separately after the release tag. The
 older 0.1.2 crates on crates.io predate the protocol gate and refuse
 every peer; update them. Remote transfers require both peers to speak
 the same protocol contract version (`blit scan` prints it as
-`Protocol: v36`; `--json` names it `contract_version`). Any two builds of
+`Protocol: v37`; `--json` names it `contract_version`). Any two builds of
 the same release do, whatever channel installed them; a peer on a
 different contract is refused at session open with both versions named.
 

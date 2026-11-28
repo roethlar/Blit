@@ -4235,6 +4235,7 @@ mod tests {
         let compare = crate::manifest::CompareOptions::default();
         let mut needed_paths = Vec::new();
         let mut need_batch_seq = 0;
+        let mut resume_windows = std::collections::HashMap::new();
         let ask = super::super::diff_chunk_and_send_needs(
             &mut transport,
             &sink,
@@ -4255,6 +4256,7 @@ mod tests {
             &mut need_batch_seq,
             &repair,
             &dir_stats,
+            &mut resume_windows,
         );
         let mut released = None;
         let slow_destination = async {

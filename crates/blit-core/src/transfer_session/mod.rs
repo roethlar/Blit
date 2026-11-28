@@ -47,8 +47,8 @@ use crate::generated::{
     session_error, BlockHashList, BlockTransfer, BlockTransferComplete, CapacityProfile,
     ComparisonMode, DataPlaneResize, DataPlaneResizeAck, DataPlaneResizeOp, FileData, FileHeader,
     FilterSpec, ManifestComplete, ManifestPruned, MirrorMode, NeedBatch, NeedComplete, NeedEntry,
-    SessionAccept, SessionError, SessionHello, SessionOpen, SourceDone, TarShardComplete,
-    TarShardHeader, TransferFrame, TransferRole, TransferSummary,
+    ResumeWindowRequest, SessionAccept, SessionError, SessionHello, SessionOpen, SourceDone,
+    TarShardComplete, TarShardHeader, TransferFrame, TransferRole, TransferSummary,
 };
 use crate::manifest::{header_transfer_status, CompareMode, CompareOptions, FileFacts, FileStatus};
 use crate::remote::transfer::diff_planner;
@@ -300,7 +300,29 @@ use transport::{FrameRx, FrameTransport, FrameTx};
 /// that entry's failure (cr-r49-1, cr-r49-4, scan-entry-look-ends-run); and
 /// why a daemon-to-daemon transfer could not start crosses as a field
 /// (`DelegatedPullError.transport_failure`, cr-r49-5).
-pub const CONTRACT_VERSION: u32 = 36;
+/// v37: the resume exchange changed (TRANSFER_RULINGS T3) — comparing is
+/// bounded. The destination's hashes of what stands at a resumed file's name
+/// come a window at a time (`BlockHashList.first_block`, `more`,
+/// `withdrawn`): the first with the need, each later one only when the
+/// source asks for it (`ResumeWindowRequest`, a new frame), and after each
+/// window the source chooses to go on or to stop and send the rest as a
+/// fresh copy would; the destination hashes nothing the source has not
+/// asked for. A peer of contract 36 hashes the whole partial before the
+/// source sends anything, sends no window it is not asked for and could not
+/// read the request, so the two are refused each other before anything is
+/// written. And the same raise marks what changed after 36 was set: a
+/// session's end records what stood at each failed entry's place, and a
+/// retry holds each entry to it — `TransferSummary.failed_paths_place`,
+/// `DelegatedPullSummary.failed_paths_place`, `FilterSpec.retry_places`
+/// (`FailedPlace`, `RetryPlace`, `PlaceKind`; tr-t2c) — with the places
+/// list at 128 KiB and the clash list at 384 KiB, so that a summary with
+/// every list full fits its frame (tr-t2e); a source's files are read
+/// beneath the root it holds, and a link met on the way is that file's
+/// failure (tf-2a, tf-2d); a destination's writer that meets a link come to
+/// an entry's place since the comparison fails that entry alone, where it
+/// ended the session (tf-2b); and a mirror removes each entry by its name
+/// in the directory that holds it (tf-2c).
+pub const CONTRACT_VERSION: u32 = 37;
 
 /// cr-g3fix6-2: ceiling on one `ManifestPruned` frame's encoded paths. The
 /// pruned set scales with the excluded entries, so it rides as many frames
@@ -930,6 +952,7 @@ fn frame_name(f: &Option<Frame>) -> &'static str {
         Some(Frame::FileSkipped(_)) => "FileSkipped",
         Some(Frame::FileEnd(_)) => "FileEnd",
         Some(Frame::ManifestPruned(_)) => "ManifestPruned",
+        Some(Frame::ResumeWindow(_)) => "ResumeWindowRequest",
         None => "empty frame",
     }
 }
@@ -2344,12 +2367,57 @@ fn not_landed(summary: &TransferSummary) -> Option<Vec<Vec<u8>>> {
 
 /// otp-7a: the send half's resume bookkeeping. A resume-flagged need is
 /// HELD until its `BlockHashList` arrives (the contract's strict
-/// ordering — the source must not send a byte of that file first); the
-/// correlated pair then queues for the block phase.
+/// ordering — the source must not send a byte of that file first).
+/// TRANSFER_RULINGS T3: each list that arrives is ACTED on by the send half
+/// — compared — and the file is then either COMPARING (a further window
+/// asked for and awaited) or READY for its block phase with what the
+/// comparing came to.
 #[derive(Default)]
 struct ResumeSendState {
     held: HashMap<String, FileHeader>,
-    ready: Vec<(FileHeader, BlockHashList)>,
+    /// Lists arrived and not yet compared: the header with a file's first.
+    arrived: Vec<(Option<FileHeader>, BlockHashList)>,
+    comparing: HashMap<String, ResumeComparing>,
+    ready: Vec<(FileHeader, crate::remote::transfer::resume_diff::ResumePlan)>,
+}
+
+impl ResumeSendState {
+    /// Nothing of the resume exchange is left to wait for or to act on.
+    fn settled(&self) -> bool {
+        self.arrived.is_empty() && self.comparing.is_empty()
+    }
+}
+
+/// TRANSFER_RULINGS T3: the most resumed files the source has opened and not
+/// yet handed to their records — compared, or waiting for a window — so a
+/// run resuming thousands of files holds a bounded number of descriptors
+/// and buffers. A file's first window waits, as it came, until one of them
+/// is handed on.
+const MAX_RESUMES_IN_HAND: usize = 32;
+
+/// The most resumed files a source of this test process has had in hand.
+#[cfg(test)]
+static MOST_RESUMES_IN_HAND: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// TRANSFER_RULINGS T3: one resumed file the source is comparing, between
+/// the window it asked for and that window's arrival.
+struct ResumeComparing {
+    header: FileHeader,
+    block_size: u32,
+    diff: crate::remote::transfer::resume_diff::ResumeBlockDiff,
+    /// The blocks the last request asked for.
+    asked: u64,
+    /// The asked window has not arrived yet: a second list is the peer's
+    /// violation.
+    awaiting: bool,
+    /// Hashes the destination has sent for the file.
+    hashes_received: u64,
+    /// The blocks of what stands there the destination can hash in all.
+    blocks_held: u64,
+    /// A source failure met while hashing ahead: the file is skipped with
+    /// it once the asked window arrives.
+    failed: Option<String>,
 }
 
 struct SourceResizeState {
@@ -2935,8 +3003,45 @@ async fn source_send_half(
                 }
                 continue;
             }
+            if !resume.arrived.is_empty() {
+                // TRANSFER_RULINGS T3: compare each window that has come,
+                // and go on or stop. Raced against the peer's framed fault
+                // as the record sends are (review otp-8 F1).
+                let arrived = std::mem::take(&mut resume.arrived);
+                let mut waiting = Vec::new();
+                let mut acted = false;
+                for (header, list) in arrived {
+                    // A later window always; a first only while fewer than
+                    // the most are in hand.
+                    if header.is_some()
+                        && resume.comparing.len() + resume.ready.len() >= MAX_RESUMES_IN_HAND
+                    {
+                        waiting.push((header, list));
+                        continue;
+                    }
+                    acted = true;
+                    tokio::select! {
+                        biased;
+                        fault = peer_fault_signalled(&mut fault_signal) => {
+                            return Err(eyre::Report::new(fault));
+                        }
+                        res = advance_resume_comparison(tx, &source, &mut resume, header, list) => {
+                            res?;
+                        }
+                    }
+                    #[cfg(test)]
+                    MOST_RESUMES_IN_HAND.fetch_max(
+                        resume.comparing.len() + resume.ready.len(),
+                        Ordering::SeqCst,
+                    );
+                }
+                resume.arrived = waiting;
+                if acted {
+                    continue;
+                }
+            }
             if !resume.ready.is_empty() {
-                // The block phase for correlated (need, hash-list) pairs.
+                // The block phase for compared resume needs.
                 // Data plane (otp-7b): each pair becomes ONE composite
                 // ResumeFile work item, so one pipeline worker runs the
                 // whole record on one socket — strict per-file serialization
@@ -2947,11 +3052,7 @@ async fn source_send_half(
                     Some(dp) => {
                         let payloads = ready
                             .into_iter()
-                            .map(|(header, hashes)| TransferPayload::ResumeFile {
-                                header,
-                                block_size: hashes.block_size,
-                                dest_hashes: hashes.hashes,
-                            })
+                            .map(|(header, plan)| TransferPayload::ResumeFile { header, plan })
                             .collect();
                         queue_payloads_while_servicing_events(
                             payloads,
@@ -2970,16 +3071,16 @@ async fn source_send_half(
                         // break a cancel also causes (otp-4b-3 review F1).
                     }
                     None => {
-                        for (header, hashes) in ready {
+                        for (header, plan) in ready {
                             let prepared = tokio::select! {
                                 biased;
                                 fault = peer_fault_signalled(&mut fault_signal) => {
                                     return Err(eyre::Report::new(fault));
                                 }
-                                prepared = prepare_in_stream_resume(&source, header, hashes) => prepared?,
+                                prepared = prepare_in_stream_resume(&source, header, plan) => prepared?,
                             };
-                            let (header, block_size, dest_hashes) = match prepared {
-                                InStreamResumePrepared::Ready(h, b, d) => (h, b, d),
+                            let (header, plan) = match prepared {
+                                InStreamResumePrepared::Ready(h, p) => (h, p),
                                 // ssc-4 (D-E): hydration failed — skip the
                                 // resume grant before any block goes out.
                                 InStreamResumePrepared::Skipped(failure) => {
@@ -3013,10 +3114,8 @@ async fn source_send_half(
                                 }
                                 res = send_resume_block_records(
                                     tx,
-                                    &source,
                                     &header,
-                                    block_size,
-                                    dest_hashes,
+                                    plan,
                                     instruments.progress.as_ref(),
                                 ) => {
                                     res.map_err(|e| tag_path(e, &header.relative_path))?;
@@ -3027,7 +3126,10 @@ async fn source_send_half(
                 }
                 continue;
             }
-            if need_complete {
+            // TRANSFER_RULINGS T3: demand is complete only once every
+            // resumed file's comparing has ended — a window asked for is
+            // still to come.
+            if need_complete && resume.settled() {
                 break;
             }
             wait_for_source_input(
@@ -3231,7 +3333,7 @@ async fn drain_ready_source_events(
         // Shutdown closes/drains the proposal channel and settles it
         // unchanged. Sending it here would cross a resize after demand was
         // already terminal merely because both events became ready together.
-        if *need_complete && pending.is_empty() && resume.ready.is_empty() {
+        if *need_complete && pending.is_empty() && resume.ready.is_empty() && resume.settled() {
             break;
         }
         if let Ok(event) = events.try_recv() {
@@ -3424,12 +3526,27 @@ async fn process_source_event(
                     ),
                 )));
             }
-            match resume.held.remove(&list.relative_path) {
-                Some(header) => {
-                    resume.ready.push((header, list));
+            if let Some(header) = resume.held.remove(&list.relative_path) {
+                resume.arrived.push((Some(header), list));
+                return Ok(());
+            }
+            // TRANSFER_RULINGS T3: a later window, only in answer to the
+            // request this end made for it, and only once.
+            match resume.comparing.get_mut(&list.relative_path) {
+                Some(comparing) if comparing.awaiting => {
+                    if list.block_size != comparing.block_size {
+                        return Err(eyre::Report::new(SessionFault::protocol_violation(
+                            format!(
+                                "BlockHashList for '{}' changed its block_size from {} to {}",
+                                list.relative_path, comparing.block_size, list.block_size
+                            ),
+                        )));
+                    }
+                    comparing.awaiting = false;
+                    resume.arrived.push((None, list));
                     Ok(())
                 }
-                None => Err(eyre::Report::new(SessionFault::protocol_violation(
+                _ => Err(eyre::Report::new(SessionFault::protocol_violation(
                     format!(
                         "BlockHashList for '{}' without a held resume need",
                         list.relative_path
@@ -4370,33 +4487,22 @@ fn tar_payload_shape(payloads: &[TransferPayload]) -> (usize, usize) {
     })
 }
 
-/// Hydrate an in-stream resume header while moving the destination hash list
-/// through the shared payload-preparation hook. The data-plane path already
-/// consumes the same composite payload directly; returning all three parts
-/// lets the in-stream path reuse the hash allocation instead of cloning it
-/// solely to recover the hydrated header.
+/// Hydrate an in-stream resume header through the shared payload-preparation
+/// hook, carrying what its comparing came to (TRANSFER_RULINGS T3) through
+/// untouched — the data-plane path consumes the same composite payload
+/// directly.
 async fn prepare_in_stream_resume(
     source: &Arc<dyn TransferSource>,
     header: FileHeader,
-    hashes: BlockHashList,
+    plan: crate::remote::transfer::resume_diff::ResumePlan,
 ) -> Result<InStreamResumePrepared> {
     let prepared = source
-        .prepare_payload(TransferPayload::ResumeFile {
-            header,
-            block_size: hashes.block_size,
-            dest_hashes: hashes.hashes,
-        })
+        .prepare_payload(TransferPayload::ResumeFile { header, plan })
         .await?;
     match prepared {
-        PreparedPayload::ResumeFile {
-            header,
-            block_size,
-            dest_hashes,
-        } => Ok(InStreamResumePrepared::Ready(
-            header,
-            block_size,
-            dest_hashes,
-        )),
+        PreparedPayload::ResumeFile { header, plan } => {
+            Ok(InStreamResumePrepared::Ready(header, plan))
+        }
         // ssc-4 (D-E): hydration failed for this resume-flagged file —
         // the caller skips it (Granted(resume) → Failed at the
         // destination) instead of faulting the session.
@@ -4409,8 +4515,152 @@ async fn prepare_in_stream_resume(
 
 /// [`prepare_in_stream_resume`]'s per-file outcome (ssc-4).
 enum InStreamResumePrepared {
-    Ready(FileHeader, u32, Vec<Vec<u8>>),
+    Ready(FileHeader, crate::remote::transfer::resume_diff::ResumePlan),
     Skipped(crate::remote::transfer::sink::FileFailure),
+}
+
+/// TRANSFER_RULINGS T3: act on one window of a resumed file's hashes that
+/// has come — the file's first, with its `header`, or the one this end
+/// asked for. The window is compared with the source's own blocks, and the
+/// comparing goes on — the next window asked for, and the source's own
+/// blocks of it hashed while the destination hashes its — only while the
+/// window shows that what stands there is this file's
+/// ([`crate::copy::file_copy::resume::resume_window_goes_on`]). Otherwise,
+/// or at the end of what the destination has, it stops: the destination is
+/// told (where it has more), and the file goes to its block phase with
+/// what was compared. A source that cannot open or read the file stops it
+/// as well, and the file is skipped with its reason — nothing of it was
+/// sent.
+async fn advance_resume_comparison(
+    tx: &mut Box<dyn FrameTx>,
+    source: &Arc<dyn TransferSource>,
+    resume: &mut ResumeSendState,
+    header: Option<FileHeader>,
+    list: BlockHashList,
+) -> Result<()> {
+    use crate::copy::{
+        resume_first_window_blocks, resume_next_window_blocks, resume_window_goes_on,
+    };
+    use crate::remote::transfer::resume_diff::{ResumeBlockDiff, ResumePlan};
+    let path = list.relative_path.clone();
+    let block_size = list.block_size as usize;
+    let first = header.is_some();
+    let mut comparing = match header {
+        Some(header) => match ResumeBlockDiff::open(source, &header, block_size).await {
+            Ok(diff) => ResumeComparing {
+                header,
+                block_size: list.block_size,
+                diff,
+                asked: resume_first_window_blocks(block_size).max(list.hashes.len() as u64),
+                awaiting: false,
+                hashes_received: 0,
+                blocks_held: list.blocks_held,
+                failed: None,
+            },
+            Err(err) => {
+                if list.more {
+                    send_window_request(tx, &path, 0).await?;
+                }
+                resume.ready.push((
+                    header,
+                    ResumePlan::skipped(ResumeBlockDiff::skip_reason(&err)),
+                ));
+                return Ok(());
+            }
+        },
+        None => resume.comparing.remove(&path).ok_or_else(|| {
+            eyre::Report::new(SessionFault::internal(format!(
+                "no comparing for the window of '{path}'"
+            )))
+        })?,
+    };
+    let violation = |message: String| eyre::Report::new(SessionFault::protocol_violation(message));
+    if list.hashes.len() as u64 > comparing.asked && !first {
+        return Err(violation(format!(
+            "BlockHashList for '{path}' carries {} hashes; {} were asked for",
+            list.hashes.len(),
+            comparing.asked
+        )));
+    }
+    if list.first_block != comparing.diff.compared_blocks() {
+        return Err(violation(format!(
+            "BlockHashList for '{path}' begins at block {}; the comparing stands at {}",
+            list.first_block,
+            comparing.diff.compared_blocks()
+        )));
+    }
+    if list.withdrawn && (first || list.more || !list.hashes.is_empty()) {
+        return Err(violation(format!(
+            "BlockHashList for '{path}' withdraws what it cannot: a first window, \
+             or one with hashes or more to come"
+        )));
+    }
+    comparing.hashes_received += list.hashes.len() as u64;
+    let verdict = match comparing.failed.take() {
+        Some(reason) => Err(reason),
+        None if list.withdrawn => {
+            comparing.diff.withdraw();
+            Ok(None)
+        }
+        None => comparing
+            .diff
+            .compare_window(&list.hashes)
+            .await
+            .map(Some)
+            .map_err(|err| err.to_string()),
+    };
+    let goes_on = match &verdict {
+        Ok(Some(window)) => {
+            list.more
+                && !comparing.diff.at_end()
+                && resume_window_goes_on(window.matched, window.compared)
+        }
+        Ok(None) | Err(_) => false,
+    };
+    if goes_on {
+        // Never more than the destination has left to hash.
+        let left = comparing
+            .blocks_held
+            .saturating_sub(comparing.diff.compared_blocks());
+        let next = resume_next_window_blocks(comparing.asked, block_size).min(left.max(1));
+        send_window_request(tx, &path, next).await?;
+        comparing.asked = next;
+        comparing.awaiting = true;
+        // The source's own next blocks are hashed while the destination
+        // hashes its: they are compared once its window comes.
+        if let Err(err) = comparing.diff.read_ahead(next).await {
+            comparing.failed = Some(err.to_string());
+        }
+        resume.comparing.insert(path, comparing);
+        return Ok(());
+    }
+    if list.more {
+        send_window_request(tx, &path, 0).await?;
+    }
+    let tally = comparing.diff.tally();
+    crate::remote::instrumentation::record_resume_source(
+        tally.windows,
+        comparing.hashes_received,
+        tally.hashed,
+        tally.compared,
+        tally.reused,
+    );
+    let plan = match verdict {
+        Ok(_) => ResumePlan::compared(comparing.diff),
+        Err(reason) => ResumePlan::skipped(reason),
+    };
+    resume.ready.push((comparing.header, plan));
+    Ok(())
+}
+
+/// TRANSFER_RULINGS T3: ask the destination for the next `blocks` hashes of
+/// `path`, or — 0 — say this end has stopped comparing it.
+async fn send_window_request(tx: &mut Box<dyn FrameTx>, path: &str, blocks: u64) -> Result<()> {
+    tx.send(frame(Frame::ResumeWindow(ResumeWindowRequest {
+        relative_path: path.to_string(),
+        blocks: u32::try_from(blocks).unwrap_or(u32::MAX),
+    })))
+    .await
 }
 
 /// otp-7a: the SOURCE-side block phase for one resume-flagged need over
@@ -4431,41 +4681,42 @@ enum InStreamResumePrepared {
 /// aborts exactly as a whole-file record does.
 async fn send_resume_block_records(
     tx: &mut Box<dyn FrameTx>,
-    source: &Arc<dyn TransferSource>,
     header: &FileHeader,
-    block_size: u32,
-    dest_hashes: Vec<Vec<u8>>,
+    plan: crate::remote::transfer::resume_diff::ResumePlan,
     progress: Option<&RemoteTransferProgress>,
 ) -> Result<()> {
-    use crate::remote::transfer::resume_diff::{ResumeBlockDiff, ResumeDiffEvent};
-    // block_size was range-validated when the BlockHashList arrived
-    // (`process_source_event`, review F5) — use it directly. Keepalive
-    // stays unarmed: the control lane carries no receive stall guard,
-    // so a silent scan cannot trip one (review 7b-1 F1 is a data-plane
-    // concern; `DataPlaneSink` arms it there).
-    // Contract v7: a source that cannot open the file skips it before
-    // any block goes out (the same rule as a whole-file record).
-    let mut diff =
-        match ResumeBlockDiff::open(source, header, block_size as usize, dest_hashes).await {
-            Ok(diff) => diff,
-            Err(err) => {
-                tx.send(frame(Frame::FileSkipped(crate::generated::FileFailure {
-                    relative_path: header.relative_path.clone(),
-                    reason: ResumeBlockDiff::skip_reason(&err),
-                    raw_relative_path: header.raw_relative_path.clone().unwrap_or_default(),
-                    left_in_place: false,
-                    path_shortened: false,
-                    left_unknown: false,
-                    failed_path_at: 0,
-                    unread: false,
-                    same_file: false,
-                    same_file_as: String::new(),
-                    same_file_as_raw: Vec::new(),
-                })))
-                .await?;
-                return Ok(());
-            }
-        };
+    use crate::remote::transfer::resume_diff::{ResumeDiffEvent, ResumeSend};
+    // TRANSFER_RULINGS T3: the comparing ended before this record; what it
+    // found is sent. Contract v7: a source that could not open or read the
+    // file skips it before any block goes out (the same rule as a
+    // whole-file record).
+    let mut diff = match plan.take() {
+        Some(ResumeSend::Compared(diff)) => diff,
+        Some(ResumeSend::Skipped(reason)) => {
+            tx.send(frame(Frame::FileSkipped(crate::generated::FileFailure {
+                relative_path: header.relative_path.clone(),
+                reason,
+                raw_relative_path: header.raw_relative_path.clone().unwrap_or_default(),
+                left_in_place: false,
+                path_shortened: false,
+                left_unknown: false,
+                failed_path_at: 0,
+                unread: false,
+                same_file: false,
+                same_file_as: String::new(),
+                same_file_as_raw: Vec::new(),
+            })))
+            .await?;
+            return Ok(());
+        }
+        None => eyre::bail!(
+            "the resume plan for '{}' was taken twice",
+            header.relative_path
+        ),
+    };
+    // TRANSFER_RULINGS T3: the rest goes in pieces as large as one frame
+    // of this carrier takes (D-2026-07-10-1).
+    diff.send_rest_in(MAX_IN_STREAM_RESUME_BLOCK_SIZE);
     let mut stale_bytes: u64 = 0;
     // ssc-3 (A10): a source read error or short read mid-diff closes the
     // record FAILED — the destination leaves the partial unstamped and
@@ -4484,7 +4735,6 @@ async fn send_resume_block_records(
                 })))
                 .await?;
             }
-            Ok(Some(ResumeDiffEvent::KeepAlive { .. })) => {}
             Ok(None) => break,
             Err(err) => {
                 failed = Some(err.to_string());
@@ -5763,6 +6013,9 @@ async fn destination_session_inner(
 
     let mut pending: Vec<FileHeader> = Vec::new();
     let mut needed_paths: Vec<String> = Vec::new();
+    // TRANSFER_RULINGS T3: each resumed file whose source may still ask
+    // for its next window of hashes, by path.
+    let mut resume_windows: HashMap<String, ResumeHasher> = HashMap::new();
     let mut manifest_complete = false;
     // unreadable-dir-exit-0: the source was not read whole, so a mirror
     // deletes nothing (set at `ManifestComplete`).
@@ -5998,6 +6251,7 @@ async fn destination_session_inner(
                             &mut need_batch_seq,
                             &attribute_repair,
                             &dir_stats,
+                            &mut resume_windows,
                         )
                         .await?;
                         record_refused_entries(&mut contained_failures, refused);
@@ -6122,6 +6376,7 @@ async fn destination_session_inner(
                         &mut need_batch_seq,
                         &attribute_repair,
                         &dir_stats,
+                        &mut resume_windows,
                     )
                     .await?;
                     record_refused_entries(&mut contained_failures, refused);
@@ -6568,9 +6823,64 @@ async fn destination_session_inner(
                     );
                 }
             }
+            Some(Frame::ResumeWindow(request)) => {
+                // TRANSFER_RULINGS T3: the source's word on a file whose
+                // last window said there is more — the next window, hashed
+                // now and no further, or, at 0, that it has stopped
+                // comparing. Only for a file awaiting it, once.
+                if !resume_enabled {
+                    return Err(violation(format!(
+                        "ResumeWindowRequest for '{}' in a session opened without resume",
+                        request.relative_path
+                    )));
+                }
+                let Some(hasher) = resume_windows.remove(&request.relative_path) else {
+                    return Err(violation_for(
+                        &request.relative_path,
+                        format!(
+                            "ResumeWindowRequest for '{}' with no window of its hashes to follow",
+                            request.relative_path
+                        ),
+                    ));
+                };
+                if request.blocks == 0 {
+                    // D-2026-11-27-1: the comparing is over; the need is
+                    // owed in full from here.
+                    ledger
+                        .lock()
+                        .expect("need ledger lock poisoned")
+                        .hashes_sent(&request.relative_path);
+                    continue;
+                }
+                let blocks = u64::from(request.blocks).min(MAX_RESUME_BLOCK_HASHES);
+                let window = resume_hash_next_window(hasher, blocks).await?;
+                send_resume_window(
+                    transport,
+                    sink.as_ref(),
+                    &ledger,
+                    &mut resume_windows,
+                    &request.relative_path,
+                    resume_block_size,
+                    window,
+                    true,
+                )
+                .await?;
+            }
             Some(Frame::SourceDone(_)) => {
                 if !manifest_complete {
                     return Err(violation("SourceDone before ManifestComplete".into()));
+                }
+                // TRANSFER_RULINGS T3: the source answers every window that
+                // said there is more before it is done.
+                if let Some(path) = resume_windows.keys().next() {
+                    return Err(violation_for(
+                        path,
+                        format!(
+                            "SourceDone with {} resumed file(s) never told whether to go on \
+                             comparing, '{path}' among them",
+                            resume_windows.len()
+                        ),
+                    ));
                 }
                 // D-2026-11-27-1: the source closed every data socket
                 // before saying so, so each one owes its END from now —
@@ -7216,6 +7526,9 @@ async fn diff_chunk_and_send_needs(
     need_batch_seq: &mut u64,
     repair: &Arc<AttributeRepair>,
     dir_stats: &Arc<dir_stat::DirStatCache>,
+    // TRANSFER_RULINGS T3: the hashing of each resumed file whose source
+    // may ask for its next window.
+    resume_windows: &mut HashMap<String, ResumeHasher>,
 ) -> Result<Vec<(FileHeader, EntryRefused)>> {
     if chunk.is_empty() {
         return Ok(Vec::new());
@@ -7327,40 +7640,83 @@ async fn diff_chunk_and_send_needs(
     // otp-7a: each resume-flagged grant's hash list follows its batch on
     // the same ordered lane — the source HOLDS the need until the list
     // arrives, and ordered delivery guarantees every list precedes this
-    // end's eventual NeedComplete.
+    // end's eventual NeedComplete. TRANSFER_RULINGS T3: the first window
+    // of it; the source asks for any other.
     for (header, resume) in &fresh {
         if !*resume {
             continue;
         }
-        let (hashes, baseline) = compute_resume_block_hashes(
+        let window = resume_hash_first_window(
             dst_root,
             canonical_dst_root,
             &header.relative_path,
             header.raw_relative_path.as_deref(),
             wire_source_mode(header),
             resume_block_size,
+            crate::copy::resume_first_window_blocks(resume_block_size),
         )
         .await?;
-        sink.note_resume_baseline(&header.relative_path, baseline);
         // The resume grant was retained in the ledger with its
         // NeedBatch above (otp-7b ordering: the data-plane receive
         // validates arriving block records against it on another task,
         // and the source holds the need until this list arrives).
-        transport
-            .send(frame(Frame::BlockHashes(BlockHashList {
-                relative_path: header.relative_path.clone(),
-                block_size: resume_block_size as u32,
-                hashes,
-            })))
-            .await?;
-        // D-2026-11-27-1: asked for in full only now — the source held
-        // this need while the hashes above were computed.
-        ledger
-            .lock()
-            .expect("need ledger lock poisoned")
-            .hashes_sent(&header.relative_path);
+        send_resume_window(
+            transport,
+            sink,
+            ledger,
+            resume_windows,
+            &header.relative_path,
+            resume_block_size,
+            window,
+            false,
+        )
+        .await?;
     }
     Ok(refused)
+}
+
+/// TRANSFER_RULINGS T3: send one window of a resumed file's hashes, the
+/// baseline they were made of told to the sink first (the hold takes the
+/// last one told). Where what stands there has more, its hashing waits for
+/// the source's word; where it has not — or the hashes no longer stand
+/// (`withdrawn`: a later window found the file changed) — the exchange is
+/// over, and D-2026-11-27-1: the need is asked for in full only now — the
+/// source holds it while it compares.
+#[allow(clippy::too_many_arguments)]
+async fn send_resume_window(
+    transport: &mut FrameTransport,
+    sink: &dyn TransferSink,
+    ledger: &need_ledger::SharedNeedLedger,
+    resume_windows: &mut HashMap<String, ResumeHasher>,
+    path: &str,
+    block_size: usize,
+    window: ResumeWindow,
+    later: bool,
+) -> Result<()> {
+    let withdrawn = later && window.baseline.is_whole();
+    sink.note_resume_baseline(path, window.baseline);
+    let more = window.next.is_some();
+    transport
+        .send(frame(Frame::BlockHashes(BlockHashList {
+            relative_path: path.to_string(),
+            block_size: block_size as u32,
+            hashes: window.hashes,
+            first_block: window.first_block,
+            more,
+            withdrawn,
+            blocks_held: window.blocks_held,
+        })))
+        .await?;
+    match window.next {
+        Some(hasher) => {
+            resume_windows.insert(path.to_string(), hasher);
+        }
+        None => ledger
+            .lock()
+            .expect("need ledger lock poisoned")
+            .hashes_sent(path),
+    }
+    Ok(())
 }
 
 /// Stat-and-compare one manifest chunk on the blocking pool (2+
@@ -8197,6 +8553,7 @@ fn hash_read_fault(_dst: &Path, _block: usize) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 async fn compute_resume_block_hashes(
     dst_root: &Path,
     canonical_dst_root: Option<&Path>,
@@ -8205,6 +8562,207 @@ async fn compute_resume_block_hashes(
     source_mode: Option<u32>,
     block_size: usize,
 ) -> Result<(Vec<Vec<u8>>, crate::remote::transfer::sink::ResumeBaseline)> {
+    // The whole partial in one window: what every window's rules make of it.
+    let window = resume_hash_first_window(
+        dst_root,
+        canonical_dst_root,
+        relative_path,
+        raw_relative_path,
+        source_mode,
+        block_size,
+        u64::MAX,
+    )
+    .await?;
+    Ok((window.hashes, window.baseline))
+}
+
+/// TRANSFER_RULINGS T3: one window of a resumed file's hashes, made by its
+/// destination — of the blocks from `first_block` — with what they were
+/// made of (the baseline the hold is told), and the hashing held open for
+/// the next window where what stands there has more.
+pub(crate) struct ResumeWindow {
+    hashes: Vec<Vec<u8>>,
+    baseline: crate::remote::transfer::sink::ResumeBaseline,
+    first_block: u64,
+    /// The blocks of what stands there that can be hashed in all.
+    blocks_held: u64,
+    next: Option<ResumeHasher>,
+}
+
+/// TRANSFER_RULINGS T3: a resumed file's partial, opened and looked at once
+/// (`before`, the version every window's hashes are of), between the
+/// windows its source asks for. Each window is read from where the last
+/// ended, no further than the size the file had, and the file is looked at
+/// again after it: changed, the hashes sent no longer stand. On Unix no
+/// descriptor is held between windows — a run resuming thousands of files
+/// would hold one for each while their sources compare — and each later
+/// window opens the name again, and reads only while what it opened is
+/// that same version, the file's identity and its change time with it.
+pub(crate) struct ResumeHasher {
+    /// The file, between windows where it is kept (not on Unix).
+    file: Option<std::fs::File>,
+    dst: PathBuf,
+    before: crate::moved::Version,
+    leaf: Option<crate::moved::Version>,
+    place: Option<crate::copy::Place>,
+    block_size: usize,
+    /// The index of the next block to hash.
+    next_block: u64,
+}
+
+impl ResumeHasher {
+    /// cr-ecm31-1: where the hashing fails part-way, with the last
+    /// trustworthy look at the file — the name itself, too, where that is
+    /// the file and not a link to it. Sent as unknown, the hold looked for
+    /// itself, and a file come to the name meanwhile was replaced.
+    fn whole_at(&self, end: crate::moved::Version) -> ResumeWindow {
+        let leaf = match self.leaf {
+            Some(was) if (was.device, was.inode) == (end.device, end.inode) => Some(end),
+            other => other,
+        };
+        ResumeWindow {
+            hashes: Vec::new(),
+            baseline: crate::remote::transfer::sink::ResumeBaseline::WholeOf {
+                leaf,
+                end: Some(end),
+                place: self.place.clone(),
+            },
+            first_block: self.next_block,
+            blocks_held: 0,
+            next: None,
+        }
+    }
+
+    /// The file for the next window: the one kept, or the name opened again
+    /// — without waiting — and held to the version the first window was of.
+    fn reopened(&mut self) -> Result<std::fs::File, ResumeWindow> {
+        use std::io::Seek;
+        if let Some(file) = self.file.take() {
+            return Ok(file);
+        }
+        let opened = {
+            let mut open = std::fs::OpenOptions::new();
+            open.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                open.custom_flags(libc::O_NONBLOCK);
+            }
+            open.open(&self.dst)
+        };
+        let Ok(mut file) = opened else {
+            return Err(self.whole_at(self.before));
+        };
+        match file.metadata() {
+            Ok(found) if found.is_file() && crate::moved::Version::of(&found) == self.before => {}
+            Ok(found) => return Err(self.whole_at(crate::moved::Version::of(&found))),
+            Err(_) => return Err(self.whole_at(self.before)),
+        }
+        let at = self.next_block.saturating_mul(self.block_size as u64);
+        if file.seek(std::io::SeekFrom::Start(at)).is_err() {
+            return Err(self.whole_at(self.before));
+        }
+        Ok(file)
+    }
+
+    /// Hash the next `blocks` blocks (blocking work).
+    fn window(mut self, blocks: u64) -> ResumeWindow {
+        use std::io::Read;
+        let mut file = match self.reopened() {
+            Ok(file) => file,
+            Err(withdrawn) => return withdrawn,
+        };
+        let first_block = self.next_block;
+        let done = first_block.saturating_mul(self.block_size as u64);
+        let mut bounded = Read::take(&mut file, self.before.size.saturating_sub(done));
+        let mut hashes = Vec::new();
+        let mut buf = vec![0u8; self.block_size];
+        let mut ended = false;
+        while (hashes.len() as u64) < blocks {
+            let mut filled = 0usize;
+            while filled < self.block_size {
+                // cr-ecm25-3: a read that fails is that one file's matter:
+                // its hashes, unfinished, are dropped and it comes whole. It
+                // ended the transfer, every other file with it.
+                let at = (first_block as usize).saturating_add(hashes.len());
+                let read =
+                    hash_read_fault(&self.dst, at).and_then(|()| bounded.read(&mut buf[filled..]));
+                let Ok(got) = read else {
+                    return self.whole_at(self.before);
+                };
+                if got == 0 {
+                    break;
+                }
+                filled += got;
+            }
+            if filled == 0 {
+                ended = true;
+                break;
+            }
+            hashes.push(blake3::hash(&buf[..filled]).as_bytes().to_vec());
+            between_hashed_blocks(&self.dst);
+            // A file growing concurrently with this read could blow past
+            // the stat-time cap check — degrade, don't overshoot.
+            if first_block + hashes.len() as u64 > MAX_RESUME_BLOCK_HASHES {
+                return self.whole_at(self.before);
+            }
+            if filled < self.block_size {
+                ended = true;
+                break;
+            }
+        }
+        // cr-ecm26-3: the look after the hashes, failing, leaves them
+        // unverified: the file comes whole. It ended the transfer.
+        let Ok(after) = hash_read_fault(&self.dst, usize::MAX).and_then(|()| file.metadata())
+        else {
+            return self.whole_at(self.before);
+        };
+        if crate::moved::Version::of(&after) != self.before {
+            return self.whole_at(crate::moved::Version::of(&after));
+        }
+        self.next_block = first_block + hashes.len() as u64;
+        let more =
+            !ended && self.next_block.saturating_mul(self.block_size as u64) < self.before.size;
+        // Kept for the next window only where no system makes a version
+        // that tells one file from another (identity, change time): Unix
+        // opens the name again, and drops this one now.
+        #[cfg(not(unix))]
+        {
+            self.file = Some(file);
+        }
+        #[cfg(unix)]
+        drop(file);
+        crate::remote::instrumentation::record_resume_dest_window(hashes.len() as u64);
+        ResumeWindow {
+            hashes,
+            baseline: crate::remote::transfer::sink::ResumeBaseline::Hashed(self.before),
+            first_block,
+            blocks_held: self.before.size.div_ceil(self.block_size as u64),
+            next: more.then_some(self),
+        }
+    }
+}
+
+/// TRANSFER_RULINGS T3: the next `blocks` hashes of a partial whose earlier
+/// windows were sent ([`ResumeHasher`]); on the blocking pool.
+async fn resume_hash_next_window(hasher: ResumeHasher, blocks: u64) -> Result<ResumeWindow> {
+    tokio::task::spawn_blocking(move || hasher.window(blocks))
+        .await
+        .map_err(|err| eyre::eyre!("resume hash task panicked: {err}"))
+}
+
+/// otp-7a, TRANSFER_RULINGS T3: the first window of a resume-flagged
+/// grant's hashes — at most `blocks` of them — with every rule of which
+/// partial may be reused at all (below).
+async fn resume_hash_first_window(
+    dst_root: &Path,
+    canonical_dst_root: Option<&Path>,
+    relative_path: &str,
+    raw_relative_path: Option<&[u8]>,
+    source_mode: Option<u32>,
+    block_size: usize,
+    blocks: u64,
+) -> Result<ResumeWindow> {
     use crate::remote::transfer::sink::ResumeBaseline;
     // cr-ssc5-2: hash the file the blocks will be applied to — by its raw
     // bytes when the name carries them (contract v7), exactly as the sink
@@ -8223,13 +8781,21 @@ async fn compute_resume_block_hashes(
             "resume path '{relative_path}' escapes the destination root: {err:#}"
         ))
     })?;
-    tokio::task::spawn_blocking(move || -> Result<(Vec<Vec<u8>>, ResumeBaseline)> {
-        use std::io::Read;
+    tokio::task::spawn_blocking(move || -> Result<ResumeWindow> {
+        let nothing = |baseline: ResumeBaseline| {
+            Ok(ResumeWindow {
+                hashes: Vec::new(),
+                baseline,
+                first_block: 0,
+                blocks_held: 0,
+                next: None,
+            })
+        };
         // cr-ecm32-1: a look that fails — at the name, or at where it leads
         // — observes nothing that could justify a write: the file fails at
         // its hold, and its retry compares afresh. Sent as unknown, the hold
         // looked for itself and replaced whatever had come.
-        let unjustified = || Ok((Vec::new(), ResumeBaseline::Unjustified));
+        let unjustified = || nothing(ResumeBaseline::Unjustified);
         // cr-ecm30-1: and where a look decided it, what that found — the
         // file as it stood, or nothing — goes with it, for the hold to
         // replace that and nothing else. cr-ecm31-2: with the name itself as
@@ -8260,32 +8826,11 @@ async fn compute_resume_block_hashes(
         #[cfg(not(unix))]
         let place: Option<crate::copy::Place> = None;
         let whole_of = |found: Option<&std::fs::Metadata>| {
-            Ok((
-                Vec::new(),
-                ResumeBaseline::WholeOf {
-                    leaf,
-                    end: found.map(crate::moved::Version::of),
-                    place: place.clone(),
-                },
-            ))
-        };
-        // cr-ecm31-1: and where the hashing fails part-way, with the last
-        // trustworthy look at the file — the name itself, too, where that is
-        // the file and not a link to it. Sent as unknown, the hold looked for
-        // itself, and a file come to the name meanwhile was replaced.
-        let whole_at = |end: crate::moved::Version| {
-            let leaf = match leaf {
-                Some(was) if (was.device, was.inode) == (end.device, end.inode) => Some(end),
-                other => other,
-            };
-            Ok((
-                Vec::new(),
-                ResumeBaseline::WholeOf {
-                    leaf,
-                    end: Some(end),
-                    place: place.clone(),
-                },
-            ))
+            nothing(ResumeBaseline::WholeOf {
+                leaf,
+                end: found.map(crate::moved::Version::of),
+                place: place.clone(),
+            })
         };
         // Re-stat inside the claim: a partial that vanished, stopped
         // being a regular file, or grew past the hash-count cap since
@@ -8346,7 +8891,7 @@ async fn compute_resume_block_hashes(
             }
             open.open(&dst)
         };
-        let Ok(mut file) = opened else {
+        let Ok(file) = opened else {
             return whole_of(Some(&seen));
         };
         // cr-ecm20-2: hashing changes nothing — it changed the file's mode,
@@ -8373,49 +8918,18 @@ async fn compute_resume_block_hashes(
         // size it had — or none are sent. A block written once it was
         // hashed was paired with the version the file had after, which the
         // writer then found unchanged, and the source skipped the block.
-        let before = crate::moved::Version::of(&found);
-        let mut bounded = Read::take(&mut file, before.size);
-        let mut hashes = Vec::new();
-        let mut buf = vec![0u8; block_size];
-        loop {
-            let mut filled = 0usize;
-            while filled < block_size {
-                // cr-ecm25-3: a read that fails is that one file's matter:
-                // its hashes, unfinished, are dropped and it comes whole. It
-                // ended the transfer, every other file with it.
-                let read = hash_read_fault(&dst, hashes.len())
-                    .and_then(|()| bounded.read(&mut buf[filled..]));
-                let Ok(got) = read else {
-                    return whole_at(before);
-                };
-                if got == 0 {
-                    break;
-                }
-                filled += got;
-            }
-            if filled == 0 {
-                break;
-            }
-            hashes.push(blake3::hash(&buf[..filled]).as_bytes().to_vec());
-            between_hashed_blocks(&dst);
-            // A file growing concurrently with this read could blow past
-            // the stat-time cap check — degrade, don't overshoot.
-            if hashes.len() as u64 > MAX_RESUME_BLOCK_HASHES {
-                return whole_at(before);
-            }
-            if filled < block_size {
-                break;
-            }
-        }
-        // cr-ecm26-3: the look after the hashes, failing, leaves them
-        // unverified: the file comes whole. It ended the transfer.
-        let Ok(after) = hash_read_fault(&dst, usize::MAX).and_then(|()| file.metadata()) else {
-            return whole_at(before);
+        // TRANSFER_RULINGS T3: and so for every window — each is looked at
+        // again after it is read, against this one look.
+        let hasher = ResumeHasher {
+            file: Some(file),
+            dst,
+            before: crate::moved::Version::of(&found),
+            leaf,
+            place,
+            block_size,
+            next_block: 0,
         };
-        if crate::moved::Version::of(&after) != before {
-            return whole_at(crate::moved::Version::of(&after));
-        }
-        Ok((hashes, ResumeBaseline::Hashed(before)))
+        Ok(hasher.window(blocks))
     })
     .await
     .map_err(|err| eyre::eyre!("resume hash task panicked: {err}"))?
@@ -10417,38 +10931,33 @@ mod tests {
         );
     }
 
+    /// TRANSFER_RULINGS T3: metadata preparation carries what the file's
+    /// comparing came to through untouched — the plan the record then takes.
+    /// (It replaced `in_stream_resume_reuses_destination_hash_allocation_during_prepare`:
+    /// no hash list rides the payload any more.)
     #[tokio::test]
-    async fn in_stream_resume_reuses_destination_hash_allocation_during_prepare() {
+    async fn in_stream_resume_preparation_carries_the_comparing_through() {
+        use crate::remote::transfer::resume_diff::{ResumePlan, ResumeSend};
         let tmp = tempfile::tempdir().expect("tempdir");
         let source: Arc<dyn TransferSource> =
             Arc::new(FsTransferSource::new(tmp.path().join("unused-source-root")));
-        let dest_hashes: Vec<Vec<u8>> = (0..128)
-            .map(|index| vec![index as u8; blake3::OUT_LEN])
-            .collect();
-        let original_allocation = dest_hashes.as_ptr() as usize;
-        let hashes = BlockHashList {
-            relative_path: "resume.bin".into(),
-            block_size: MIN_RESUME_BLOCK_SIZE as u32,
-            hashes: dest_hashes,
-        };
-
-        let (header, block_size, prepared_hashes) =
-            match prepare_in_stream_resume(&source, tar_test_header("resume.bin".into()), hashes)
+        let plan = ResumePlan::skipped("source: the plan's own reason".into());
+        let (header, carried) =
+            match prepare_in_stream_resume(&source, tar_test_header("resume.bin".into()), plan)
                 .await
                 .expect("prepare resume payload")
             {
-                InStreamResumePrepared::Ready(h, b, d) => (h, b, d),
+                InStreamResumePrepared::Ready(h, p) => (h, p),
                 InStreamResumePrepared::Skipped(f) => panic!("unexpected skip: {}", f.reason),
             };
-
         assert_eq!(header.relative_path, "resume.bin");
-        assert_eq!(block_size, MIN_RESUME_BLOCK_SIZE as u32);
-        assert_eq!(prepared_hashes.len(), 128);
-        assert_eq!(
-            prepared_hashes.as_ptr() as usize,
-            original_allocation,
-            "metadata preparation must move, not clone, the destination hashes"
-        );
+        match carried.take() {
+            Some(ResumeSend::Skipped(reason)) => {
+                assert_eq!(reason, "source: the plan's own reason")
+            }
+            _ => panic!("the plan is carried through as it was"),
+        }
+        assert!(carried.take().is_none(), "and taken once");
     }
 
     #[cfg(not(windows))]
@@ -12668,6 +13177,176 @@ mod tests {
                 DestinationTarget::Fixed(dst_root.to_path_buf())
             )
         )
+    }
+
+    /// TRANSFER_RULINGS T3: a run resuming many files holds a bounded
+    /// number of them at once — at the source, at most
+    /// `MAX_RESUMES_IN_HAND` opened and not yet handed to their records
+    /// (each holds a descriptor and a buffer), the rest waiting as they
+    /// came; at the destination no descriptor at all between windows (on
+    /// Unix). Forty files, each compared past its first window: every one
+    /// lands, only what is missing is sent.
+    #[tokio::test]
+    async fn a_run_resuming_many_files_holds_a_bounded_number_at_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+        std::fs::create_dir_all(&src_root).unwrap();
+        std::fs::create_dir_all(&dst_root).unwrap();
+        let bs = MIN_RESUME_BLOCK_SIZE;
+        let first = crate::copy::resume_first_window_blocks(bs) as usize;
+        let files = MAX_RESUMES_IN_HAND + 8;
+        for n in 0..files {
+            let data: Vec<u8> = (0..(first + 4) * bs)
+                .map(|i| ((i + n) % 251) as u8)
+                .collect();
+            std::fs::write(src_root.join(format!("f{n}.bin")), &data).unwrap();
+            let partial = dst_root.join(format!("f{n}.bin"));
+            std::fs::write(&partial, &data[..(first + 2) * bs]).unwrap();
+        }
+        let open = SessionOpen {
+            initiator_role: TransferRole::Source as i32,
+            in_stream_bytes: true,
+            resume: Some(crate::generated::ResumeSettings {
+                enabled: true,
+                block_size: bs as u32,
+            }),
+            ..Default::default()
+        };
+        let source: Arc<dyn TransferSource> = Arc::new(FsTransferSource::new(src_root.clone()));
+        let (source_result, destination_result) =
+            run_in_stream_session(open, source, &dst_root).await;
+        source_result.expect("source");
+        let destination = destination_result.expect("destination");
+        assert_eq!(destination.summary.files_resumed, files as u64);
+        assert_eq!(
+            destination.summary.bytes_transferred,
+            (files * 2 * bs) as u64,
+            "only what is missing is sent"
+        );
+        for n in 0..files {
+            assert_eq!(
+                std::fs::read(dst_root.join(format!("f{n}.bin"))).unwrap(),
+                std::fs::read(src_root.join(format!("f{n}.bin"))).unwrap()
+            );
+        }
+        let most = MOST_RESUMES_IN_HAND.load(Ordering::SeqCst);
+        assert!(
+            most > 0 && most <= MAX_RESUMES_IN_HAND,
+            "{most} resumed files in hand at once"
+        );
+    }
+
+    /// TRANSFER_RULINGS T3, the destination's half: between two windows of
+    /// a partial's hashes nothing of it is held open on Unix — each later
+    /// window opens the name again, held to the version the first was of.
+    #[tokio::test]
+    async fn no_descriptor_is_held_between_windows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let bs = MIN_RESUME_BLOCK_SIZE;
+        std::fs::write(root.join("r.bin"), vec![7u8; 4 * bs]).unwrap();
+        let window = resume_hash_first_window(&root, None, "r.bin", None, Some(0o100644), bs, 2)
+            .await
+            .expect("a first window");
+        assert_eq!(window.hashes.len(), 2);
+        let next = window.next.expect("more to come");
+        assert_eq!(
+            next.file.is_none(),
+            cfg!(unix),
+            "held between windows only off Unix"
+        );
+        let second = resume_hash_next_window(next, 2)
+            .await
+            .expect("the second window");
+        assert_eq!(second.first_block, 2);
+        assert_eq!(second.hashes.len(), 2);
+        assert!(second.next.is_none(), "and no more");
+    }
+
+    /// TRANSFER_RULINGS T3: every window of a resumed file's hashes is of
+    /// the file as it was first looked at. One written to after the first
+    /// windows were sent — while the last is hashed, so only the look after
+    /// that window can see it — has its hashes withdrawn: the source sends every block, the ones it had matched
+    /// too, the hold replaces the file it now finds with a fresh partial,
+    /// and the result is the source's, byte for byte. Had the source kept
+    /// the blocks it matched, the fresh partial would lack them.
+    #[tokio::test]
+    async fn a_partial_changed_between_windows_is_sent_whole() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+        std::fs::create_dir_all(&src_root).unwrap();
+        std::fs::create_dir_all(&dst_root).unwrap();
+        let bs = MIN_RESUME_BLOCK_SIZE;
+        let blocks = 64usize;
+        let data: Vec<u8> = (0..blocks * bs).map(|i| (i % 253) as u8).collect();
+        std::fs::write(src_root.join("f.bin"), &data).unwrap();
+        let partial = dst_root.join("f.bin");
+        std::fs::write(&partial, &data).unwrap();
+        filetime::set_file_mtime(
+            &partial,
+            filetime::FileTime::from_unix_time(1_600_000_000, 0),
+        )
+        .unwrap();
+        let first = crate::copy::resume_first_window_blocks(bs) as usize;
+        let second = crate::copy::resume_next_window_blocks(first as u64, bs) as usize;
+        assert!(first + second < blocks, "a third window, the last");
+        let hashed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&hashed);
+        let hook: BetweenHashedBlocksHook = Arc::new(move |at: &Path| {
+            // The first block of the last window: write to the file.
+            if counted.fetch_add(1, Ordering::SeqCst) + 1 == first + second + 1 {
+                use std::io::{Seek, SeekFrom, Write};
+                let mut file = std::fs::OpenOptions::new().write(true).open(at).unwrap();
+                file.seek(SeekFrom::Start((blocks as u64 - 2) * bs as u64))
+                    .unwrap();
+                file.write_all(b"written meanwhile").unwrap();
+                filetime::set_file_handle_times(
+                    &file,
+                    None,
+                    Some(filetime::FileTime::from_unix_time(1_600_000_500, 0)),
+                )
+                .unwrap();
+            }
+        });
+        BETWEEN_HASHED_BLOCKS_HOOKS
+            .lock()
+            .unwrap()
+            .push((partial.clone(), hook));
+        let open = SessionOpen {
+            initiator_role: TransferRole::Source as i32,
+            in_stream_bytes: true,
+            resume: Some(crate::generated::ResumeSettings {
+                enabled: true,
+                block_size: bs as u32,
+            }),
+            ..Default::default()
+        };
+        let source: Arc<dyn TransferSource> = Arc::new(FsTransferSource::new(src_root.clone()));
+        let (source_result, destination_result) =
+            run_in_stream_session(open, source, &dst_root).await;
+        BETWEEN_HASHED_BLOCKS_HOOKS
+            .lock()
+            .unwrap()
+            .retain(|(at, _)| at != &partial);
+        source_result.expect("source");
+        let destination = destination_result.expect("destination");
+        assert!(
+            hashed.load(Ordering::SeqCst) > first + second,
+            "the last window was hashed"
+        );
+        assert_eq!(
+            destination.summary.files_resumed, 1,
+            "{:?}",
+            destination.summary
+        );
+        assert_eq!(
+            destination.summary.bytes_transferred,
+            data.len() as u64,
+            "every block is sent"
+        );
+        assert_eq!(std::fs::read(&partial).unwrap(), data);
     }
 
     /// cr-r50-4, on the wire in both layouts (a push's and a pull's): a
