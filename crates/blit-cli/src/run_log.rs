@@ -460,6 +460,11 @@ impl CommandRun {
     /// ended.
     pub async fn finish(&self, result: &eyre::Result<ExitCode>) {
         let ending = lock(&self.inner.ending).take();
+        // retry-of-unfinished-run-noop: the run reached its end when its
+        // command returned what it did — an exit status, failures listed —
+        // and no route said it stopped first. An error is a run that
+        // stopped before its end; Ctrl-C is one too.
+        let reached_end = ending.is_none() && result.is_ok();
         let (outcome, detail) = match (&ending, result) {
             (Some(Ending::Interrupted(detail)), _) => (Outcome::Interrupted, Some(detail.clone())),
             (Some(Ending::Detached { daemon, job_id }), _) => (
@@ -491,7 +496,10 @@ impl CommandRun {
                 None => None,
             }
         };
-        let (report, ()) = tokio::join!(log, self.close_record(recorded, ending, outcome, detail));
+        let (report, ()) = tokio::join!(
+            log,
+            self.close_record(recorded, ending, outcome, detail, reached_end)
+        );
         if let Some(report) = report {
             if !report.complete {
                 sayln!(
@@ -509,6 +517,7 @@ impl CommandRun {
         ending: Option<Ending>,
         outcome: Outcome,
         mut detail: Option<String>,
+        reached_end: bool,
     ) {
         let Some(recorded) = recorded else {
             return;
@@ -540,6 +549,7 @@ impl CommandRun {
                 totals,
                 source_removed,
                 destination_nested,
+                reached_end,
             )
         })
         .await;
@@ -654,9 +664,12 @@ fn finish_record(
     totals: Option<RunTotals>,
     source_removed: bool,
     destination_nested: Option<bool>,
+    reached_end: bool,
 ) {
     let record = &mut recorded.record;
     record.ended_ms = Some(now_ms());
+    // A run that went on on a daemon has not ended yet: its daemon says.
+    record.reached_end = Some(reached_end && ending.is_none());
     record.state = match ending {
         Some(Ending::Detached { daemon, job_id }) => RunState::Waiting { daemon, job_id },
         Some(Ending::Interrupted(_)) => RunState::Interrupted,
@@ -1034,6 +1047,7 @@ mod tests {
             Some(totals),
             false,
             None,
+            true,
         );
         let record = store.load(&run_id).unwrap().1;
         assert!(!record.failures_truncated);
@@ -1111,6 +1125,7 @@ mod tests {
             Some(totals),
             false,
             None,
+            true,
         );
         let record = store.load(&run_id).unwrap().1;
         assert_eq!(
@@ -1194,6 +1209,7 @@ mod tests {
                 Some(totals),
                 false,
                 None,
+                true,
             );
             let record = store.load(&run_id).unwrap().1;
             assert_eq!(

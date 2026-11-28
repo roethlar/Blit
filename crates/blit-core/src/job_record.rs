@@ -259,6 +259,17 @@ pub struct RunRecord {
     /// `--ignore-existing` retry needs the run's whole log to say none was.
     #[serde(default)]
     pub dispositions_exact: bool,
+    /// retry-of-unfinished-run-noop: whether the run reached its end — ran
+    /// through every pass it was given, so that `files_failed` and
+    /// `failures` are all that did not land. `Some(false)` for a run that
+    /// stopped before it: cancelled, interrupted, killed, its connection or
+    /// its daemon lost, or refused once it had started — and for a run
+    /// whose command is still going. Its retry is then the run again, with
+    /// its own options: a run that never reached its end never listed its
+    /// failures. `None` in a record from before this was kept, read by
+    /// [`RunRecord::reached_its_end`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reached_end: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -349,7 +360,28 @@ impl RunRecord {
             destination_nested: None,
             failures_are_files: true,
             dispositions_exact: false,
+            // Not until it has: a command that dies leaves it so.
+            reached_end: Some(false),
         }
+    }
+
+    /// retry-of-unfinished-run-noop: whether the run reached its end (see
+    /// [`reached_end`](Self::reached_end)). A record from before that was
+    /// kept says it by its outcome and its account, never by its words: an
+    /// `ok` run reached its end; a `failed` one did when it counted or named
+    /// a file that failed — it ran to the end of a pass and listed what did
+    /// not land — and stopped on an error before its end when it counted
+    /// none; a cancelled, interrupted or detached one did not.
+    pub fn reached_its_end(&self) -> bool {
+        if let Some(reached) = self.reached_end {
+            return reached && self.state == RunState::Finished;
+        }
+        self.state == RunState::Finished
+            && match self.outcome {
+                Some(Outcome::Ok) => true,
+                Some(Outcome::Failed) => self.files_failed > 0 || !self.failures.is_empty(),
+                _ => false,
+            }
     }
 }
 
@@ -949,6 +981,7 @@ impl RunStore {
         if record.state == RunState::Running {
             record.state = RunState::Interrupted;
             record.outcome.get_or_insert(Outcome::Interrupted);
+            record.reached_end = Some(false);
             record
                 .detail
                 .get_or_insert_with(|| "its command stopped before the run ended".into());
@@ -1293,6 +1326,15 @@ impl LogRead {
         };
         ended.outcome = Some(outcome);
         ended.detail = detail;
+        // retry-of-unfinished-run-noop: the daemon's run reached its end
+        // when its log says it ended `ok`, or `failed` after its summary —
+        // the account of a run that ran through; cancelled, interrupted, or
+        // failed with no summary, it stopped before.
+        ended.reached_end = Some(match outcome {
+            Outcome::Ok => true,
+            Outcome::Failed => self.summary.is_some(),
+            Outcome::Cancelled | Outcome::Interrupted | Outcome::Detached => false,
+        });
         if let Some(summary) = &self.summary {
             ended.files_copied = summary.files_copied;
             ended.files_deleted = summary.files_deleted;
@@ -1382,6 +1424,10 @@ pub fn settle(
             };
             ended.outcome = Some(outcome);
             ended.detail = detail;
+            // retry-of-unfinished-run-noop: a job the daemon scored `ok`
+            // ran to its end, its failed files counted; one it did not
+            // stopped before.
+            ended.reached_end = Some(job.ok);
             ended.files_copied = job.files;
             ended.bytes_copied = job.bytes;
             ended.files_failed = job.files_failed;
@@ -1524,6 +1570,70 @@ mod tests {
 
     fn set_mtime(path: &Path, secs: i64) {
         filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(secs, 0)).unwrap();
+    }
+
+    /// retry-of-unfinished-run-noop: whether a run reached its end, by its
+    /// record. One of this build says it; one from before says it by its
+    /// outcome and account — a `failed` run that counted no failed file
+    /// stopped on an error before its end. A detached run's daemon says it.
+    #[test]
+    fn a_record_says_whether_its_run_reached_its_end() {
+        let running = RunRecord::starting(RUN, &spec());
+        assert_eq!(running.reached_end, Some(false));
+        assert!(!running.reached_its_end());
+        let ended = |outcome, failed, reached| RunRecord {
+            state: RunState::Finished,
+            outcome: Some(outcome),
+            files_failed: failed,
+            reached_end: reached,
+            ..running.clone()
+        };
+        for (record, reached) in [
+            (ended(Outcome::Ok, 0, Some(true)), true),
+            (ended(Outcome::Failed, 2, Some(true)), true),
+            (ended(Outcome::Failed, 0, Some(false)), false),
+            (ended(Outcome::Failed, 2, Some(false)), false),
+            // From before the field: its outcome and its account.
+            (ended(Outcome::Ok, 0, None), true),
+            (ended(Outcome::Failed, 2, None), true),
+            (ended(Outcome::Failed, 0, None), false),
+            (ended(Outcome::Cancelled, 0, None), false),
+            (ended(Outcome::Interrupted, 0, None), false),
+        ] {
+            assert_eq!(record.reached_its_end(), reached, "{record:?}");
+        }
+        let interrupted = RunRecord {
+            state: RunState::Interrupted,
+            ..ended(Outcome::Interrupted, 0, None)
+        };
+        assert!(!interrupted.reached_its_end());
+
+        let mut waiting = running.clone();
+        waiting.state = RunState::Waiting {
+            daemon: "server:9031".into(),
+            job_id: "t1-0".into(),
+        };
+        for (ok, reached) in [(true, true), (false, false)] {
+            let job = crate::generated::TransferRecord {
+                transfer_id: "t1-0".into(),
+                ok,
+                files: 3,
+                ..crate::generated::TransferRecord::default()
+            };
+            let read = LogRead::default();
+            match settle(
+                &waiting,
+                &read,
+                Some(&crate::admin::jobs::WatchSnapshot::Finished(job)),
+            )
+            .unwrap()
+            {
+                DaemonAnswer::Ended(ended) => {
+                    assert_eq!(ended.reached_its_end(), reached, "{ended:?}")
+                }
+                DaemonAnswer::Going => panic!("the job finished"),
+            }
+        }
     }
 
     fn spec() -> JobSpec {

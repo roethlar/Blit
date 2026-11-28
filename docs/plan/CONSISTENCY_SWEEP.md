@@ -363,7 +363,7 @@ Measured by an agent that ran the release build of `b319a4ac` as a user would an
 | F59 | `-v` lists a single pulled file as an empty line | `pull-v-single-file-empty-name`, LOW, fixed 2026-11-29 |
 | F60 | a dual-stack daemon judges and prints IPv4 peers in mapped form: loopback may not cancel | `mapped-ipv4-not-loopback`, MEDIUM, fixed 2026-11-29 |
 | F61 | an attached run that is cancelled records 0 copied and 0 deleted whatever landed or was deleted | `cancelled-record-zero-counts`, MEDIUM, admitted |
-| F62 | a retry of a cancelled or interrupted run says "failed no files; nothing to retry" and exits 0 | `retry-of-unfinished-run-noop`, HIGH, admitted |
+| F62 | a retry of a cancelled or interrupted run says "failed no files; nothing to retry" and exits 0 | `retry-of-unfinished-run-noop`, HIGH, fixed 2026-11-29 |
 | F63 | a cancel is told six ways, twice as something else, and `--json` carries it only as words | `cancel-has-no-kind`, MEDIUM, admitted |
 | F64 | a pull reported cancelled keeps changing the destination for 13 to 16 s | `cancelled-pull-keeps-writing`, MEDIUM, admitted |
 | F65 | an in-stream push under `--resume` that is cut leaves nothing: the manual says the partial stays | `resume-push-cut-leaves-no-partial`, MEDIUM, admitted |

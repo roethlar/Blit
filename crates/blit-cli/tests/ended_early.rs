@@ -1,0 +1,451 @@
+//! A run that ends before its end — cancelled from elsewhere, its daemon
+//! gone, its command stopped — and what it knows and says of itself: its
+//! record, its retry, its words (`docs/cli/blit.1.md` JOBS).
+//!
+//! A transfer is caught in mid-flight by a relay that holds one way of the
+//! connection still once a number of bytes has passed it — counted in
+//! bytes, never in time — so the cancel lands inside the transfer every
+//! run.
+
+mod common;
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use common::{cli_bin, pick_unused_port, run_with_timeout, TestContext};
+
+/// The command's way to the daemon, and the daemon's way back.
+#[derive(Clone, Copy)]
+enum Way {
+    Up = 0,
+    Down = 1,
+}
+
+#[derive(Default)]
+struct Ways {
+    /// Bytes each way has passed.
+    passed: [AtomicU64; 2],
+    /// Each way stops once it has passed this many (0: never).
+    hold_after: [AtomicU64; 2],
+    held: [AtomicBool; 2],
+}
+
+/// A relay to a daemon: every connection to it is carried to the daemon,
+/// each way as it comes, until that way is held.
+struct HoldingRelay {
+    port: u16,
+    ways: Arc<Ways>,
+}
+
+impl HoldingRelay {
+    fn to(upstream: u16) -> Self {
+        Self::listening(TcpListener::bind("127.0.0.1:0").unwrap(), upstream)
+    }
+
+    /// One on `port`: a daemon that is there again where it was gone.
+    fn at(port: u16, upstream: u16) -> Self {
+        Self::listening(TcpListener::bind(("127.0.0.1", port)).unwrap(), upstream)
+    }
+
+    fn listening(listener: TcpListener, upstream: u16) -> Self {
+        let port = listener.local_addr().unwrap().port();
+        let ways = Arc::new(Ways::default());
+        let shared = Arc::clone(&ways);
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { continue };
+                let Ok(daemon) = TcpStream::connect(("127.0.0.1", upstream)) else {
+                    continue;
+                };
+                let _ = client.set_nodelay(true);
+                let _ = daemon.set_nodelay(true);
+                pump(
+                    client.try_clone().unwrap(),
+                    daemon.try_clone().unwrap(),
+                    Way::Up,
+                    Arc::clone(&shared),
+                );
+                pump(daemon, client, Way::Down, Arc::clone(&shared));
+            }
+        });
+        Self { port, ways }
+    }
+
+    /// Hold `way` still once it has passed `bytes` more.
+    fn hold_after(&self, way: Way, bytes: u64) {
+        let at = self.ways.passed[way as usize].load(Ordering::SeqCst) + bytes.max(1);
+        self.ways.hold_after[way as usize].store(at, Ordering::SeqCst);
+    }
+
+    fn held(&self, way: Way) -> bool {
+        self.ways.held[way as usize].load(Ordering::SeqCst)
+    }
+
+    /// Let every way go on, at full speed.
+    fn release(&self) {
+        for way in [Way::Up, Way::Down] {
+            self.ways.hold_after[way as usize].store(0, Ordering::SeqCst);
+            self.ways.held[way as usize].store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+fn pump(mut from: TcpStream, mut to: TcpStream, way: Way, ways: Arc<Ways>) {
+    std::thread::spawn(move || {
+        let index = way as usize;
+        let mut buf = [0u8; 16 * 1024];
+        loop {
+            if ways.held[index].load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            // Never past the hold: a read takes at most what is left.
+            let limit = ways.hold_after[index].load(Ordering::SeqCst);
+            let passed = ways.passed[index].load(Ordering::SeqCst);
+            let room = if limit == 0 {
+                buf.len()
+            } else if passed >= limit {
+                ways.held[index].store(true, Ordering::SeqCst);
+                continue;
+            } else {
+                buf.len().min((limit - passed) as usize)
+            };
+            let read = match from.read(&mut buf[..room]) {
+                Ok(0) | Err(_) => break,
+                Ok(read) => read,
+            };
+            if to.write_all(&buf[..read]).is_err() {
+                break;
+            }
+            ways.passed[index].fetch_add(read as u64, Ordering::SeqCst);
+        }
+        let _ = to.shutdown(std::net::Shutdown::Write);
+    });
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn said(output: &Output) -> String {
+    format!(
+        "exit {:?}\n--- stdout:\n{}\n--- stderr:\n{}",
+        output.status.code(),
+        text(&output.stdout),
+        text(&output.stderr)
+    )
+}
+
+/// `blit` in this test's workspace, with its own per-user folder.
+fn blit(ctx: &TestContext, args: &[&str]) -> Output {
+    let mut cmd = Command::new(cli_bin());
+    cmd.current_dir(&ctx.workspace)
+        .arg("--config-dir")
+        .arg(&ctx.config_dir)
+        .args(args);
+    run_with_timeout(cmd, Duration::from_secs(120))
+}
+
+/// A command going, its output drained as it runs.
+struct Going {
+    child: Child,
+    stdout: std::thread::JoinHandle<Vec<u8>>,
+    stderr: std::thread::JoinHandle<Vec<u8>>,
+}
+
+fn start(ctx: &TestContext, args: &[&str]) -> Going {
+    let mut cmd = Command::new(cli_bin());
+    cmd.current_dir(&ctx.workspace)
+        .arg("--config-dir")
+        .arg(&ctx.config_dir)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    Going {
+        child,
+        stdout,
+        stderr,
+    }
+}
+
+impl Going {
+    fn end(mut self) -> Output {
+        use wait_timeout::ChildExt as _;
+        let status = self
+            .child
+            .wait_timeout(Duration::from_secs(120))
+            .unwrap()
+            .unwrap_or_else(|| {
+                let _ = self.child.kill();
+                panic!("the command did not end");
+            });
+        Output {
+            status,
+            stdout: self.stdout.join().unwrap(),
+            stderr: self.stderr.join().unwrap(),
+        }
+    }
+}
+
+/// Wait, bounded, until `what` holds.
+fn wait_until(what: &str, mut holds: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !holds() {
+        assert!(Instant::now() < deadline, "never: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The daemon's state, as `blit jobs list --json HOST` gives it.
+fn daemon_state(ctx: &TestContext) -> serde_json::Value {
+    let host = format!("127.0.0.1:{}", ctx.daemon_port);
+    let listed = blit(ctx, &["jobs", "list", "--json", &host]);
+    assert!(listed.status.success(), "{}", said(&listed));
+    serde_json::from_slice(&listed.stdout).unwrap()
+}
+
+/// The ID of the one transfer active on the context's daemon, once it has
+/// landed a file.
+fn landed_one(ctx: &TestContext) -> String {
+    let mut id = String::new();
+    wait_until("the daemon's transfer has landed a file", || {
+        let state = daemon_state(ctx);
+        match state["active"].as_array().and_then(|active| active.first()) {
+            Some(row) if row["files_completed"].as_u64() >= Some(1) => {
+                id = row["transfer_id"].as_str().unwrap().to_string();
+                true
+            }
+            _ => false,
+        }
+    });
+    id
+}
+
+/// The jobs this machine ran, newest first.
+fn jobs(ctx: &TestContext) -> Vec<serde_json::Value> {
+    let listed = blit(ctx, &["jobs", "list", "--json"]);
+    assert!(listed.status.success(), "{}", said(&listed));
+    let listing: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    listing["jobs"].as_array().unwrap().clone()
+}
+
+const FILES: usize = 8;
+const FILE_BYTES: usize = 1 << 20;
+
+/// `FILES` files of `FILE_BYTES`, each its own bytes, under `dir`.
+fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    fs::create_dir_all(dir).unwrap();
+    (0..FILES)
+        .map(|n| {
+            let bytes: Vec<u8> = (0..FILE_BYTES)
+                .map(|i| ((i * 7 + n * 13) % 251) as u8)
+                .collect();
+            let name = PathBuf::from(format!("f{n}.bin"));
+            fs::write(dir.join(&name), &bytes).unwrap();
+            (name, bytes)
+        })
+        .collect()
+}
+
+fn all_landed(dir: &Path, files: &[(PathBuf, Vec<u8>)]) -> bool {
+    files
+        .iter()
+        .all(|(name, bytes)| fs::read(dir.join(name)).is_ok_and(|landed| landed == *bytes))
+}
+
+/// `blit <verb> --force-grpc <src>/ RELAY:/test/<dst>/`, held once two
+/// files' worth has gone up and a file has landed, then cancelled with
+/// `blit jobs cancel` on the daemon, then let go. The pushing command's
+/// output, and the cancel's.
+fn push_cancelled(ctx: &TestContext, verb: &[&str], src: &Path, dst: &str) -> (Output, Output) {
+    let relay = HoldingRelay::to(ctx.daemon_port);
+    relay.hold_after(Way::Up, 2 * FILE_BYTES as u64);
+    let mut args: Vec<String> = verb.iter().map(|word| word.to_string()).collect();
+    args.extend([
+        "--force-grpc".to_string(),
+        format!("{}/", src.display()),
+        format!("127.0.0.1:{}:/test/{dst}/", relay.port),
+    ]);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let going = start(ctx, &args);
+    wait_until("the relay holds the push", || relay.held(Way::Up));
+    let id = landed_one(ctx);
+    let host = format!("127.0.0.1:{}", ctx.daemon_port);
+    let cancel = blit(ctx, &["jobs", "cancel", &host, &id]);
+    relay.release();
+    (going.end(), cancel)
+}
+
+/// retry-of-unfinished-run-noop: a push cancelled after its first file
+/// landed, 7 of 8 unsent, said "failed no files; nothing to retry" to its
+/// retry, exit 0. A run that did not reach its end never listed what it
+/// failed: its retry is the run again, and lands the rest.
+#[test]
+fn the_retry_of_a_cancelled_push_runs_it_again() {
+    let ctx = TestContext::new();
+    let src = ctx.workspace.join("src");
+    let files = tree(&src);
+    let dst = ctx.module_dir.join("dst");
+    let (pushed, cancel) = push_cancelled(&ctx, &["copy"], &src, "dst");
+    assert_eq!(cancel.status.code(), Some(0), "{}", said(&cancel));
+    assert_eq!(pushed.status.code(), Some(1), "{}", said(&pushed));
+    assert!(!all_landed(&dst, &files), "the cancel came too late");
+
+    let run_id = jobs(&ctx)[0]["run_id"].as_str().unwrap().to_string();
+    let retried = blit(&ctx, &["jobs", "retry", &run_id]);
+    assert_eq!(retried.status.code(), Some(0), "{}", said(&retried));
+    assert!(
+        !text(&retried.stdout).contains("nothing to retry"),
+        "{}",
+        said(&retried)
+    );
+    assert!(
+        text(&retried.stderr).contains(&format!("job {run_id} did not finish")),
+        "{}",
+        said(&retried)
+    );
+    assert!(all_landed(&dst, &files), "{}", said(&retried));
+    let retry = &jobs(&ctx)[0];
+    assert_eq!(retry["parent"], run_id.as_str(), "{retry}");
+    assert_eq!(retry["outcome"], "ok", "{retry}");
+}
+
+/// retry-of-unfinished-run-noop: a `move` cancelled with its source whole
+/// had nothing to retry. Its retry is the move again: what has not landed
+/// is sent, and the source is removed only once everything has.
+#[test]
+fn the_retry_of_a_cancelled_move_is_the_move_again() {
+    let ctx = TestContext::new();
+    let src = ctx.workspace.join("src");
+    let files = tree(&src);
+    let dst = ctx.module_dir.join("dst");
+    let (moved, _) = push_cancelled(&ctx, &["move", "-y"], &src, "dst");
+    assert_eq!(moved.status.code(), Some(1), "{}", said(&moved));
+    assert!(
+        all_landed(&src, &files),
+        "a cancelled move keeps its source"
+    );
+
+    let run_id = jobs(&ctx)[0]["run_id"].as_str().unwrap().to_string();
+    let retried = blit(&ctx, &["jobs", "retry", &run_id]);
+    assert_eq!(retried.status.code(), Some(0), "{}", said(&retried));
+    assert!(all_landed(&dst, &files), "{}", said(&retried));
+    assert!(!src.exists(), "the move again removes its source");
+}
+
+/// retry-of-unfinished-run-noop: the retry of a mirror deletes nothing,
+/// finished or not. A mirror cancelled before its deletions has its retry
+/// copy what the mirror sends — what the destination holds that the mirror
+/// would delete stays — and say that the mirror did not finish, that its
+/// deletions were not made, and the way to make them: the mirror itself, run
+/// again with the options it had — the run saved as a job, and that job run.
+/// The guard does what the words say, and the mirror's deletion is made. No
+/// command is made up from the mirror's two paths (one without the run's
+/// options is another mirror), and nothing of a name that holds an escape
+/// sequence reaches the terminal.
+#[test]
+fn the_retry_of_a_cancelled_mirror_copies_and_deletes_nothing() {
+    let ctx = TestContext::new();
+    // On Unix, a source whose name holds an escape sequence.
+    let src = ctx
+        .workspace
+        .join(if cfg!(unix) { "src\u{1b}[7m" } else { "src" });
+    let files = tree(&src);
+    let dst = ctx.module_dir.join("dst");
+    fs::create_dir_all(&dst).unwrap();
+    fs::write(dst.join("only-here.txt"), b"the mirror would delete me").unwrap();
+    let (mirrored, _) = push_cancelled(&ctx, &["mirror", "-y"], &src, "dst");
+    assert_eq!(mirrored.status.code(), Some(1), "{}", said(&mirrored));
+    assert!(
+        dst.join("only-here.txt").exists(),
+        "the cancel came after the deletions"
+    );
+
+    let run_id = jobs(&ctx)[0]["run_id"].as_str().unwrap().to_string();
+    let retried = blit(&ctx, &["jobs", "retry", &run_id]);
+    assert_eq!(retried.status.code(), Some(0), "{}", said(&retried));
+    assert!(all_landed(&dst, &files), "{}", said(&retried));
+    assert_eq!(
+        fs::read(dst.join("only-here.txt")).unwrap(),
+        b"the mirror would delete me",
+        "the retry of a mirror deleted\n{}",
+        said(&retried)
+    );
+    let stderr = text(&retried.stderr);
+    assert!(
+        stderr.contains(&format!("job {run_id} did not finish"))
+            && stderr.contains("deletes nothing")
+            && stderr.contains(&format!(
+                "blit jobs save {run_id} NAME, then blit jobs run NAME"
+            ))
+            && !stderr.contains("blit mirror "),
+        "{}",
+        said(&retried)
+    );
+    assert!(!stderr.contains('\u{1b}'), "{}", said(&retried));
+    let retry = &jobs(&ctx)[0];
+    assert_eq!(retry["verb"], "copy", "{retry}");
+    assert_eq!(retry["files_deleted"], 0, "{retry}");
+
+    // What the words say to do is the mirror, with what it deletes.
+    let saved = blit(&ctx, &["jobs", "save", &run_id, "again"]);
+    assert_eq!(saved.status.code(), Some(0), "{}", said(&saved));
+    let again = blit(&ctx, &["jobs", "run", "again"]);
+    assert_eq!(again.status.code(), Some(0), "{}", said(&again));
+    assert!(
+        !dst.join("only-here.txt").exists(),
+        "the mirror run again makes its deletions\n{}",
+        said(&again)
+    );
+    assert!(all_landed(&dst, &files), "{}", said(&again));
+    assert_eq!(jobs(&ctx)[0]["verb"], "mirror", "{}", said(&again));
+}
+
+/// retry-of-unfinished-run-noop: a run whose daemon was not there stopped
+/// before it sent anything; its retry, once the daemon is back, is the run
+/// again.
+#[test]
+fn the_retry_of_a_run_whose_daemon_was_gone_runs_it_again() {
+    let ctx = TestContext::new();
+    let src = ctx.workspace.join("src");
+    let files = tree(&src);
+    let gone = pick_unused_port();
+    let first = blit(
+        &ctx,
+        &[
+            "copy",
+            &format!("{}/", src.display()),
+            &format!("127.0.0.1:{gone}:/test/dst/"),
+        ],
+    );
+    assert_eq!(first.status.code(), Some(1), "{}", said(&first));
+    let run_id = jobs(&ctx)[0]["run_id"].as_str().unwrap().to_string();
+
+    let _back = HoldingRelay::at(gone, ctx.daemon_port);
+    let retried = blit(&ctx, &["jobs", "retry", &run_id]);
+    assert_eq!(retried.status.code(), Some(0), "{}", said(&retried));
+    assert!(
+        all_landed(&ctx.module_dir.join("dst"), &files),
+        "{}",
+        said(&retried)
+    );
+}

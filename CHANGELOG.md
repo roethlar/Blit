@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- `blit jobs retry` of a run that was cancelled or interrupted said
+  "nothing to retry" and exited 0 with files unsent. It runs that run
+  again; a `mirror`'s as a copy that deletes nothing, and says how to run
+  the mirror itself again.
 - `ls`, `find` and `du` of a path on a daemon that is read through a
   symbolic link found the link's target twice, once to look at it and
   once to list it: exchanged in between, another directory of the module

@@ -351,7 +351,9 @@ fn job_to_run_blocking(target: &str) -> Result<JobToRun> {
 /// `blit jobs retry <job-id|file>` (JOB_LOGS jl-4): a run's failed files
 /// sent again, as a new run — that run's next attempt, its parent
 /// recorded — on the machine the job belongs to. `None`, said, when the
-/// run failed nothing. Refused while the run goes on (here, or on the
+/// run reached its end and failed nothing; a run that did not reach its
+/// end (retry-of-unfinished-run-noop) is run again, with its own options.
+/// Refused while the run goes on (here, or on the
 /// daemon a `--detach` run went on), and when its failures are not all
 /// known by name.
 ///
@@ -396,7 +398,12 @@ pub(crate) async fn job_to_retry(target: &str) -> Result<Option<JobToRun>> {
         ),
         RunState::Finished | RunState::Interrupted => {}
     }
-    if record.files_failed == 0 && record.failures.is_empty() {
+    // retry-of-unfinished-run-noop: a run that did not reach its end is not
+    // a run that failed no files — it never listed what it failed. Told by
+    // the record's own account (`RunRecord::reached_its_end`), never by its
+    // words; its retry is the run again.
+    let unfinished = !record.reached_its_end();
+    if !unfinished && record.files_failed == 0 && record.failures.is_empty() {
         outln!("Job {} failed no files; nothing to retry.", record.run_id);
         return Ok(None);
     }
@@ -411,7 +418,13 @@ pub(crate) async fn job_to_retry(target: &str) -> Result<Option<JobToRun>> {
     // failed under `backup/src/` for a run that had made `backup`. The
     // retry says so and writes nothing; where the two words alone decide,
     // they decide now as they did.
-    if record.destination_nested.is_none() {
+    //
+    // retry-of-unfinished-run-noop: a record of this build of a run that
+    // stopped before its end and holds no answer is of a run that stopped
+    // before it had read where it writes — it wrote nothing — and its run
+    // again decides it as that run would have.
+    let stopped_unread = unfinished && record.reached_end.is_some();
+    if record.destination_nested.is_none() && !stopped_unread {
         let source = blit_core::endpoints::parse_transfer_endpoint(&args.source)?;
         let destination = blit_core::endpoints::parse_transfer_endpoint(&args.destination)?;
         // cr-ecm15-3: refused only where the two readings write to
@@ -438,6 +451,9 @@ pub(crate) async fn job_to_retry(target: &str) -> Result<Option<JobToRun>> {
             );
         }
     }
+    if unfinished {
+        sayln!("{}", unfinished_line(&record, &spec));
+    }
     let verb = if spec.verb == "move" {
         // TRANSFER_RULINGS T2 (a later retry): a move's retry reads the whole
         // source again, and each file the run failed is held to what that
@@ -454,6 +470,13 @@ pub(crate) async fn job_to_retry(target: &str) -> Result<Option<JobToRun>> {
             args.retry_places = Some(std::sync::Arc::new(places));
         }
         "move"
+    } else if unfinished {
+        // retry-of-unfinished-run-noop: the run again, with its own options —
+        // as a directory the run could not read is run again — its compare
+        // sending what did not land. A mirror's is a copy: the retry of a
+        // mirror deletes nothing, finished or not (its words say so, and
+        // name the mirror itself for the deletions).
+        "copy"
     } else {
         let older = spec.options.ignore_existing && !record.dispositions_exact;
         let (failed, logged_left) = failed_identities(&config_dir, &record, older)?;
@@ -514,6 +537,38 @@ pub(crate) async fn job_to_retry(target: &str) -> Result<Option<JobToRun>> {
         },
         _list: list,
     }))
+}
+
+/// retry-of-unfinished-run-noop: what `blit jobs retry` says of a run that
+/// did not reach its end before it runs it again — how it ended, by the
+/// record's outcome, and what the retry does.
+fn unfinished_line(record: &RunRecord, spec: &JobSpec) -> String {
+    let how = match (&record.state, record.outcome) {
+        (RunState::Interrupted, _) | (_, Some(Outcome::Interrupted)) => {
+            "its command stopped before the run ended"
+        }
+        (_, Some(Outcome::Cancelled)) => "it was cancelled",
+        _ => "it stopped before its end",
+    };
+    let job = shown_text(&record.run_id);
+    if spec.verb == "mirror" {
+        // The retry of a mirror deletes nothing: said, with the way to make
+        // the deletions — the mirror itself, run again AS IT WAS RUN. No
+        // command is made up from its two paths: a mirror without that
+        // run's options (its filters, what it may delete) is another
+        // mirror, and deletes by other rules. The run is kept with all of
+        // them, so it is the run that is named.
+        return format!(
+            "blit: job {job} did not finish ({how}): its retry copies what the mirror sends \
+             and deletes nothing. The mirror's deletions were not made, or not all of them; \
+             to make them, run the mirror itself again, with the options it had: \
+             blit jobs save {job} NAME, then blit jobs run NAME"
+        );
+    }
+    format!(
+        "blit: job {job} did not finish ({how}); its retry runs the {} again",
+        shown_text(&spec.verb)
+    )
 }
 
 /// Whether a failed file's write left the run's own incomplete copy at the

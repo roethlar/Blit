@@ -956,8 +956,14 @@ with that run's options. It writes where the run wrote. The retry of a
 the move again: it sends what has not landed and removes the source only
 once everything has. A directory the run could not read is asked for as
 itself: nothing in it is sent, and it fails again — run the transfer again
-to read it. A run that failed no files is said so, and nothing is
-done. A job file must hold a run (one written by `--export` or by `blit
+to read it. A run that reached its end and failed no files is said so,
+and nothing is done. A run that did not reach its end — cancelled, its
+command stopped, its connection or its daemon lost — is run again, with
+its options, and that is said first; its compare sends what did not
+land. For a `mirror` that is a copy: it deletes nothing, says that the
+mirror's deletions were not made, or not all of them, and names how to
+run the mirror itself again (`blit jobs save JOB_ID NAME`, then `blit
+jobs run NAME`). For a `move` it is the move again. A job file must hold a run (one written by `--export` or by `blit
 jobs export JOB_ID`).
 
 A run records, for each file it failed, what stood at that file's place
