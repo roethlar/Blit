@@ -5055,11 +5055,22 @@ fn copy_and_stamp_opened(
         // one duplicated here, after a fresh partial had replaced the
         // destination, could be refused with the destination's bytes gone.
         run_after_claim_hook(dst);
-        let outcome =
-            crate::copy::resume_copy_through(src_file, header.size, &mut held, held_len, dst, 0)
+        // TRANSFER_RULINGS T3: where the copy can be a clone, it is one —
+        // into what was had above, which a resume may write in place (a
+        // file with a second name was replaced by a fresh partial there);
+        // where the system refuses it, the partial is as it was, compared.
+        let cloned =
+            crate::copy::resume_clone_through(src_file, header.size, &mut held, held_len, dst)
                 .with_context(|| format!("resume copy {}", header.relative_path))?;
+        let outcome = match cloned {
+            Some(outcome) => outcome,
+            None => {
+                crate::copy::resume_copy_through(src_file, header.size, &mut held, held_len, dst, 0)
+                    .with_context(|| format!("resume copy {}", header.relative_path))?
+            }
+        };
         resumed = Some(held);
-        did_copy = outcome.bytes_transferred > 0;
+        did_copy = outcome.cloned || outcome.bytes_transferred > 0;
         run_after_claim_hook(dst);
     } else if crate::copy::file_needs_copy_with_mode_opened(
         src_file,

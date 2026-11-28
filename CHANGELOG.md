@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- A local `--resume` compared and rewrote where a plain copy cloned, and
+  took twenty times as long on a filesystem that clones. On Linux a
+  resume is now first a clone where the filesystem makes one.
 - The files blit keeps for itself — the planner's seeds, the performance
   history and its settings, a daemon's recent transfers — could be torn or
   emptied by two commands at once, by a killed writer's last line, or by

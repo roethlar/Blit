@@ -94,6 +94,22 @@ pub(crate) fn record_cli_data_plane_outbound_bytes(bytes: u64) {
     }
 }
 
+/// TRANSFER_RULINGS T3: a local `--resume` finished by a clone — a reflink
+/// of `bytes` of the source into the partial, no byte of them moved
+/// (`resume_clone <bytes>`), so a test names the primitive by its counter.
+#[cfg(target_os = "linux")]
+pub(crate) fn record_resume_clone(bytes: u64) {
+    record("resume_clone", bytes);
+}
+
+/// TRANSFER_RULINGS T3: the system refused a resume's clone before it
+/// changed anything (`resume_clone_refused <errno>`; 0 where the source is
+/// shorter than one block), and the partial was compared instead.
+#[cfg(target_os = "linux")]
+pub(crate) fn record_resume_clone_refused(errno: i32) {
+    record("resume_clone_refused", u64::from(errno.unsigned_abs()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -63,6 +63,68 @@ pub(crate) fn attempt_fcopyfile_macos(src: &Path, dst: &Path) -> Result<bool> {
     Ok(rc == 0)
 }
 
+/// TRANSFER_RULINGS T3: how a clone into a resume's partial went.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloneInto {
+    /// The partial shares the source's first `cloned` bytes — a reflink,
+    /// no byte of them moved — and the `written` bytes after them (less
+    /// than one of the filesystem's blocks) were written.
+    Cloned { cloned: u64, written: u64 },
+    /// Refused by the system before anything of the partial was changed,
+    /// with its error number; 0 for a source shorter than one block, where
+    /// there is nothing to clone.
+    Refused(i32),
+}
+
+/// TRANSFER_RULINGS T3: clone the source's first `len` bytes into `dst`, the
+/// file that is there — Linux's clone (`FICLONERANGE`), which the kernel
+/// checks whole before it changes anything: refused (a filesystem that
+/// cannot clone, two filesystems, a range it will not take), the partial
+/// is as it was. Its end is cloned only in whole blocks: the kernel will
+/// not clone a source's last, short block into the middle of a longer file
+/// (a partial is one byte longer than its source while it is unfinished),
+/// so that short rest is written. `unaligned` (a test's) asks the kernel
+/// for a range it refuses, so a clone can be made to fail for real.
+#[cfg(target_os = "linux")]
+pub(crate) fn attempt_ficlone_into_linux(
+    src: &File,
+    dst: &File,
+    len: u64,
+    unaligned: bool,
+) -> std::io::Result<CloneInto> {
+    use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+    use std::os::unix::io::AsRawFd;
+    let block = dst.metadata()?.blksize().max(1);
+    let aligned = len / block * block;
+    if aligned == 0 {
+        return Ok(CloneInto::Refused(0));
+    }
+    let range = libc::file_clone_range {
+        src_fd: src.as_raw_fd() as i64,
+        src_offset: 0,
+        src_length: aligned,
+        dest_offset: u64::from(unaligned),
+    };
+    // SAFETY: both descriptors are open for the call's duration, and the
+    // kernel reads `range` only.
+    let rc = unsafe { libc::ioctl(dst.as_raw_fd(), libc::FICLONERANGE, &range) };
+    if rc != 0 {
+        let error = std::io::Error::last_os_error();
+        return Ok(CloneInto::Refused(error.raw_os_error().unwrap_or(-1)));
+    }
+    let rest = len - aligned;
+    if rest > 0 {
+        let mut buf = vec![0u8; rest as usize];
+        src.read_exact_at(&mut buf, aligned)?;
+        dst.write_all_at(&buf, aligned)?;
+    }
+    Ok(CloneInto::Cloned {
+        cloned: aligned,
+        written: rest,
+    })
+}
+
 #[cfg(all(unix, not(target_os = "macos")))]
 pub(crate) fn attempt_copy_file_range_linux(
     src: &File,

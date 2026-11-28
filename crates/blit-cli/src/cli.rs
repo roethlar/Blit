@@ -493,7 +493,8 @@ pub struct TransferArgs {
     pub delete_scope: String,
 
     // -- Reliability options: recovery + retries.
-    /// Use block-level comparison to continue eligible partial files for
+    /// Continue eligible partial files by block-level comparison — between
+    /// local paths on Linux, by a clone where the filesystem makes one — for
     /// local, push, pull, and remote-to-remote transfers
     #[arg(long, help_heading = "Reliability")]
     pub resume: bool,

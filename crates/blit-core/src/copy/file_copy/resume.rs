@@ -31,6 +31,10 @@ pub struct ResumeCopyOutcome {
     pub blocks_skipped: u64,
     /// Number of blocks that were transferred.
     pub blocks_transferred: u64,
+    /// TRANSFER_RULINGS T3: the copy was a clone — the partial shares the
+    /// source's bytes, none of them moved but a short end
+    /// ([`resume_clone_through`]).
+    pub cloned: bool,
 }
 
 /// Compute Blake3 hash of a data block.
@@ -2320,8 +2324,100 @@ pub fn resume_copy_through(
         bytes_transferred,
         blocks_skipped,
         blocks_transferred,
+        cloned: false,
     })
 }
+
+/// TRANSFER_RULINGS T3: where the copy can be a clone, it is one. A resume
+/// into `dst_file` — the partial a resume may write in place by its own
+/// rules ([`open_resume_partial`]: one made at an empty name, or one with a
+/// single name this run may reuse; never a file with another name, for a
+/// clone into it changes that name too) — first asks the system to clone
+/// the source into it: a reflink, no byte of it moved, and never a kernel
+/// copy that still moves the bytes. Only Linux's clone is asked, which goes
+/// into the file that is there and is refused before it changes anything
+/// ([`super::clone::attempt_ficlone_into_linux`]). It is finished as any
+/// resume is: marked unfinished first (one byte longer than its source, as
+/// [`resume_copy_through`] marks it), brought to the source's length — a
+/// clone leaves that byte — given the source's mode, and synced.
+///
+/// `None` where it was refused: the partial is as it was (its bytes, and
+/// its length if that already marked it unfinished), and the caller
+/// compares it ([`resume_copy_through`]). Elsewhere than Linux always
+/// `None` — macOS clones only into an empty name, and emptying it would
+/// lose the partial if the clone then failed; Windows is as it was.
+pub fn resume_clone_through(
+    src_file: &mut File,
+    src_len: u64,
+    dst_file: &mut File,
+    dst_len: u64,
+    dst: &Path,
+) -> Result<Option<ResumeCopyOutcome>> {
+    #[cfg(target_os = "linux")]
+    {
+        use super::clone::{attempt_ficlone_into_linux, CloneInto};
+        // cr-win-1: never at the source's size until it is done.
+        if dst_len <= src_len {
+            dst_file
+                .set_len(src_len + 1)
+                .with_context(|| format!("marking {} unfinished", dst.display()))?;
+        }
+        let attempt = attempt_ficlone_into_linux(src_file, dst_file, src_len, clone_fault(dst))
+            .with_context(|| format!("cloning into {}", dst.display()))?;
+        let (cloned, written) = match attempt {
+            CloneInto::Cloned { cloned, written } => (cloned, written),
+            CloneInto::Refused(errno) => {
+                crate::remote::instrumentation::record_resume_clone_refused(errno);
+                return Ok(None);
+            }
+        };
+        dst_file
+            .set_len(src_len)
+            .with_context(|| format!("bringing {} to its length", dst.display()))?;
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = src_file.metadata()?.permissions().mode();
+            if dst_file
+                .set_permissions(std::fs::Permissions::from_mode(mode))
+                .is_err()
+            {
+                log::debug!("Could not preserve permissions for {}", dst.display());
+            }
+        }
+        dst_file.sync_all()?;
+        crate::remote::instrumentation::record_resume_clone(cloned);
+        Ok(Some(ResumeCopyOutcome {
+            total_bytes: src_len,
+            bytes_transferred: written,
+            blocks_skipped: 0,
+            blocks_transferred: 0,
+            cloned: true,
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (src_file, src_len, dst_file, dst_len, dst);
+        Ok(None)
+    }
+}
+
+/// Test seam (TRANSFER_RULINGS T3): the clone into `dst` asks the kernel
+/// for a range it refuses, so a clone is made to fail for real. Production
+/// never sets it.
+#[cfg(target_os = "linux")]
+fn clone_fault(_dst: &Path) -> bool {
+    #[cfg(test)]
+    return CLONE_FAULTS
+        .lock()
+        .is_ok_and(|faults| faults.iter().any(|at| at == _dst));
+    #[cfg(not(test))]
+    false
+}
+
+/// The partials a test has [`clone_fault`] refuse.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) static CLONE_FAULTS: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
 mod tests {
@@ -3740,5 +3836,169 @@ mod walk_identity_tests {
                 "no openat2: {refused}: walked back into another"
             );
         }
+    }
+}
+
+/// TRANSFER_RULINGS T3, the clone rule (Linux, which clones into the file
+/// that is there). Each guard that needs a clone says so aloud where the
+/// temporary directory's filesystem cannot make one (tmpfs), and is then
+/// not evidence: the Btrfs run is.
+#[cfg(all(test, target_os = "linux"))]
+mod clone_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// Whether `dir`'s filesystem clones, asked of it with two files.
+    fn clones_in(dir: &Path) -> bool {
+        let a = dir.join(".probe-a");
+        let b = dir.join(".probe-b");
+        std::fs::write(&a, vec![7u8; 64 * 1024]).unwrap();
+        std::fs::write(&b, b"").unwrap();
+        let src = File::open(&a).unwrap();
+        let dst = std::fs::OpenOptions::new().write(true).open(&b).unwrap();
+        let cloned = matches!(
+            super::super::clone::attempt_ficlone_into_linux(&src, &dst, 64 * 1024, false),
+            Ok(super::super::clone::CloneInto::Cloned { .. })
+        );
+        let _ = std::fs::remove_file(&a);
+        let _ = std::fs::remove_file(&b);
+        cloned
+    }
+
+    fn source_of(len: usize) -> Vec<u8> {
+        (0..len).map(|i| (i * 7 % 251) as u8).collect()
+    }
+
+    /// A partial one byte longer than its source (what an unfinished
+    /// resume leaves), of a source whose length is no whole number of
+    /// blocks: cloned over, it ends at the source's length with its bytes —
+    /// a clone leaves that byte, and the kernel will not clone a short last
+    /// block into the middle of a longer file, so that end is written.
+    #[test]
+    fn a_partial_one_byte_longer_cloned_over_ends_at_the_sources_length() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        if !clones_in(tmp.path()) {
+            eprintln!("could not run: the temporary directory's filesystem does not clone");
+            return Ok(());
+        }
+        let data = source_of(3 * 4096 * 16 + 5);
+        let src = tmp.path().join("src");
+        std::fs::write(&src, &data)?;
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o640))?;
+        let dst = tmp.path().join("dst");
+        let mut partial = data[..4096].to_vec();
+        partial.resize(data.len() + 1, 0xEE);
+        std::fs::write(&dst, &partial)?;
+        let mut held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&dst)?;
+        let outcome = resume_clone_through(
+            &mut File::open(&src)?,
+            data.len() as u64,
+            &mut held,
+            partial.len() as u64,
+            &dst,
+        )?
+        .expect("a clone, on a filesystem that clones");
+        drop(held);
+        assert!(outcome.cloned, "{outcome:?}");
+        assert_eq!(
+            outcome.bytes_transferred, 5,
+            "only the short end is written"
+        );
+        assert_eq!(
+            std::fs::read(&dst)?,
+            data,
+            "the source's bytes, at its length"
+        );
+        assert_eq!(
+            std::fs::metadata(&dst)?.permissions().mode() & 0o777,
+            0o640,
+            "finished as any resume is: the source's mode"
+        );
+        Ok(())
+    }
+
+    /// An empty partial — a resume onto an empty name, made at its
+    /// source's length and one byte more — is a clone of the whole source.
+    #[test]
+    fn a_partial_made_at_an_empty_name_is_cloned() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        if !clones_in(tmp.path()) {
+            eprintln!("could not run: the temporary directory's filesystem does not clone");
+            return Ok(());
+        }
+        let data = source_of(4096 * 32);
+        let src = tmp.path().join("src");
+        std::fs::write(&src, &data)?;
+        let dst = tmp.path().join("dst");
+        let (mut held, len) = open_resume_partial(&dst, None, data.len() as u64, None)?;
+        let outcome = resume_clone_through(
+            &mut File::open(&src)?,
+            data.len() as u64,
+            &mut held,
+            len,
+            &dst,
+        )?
+        .expect("a clone, on a filesystem that clones");
+        drop(held);
+        assert!(outcome.cloned);
+        assert_eq!(outcome.bytes_transferred, 0, "nothing moved");
+        assert_eq!(std::fs::read(&dst)?, data);
+        Ok(())
+    }
+
+    /// A clone the system refuses — made to, by a range the kernel will not
+    /// take where it clones (Btrfs), refused outright where it does not
+    /// (tmpfs) — leaves the partial's bytes as they were: the resume then
+    /// compares them. Runs on both.
+    #[test]
+    fn a_clone_made_to_fail_leaves_the_partials_bytes_as_they_were() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let data = source_of(4096 * 8 + 9);
+        let src = tmp.path().join("src");
+        std::fs::write(&src, &data)?;
+        let dst = tmp.path().join("dst");
+        let partial: Vec<u8> = (0..4096 * 3).map(|i| (i % 13) as u8).collect();
+        std::fs::write(&dst, &partial)?;
+        let mut held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&dst)?;
+        CLONE_FAULTS.lock().unwrap().push(dst.clone());
+        let attempted = resume_clone_through(
+            &mut File::open(&src)?,
+            data.len() as u64,
+            &mut held,
+            partial.len() as u64,
+            &dst,
+        );
+        CLONE_FAULTS.lock().unwrap().retain(|at| at != &dst);
+        assert!(attempted?.is_none(), "refused, so not a clone");
+        let now = std::fs::read(&dst)?;
+        assert_eq!(
+            &now[..partial.len()],
+            &partial[..],
+            "its bytes as they were"
+        );
+        assert_eq!(
+            now.len(),
+            data.len() + 1,
+            "marked unfinished, as every resume marks it before it writes"
+        );
+        // And the resume that follows compares what is there, to the end.
+        let outcome = resume_copy_through(
+            &mut File::open(&src)?,
+            data.len() as u64,
+            &mut held,
+            partial.len() as u64,
+            &dst,
+            4096,
+        )?;
+        drop(held);
+        assert!(!outcome.cloned);
+        assert_eq!(std::fs::read(&dst)?, data);
+        Ok(())
     }
 }

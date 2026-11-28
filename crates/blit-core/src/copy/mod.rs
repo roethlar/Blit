@@ -26,8 +26,8 @@ pub(crate) use file_copy::resume::{
 pub(crate) use file_copy::NO_OPENAT2;
 pub use file_copy::{
     copy_file, copy_opened, copy_opened_into, mmap_copy_file, open_resume_partial,
-    open_resume_partial_held, resume_copy_file, resume_copy_from, resume_copy_into,
-    resume_copy_through, ResumeCopyOutcome,
+    open_resume_partial_held, resume_clone_through, resume_copy_file, resume_copy_from,
+    resume_copy_into, resume_copy_through, ResumeCopyOutcome,
 };
 pub use file_copy::{create_dirs_within, Within};
 pub use file_copy::{create_regular, create_regular_within, open_regular, open_to_read};

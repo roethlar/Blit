@@ -669,9 +669,11 @@ contents match.
 ### Partial files and retries
 - `--resume` — when a file is sent and a copy of it is at the destination,
   compare the two in 1 MiB blocks by hash and write only the blocks that
-  differ. A write that fails leaves its incomplete copy in place for the
-  next `--resume` run. It works between local paths, to and from a daemon,
-  and between daemons. On Linux and macOS, with `--resume` a destination
+  differ. Between local paths on Linux a resume is first a clone where
+  the filesystem makes one (Btrfs, XFS): nothing is copied. A write that
+  fails leaves its incomplete copy in place for the next `--resume` run.
+  It works between local paths, to and from a daemon, and between
+  daemons. On Linux and macOS, with `--resume` a destination
   file that has a second name (a hard link) is not written through: it is
   replaced by a fresh file, whatever its size, and the other name keeps
   its contents. On Windows it is written through.
