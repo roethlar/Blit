@@ -387,7 +387,11 @@ mod tests {
             )
             .collect();
         not_carried
-            .take(crate::generated::ManifestNotCarried { entries }, |_, _| {})
+            .take(
+                crate::generated::ManifestNotCarried { entries },
+                false,
+                |_, _| {},
+            )
             .expect("a frame the source sends");
         let (not_carried_named, not_carried_named_truncated) = not_carried.named();
         let mut every_kind = crate::not_carried::NotCarriedCounts::default();

@@ -1432,6 +1432,32 @@ fn resolve_pruned_on_disk(
     resolve_pruned_on(&DestinationDisk::ByPath, root, pruned, windows)
 }
 
+/// TREE_FIDELITY D10 (slice 4): the paths below `root`, POSIX form, of the
+/// destination's own entries for `names` (paths as the source spells them),
+/// read on `disk` — beneath the root a `mirror` pass holds, by name and never
+/// through a link, where it holds one — by the pairing the excluded and
+/// pruned names are read with ([`resolve_pruned`]): the exact name, else the
+/// entry of the same identity, every name of a tie. On a disk that folds case
+/// the counterpart of a source's `Fifo` is the `fifo` stored there. A name
+/// with no counterpart gives nothing; one with a component that names no
+/// single entry here gives nothing.
+pub(crate) fn destination_spellings_on(
+    disk: &DestinationDisk,
+    root: &Path,
+    names: &[String],
+) -> Vec<String> {
+    resolve_pruned_on(disk, root, names, cfg!(windows))
+        .into_iter()
+        .filter_map(|found| {
+            found
+                .strip_prefix(root)
+                .ok()
+                .filter(|rel| !rel.as_os_str().is_empty())
+                .map(crate::path_posix::relative_path_to_posix)
+        })
+        .collect()
+}
+
 /// [`resolve_pruned_on_disk`], read on `disk`.
 fn resolve_pruned_on(
     disk: &DestinationDisk,

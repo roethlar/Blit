@@ -659,6 +659,14 @@ or changed, under either scope, with or without `-y`; so is a saved job
 that holds a `mirror` and a list. Use `copy --files-from` to copy the
 listed files.
 
+What stands at the destination at the name of an entry the source does not
+carry (a link, a FIFO, a socket, a device) is never deleted by `mirror`,
+under either delete scope: whatever it is — a file, a link, a directory with
+everything in it — and every directory on the way to it. A disk that ignores
+case may hold the name in another spelling (`fifo` for the source's `Fifo`):
+that entry is the name's, and is kept. An entry the filters leave out is
+kept or removed as its scope says.
+
 A destination directory is kept where the source carries a directory at
 its path: an empty one both sides have stays. One the source does not
 carry — it has nothing there, or a directory the filter leaves nothing

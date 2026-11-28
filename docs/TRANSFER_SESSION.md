@@ -523,6 +523,13 @@ size.
   `TransferRecord.not_carried` (21) the counts. Each entry is told to the
   destination's log of the run. `source_empty` is false where anything was
   not carried.
+- On a mirror, under either delete scope, each name not carried protects
+  what stands at it — an entry, everything in it, every directory on the way
+  to it — as a failed entry's name does. Each name is paired with the
+  destination's own spelling of it (the pairing `ManifestPruned`'s paths are
+  read by), read beneath the root the pass holds; a name that is not text,
+  by its bytes where the destination stores bytes, by its text where it does
+  not.
 - Spec version 20 carries the same to a daemon-to-daemon request.
 
 ### `TransferSummary` per-file failure report (contract v6)

@@ -187,14 +187,16 @@ use crate::generated::{
 ///     retry's directories, `FilterSpec.files_from_directories` and
 ///     `files_from_directories_raw` — the failed entries it asks for again
 ///     as the directories they are, where a list's other names carry none.
-///   - 20: what is not carried is counted and said (TREE_FIDELITY
+///   - 20: what is not carried is counted, said and protecting (TREE_FIDELITY
 ///     slice 4): on the daemon-to-daemon route too, the source sends every
 ///     entry its walk met and did not carry — a link, a FIFO, a socket, a
 ///     device — by its exact name and kind; the destination counts them by
 ///     kind in its summary (`DelegatedPullSummary.not_carried`, with a
-///     sample of names). A version-19 daemon would not read the names, and
-///     could not count them; the request names the version it expects, and
-///     each refuses the other's number.
+///     sample of names), and a mirror deletes nothing that stands at such a
+///     name. A version-19
+///     daemon would not read the names, and a mirror of it would delete what
+///     they protect; the request names the version it expects, and each
+///     refuses the other's number.
 pub const SUPPORTED_SPEC_VERSION: u32 = 20;
 
 /// Normalized, internal-friendly view of a transfer operation. Folds

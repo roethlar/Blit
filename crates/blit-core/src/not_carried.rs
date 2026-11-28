@@ -1,4 +1,4 @@
-//! What a transfer does not carry (TREE_FIDELITY D9; slice 4).
+//! What a transfer does not carry (TREE_FIDELITY D9, D10; slice 4).
 //!
 //! A transfer carries files and directories. Everything else its source's
 //! walk meets below the root — a symbolic link (until links are carried), a
@@ -9,11 +9,12 @@
 //! the run's selection takes it by its name (D4: a link or a special file is
 //! filtered by its name as a file is; sizes and ages take none of them).
 //!
-//! Every name travels to the destination — the end that counts — exactly,
-//! its bytes where it is not text, in frames bounded each, as many as it
-//! takes (`ManifestNotCarried`), and none is dropped as a report's sample
-//! may be: the destination counts every one, and names every one in its log
-//! of the run.
+//! What is not carried also PROTECTS: on a `mirror`, what stands at the
+//! destination at such an entry's name — whatever it is, with everything in
+//! it, and every directory on the way to it — is not deleted, under either
+//! delete scope. So every name travels to the destination exactly — its
+//! bytes where it is not text — in frames bounded each, as many as it takes
+//! (`ManifestNotCarried`), and none is dropped as a report's sample may be.
 //!
 //! This module holds the kinds and their counts, what a source's walk
 //! records ([`PassedOver`]), the frames, and what a destination keeps of
@@ -330,25 +331,32 @@ fn checked_name(text: &str, raw: Option<&[u8]>) -> Result<(), Breach> {
     Ok(())
 }
 
-/// TREE_FIDELITY D9 (slice 4): what a destination keeps of the
-/// `ManifestNotCarried` frames it is sent — the counts, by kind, and a
-/// sample of the names for the summary.
+/// TREE_FIDELITY D9, D10 (slice 4): what a destination keeps of the
+/// `ManifestNotCarried` frames it is sent — the counts, by kind; a sample
+/// of the names for the summary; and, on a mirror, every name, exactly, to
+/// protect what stands at it.
 #[derive(Debug, Default)]
 pub(crate) struct NotCarriedAtDestination {
     pub(crate) counts: NotCarriedCounts,
     named: Vec<NotCarriedEntry>,
     named_bytes: usize,
     named_truncated: bool,
+    /// Every name not carried that is text — on a mirror only.
+    pub(crate) protected: Vec<String>,
+    /// And every one that is not, by its bytes.
+    pub(crate) protected_raw: Vec<crate::mirror_planner::RawNamedEntry>,
 }
 
 impl NotCarriedAtDestination {
-    /// Take one frame: each entry counted by its kind, and named in the
-    /// sample while it has room. A kind this contract does not have, and a
-    /// name that is no relative path below the root, are the peer's breach.
-    /// `each` is told every entry taken, for a log.
+    /// Take one frame: each entry counted by its kind, named in the sample
+    /// while it has room, and — `mirror` — kept by its exact name. A kind
+    /// this contract does not have, and a name that is no relative path
+    /// below the root, are the peer's breach. `each` is told every entry
+    /// taken, for a log.
     pub(crate) fn take(
         &mut self,
         frame: ManifestNotCarried,
+        mirror: bool,
         mut each: impl FnMut(&NotCarriedEntry, NotCarriedKind),
     ) -> Result<(), Breach> {
         for entry in frame.entries {
@@ -361,6 +369,17 @@ impl NotCarriedAtDestination {
             checked_name(&entry.relative_path, entry.raw_relative_path.as_deref())?;
             self.counts.add(kind);
             each(&entry, kind);
+            if mirror {
+                match &entry.raw_relative_path {
+                    Some(raw) => self
+                        .protected_raw
+                        .push(crate::mirror_planner::RawNamedEntry {
+                            text: entry.relative_path.clone(),
+                            raw: raw.clone(),
+                        }),
+                    None => self.protected.push(entry.relative_path.clone()),
+                }
+            }
             self.name(entry);
         }
         Ok(())
@@ -385,6 +404,33 @@ impl NotCarriedAtDestination {
     /// The sample of names, and whether it could not hold them all.
     pub(crate) fn named(&self) -> (Vec<NotCarriedEntry>, bool) {
         (self.named.clone(), self.named_truncated)
+    }
+
+    /// What a mirror's deletions are to keep, taken: every name not
+    /// carried, each exact.
+    pub(crate) fn take_protection(&mut self) -> Protection {
+        Protection {
+            names: std::mem::take(&mut self.protected),
+            names_raw: std::mem::take(&mut self.protected_raw),
+        }
+    }
+}
+
+/// TREE_FIDELITY D9, D10 (slice 4): what a mirror's deletions keep for what
+/// the source did not carry. Each name not carried protects what stands at
+/// it — an entry, everything in it, every directory on the way to it — as a
+/// failed entry's name does. Names are paired with the destination's own
+/// spellings of them where it holds them under another (a disk that folds
+/// case: `fifo` for `Fifo`).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct Protection {
+    pub(crate) names: Vec<String>,
+    pub(crate) names_raw: Vec<crate::mirror_planner::RawNamedEntry>,
+}
+
+impl Protection {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.names.is_empty() && self.names_raw.is_empty()
     }
 }
 
@@ -477,8 +523,9 @@ mod tests {
         assert_eq!(alone[1].entries, vec![huge]);
     }
 
-    /// The destination counts every entry and names a bounded sample — and
-    /// refuses a frame that breaks the contract.
+    /// The destination counts every entry, names a bounded sample, keeps
+    /// every name on a mirror — and refuses a frame that breaks the
+    /// contract.
     #[test]
     fn the_destination_counts_names_and_keeps_every_name() {
         let mut kept = NotCarriedAtDestination::default();
@@ -493,38 +540,68 @@ mod tests {
                 .collect(),
         };
         let mut told = 0;
-        kept.take(frame, |_, _| told += 1).unwrap();
+        kept.take(frame, true, |_, _| told += 1).unwrap();
         assert_eq!(told, 101);
         assert_eq!(kept.counts.fifo, 100);
         assert_eq!(kept.counts.link, 1);
         let (named, truncated) = kept.named();
         assert_eq!(named.len(), MAX_NOT_CARRIED_NAMED);
         assert!(truncated);
+        assert_eq!(kept.protected.len(), 100, "every name kept, none sampled");
+        assert_eq!(kept.protected_raw.len(), 1);
+        assert_eq!(kept.protected_raw[0].raw, b"x\xff".to_vec());
 
-        for bad in [
+        let mut copy = NotCarriedAtDestination::default();
+        copy.take(
             ManifestNotCarried {
-                entries: vec![NotCarriedEntry {
-                    relative_path: "p".into(),
-                    raw_relative_path: None,
-                    kind: 0,
-                }],
+                entries: vec![entry("p", NotCarriedKind::Socket)],
             },
-            ManifestNotCarried {
-                entries: vec![entry("../out", NotCarriedKind::Fifo)],
-            },
-            ManifestNotCarried {
-                entries: vec![entry("", NotCarriedKind::Fifo)],
-            },
-            ManifestNotCarried {
-                entries: vec![NotCarriedEntry {
-                    relative_path: "a".into(),
-                    raw_relative_path: Some(b"../\xff".to_vec()),
-                    kind: NotCarriedKind::Fifo.to_wire() as i32,
-                }],
-            },
+            false,
+            |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(copy.counts.socket, 1);
+        assert!(copy.protected.is_empty(), "nothing kept off a mirror");
+
+        for (bad, mirror) in [
+            (
+                ManifestNotCarried {
+                    entries: vec![NotCarriedEntry {
+                        relative_path: "p".into(),
+                        raw_relative_path: None,
+                        kind: 0,
+                    }],
+                },
+                true,
+            ),
+            (
+                ManifestNotCarried {
+                    entries: vec![entry("../out", NotCarriedKind::Fifo)],
+                },
+                true,
+            ),
+            (
+                ManifestNotCarried {
+                    entries: vec![entry("", NotCarriedKind::Fifo)],
+                },
+                true,
+            ),
+            (
+                ManifestNotCarried {
+                    entries: vec![NotCarriedEntry {
+                        relative_path: "a".into(),
+                        raw_relative_path: Some(b"../\xff".to_vec()),
+                        kind: NotCarriedKind::Fifo.to_wire() as i32,
+                    }],
+                },
+                true,
+            ),
         ] {
             let mut kept = NotCarriedAtDestination::default();
-            assert!(kept.take(bad.clone(), |_, _| {}).is_err(), "{bad:?}");
+            assert!(
+                kept.take(bad.clone(), mirror, |_, _| {}).is_err(),
+                "{bad:?}"
+            );
         }
     }
 }

@@ -382,9 +382,10 @@ message NotCarriedEntry {
 // Contract 40 (TREE_FIDELITY D9, D10): what the SOURCE's walk did not carry,
 // every name exact — on EVERY session, after the last manifest entry and
 // before `ManifestComplete`, in as many frames as it takes, each bounded far
-// below the 4 MiB frame limit (as `ManifestPruned`). None may be dropped:
-// the destination counts every one, and its log of the run names every one.
-// Rejected after `ManifestComplete`.
+// below the 4 MiB frame limit (as `ManifestPruned`). None may be dropped: on
+// a mirror each name protects what stands at it at the destination, under
+// either delete scope — an entry, everything in it, every directory on the
+// way to it. Rejected after `ManifestComplete`.
 message ManifestNotCarried {
   repeated NotCarriedEntry entries = 1;
 }

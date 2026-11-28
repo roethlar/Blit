@@ -175,6 +175,7 @@ fn pass(
         &[],
         filter,
         pruned,
+        &crate::not_carried::Protection::default(),
         true,
         Some(canonical),
         Some(within),
@@ -184,6 +185,83 @@ fn pass(
         &crate::claims::DestinationClaims::new(),
     )
     .expect("the pass runs")
+}
+
+/// [`pass`], keeping what the source did not carry (`protecting`) — under
+/// either delete scope (`tolerate_nonempty` is a filtered mirror's).
+fn pass_protecting(
+    dst: &Path,
+    protecting: &crate::not_carried::Protection,
+    within: &crate::copy::Within,
+    canonical: &Path,
+) -> (u64, u64) {
+    mirror_delete_pass_keeping(
+        dst,
+        &HashSet::new(),
+        &[],
+        &HashSet::new(),
+        &[],
+        &crate::fs_enum::FileFilter::default(),
+        &[],
+        protecting,
+        false,
+        Some(canonical),
+        Some(within),
+        &AtomicBool::new(false),
+        true,
+        &mut |_, _| {},
+        &crate::claims::DestinationClaims::new(),
+    )
+    .expect("the pass runs")
+}
+
+/// TREE_FIDELITY D10 (slice 4): what stands at the name of an entry the
+/// source does not carry is kept in the spelling the destination stores it
+/// under — the source's FIFO `Fifo`, the destination's `fifo/` on a
+/// filesystem that folds case — that spelling read beneath the root held,
+/// whatever the root's path names after the check. The root held's
+/// extraneous file goes; nothing at the path or outside is touched. Read by
+/// the path, the spelling was not found there and `fifo/` was deleted.
+#[test]
+fn a_name_not_carried_stored_in_another_spelling_is_kept_whatever_the_roots_path_names() {
+    let guard =
+        "a_name_not_carried_stored_in_another_spelling_is_kept_whatever_the_roots_path_names";
+    let mut folded = false;
+    for away in tree(|_| {}).ways() {
+        let tree = tree(|dst| {
+            std::fs::create_dir_all(dst.join("fifo")).unwrap();
+            std::fs::write(dst.join("fifo/kept.bin"), b"kept").unwrap();
+            std::fs::write(dst.join("extra.txt"), b"extraneous").unwrap();
+        });
+        folded = tree.folds;
+        let (canonical, within) = held_root(&tree.dst);
+        let _away = tree.give_away(away, |other| {
+            std::fs::write(other.join("intruder.txt"), b"other").unwrap();
+        });
+        let protecting = crate::not_carried::Protection {
+            names: vec!["Fifo".to_string()],
+            ..Default::default()
+        };
+        let deleted = pass_protecting(&tree.dst, &protecting, &within, &canonical);
+        let case = format!("{away:?}");
+        let held = tree.root_held(away);
+        assert!(
+            !held.join("extra.txt").exists(),
+            "{case}: the extraneous file goes"
+        );
+        if tree.folds {
+            assert_eq!(
+                std::fs::read(held.join("fifo/kept.bin")).ok().as_deref(),
+                Some(&b"kept"[..]),
+                "{case}: what stands at the name not carried, stored as `fifo`, is kept"
+            );
+            assert_eq!(deleted, (1, 0), "{case}");
+        }
+        nothing_else_touched(&tree, away, &case);
+    }
+    if !folded {
+        folding_case_not_run(guard);
+    }
 }
 
 /// Nothing in what took the root's path, nor outside, was touched.

@@ -363,7 +363,7 @@ use transport::{FrameRx, FrameTransport, FrameTx};
 /// directory's entry for a file of no bytes and, on a mirror, remove the
 /// empty directories both sides have, so the two are refused each other
 /// before anything is written.
-/// v40: what is not carried is counted and said (TREE_FIDELITY
+/// v40: what is not carried is counted, said and protecting (TREE_FIDELITY
 /// slice 4, D9, D10) — after its last manifest entry and before
 /// `ManifestComplete`, on every session, the source sends every entry its
 /// walk met below its root and did not carry that the run selects by name —
@@ -373,10 +373,11 @@ use transport::{FrameRx, FrameTransport, FrameTx};
 /// destination counts them by kind in its summary
 /// (`TransferSummary.not_carried`, with a bounded sample of names,
 /// `not_carried_named`; `DelegatedPullSummary` and the daemon's record
-/// carry them too), and names every one in its log of the run. A peer of
-/// contract 39 would end the session on the new frame, and as a source
-/// would send none and say nothing was left out, so the two are refused
-/// each other before anything is written.
+/// carry them too), and a mirror deletes nothing that stands at such a
+/// name — under either delete scope, with everything in it and every
+/// directory on the way to it. A peer of contract 39 would read none of the names and, as
+/// a mirror's destination, delete what they protect, so the two are
+/// refused each other before anything is written.
 pub const CONTRACT_VERSION: u32 = 40;
 
 /// cr-g3fix6-2: ceiling on one `ManifestPruned` frame's encoded paths. The
@@ -3028,7 +3029,8 @@ async fn source_send_half(
         }
         // TREE_FIDELITY D9, D10 (slice 4): and what the walk did not carry,
         // every name exact, in frames bounded each — on every session, for
-        // the destination to count and to say.
+        // the destination to count, to say, and on a mirror to keep what
+        // stands at each name.
         let not_carried = scan.take_passed_over();
         for names in crate::not_carried::frames(not_carried) {
             tx.send(frame(Frame::ManifestNotCarried(names))).await?;
@@ -5616,6 +5618,7 @@ fn mirror_delete_pass(
         shielded_raw,
         filter,
         pruned,
+        &crate::not_carried::Protection::default(),
         tolerate_nonempty_dirs,
         canonical_dst_root,
         None,
@@ -5701,6 +5704,7 @@ fn mirror_delete_pass_keeping(
     shielded_raw: &[crate::mirror_planner::RawNamedEntry],
     filter: &crate::fs_enum::FileFilter,
     pruned: &[String],
+    protecting: &crate::not_carried::Protection,
     tolerate_nonempty_dirs: bool,
     canonical_dst_root: Option<&Path>,
     held: Option<&crate::copy::Within>,
@@ -5740,6 +5744,27 @@ fn mirror_delete_pass_keeping(
     // the filter leaves out are read beneath the root held too.
     let disk = crate::transfers::filter::DestinationDisk::of(dst_root, plan_root.as_ref());
     let filter = crate::transfers::filter::destination_scope_on(filter, dst_root, pruned, &disk);
+    // TREE_FIDELITY D9, D10 (slice 4): what the source did not carry keeps
+    // what stands at its name — each name as a failed entry's does, with
+    // everything in it and every directory on the way to it — in the
+    // spelling the destination stores it under — its own name, or another
+    // where a disk that folds case pairs them — read beneath the root held
+    // as every spelling is; a name that is not text by its bytes.
+    let protected;
+    let (shielded, shielded_raw) = if protecting.is_empty() {
+        (shielded, shielded_raw)
+    } else {
+        // A name the destination holds is among its own spellings — exactly,
+        // where it holds it so; one it does not hold has nothing to keep.
+        let names_spelled =
+            crate::transfers::filter::destination_spellings_on(&disk, dst_root, &protecting.names);
+        let mut shield = shielded.clone();
+        shield.extend(names_spelled);
+        let mut shield_raw = shielded_raw.to_vec();
+        shield_raw.extend(protecting.names_raw.iter().cloned());
+        protected = (shield, shield_raw);
+        (&protected.0, protected.1.as_slice())
+    };
     // cr-r50-1: a failed entry is shielded by its exact name (`shielded`, or
     // its bytes in `shielded_raw`) with the directories above it; and
     // TRANSFER_RULINGS T2: of what remains, a file the run claimed stays.
@@ -6642,7 +6667,7 @@ async fn destination_session_inner(
                 let mut told = Vec::new();
                 let logged = progress.is_some();
                 not_carried
-                    .take(names, |entry, kind| {
+                    .take(names, mirror_enabled, |entry, kind| {
                         if logged {
                             told.push((
                                 entry.relative_path.clone(),
@@ -7422,6 +7447,9 @@ async fn destination_session_inner(
                     // exact bytes where its name is not text.
                     let (shielded, shielded_raw) = contained_failures.deletion_shield();
                     let pruned = std::mem::take(&mut pruned_paths);
+                    // TREE_FIDELITY D9, D10 (slice 4): and what the source
+                    // did not carry keeps what stands at its name.
+                    let protecting = not_carried.take_protection();
                     let filter = mirror_filter.clone_without_cache();
                     let tolerate_nonempty = mirror_kind == MirrorMode::FilteredSubset;
                     // otp-11: `--dry-run` (local carrier only) plans the
@@ -7484,6 +7512,7 @@ async fn destination_session_inner(
                                 &shielded_raw,
                                 &filter,
                                 &pruned,
+                                &protecting,
                                 tolerate_nonempty,
                                 canonical.as_deref(),
                                 held.as_deref(),
@@ -13986,6 +14015,128 @@ mod tests {
         )
     }
 
+    /// TREE_FIDELITY D9, D10 (slice 4): what the source does not carry rides
+    /// to the destination by every exact name, in frames bounded each, as
+    /// many as it takes — none dropped. Ten thousand FIFOs whose names cannot
+    /// ride one frame: several frames, each under the bound, every name
+    /// counted, and on a mirror of either scope, every counterpart at the
+    /// destination kept and the unrelated entry removed — with the source the
+    /// initiator and the responder alike.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_names_not_carried_ride_bounded_frames_every_one() {
+        use prost::Message as _;
+        use std::os::unix::ffi::OsStrExt as _;
+        struct Counting {
+            inner: Box<dyn transport::FrameTx>,
+            frames: Arc<StdMutex<Vec<usize>>>,
+        }
+        #[async_trait::async_trait]
+        impl transport::FrameTx for Counting {
+            async fn send(&mut self, frame: TransferFrame) -> Result<()> {
+                if let Some(Frame::ManifestNotCarried(names)) = &frame.frame {
+                    self.frames
+                        .lock()
+                        .unwrap()
+                        .push(names.entries.len().max(names.encoded_len()));
+                }
+                self.inner.send(frame).await
+            }
+        }
+        const HOW_MANY: usize = 10_000;
+        let name = |at: usize| format!("{at:05}-{}", "n".repeat(120));
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let src_root = root.join("src");
+        std::fs::create_dir_all(src_root.join("p")).unwrap();
+        for at in 0..HOW_MANY {
+            let path =
+                std::ffi::CString::new(src_root.join("p").join(name(at)).as_os_str().as_bytes())
+                    .unwrap();
+            // SAFETY: a NUL-terminated path that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o644) }, 0);
+        }
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            for scope in [MirrorMode::FilteredSubset, MirrorMode::All] {
+                let case = format!("{initiator_role:?}, {scope:?}");
+                let dst_root = root.join(format!("dst-{}-{}", initiator_role as i32, scope as i32));
+                std::fs::create_dir_all(dst_root.join("p")).unwrap();
+                for at in 0..HOW_MANY {
+                    std::fs::write(dst_root.join("p").join(name(at)), b"kept").unwrap();
+                }
+                std::fs::write(dst_root.join("p/unrelated"), b"goes").unwrap();
+                let open = SessionOpen {
+                    initiator_role: initiator_role as i32,
+                    compare_mode: ComparisonMode::SizeMtime as i32,
+                    in_stream_bytes: true,
+                    mirror_enabled: true,
+                    mirror_kind: scope as i32,
+                    ..Default::default()
+                };
+                let (source_endpoint, dest_endpoint) = match initiator_role {
+                    TransferRole::Source => {
+                        (SessionEndpoint::initiator(open), SessionEndpoint::Responder)
+                    }
+                    _ => (SessionEndpoint::Responder, SessionEndpoint::initiator(open)),
+                };
+                let source_cfg = SourceSessionConfig {
+                    instruments: Default::default(),
+                    hello: HelloConfig::default(),
+                    endpoint: source_endpoint,
+                    plan_options: PlanOptions::default(),
+                    data_plane_host: None,
+                };
+                let destination_cfg = DestinationSessionConfig {
+                    hello: HelloConfig::default(),
+                    endpoint: dest_endpoint,
+                    data_plane_host: None,
+                    receiver_capacity: None,
+                    instruments: Default::default(),
+                    local_apply: None,
+                };
+                let frames: Arc<StdMutex<Vec<usize>>> = Arc::default();
+                let (source_transport, destination_transport) = transport::in_process_pair();
+                let (tx, rx) = source_transport.split();
+                let source_transport = transport::FrameTransport::new(
+                    Box::new(Counting {
+                        inner: tx,
+                        frames: Arc::clone(&frames),
+                    }),
+                    rx,
+                );
+                let source: Arc<dyn TransferSource> =
+                    Arc::new(FsTransferSource::new(src_root.clone()));
+                let (source_result, destination_result) = tokio::join!(
+                    run_source(source_cfg, source_transport, source),
+                    run_destination(
+                        destination_cfg,
+                        destination_transport,
+                        DestinationTarget::Fixed(dst_root.clone())
+                    )
+                );
+                source_result.unwrap_or_else(|e| panic!("{case}: source: {e:#}"));
+                let outcome = destination_result.unwrap_or_else(|e| panic!("{case}: {e:#}"));
+                let frames = frames.lock().unwrap().clone();
+                assert!(frames.len() > 1, "{case}: several frames, {frames:?}");
+                assert!(
+                    frames
+                        .iter()
+                        .all(|bytes| *bytes <= crate::not_carried::MAX_NOT_CARRIED_FRAME_BYTES + 64),
+                    "{case}: each bounded, {frames:?}"
+                );
+                let counts =
+                    crate::not_carried::NotCarriedCounts::from_wire(&outcome.summary.not_carried);
+                assert_eq!(counts.fifo, HOW_MANY as u64, "{case}");
+                assert_eq!(
+                    std::fs::read_dir(dst_root.join("p")).unwrap().count(),
+                    HOW_MANY,
+                    "{case}: every counterpart kept"
+                );
+                assert!(!dst_root.join("p/unrelated").exists(), "{case}");
+            }
+        }
+    }
+
     /// TRANSFER_RULINGS T3: a run resuming many files holds a bounded
     /// number of them at once — at the source, at most
     /// `MAX_RESUMES_IN_HAND` opened and not yet handed to their records
@@ -16948,6 +17099,7 @@ mod tests {
             &[],
             &crate::fs_enum::FileFilter::default(),
             &[],
+            &crate::not_carried::Protection::default(),
             false,
             Some(&canonical),
             Some(&within),
@@ -17066,6 +17218,7 @@ mod tests {
                     &[],
                     &crate::fs_enum::FileFilter::default(),
                     &[],
+                    &crate::not_carried::Protection::default(),
                     false,
                     Some(&canonical),
                     Some(&within),
@@ -17129,6 +17282,7 @@ mod tests {
             &[],
             &crate::fs_enum::FileFilter::default(),
             &[],
+            &crate::not_carried::Protection::default(),
             false,
             Some(&canonical),
             Some(&within),
@@ -17204,6 +17358,7 @@ mod tests {
             &[],
             &crate::fs_enum::FileFilter::default(),
             &[],
+            &crate::not_carried::Protection::default(),
             false,
             Some(&canonical),
             Some(&within),
@@ -17270,6 +17425,7 @@ mod tests {
             &[],
             &crate::fs_enum::FileFilter::default(),
             &[],
+            &crate::not_carried::Protection::default(),
             false,
             Some(&canonical),
             Some(&within),

@@ -718,6 +718,10 @@ it.
   `blit jobs` and a daemon's record keep the counts; the log of the run
   names every one. Until links are carried a symbolic link is one of them;
   on Windows a junction is read as a link.
+- `mirror` never deletes what stands at such a name, under either delete
+  scope — with everything in it and every directory on the way to it, in the
+  spelling a disk that ignores case stores it under. Every name travels to
+  the destination exactly, in as many bounded messages as it takes.
 - **Both ends must be this build or later.** The wire contract is 40 and
   the daemon-to-daemon request is version 20: an older or newer peer is
   refused before anything changes.
