@@ -131,7 +131,12 @@ pub fn print_deferred_delegated_result(
         // report, read through the outcome's accessors, and renders through
         // the one block every route shares.
         super::failures::print_failure_block(
-            state.files_failed(),
+            super::failures::Failed::of(
+                state.files_failed(),
+                state.summary.failed_paths.len(),
+                &state.summary.failed_paths_directory,
+                state.summary.failed_paths_truncated,
+            ),
             &state.contained_failures(),
             unretried,
             super::failures::Clashes::of(

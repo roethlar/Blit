@@ -69,6 +69,61 @@ pub(crate) fn failure_block(files_failed: u64, failures: &[FileFailure]) -> Opti
     failure_block_styled(files_failed, failures, 0, Palette::disabled())
 }
 
+/// TREE_FIDELITY slice 4 (`tf-4d`): how many entries did not land, and how
+/// many of them are directories — from the exact failed-path set and its
+/// marks, never from a failure's words. `directories` is `None` where that
+/// set cannot say it of every one (cut short, or a failure it does not
+/// name): the block then says entries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Failed {
+    pub total: u64,
+    pub directories: Option<u64>,
+}
+
+impl Failed {
+    /// `total` failures, none of them a directory.
+    #[cfg(test)]
+    pub(crate) fn files(total: u64) -> Self {
+        Self {
+            total,
+            directories: Some(0),
+        }
+    }
+
+    /// `total` failures, as a summary's exact failed-path set gives them:
+    /// `paths` of them named, `directory` marking which are a directory's
+    /// entry (none, or one mark for each), `truncated` where the set was cut.
+    pub(crate) fn of(total: u64, paths: usize, directory: &[bool], truncated: bool) -> Self {
+        let whole = !truncated && paths as u64 == total;
+        Self {
+            total,
+            directories: whole.then(|| directory.iter().filter(|mark| **mark).count() as u64),
+        }
+    }
+
+    /// The block's first line: what did not land, by what each entry is.
+    fn header(self, dry_run: bool) -> String {
+        let directories = |count: u64| {
+            if count == 1 {
+                "1 directory".to_string()
+            } else {
+                format!("{count} directories")
+            }
+        };
+        let what = match self.directories {
+            Some(0) => format!("{} file(s)", self.total),
+            Some(dirs) if dirs >= self.total => directories(dirs),
+            Some(dirs) => format!("{} file(s) and {}", self.total - dirs, directories(dirs)),
+            None => format!("{} entries", self.total),
+        };
+        if dry_run {
+            format!("{what} would not be copied:")
+        } else {
+            format!("{what} did not land at the destination:")
+        }
+    }
+}
+
 /// clp-3: the same block, coloured — as a run that writes says it
 /// ([`failure_block_of`]). A [`Palette::disabled`] palette returns the input
 /// unchanged at every call, so `failure_block` above is the plain form by
@@ -92,7 +147,7 @@ pub(crate) fn failure_block_styled(
 ) -> Option<String> {
     failure_block_of(
         false,
-        files_failed,
+        Failed::files(files_failed),
         failures,
         unretried,
         Clashes::default(),
@@ -137,25 +192,29 @@ pub(crate) const A_CLASH_IS_SETTLED_BY: &str = "A name that is the same file as 
 /// names fewer than failed.
 fn failure_block_of(
     dry_run: bool,
-    files_failed: u64,
+    failed: Failed,
     failures: &[FileFailure],
     unretried: u64,
     clashes: Clashes,
     palette: Palette,
     log: Option<&str>,
 ) -> Option<String> {
+    let files_failed = failed.total;
     if files_failed == 0 {
         return None;
     }
-    let header = if dry_run {
-        format!("{files_failed} file(s) would not be copied:")
-    } else {
-        format!("{files_failed} file(s) did not land at the destination:")
-    };
+    // tf-4d: by what each entry is — a directory is not said as a file.
+    let header = failed.header(dry_run);
     let mut block = palette.paint(Role::Failure, &header);
     for failure in failures {
+        let directory = if failure.entry_kind == blit_core::generated::ManifestEntryKind::Directory
+        {
+            " (directory)"
+        } else {
+            ""
+        };
         block.push_str(&format!(
-            "\n  {}: {}",
+            "\n  {}{directory}: {}",
             failed_name(&failure.relative_path, failure.raw_relative_path.as_deref()),
             palette.paint(Role::Failure, &blit_core::shown::text(&failure.reason))
         ));
@@ -214,35 +273,29 @@ fn not_retried(unretried: u64) -> String {
 /// clp-3: the block goes to STDOUT, so the palette is resolved against
 /// stdout's own terminal state — not the live row's, which owns stderr.
 pub(crate) fn print_failure_block(
-    files_failed: u64,
+    failed: Failed,
     failures: &[FileFailure],
     unretried: u64,
     clashes: Clashes,
     log: Option<&str>,
 ) {
-    print_failure_block_of(false, files_failed, failures, unretried, clashes, log);
+    print_failure_block_of(false, failed, failures, unretried, clashes, log);
 }
 
 /// [`print_failure_block`] for a run that writes, or for a dry run
 /// (`dry_run`), which says what a run would do.
 pub(crate) fn print_failure_block_of(
     dry_run: bool,
-    files_failed: u64,
+    failed: Failed,
     failures: &[FileFailure],
     unretried: u64,
     clashes: Clashes,
     log: Option<&str>,
 ) {
     let palette = Palette::for_stdout();
-    if let Some(block) = failure_block_of(
-        dry_run,
-        files_failed,
-        failures,
-        unretried,
-        clashes,
-        palette,
-        log,
-    ) {
+    if let Some(block) =
+        failure_block_of(dry_run, failed, failures, unretried, clashes, palette, log)
+    {
         outln!("{block}");
     }
 }
@@ -372,7 +425,7 @@ mod tests {
         };
         let block = failure_block_of(
             true,
-            1,
+            Failed::files(1),
             &[clash],
             0,
             Clashes::of(1, false),
@@ -419,7 +472,7 @@ mod tests {
         let block = |failed: u64, clashes: Clashes| {
             failure_block_of(
                 false,
-                failed,
+                Failed::files(failed),
                 &[failure(
                     "y.txt",
                     "not copied: y.txt is the same file as x.txt at the destination",
@@ -591,7 +644,7 @@ mod tests {
         let named = [failure("named.bin", "boom")];
         let block = failure_block_of(
             false,
-            70,
+            Failed::files(70),
             &named,
             0,
             Clashes::default(),
@@ -607,6 +660,63 @@ mod tests {
         assert!(
             block.contains("  … and 69 more — see the destination's log of the run"),
             "{block}"
+        );
+    }
+
+    /// TREE_FIDELITY slice 4 (`tf-4d`): entries are said as what they are —
+    /// the header counts files and directories apart where the exact failed
+    /// set says which is which, and says entries where it cannot; each
+    /// directory's line says it is one, from the failure's kind; a dry run
+    /// alike.
+    #[test]
+    fn entries_are_said_as_what_they_are() {
+        let directory = FileFailure {
+            entry_kind: blit_core::generated::ManifestEntryKind::Directory,
+            ..failure("photos", "a file stands in its place")
+        };
+        let block = |failed: Failed, dry_run: bool| {
+            failure_block_of(
+                dry_run,
+                failed,
+                &[directory.clone(), failure("a.txt", "denied")],
+                0,
+                Clashes::default(),
+                Palette::disabled(),
+                None,
+            )
+            .expect("block")
+        };
+        let both = block(Failed::of(2, 2, &[true, false], false), false);
+        assert!(
+            both.starts_with("1 file(s) and 1 directory did not land at the destination:"),
+            "{both}"
+        );
+        assert!(
+            both.contains("\n  photos (directory): a file stands in its place"),
+            "{both}"
+        );
+        assert!(both.contains("\n  a.txt: denied"), "{both}");
+        let dirs = block(Failed::of(2, 2, &[true, true], false), false);
+        assert!(
+            dirs.starts_with("2 directories did not land at the destination:"),
+            "{dirs}"
+        );
+        let files = block(Failed::of(2, 2, &[], false), false);
+        assert!(
+            files.starts_with("2 file(s) did not land at the destination:"),
+            "{files}"
+        );
+        let cut = block(Failed::of(70, 40, &[true], true), false);
+        assert!(
+            cut.starts_with("70 entries did not land at the destination:"),
+            "{cut}"
+        );
+        let unnamed = block(Failed::of(3, 2, &[true, false], false), false);
+        assert!(unnamed.starts_with("3 entries did not land"), "{unnamed}");
+        let dry = block(Failed::of(2, 2, &[true, false], false), true);
+        assert!(
+            dry.starts_with("1 file(s) and 1 directory would not be copied:"),
+            "{dry}"
         );
     }
 

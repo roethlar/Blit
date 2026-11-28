@@ -637,7 +637,13 @@ impl SinkOutcome {
         left_in_place: bool,
     ) -> Self {
         let mut outcome = Self::default();
-        outcome.record_failure_as(name.into(), reason.into(), Some(left_in_place), false);
+        outcome.record_failure_as(
+            name.into(),
+            reason.into(),
+            Some(left_in_place),
+            false,
+            crate::generated::ManifestEntryKind::File,
+        );
         outcome
     }
 
@@ -646,7 +652,13 @@ impl SinkOutcome {
     /// looked at.
     pub fn failed_unknown(name: impl Into<EntryName>, reason: impl Into<String>) -> Self {
         let mut outcome = Self::default();
-        outcome.record_failure_as(name.into(), reason.into(), None, false);
+        outcome.record_failure_as(
+            name.into(),
+            reason.into(),
+            None,
+            false,
+            crate::generated::ManifestEntryKind::File,
+        );
         outcome
     }
 
@@ -654,7 +666,13 @@ impl SinkOutcome {
     /// The reported list stops growing at [`MAX_REPORTED_FILE_FAILURES`];
     /// the total keeps counting.
     pub fn record_failure(&mut self, name: impl Into<EntryName>, reason: impl Into<String>) {
-        self.record_failure_as(name.into(), reason.into(), Some(false), false);
+        self.record_failure_as(
+            name.into(),
+            reason.into(),
+            Some(false),
+            false,
+            crate::generated::ManifestEntryKind::File,
+        );
     }
 
     /// cr-ecm38-1: record a failure of the entry named `relative_path` with
@@ -684,6 +702,7 @@ impl SinkOutcome {
             reason.into(),
             Some(false),
             unread,
+            crate::generated::ManifestEntryKind::File,
         );
     }
 
@@ -713,19 +732,23 @@ impl SinkOutcome {
             reason.into(),
             Some(left_in_place),
             false,
+            crate::generated::ManifestEntryKind::File,
         );
     }
 
     /// Record one per-file failure of the entry `name` with its disposition:
     /// `Some(true)` it left this run's copy, `Some(false)` it left nothing,
     /// `None` (cr-ecm37-3) that is not known — and (cr-r49-1) whether it is
-    /// an entry the source's scan could not read.
+    /// an entry the source's scan could not read, and (TREE_FIDELITY slice
+    /// 4, `tf-4d`) what the entry is, `kind`: said as what it is, and carried
+    /// with the failure.
     fn record_failure_as(
         &mut self,
         name: EntryName,
         reason: String,
         left: Option<bool>,
         unread: bool,
+        kind: crate::generated::ManifestEntryKind,
     ) {
         if unread {
             self.unread.insert(name.clone());
@@ -750,8 +773,14 @@ impl SinkOutcome {
         } else {
             crate::shown::name(&name.text, name.raw.as_deref())
         };
+        // tf-4d: by what the entry is, from its kind — never a directory
+        // said as a file.
+        let what = match kind {
+            crate::generated::ManifestEntryKind::Directory => "directory",
+            crate::generated::ManifestEntryKind::File => "file",
+        };
         log::warn!(
-            "file failed, session continues: {named} ({})",
+            "{what} failed, session continues: {named} ({})",
             crate::shown::text(&reason)
         );
         self.files_failed_total = self.files_failed_total.saturating_add(1);
@@ -768,7 +797,7 @@ impl SinkOutcome {
                 path_shortened: false,
                 unread,
                 same_file_as: None,
-                entry_kind: crate::generated::ManifestEntryKind::File,
+                entry_kind: kind,
             });
         }
         self.failed.insert(name);
@@ -787,13 +816,13 @@ impl SinkOutcome {
         self.directories
             .get_or_insert_with(Default::default)
             .insert(name.clone());
-        let sampled = self.failures.len();
-        self.record_failure_as(name, reason.into(), Some(false), false);
-        if self.failures.len() > sampled {
-            if let Some(entry) = self.failures.last_mut() {
-                entry.entry_kind = crate::generated::ManifestEntryKind::Directory;
-            }
-        }
+        self.record_failure_as(
+            name,
+            reason.into(),
+            Some(false),
+            false,
+            crate::generated::ManifestEntryKind::Directory,
+        );
     }
 
     /// TRANSFER_RULINGS T2: record one clash — a name not copied because
@@ -802,7 +831,13 @@ impl SinkOutcome {
     /// exact; and, past the reported sample, kept whole in [`Self::clashes`].
     pub fn record_clash(&mut self, clash: &crate::claims::SameFile) {
         let sampled = self.failures.len();
-        self.record_failure_as(clash.name.clone(), clash.to_string(), Some(false), false);
+        self.record_failure_as(
+            clash.name.clone(),
+            clash.to_string(),
+            Some(false),
+            false,
+            crate::generated::ManifestEntryKind::File,
+        );
         if self.failures.len() > sampled {
             if let Some(entry) = self.failures.last_mut() {
                 entry.same_file_as = Some(clash.other.clone());
@@ -6102,7 +6137,13 @@ pub(super) fn fold_shard_member_results<S, N: Into<EntryName>>(
                     outcome.mark_removed_incomplete(relative_path.clone());
                 }
                 let left = leaves_in_place(&error);
-                outcome.record_failure_as(relative_path, format!("{error:#}"), Some(left), false)
+                outcome.record_failure_as(
+                    relative_path,
+                    format!("{error:#}"),
+                    Some(left),
+                    false,
+                    crate::generated::ManifestEntryKind::File,
+                )
             }
         }
     }

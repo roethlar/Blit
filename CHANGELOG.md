@@ -726,6 +726,9 @@ it.
   it, or it holds only what is not carried — keeps its counterpart: it is
   not removed for being empty (`mirror --exclude '*.tmp'` with `src/x/a.tmp`
   removed an empty `dst/x`).
+- What did not land is said as what it is: `1 file(s) and 1 directory did
+  not land at the destination:`, a directory's line marked `(directory)`,
+  and `directory failed, session continues` in the warning.
 - **Both ends must be this build or later.** The wire contract is 40 and
   the daemon-to-daemon request is version 20: an older or newer peer is
   refused before anything changes.

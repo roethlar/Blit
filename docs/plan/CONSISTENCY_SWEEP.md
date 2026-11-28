@@ -469,7 +469,7 @@ The third pass is made (Intake 4). Owed before the sweep is called made: Windows
 | C95 | this session's records dated what was done on 2026-11-28 as the day after — 42 places in the plans, the review list and two finding records: the working agent's count of days ran one ahead of the clock | corrected with this entry, by the commits' own dates; the decision's ID `D-2026-11-29-1` keeps the name it was given |
 | F90 | on the wire carrier a directory's entry costs a file's comparison: 20,000 directories with one file each push in 975 ms where they took 561 (pull 521 → 894); ordinary trees unchanged | landed 2026-11-28 (`diff-resolve-uncached`) |
 | F91 | `tf-4c`: under a filter, `mirror` removes an empty destination directory whose source directory holds only what the filter leaves out, as it did before slice 3; `TREE_FIDELITY` D10 keeps it | landed 2026-11-28 (`tf-4c`) |
-| F92 | `tf-4d`: a failed directory is counted in "N file(s) did not land" and warned of as a file | with slice 4 |
+| F92 | `tf-4d`: a failed directory is counted in "N file(s) did not land" and warned of as a file | landed 2026-11-28 (`tf-4d`) |
 | F93 | `tf-4e`: one file copied between two local paths to a place whose directories are not there makes them and counts none; through a daemon it counts them | with slice 4 |
 | F94 | a directory holding only links or special files is not carried, and `mirror` removes its counterpart with what is in it (as before) | slices 4 and 5 |
 

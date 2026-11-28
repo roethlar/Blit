@@ -510,7 +510,12 @@ pub fn print_deferred_push_result(
         // pfc-5: the end-of-operation block follows the summary, never
         // replaces it — a partial run still reports what landed.
         super::failures::print_failure_block(
-            state.summary.files_failed,
+            super::failures::Failed::of(
+                state.summary.files_failed,
+                state.summary.failed_paths.len(),
+                &state.summary.failed_paths_directory,
+                state.summary.failed_paths_truncated,
+            ),
             &super::failures::failures_of(&state.summary),
             unretried,
             super::failures::Clashes::of(
@@ -765,7 +770,12 @@ pub fn print_deferred_pull_result(
         // pfc-5: the end-of-operation block follows the summary, never
         // replaces it — a partial run still reports what landed.
         super::failures::print_failure_block(
-            state.summary.files_failed,
+            super::failures::Failed::of(
+                state.summary.files_failed,
+                state.summary.failed_paths.len(),
+                &state.summary.failed_paths_directory,
+                state.summary.failed_paths_truncated,
+            ),
             &super::failures::failures_of(&state.summary),
             unretried,
             super::failures::Clashes::of(

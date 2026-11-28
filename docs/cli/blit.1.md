@@ -802,7 +802,11 @@ Between two local paths, to a daemon and from one:
   directory, is not replaced: that entry fails, is named, and the exit
   status is 2 — under `copy` and `mirror` alike, with `--ignore-existing`
   too; what stands there is not deleted. A retry makes a directory that
-  failed once nothing stands in its way.
+  failed once nothing stands in its way. The list of what did not land
+  counts files and directories apart — `1 file(s) and 1 directory did not
+  land at the destination:` — and says `(directory)` after a directory's
+  name; where the run cannot tell which of them are directories (more
+  failed than it can name) it says entries.
 - What is neither a file nor a directory is not carried: a symbolic link
   (neither the link nor what it points to, for a link to a file or to a
   directory), a FIFO, a socket, a device — on Windows a junction is read as

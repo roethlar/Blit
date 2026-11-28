@@ -147,7 +147,12 @@ fn emit_summary(
         print_local_not_carried(options, summary, log);
         crate::transfers::failures::print_failure_block_of(
             summary.dry_run,
-            summary.files_failed,
+            crate::transfers::failures::Failed::of(
+                summary.files_failed,
+                summary.failed_paths.len(),
+                &summary.failed_paths_directory,
+                summary.failed_paths_truncated,
+            ),
             &summary.failures,
             unretried,
             crate::transfers::failures::Clashes::of(
@@ -164,7 +169,12 @@ fn emit_summary(
         // TRANSFER_RULINGS T2 (a dry run): said as what a run would do.
         crate::transfers::failures::print_failure_block_of(
             summary.dry_run,
-            summary.files_failed,
+            crate::transfers::failures::Failed::of(
+                summary.files_failed,
+                summary.failed_paths.len(),
+                &summary.failed_paths_directory,
+                summary.failed_paths_truncated,
+            ),
             &summary.failures,
             unretried,
             crate::transfers::failures::Clashes::of(
