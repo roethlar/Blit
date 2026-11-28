@@ -762,6 +762,11 @@ it.
 
 ### Fixes
 
+- Between two local folders, a run with nothing to do takes about a third
+  less time (500,000 files: 2.8 s to 1.8 s): the check that each entry's
+  place lies inside the destination is proven once for a tree there too,
+  and the comparison's workers are handed a batch of entries at once
+  instead of a few at a time.
 - Through a daemon, the destination checked that each entry's place lies
   inside it by a walk of its own from the filesystem's root — for every
   file, and since directories are carried for every directory. It is

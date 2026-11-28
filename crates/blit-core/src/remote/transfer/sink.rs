@@ -2320,7 +2320,7 @@ impl FsTransferSink {
     }
 
     #[cfg(test)]
-    fn containment_walks(&self) -> usize {
+    pub(crate) fn containment_walks(&self) -> usize {
         self.containment.walks()
     }
 

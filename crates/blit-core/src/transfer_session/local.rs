@@ -1460,6 +1460,94 @@ mod tests {
         }
     }
 
+    /// checker-dial-cheap-checks: the local carrier's comparison resolves
+    /// each entry's place through its sink's containment cache, as the
+    /// wire's does — a run with nothing to do, whose writers write nothing,
+    /// proves the destination's tree of real directories by the walk of its
+    /// root (once for each checker that meets it unproven at once), beside
+    /// the root's own entry's. Walking each place alone, the cache was never
+    /// asked.
+    #[tokio::test]
+    async fn the_local_comparison_resolves_through_the_sinks_cache() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_root = tmp.path().join("src");
+        let dst_root = tmp.path().join("dst");
+        for at in 0..30 {
+            for root in [&src_root, &dst_root] {
+                std::fs::create_dir_all(root.join(format!("d{at:02}"))).expect("mkdir");
+                std::fs::write(root.join(format!("d{at:02}/f")), b"same").expect("write");
+            }
+        }
+        // Converged: every file of the source's size and second.
+        let stamp = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        for at in 0..30 {
+            for root in [&src_root, &dst_root] {
+                filetime::set_file_mtime(root.join(format!("d{at:02}/f")), stamp).expect("time");
+            }
+        }
+        let sink = Arc::new(FsTransferSink::new(
+            src_root.clone(),
+            dst_root.clone(),
+            FsSinkConfig::default(),
+        ));
+        let local_apply = LocalApply {
+            src_root: src_root.clone(),
+            sink: Arc::clone(&sink) as Arc<dyn TransferSink>,
+            prepare_source: Arc::new(FsTransferSource::new(src_root.clone())),
+            plan_options: PlanOptions::default(),
+            mirror_scope_filter: FileFilter::default(),
+            dry_run: false,
+            null_sink: false,
+            sink_workers: 1,
+            stats: Arc::new(LocalApplyStats::default()),
+            phase_probe: LocalPhaseProbe::disabled(),
+            checker_pool: CheckerPool::new(4).expect("checker pool"),
+            dir_stats: Arc::default(),
+            claims: Arc::default(),
+            retry_places: None,
+        };
+        let open = SessionOpen {
+            initiator_role: TransferRole::Source as i32,
+            compare_mode: ComparisonMode::SizeMtime as i32,
+            in_stream_bytes: true,
+            ..Default::default()
+        };
+        let source_cfg = SourceSessionConfig {
+            hello: HelloConfig::default(),
+            endpoint: SessionEndpoint::initiator(open),
+            plan_options: PlanOptions::default(),
+            data_plane_host: None,
+            instruments: SourceInstruments::default(),
+        };
+        let dest_cfg = DestinationSessionConfig {
+            hello: HelloConfig::default(),
+            endpoint: SessionEndpoint::Responder,
+            data_plane_host: None,
+            receiver_capacity: None,
+            instruments: DestinationInstruments::default(),
+            local_apply: Some(local_apply),
+        };
+        let (a, b) = in_process_pair();
+        let scan_source: Arc<dyn TransferSource> =
+            Arc::new(FsTransferSource::new(src_root.clone()));
+        let (source_result, dest_result) = tokio::join!(
+            run_source(source_cfg, a, scan_source),
+            run_destination(dest_cfg, b, DestinationTarget::Fixed(dst_root.clone())),
+        );
+        let summary = source_result.expect("source completes");
+        dest_result.expect("destination completes");
+        assert_eq!(summary.files_transferred, 0, "nothing to do: {summary:?}");
+        // The root's proof, once for each of the 4 checkers that meets it
+        // unproven at once, and the root's own entry, which always takes its
+        // walk.
+        let walks = sink.containment_walks();
+        assert!(
+            (1..=4 + 1).contains(&walks),
+            "the comparison asked the sink's cache, which walked the root once for each \
+             checker at most: {walks}"
+        );
+    }
+
     #[tokio::test]
     async fn local_shard_member_that_grew_is_reported_and_its_mates_land() {
         let tmp = tempfile::tempdir().expect("tempdir");

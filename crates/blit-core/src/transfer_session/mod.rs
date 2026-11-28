@@ -6506,15 +6506,10 @@ async fn destination_session_inner(
             .as_ref()
             .is_some_and(|la| la.dry_run)
             .then(|| std::sync::Mutex::new(UnseenFolds::default())),
-        // diff-resolve-uncached: the writers' containment cache, for the wire
-        // carrier's comparison to resolve each entry's place through as they
-        // do. Not the local carrier's: its comparison runs on its checker
-        // pool, whose dial judges concurrency from each chunk's time, and a
-        // comparison this cheap left it settled low — measured, 20,000 empty
-        // directories copied locally took 360 ms in half the runs where
-        // walking each place took 275 — so it walks each place, across its
-        // checkers, as before.
-        containment: local_apply.is_none().then(|| sink.containment()).flatten(),
+        // diff-resolve-uncached, checker-dial-cheap-checks: the writers'
+        // containment cache, for the comparison to resolve each entry's place
+        // through as they do — on either carrier.
+        containment: sink.containment(),
     });
     // ls-5: ONE destination directory-sweep cache for the whole session,
     // shared by both carriers for the same reason the repair state is —
@@ -8314,6 +8309,32 @@ async fn send_resume_window(
 /// to the source over the wire; `diff_chunk_and_apply_local` plans and
 /// applies it in-process. Returns `(header, resume_eligible)` per
 /// entry that must transfer.
+/// Test seam (checker-dial-cheap-checks): hooks run as each entry is
+/// compared, on the thread comparing it, each keyed by a destination root
+/// the comparison's starts with — for a test to make a destination slow, as
+/// one whose metadata calls are round trips is. Production never sets it.
+#[cfg(test)]
+pub(crate) static AS_EACH_ENTRY_IS_COMPARED: std::sync::Mutex<
+    Vec<(PathBuf, Arc<dyn Fn() + Send + Sync>)>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn as_each_entry_is_compared(dst_root: &Path) {
+    let hooks: Vec<Arc<dyn Fn() + Send + Sync>> = AS_EACH_ENTRY_IS_COMPARED
+        .lock()
+        .map(|hooks| {
+            hooks
+                .iter()
+                .filter(|(under, _)| dst_root.starts_with(under))
+                .map(|(_, hook)| Arc::clone(hook))
+                .collect()
+        })
+        .unwrap_or_default();
+    for hook in hooks {
+        hook();
+    }
+}
+
 async fn diff_chunk_verdicts(
     chunk: Vec<FileHeader>,
     dst_root: &Path,
@@ -8379,6 +8400,8 @@ async fn diff_chunk_verdicts(
             if abort.load(Ordering::Acquire) {
                 eyre::bail!("destination diff aborted: session ended");
             }
+            #[cfg(test)]
+            as_each_entry_is_compared(&dst_root_owned);
             match destination_needs(
                 header,
                 &dst_root_owned,
@@ -8427,20 +8450,24 @@ async fn diff_chunk_verdicts(
             Some(pool) if !has_duplicate_paths => {
                 // Live concurrency comes from the controller, which learns it
                 // from the destination's own measured throughput. Bounded by
-                // SLICING rather than by pool size: rayon pools have a fixed
-                // thread count, so the pool is built at the ceiling and each
-                // slice admits at most `limit` checks at once.
-                let limit = pool.limit().max(1);
-                let mut out = Vec::with_capacity(chunk.len());
-                for slice in chunk.chunks(limit) {
-                    out.extend(pool.install(|| {
-                        slice
-                            .par_iter()
-                            .map(&check)
-                            .collect::<Vec<Result<Checked>>>()
-                    }));
-                }
-                out
+                // LANES rather than by pool size: rayon pools have a fixed
+                // thread count, so the pool is built at the ceiling, and the
+                // chunk is cut into at most `limit` contiguous lanes, each
+                // checked in order by one thread — at most `limit` checks at
+                // once, as before. checker-dial-cheap-checks: in ONE dispatch
+                // onto the pool for the chunk. A dispatch for each `limit`
+                // checks, ~31 µs each, outweighed checks the containment
+                // cache made ~2 µs, and the dial read that overhead as the
+                // destination's.
+                let lanes = pool.limit().clamp(1, chunk.len().max(1));
+                let per_lane = chunk.len().div_ceil(lanes).max(1);
+                let checked: Vec<Vec<Result<Checked>>> = pool.install(|| {
+                    chunk
+                        .par_chunks(per_lane)
+                        .map(|lane| lane.iter().map(&check).collect())
+                        .collect()
+                });
+                checked.into_iter().flatten().collect()
             }
             _ => chunk.iter().map(&check).collect(),
         };
@@ -11614,6 +11641,111 @@ mod tests {
             );
             assert_eq!(diffed.directories.len(), 80, "pooled {pooled}");
             assert_eq!(diffed.needed.len(), 42, "pooled {pooled}");
+        }
+    }
+
+    /// checker-dial-cheap-checks: a chunk is checked in ONE dispatch onto the
+    /// pool, cut into at most `limit` lanes — so a slow destination's checks
+    /// still run `limit` at once, and no more — and each verdict comes back
+    /// at its entry's place. A dispatch for each `limit` checks (~31 µs each)
+    /// cost the local carrier more than its checks once they were cheap, and
+    /// the dial read it as the destination's.
+    #[tokio::test]
+    async fn a_chunk_is_one_dispatch_onto_the_pool_and_at_most_limit_checks_run_at_once() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let canonical = crate::path_safety::canonical_dest_root(&dst).unwrap();
+        let chunk: Vec<FileHeader> = (0..64)
+            .map(|at| FileHeader {
+                relative_path: format!("f{at:02}"),
+                size: 3,
+                ..Default::default()
+            })
+            .collect();
+        // A destination whose every look is a round trip: each check waits.
+        let (in_flight, peak) = (
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let hook: Arc<dyn Fn() + Send + Sync> = {
+            let (in_flight, peak) = (Arc::clone(&in_flight), Arc::clone(&peak));
+            Arc::new(move || {
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+            })
+        };
+        AS_EACH_ENTRY_IS_COMPARED
+            .lock()
+            .unwrap()
+            .push((dst.clone(), hook));
+        struct Cleared(PathBuf);
+        impl Drop for Cleared {
+            fn drop(&mut self) {
+                if let Ok(mut hooks) = AS_EACH_ENTRY_IS_COMPARED.lock() {
+                    hooks.retain(|(under, _)| under != &self.0);
+                }
+            }
+        }
+        let _seam = Cleared(dst.clone());
+        // A pool pinned to eight, where the limit is the pool's size; and one
+        // whose dial starts below the threads it owns, as every real run's
+        // does — there "at most `limit` at once" is not "at most the pool":
+        // cut into a lane for each entry, the first case stayed green.
+        for requested in [8, 0] {
+            let pool =
+                crate::transfer_session::checkers::CheckerPool::new(requested).expect("pool");
+            let limit = pool.limit();
+            if requested == 0 {
+                assert!(
+                    limit < pool.threads(),
+                    "the dial starts below its pool's {} threads: {limit}",
+                    pool.threads()
+                );
+            }
+            peak.store(0, Ordering::SeqCst);
+            let repair = Arc::new(AttributeRepair {
+                enabled: true,
+                repaired: AtomicU64::new(0),
+                left_listed: false,
+                kept: std::sync::Mutex::new(Vec::new()),
+                uncompared: std::sync::Mutex::new(Vec::new()),
+                phase_probe: LocalPhaseProbe::disabled(),
+                claims: Arc::default(),
+                clashes: std::sync::Mutex::new(Vec::new()),
+                retry_places: None,
+                refused: std::sync::Mutex::new(Vec::new()),
+                folds: None,
+                containment: Some(Arc::new(
+                    crate::path_safety::ContainedPathCache::beneath_a_held_root(),
+                )),
+            });
+            let diffed = diff_chunk_verdicts(
+                chunk.clone(),
+                &dst,
+                Some(&canonical),
+                &CompareOptions::default(),
+                &repair,
+                &Arc::new(dir_stat::DirStatCache::default()),
+                Some(&pool),
+            )
+            .await
+            .expect("the chunk is diffed");
+            assert_eq!(pool.installs(), 1, "one dispatch for the chunk");
+            assert_eq!(
+            peak.load(Ordering::SeqCst),
+            limit,
+            "requested {requested}: the slow destination's checks ran the dial's limit at once, and no more"
+        );
+            let needed: Vec<&str> = diffed
+                .needed
+                .iter()
+                .map(|(header, _)| header.relative_path.as_str())
+                .collect();
+            let expected: Vec<String> = (0..64).map(|at| format!("f{at:02}")).collect();
+            assert_eq!(needed, expected, "each verdict at its entry's place");
         }
     }
 
