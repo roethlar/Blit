@@ -226,6 +226,225 @@ mod tests {
         );
     }
 
+    /// TRANSFER_RULINGS T2 (a later retry): a summary rides ONE frame under
+    /// tonic's 4 MiB decode limit, and one that does not decode ends the
+    /// whole run at its last message. So with EVERY list that grows with a
+    /// run at its ceiling at once — the report, the failed paths with their
+    /// raw twins and unread marks, both left-in-place lists, the removed
+    /// list, the clashes and the places — each entry as large as its own
+    /// bound allows, built by the producers the session builds them with,
+    /// both the session's frame and the delegated re-encode's must leave at
+    /// least [`HEADROOM`] of the limit free, for fields still to come.
+    ///
+    /// The summary is written out field by field (no `..Default`): a field
+    /// added to `TransferSummary` does not compile here until this test
+    /// says how large it can grow.
+    #[test]
+    fn a_summary_with_every_list_full_fits_its_frame_with_room_to_spare() {
+        use crate::claims::{EntryName, Place, SameFile};
+        use crate::generated::{
+            delegated_pull_progress, transfer_frame, DelegatedPullProgress, TransferFrame,
+        };
+        use crate::remote::transfer::sink::{places_to_wire, MAX_FAILURE_PATH_BYTES};
+        use prost::Message as _;
+
+        const TONIC_DECODE_LIMIT_BYTES: usize = 4 * 1024 * 1024;
+        const HEADROOM: usize = 512 * 1024;
+
+        // A name's bytes at the report's path bound, not text — one byte
+        // that is no UTF-8 — so its text (the lossy form) is longer still
+        // and every list that carries a name carries both, each whole.
+        let raw_name = |tag: &str, at: usize| -> Vec<u8> {
+            let mut bytes = format!("{tag}{at:05}-").into_bytes();
+            bytes.resize(MAX_FAILURE_PATH_BYTES - 1, b'n');
+            bytes.push(0xff);
+            bytes
+        };
+        let text_of = |raw: &[u8]| String::from_utf8_lossy(raw).into_owned();
+        let text_name = |tag: &str, at: usize| {
+            let mut name = format!("{tag}{at:05}-");
+            name.extend(std::iter::repeat_n(
+                'n',
+                MAX_FAILURE_PATH_BYTES - name.len(),
+            ));
+            name
+        };
+        let reason = "r".repeat(64 * 1024);
+        let mut contained = SinkOutcome::written(0, 0);
+        // Entries the scan could not read, first in the report and so in the
+        // list: every path then carries its mark.
+        for at in 0..8 {
+            let raw = raw_name("u", at);
+            contained.record_scan_failure(text_of(&raw), Some(raw), reason.clone(), true);
+        }
+        // Failed paths, each with its raw twin, more than the list holds.
+        for at in 0..400 {
+            let raw = raw_name("f", at);
+            contained.record_named_failure(text_of(&raw), Some(raw), reason.clone());
+        }
+        // Both left-in-place lists, by text and by bytes, past their bounds.
+        for at in 0..100 {
+            contained.record_failure_leaving(text_name("l", at), None, reason.clone(), true);
+            let raw = raw_name("k", at);
+            contained.record_failure_leaving(text_of(&raw), Some(raw), reason.clone(), true);
+            contained.mark_removed_incomplete(text_name("m", at));
+        }
+        // Clashes, both names whole with their bytes.
+        for at in 0..100 {
+            let name = |tag: &str| {
+                let raw = raw_name(tag, at);
+                EntryName {
+                    text: text_of(&raw),
+                    raw: Some(raw),
+                }
+            };
+            contained.record_clash(&SameFile {
+                name: name("c"),
+                other: name("o"),
+            });
+        }
+        // As the session's construction site does.
+        let contained = contained.named_raw(|_| None);
+        let (failed_paths, failed_paths_raw, failed_paths_truncated) =
+            contained.wire_failed_identities();
+        let failed_paths_unread = contained.wire_failed_unread(&failed_paths, &failed_paths_raw);
+        let failures = contained.wire_failures_linked(&failed_paths, &failed_paths_raw);
+        let (left_in_place, left_in_place_raw, left_in_place_truncated) =
+            contained.wire_left_account(&failures);
+        let (removed_incomplete, removed_incomplete_truncated) =
+            contained.wire_removed_incomplete();
+        let (clashes, clashes_truncated) = contained.wire_clashes();
+        // Every failed entry's place another name's, both of its names whole.
+        let places: Vec<Option<Place>> = (0..failed_paths.len())
+            .map(|at| {
+                let raw = raw_name("p", at);
+                Some(Place::OtherName(EntryName {
+                    text: text_of(&raw),
+                    raw: Some(raw),
+                }))
+            })
+            .collect();
+        let failed_paths_place = places_to_wire(&places);
+        let summary = TransferSummary {
+            files_transferred: u64::MAX,
+            bytes_transferred: u64::MAX,
+            entries_deleted: u64::MAX,
+            in_stream_carrier_used: true,
+            files_resumed: u64::MAX,
+            files_failed: contained.files_failed_total,
+            failures,
+            failed_paths,
+            failed_paths_truncated,
+            failed_paths_raw,
+            failed_paths_unread,
+            left_in_place,
+            left_in_place_truncated,
+            left_in_place_raw,
+            removed_incomplete,
+            removed_incomplete_truncated,
+            source_ticket: vec![0xff; crate::moved::TICKET_BYTES],
+            clashes,
+            clashes_truncated,
+            failed_paths_place,
+        };
+        // Each list really is at its ceiling: cut by its own bound.
+        assert!(summary.failed_paths_truncated, "the failed paths are cut");
+        assert_eq!(summary.failed_paths_raw.len(), summary.failed_paths.len());
+        assert_eq!(
+            summary.failed_paths_unread.len(),
+            summary.failed_paths.len()
+        );
+        assert!(
+            summary.failures.len() < crate::remote::transfer::MAX_REPORTED_FILE_FAILURES,
+            "the report is cut by its bytes"
+        );
+        assert!(
+            summary.left_in_place_truncated,
+            "the left-in-place lists are cut"
+        );
+        assert!(summary.left_in_place.len() < 100 && summary.left_in_place_raw.len() < 100);
+        assert!(
+            summary.removed_incomplete_truncated,
+            "the removed list is cut"
+        );
+        assert!(summary.clashes_truncated, "the clash list is cut");
+        assert!(
+            !summary.failed_paths_place.is_empty()
+                && summary.failed_paths_place.len() < summary.failed_paths.len(),
+            "the place list is cut"
+        );
+
+        let frame = TransferFrame {
+            frame: Some(transfer_frame::Frame::Summary(summary.clone())),
+        };
+        // The delegated re-encode, with the longest diagnostic it says.
+        let delegated = delegated_summary_from_session(
+            &summary,
+            "tcp:[ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]:65535".to_string(),
+        );
+        let progress = DelegatedPullProgress {
+            payload: Some(delegated_pull_progress::Payload::Summary(Box::new(
+                delegated,
+            ))),
+        };
+        let (frame_len, progress_len) = (frame.encoded_len(), progress.encoded_len());
+        let part = |each: TransferSummary| each.encoded_len();
+        eprintln!(
+            "worst-case lists: failures {}, failed paths {} + raw {} + unread {}, left in place \
+             {} + raw {}, removed {}, clashes {}, places {}",
+            part(TransferSummary {
+                failures: summary.failures.clone(),
+                ..TransferSummary::default()
+            }),
+            part(TransferSummary {
+                failed_paths: summary.failed_paths.clone(),
+                ..TransferSummary::default()
+            }),
+            part(TransferSummary {
+                failed_paths_raw: summary.failed_paths_raw.clone(),
+                ..TransferSummary::default()
+            }),
+            part(TransferSummary {
+                failed_paths_unread: summary.failed_paths_unread.clone(),
+                ..TransferSummary::default()
+            }),
+            part(TransferSummary {
+                left_in_place: summary.left_in_place.clone(),
+                ..TransferSummary::default()
+            }),
+            part(TransferSummary {
+                left_in_place_raw: summary.left_in_place_raw.clone(),
+                ..TransferSummary::default()
+            }),
+            part(TransferSummary {
+                removed_incomplete: summary.removed_incomplete.clone(),
+                ..TransferSummary::default()
+            }),
+            part(TransferSummary {
+                clashes: summary.clashes.clone(),
+                ..TransferSummary::default()
+            }),
+            part(TransferSummary {
+                failed_paths_place: summary.failed_paths_place.clone(),
+                ..TransferSummary::default()
+            }),
+        );
+        eprintln!(
+            "worst-case summary frame: {frame_len} bytes; delegated summary message: \
+             {progress_len} bytes; limit {TONIC_DECODE_LIMIT_BYTES}"
+        );
+        for (what, len) in [
+            ("the session's summary frame", frame_len),
+            ("the delegated summary message", progress_len),
+        ] {
+            assert!(
+                len + HEADROOM <= TONIC_DECODE_LIMIT_BYTES,
+                "{what} encodes to {len} bytes with every list full: less than {HEADROOM} \
+                 bytes below the {TONIC_DECODE_LIMIT_BYTES}-byte decode limit"
+            );
+        }
+    }
+
     /// A clean run carries no report at all — the delegated initiator
     /// must be able to tell "nothing failed" from "the report was
     /// dropped in transit".

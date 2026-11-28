@@ -357,9 +357,21 @@ pub fn failures_from_report(
 /// TRANSFER_RULINGS T2: ceiling on the encoded clash list one summary
 /// carries ([`SinkOutcome::wire_clashes`]) — past the 64 failures the report
 /// samples, every clash it can fit; past it the list says it is cut short and
-/// `files_failed` stays exact. Beside the summary's other budgets, far below
-/// tonic's 4 MiB frame.
-pub const MAX_WIRE_CLASHES_ENCODED_BYTES: usize = 512 * 1024;
+/// `files_failed` stays exact. Beside the summary's other budgets, below
+/// tonic's 4 MiB frame by at least half a MiB with every list full
+/// (`delegated_summary`'s
+/// `a_summary_with_every_list_full_fits_its_frame_with_room_to_spare`): it
+/// was 512 KiB, which left less than 300 KiB.
+pub const MAX_WIRE_CLASHES_ENCODED_BYTES: usize = 384 * 1024;
+
+/// What one entry of a summary's list of messages costs the frame, exactly:
+/// its field's tag (two bytes for a field numbered 16 or more, which every
+/// list this is used for is), its length and itself.
+fn listed_entry_cost(len: usize) -> usize {
+    2usize
+        .saturating_add(prost::encoding::encoded_len_varint(len as u64))
+        .saturating_add(len)
+}
 
 /// TRANSFER_RULINGS T2: clashes in wire form, in the order they were met,
 /// bounded by [`MAX_WIRE_CLASHES_ENCODED_BYTES`] — `(clashes, truncated)`.
@@ -383,9 +395,7 @@ pub fn clashes_to_wire(
             same_file_as: clash.other.text.clone(),
             same_file_as_raw: raw(&clash.other),
         };
-        let cost = entry
-            .encoded_len()
-            .saturating_add(WIRE_FAILURE_ENVELOPE_BYTES);
+        let cost = listed_entry_cost(entry.encoded_len());
         let Some(left) = remaining.checked_sub(cost) else {
             return (out, true);
         };
@@ -400,8 +410,10 @@ pub fn clashes_to_wire(
 /// (`TransferSummary.failed_paths_place`). Past it the list stops, and the
 /// places it does not reach are not known — which a later retry reads as
 /// "write nothing that stands there". Beside the summary's other budgets,
-/// below tonic's 4 MiB frame.
-pub const MAX_WIRE_PLACES_ENCODED_BYTES: usize = 256 * 1024;
+/// below tonic's 4 MiB frame by at least half a MiB with every list full
+/// (see [`MAX_WIRE_CLASHES_ENCODED_BYTES`]); each entry counted at its exact
+/// cost, about 25 bytes for a file of its own, so some 5,000 places fit.
+pub const MAX_WIRE_PLACES_ENCODED_BYTES: usize = 128 * 1024;
 
 /// TRANSFER_RULINGS T2 (a later retry): failed entries' places in wire form,
 /// at their places, bounded by [`MAX_WIRE_PLACES_ENCODED_BYTES`]. A name
@@ -421,9 +433,7 @@ pub fn places_to_wire(
         if entry.other_name_raw.len() > MAX_FAILURE_PATH_BYTES {
             entry.other_name_raw.clear();
         }
-        let cost = entry
-            .encoded_len()
-            .saturating_add(WIRE_FAILURE_ENVELOPE_BYTES);
+        let cost = listed_entry_cost(entry.encoded_len());
         let Some(left) = remaining.checked_sub(cost) else {
             break;
         };
