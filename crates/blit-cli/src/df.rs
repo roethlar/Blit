@@ -26,9 +26,12 @@ pub async fn run_df(args: DfArgs) -> Result<ExitCode> {
         Ok(space) => space,
         // `df: PATH: No such file or directory`, and exit 1 — the path as
         // `df` writes it, quoted where it needs to be (cr-uv2-5).
+        // df-drops-reason: the reason whole, as `rm` gives it — a daemon
+        // that is not there said only "connecting to http://…", which is
+        // where, not why.
         Err(error) => {
             eprintln!(
-                "blit df: {}: {error}",
+                "blit df: {}: {error:#}",
                 blit_core::admin::quote::for_shell(operand.typed(), false)
             );
             return Ok(ExitCode::from(1));

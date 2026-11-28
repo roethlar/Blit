@@ -537,6 +537,48 @@ fn df_reports_the_filesystem_that_holds_the_path() {
     );
 }
 
+/// df-drops-reason, on every OS: a daemon that is not there is said in one
+/// line holding the reason — the same reason, in the same form, `blit rm`
+/// gives (`… connecting to http://…: transport error: … Connection
+/// refused`). `df` gave only the first link, `connecting to http://…`:
+/// where it was going, never why it did not get there.
+#[test]
+fn df_says_why_a_daemon_could_not_be_reached_as_rm_does() {
+    let nobody = format!("127.0.0.1:{}", common::pick_unused_port());
+    let config = tempfile::tempdir().unwrap();
+    let ran = |args: &[&str]| {
+        let mut cmd = Command::new(common::cli_bin());
+        cmd.arg("--config-dir")
+            .arg(config.path())
+            .args(args)
+            .stdin(Stdio::null());
+        run_with_timeout(cmd, Duration::from_secs(60))
+    };
+    let (df_operand, rm_operand) = (format!("{nobody}:/m/"), format!("{nobody}:/m/x"));
+    let df = ran(&["df", &df_operand]);
+    let rm = ran(&["rm", "-y", &rm_operand]);
+    let (df_said, rm_said) = (
+        String::from_utf8_lossy(&df.stderr).into_owned(),
+        String::from_utf8_lossy(&rm.stderr).into_owned(),
+    );
+    assert_eq!(df.status.code(), Some(1), "{df_said}");
+    assert!(df.stdout.is_empty(), "{df_said}");
+    assert_eq!(df_said.lines().count(), 1, "one line:\n{df_said}");
+    let df_reason = df_said
+        .trim_end()
+        .strip_prefix(&format!("blit df: {df_operand}: "))
+        .unwrap_or_else(|| panic!("in df's form:\n{df_said}"));
+    let rm_reason = rm_said
+        .trim_end()
+        .strip_prefix(&format!("blit rm: cannot remove '{rm_operand}': "))
+        .unwrap_or_else(|| panic!("in rm's form:\n{rm_said}"));
+    assert_eq!(df_reason, rm_reason, "the same reason\n{df_said}{rm_said}");
+    assert!(
+        df_reason.starts_with(&format!("connecting to http://{nobody}: ")),
+        "where, and then why:\n{df_said}"
+    );
+}
+
 /// AC-1, where the system has the reference: the size `blit df` prints is
 /// the size `df -k` prints for that path, and so — give or take what other
 /// processes write meanwhile — are the used and available figures. The

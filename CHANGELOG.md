@@ -672,6 +672,7 @@ holding one entry.
 
 ### Fixes
 
+- `blit df` gave no reason when a daemon could not be reached.
 - A daemon started on an address already in use said it was listening and
   then failed. It now says so only once it is, and otherwise prints one
   line: `blitd: cannot listen on ADDR: REASON`.
