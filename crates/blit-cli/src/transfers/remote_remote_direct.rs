@@ -9,7 +9,7 @@ use blit_core::transfers::remote::{
     DelegatedPullOutcome,
 };
 
-use super::remote::RemoteProgress;
+use super::remote::ProgressDisplay;
 use blit_core::endpoints::{format_remote_endpoint, Endpoint};
 
 /// CLI-facing alias for the library's delegated-pull outcome.
@@ -145,7 +145,7 @@ async fn run_remote_to_remote_direct_inner(
     let filter_spec = super::build_filter_spec(args)?;
     let options = delegated_pull_options(args, filter_spec, mirror_mode, move_verb);
 
-    let (progress_handle, progress_display) = RemoteProgress::start(
+    let (progress_handle, progress_display) = ProgressDisplay::start(
         args,
         format!(
             "{} {} → {}",
@@ -153,7 +153,7 @@ async fn run_remote_to_remote_direct_inner(
             blit_core::shown::name(&format_remote_endpoint(&src), None),
             blit_core::shown::name(&format_remote_endpoint(&dst), None)
         ),
-        defer_output, // R53-F1: suppress final progress line on move
+        move_verb, // R53-F1: no final event on move
         super::one_file_name(&Endpoint::Remote(src.clone())),
     );
 

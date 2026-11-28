@@ -455,9 +455,15 @@ describes are named here and described there.
 - `-y`, `--yes` — do not ask before deleting (`mirror`) or before moving
   (`move`).
 - `--json` — print the summary on standard output as one JSON object. With
-  `-p`, progress goes to standard error as JSON lines. In its `failures`
-  and `clashes`, a name that is not valid UTF-8 has its bytes (`bytes`, an
-  array) beside its text.
+  `-p`, progress goes to standard error as JSON lines, each one event:
+  `manifest` (`total_files`) before the first file moves; `progress`
+  (`files`, `total_files`, `bytes_copied`, `avg_bytes_sec`,
+  `current_bytes_sec`) each second; `file_complete` (`path`, and `size`,
+  the file's own) as a file lands — none between two daemons; `final`
+  (`files_transferred`, `total_bytes`, `avg_bytes_sec`) once for each
+  pass, never for a `move`. In `failures`, `clashes` and `file_complete`,
+  a name that is not valid UTF-8 has its bytes (`bytes`, an array) beside
+  its text.
 - `--detach` — hand a transfer between two daemons to the destination
   daemon and return once it has started. It prints the daemon's transfer ID
   and the `blit jobs cancel` and `blit jobs list` commands for it; the

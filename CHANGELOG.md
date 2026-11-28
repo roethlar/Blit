@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- `--json -p` printed plain text between two local paths, began a push
+  with a text line, and gave every finished file a size of 0. Every line
+  is one JSON event now, the same on every route; a file's size is
+  `size`.
 - Progress through a daemon was a new line each second on standard
   output, wider than an 80-column terminal. Every route now has the one
   display: a line on standard error, redrawn in place and fitted on a

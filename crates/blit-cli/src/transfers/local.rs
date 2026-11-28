@@ -194,7 +194,6 @@ async fn run_local_transfer_inner(
     // into the session.
     let summary_options = SummaryOptions::from_local(mirror, &options);
     let json_output = args.json;
-    let verbose = options.verbose;
     let debug_mode = options.debug_mode;
     let workers = options.workers;
     if debug_mode {
@@ -203,28 +202,23 @@ async fn run_local_transfer_inner(
         );
     }
 
-    // `effective_progress` decides WHEN a row engages; what it shows is
-    // the live lane. Per-file lines are a `-v` feature of the display, and
-    // `-v` shows the display (remote-progress-not-fitted: as on every
-    // route); `--json` keeps its stderr free of unstructured lines — a row
-    // on a terminal, nothing else.
-    let progress_row = LiveProgressRow::start(
-        args.effective_progress() || (verbose && !json_output),
-        !json_output,
-        verbose && !json_output,
+    // `effective_progress` decides WHEN the display engages; what it shows
+    // is the live lane. Per-file lines are a `-v` feature of the display,
+    // and `-v` shows the display (remote-progress-not-fitted); under
+    // `--json` it is JSON lines (json-progress-not-json) — as on every
+    // route.
+    let (sink, progress_row) = super::remote::ProgressDisplay::start(
+        args,
         format!(
             "{} {} → {}",
             if mirror { "Mirroring" } else { "Copying" },
             blit_core::shown::path(src_path),
             blit_core::shown::path(dest_path)
         ),
-        args.retry_pass,
+        move_verb,
         super::one_file_name(&Endpoint::Local(src_path.to_path_buf())),
-    )
-    .map(|(sink, row)| {
-        options.progress_events = Some(sink);
-        row
-    });
+    );
+    options.progress_events = sink;
     // JOB_LOGS jl-2: the run's log reads the same facts on its own bounded
     // lane, whether or not a live row draws them.
     if let Some(run) = &args.run {
@@ -236,9 +230,7 @@ async fn run_local_transfer_inner(
 
     // Clear the row BEFORE the result is propagated: a live steady-tick
     // row would otherwise redraw over the error the caller prints.
-    if let Some(row) = progress_row {
-        row.finish(result.is_ok()).await;
-    }
+    progress_row.finish(result.is_ok()).await;
     let summary = result?;
 
     let elapsed = start.elapsed();
@@ -367,8 +359,9 @@ impl LiveRowState {
                 LivePhase::Copying
             }
             // A file that did not land names nothing to show as
-            // copying; the row keeps its phase.
-            ProgressEvent::FileFailed { .. } => self.phase,
+            // copying; the row keeps its phase, and a file's size is the
+            // JSON lines' alone.
+            ProgressEvent::FileFailed { .. } | ProgressEvent::FileSize { .. } => self.phase,
             // The mirror's delete pass — no longer "copying".
             ProgressEvent::DeleteBegin | ProgressEvent::Deleted { .. } => LivePhase::Deleting,
             // pfc-4: the summary reconciliation only corrects the

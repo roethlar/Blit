@@ -181,6 +181,27 @@ fn progress_json_line(totals: &ProgressTotals, sample: &RateSample) -> String {
     )
 }
 
+/// One `file_complete` event: the path exactly, the file's own size where
+/// it is known, and a name that is not text by its bytes.
+fn file_complete_line(
+    path: &str,
+    raw: Option<&[u8]>,
+    sizes: &std::collections::HashMap<blit_core::entry_name::EntryName, u64>,
+) -> String {
+    let name = blit_core::entry_name::EntryName::of(path, raw);
+    let mut event = serde_json::json!({
+        "event": "file_complete",
+        "path": path,
+        "size": sizes.get(&name),
+    });
+    // One fact, one form: a name's bytes as the run's summary gives them in
+    // `failures` and `clashes` — an array of the bytes.
+    if let Some(raw) = raw {
+        event["bytes"] = serde_json::json!(raw);
+    }
+    event.to_string()
+}
+
 /// Same three fields as before. `avg_bytes_sec` is the payload-window
 /// average (see [`progress_json_line`]).
 fn final_json_line(totals: &ProgressTotals, avg_bps: f64) -> String {
@@ -190,31 +211,32 @@ fn final_json_line(totals: &ProgressTotals, avg_bps: f64) -> String {
     )
 }
 
-/// The progress a remote route shows (remote-progress-not-fitted): under
-/// `--json`, its JSON lines; otherwise the one display every route shows —
-/// a row redrawn in place and fitted on a terminal, plain lines where
-/// standard error is none ([`super::local::LiveProgressRow`]). `starting`
-/// is what the row says until the first event lands; `one_file` the name a
-/// source that is one file is listed and shown under
-/// ([`super::one_file_name`]).
-pub(crate) struct RemoteProgress {
+/// The progress a transfer shows, on every route — local, push, pull, daemon
+/// to daemon: under `--json`, JSON lines on standard error
+/// (json-progress-not-json; [`spawn_progress_monitor_with_options`] says
+/// which); otherwise the one display (remote-progress-not-fitted) — a row
+/// redrawn in place and fitted on a terminal, plain lines where standard
+/// error is none ([`super::local::LiveProgressRow`]). `starting` is what
+/// the row says until the first event lands; `one_file` the name a source
+/// that is one file is listed and shown under ([`super::one_file_name`]).
+pub(crate) struct ProgressDisplay {
     json: Option<JoinHandle<()>>,
     row: Option<super::local::LiveProgressRow>,
 }
 
-impl RemoteProgress {
+impl ProgressDisplay {
     /// Start what `args` asks for — `-p`, the interactive default, or `-v`
     /// — and the sink the route reports into.
+    /// `move_verb`: a move says no `final` event (R53-F1).
     pub(crate) fn start(
         args: &TransferArgs,
         starting: String,
-        suppress_final_line: bool,
+        move_verb: bool,
         one_file: Option<String>,
     ) -> (Option<RemoteTransferProgress>, Self) {
         let requested = args.effective_progress() || args.verbose;
         if args.json {
-            let (handle, task) =
-                spawn_progress_monitor_with_options(requested, suppress_final_line);
+            let (handle, task) = spawn_progress_monitor_with_options(requested, move_verb);
             return (
                 handle,
                 Self {
@@ -260,11 +282,25 @@ impl RemoteProgress {
     }
 }
 
-/// Spawn the per-transfer JSON progress monitor. `suppress_final_line=true`
-/// lets move callers gate the post-transfer `final` event so a
-/// transfer-looking success doesn't appear before source-delete runs (and
-/// possibly fails). The per-file / per-second events still emit because the
-/// user wants liveness signal during the transfer (R53-F1).
+/// Spawn the per-transfer JSON progress monitor: every line it writes on
+/// standard error is one JSON object, with an `event` naming it, the same
+/// on every route (json-progress-not-json):
+///
+/// - `manifest` — `total_files`: each second before the first file moves,
+///   once the destination has said how many files it needs so far;
+/// - `progress` — `files`, `total_files`, `bytes_copied`, `avg_bytes_sec`,
+///   `current_bytes_sec`: each second while the copy moves, and each second
+///   in which nothing moved while files are still to come (a stall, with
+///   `current_bytes_sec` 0);
+/// - `file_complete` — `path`, exactly, and `size`, the file's own size
+///   (`null` where it is not known), with `bytes` — the name's bytes, an
+///   array, as the summary's `failures` and `clashes` give them — for a
+///   name that is not UTF-8: each file as it lands, or, on a push, as it is
+///   sent. A transfer between two daemons tells this machine
+///   no file, so it has none;
+/// - `final` — `files_transferred`, `total_bytes`, `avg_bytes_sec`: once,
+///   when the pass ends — but for a move (`suppress_final_line`, R53-F1: no
+///   success may show before its source removal runs, and possibly fails).
 fn spawn_progress_monitor_with_options(
     enabled: bool,
     suppress_final_line: bool,
@@ -284,7 +320,11 @@ fn spawn_progress_monitor_with_options(
         let mut window = RateWindow::new(start);
         let mut ticker = interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
-
+        // json-progress-not-json: each file's size, by the entry's exact
+        // name (manifest-key-display-text: two names of one text are two
+        // entries), as the lane tells it.
+        let mut sizes: std::collections::HashMap<blit_core::entry_name::EntryName, u64> =
+            std::collections::HashMap::new();
         loop {
             tokio::select! {
                 biased;
@@ -300,16 +340,23 @@ fn spawn_progress_monitor_with_options(
                                 // ticks are normal from here (phase 3).
                                 window.begin_post_payload();
                             }
-                            if let ProgressEvent::FileComplete { path, .. } = &event {
-                                // `bytes` stays in the JSON shape for
-                                // stream compatibility; per-event bytes
-                                // no longer exist under the contract
-                                // (they ride Payload events), so it is
-                                // always 0.
-                                eprintln!(
-                                    "{{\"event\":\"file_complete\",\"path\":\"{}\",\"bytes\":0}}",
-                                    path.replace('\\', "\\\\").replace('"', "\\\""),
-                                );
+                            match &event {
+                                ProgressEvent::FileSize { path, raw, size } => {
+                                    sizes.insert(
+                                        blit_core::entry_name::EntryName::owned(
+                                            path.clone(),
+                                            raw.clone(),
+                                        ),
+                                        *size,
+                                    );
+                                }
+                                ProgressEvent::FileComplete { path, raw } => {
+                                    eprintln!(
+                                        "{}",
+                                        file_complete_line(path, raw.as_deref(), &sizes)
+                                    );
+                                }
+                                _ => {}
                             }
                         }
                         None => break,
@@ -480,7 +527,7 @@ async fn run_remote_push_transfer_inner(
     perf_history: bool,
     lifecycle_trace: &TransferLifecycleTrace,
 ) -> Result<DeferredPushState> {
-    let (progress_handle, progress_display) = RemoteProgress::start(
+    let (progress_handle, progress_display) = ProgressDisplay::start(
         args,
         format!(
             "{} {} → {}",
@@ -488,7 +535,7 @@ async fn run_remote_push_transfer_inner(
             blit_core::shown::path(&source),
             blit_core::shown::name(&format_remote_endpoint(&remote), None)
         ),
-        defer_output, // R53-F1: suppress the final progress line on move
+        move_verb, // R53-F1: no final event on move
         super::one_file_name(&Endpoint::Local(source.clone())),
     );
     // JOB_LOGS jl-2: the run's log reads the files sent on its own lane.
@@ -669,7 +716,7 @@ async fn run_remote_pull_transfer_inner(
     // deletions with it — identical rules to push, by construction.
     let filter_spec = super::build_filter_spec(args)?;
 
-    let (progress_handle, progress_display) = RemoteProgress::start(
+    let (progress_handle, progress_display) = ProgressDisplay::start(
         args,
         format!(
             "{} {} → {}",
@@ -677,7 +724,7 @@ async fn run_remote_pull_transfer_inner(
             blit_core::shown::name(&format_remote_endpoint(&remote), None),
             blit_core::shown::path(dest_root)
         ),
-        defer_output, // R53-F1: suppress final progress line on move
+        move_verb, // R53-F1: no final event on move
         super::one_file_name(&Endpoint::Remote(remote.clone())),
     );
     // JOB_LOGS jl-2: the run's log reads each file landed, failed or deleted

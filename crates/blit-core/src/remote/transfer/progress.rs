@@ -96,6 +96,17 @@ pub enum ProgressEvent {
     /// (review cr-jl1a-1). Moves no count: the summary's `entries_deleted`
     /// is authoritative.
     Deleted { path: String, raw: Option<Vec<u8>> },
+    /// UI lane only (json-progress-not-json): the file at `path` — `raw`,
+    /// its exact bytes where its name is not text — is `size` bytes long,
+    /// as its manifest entry says: told where the entry is granted or
+    /// asked for, before the file's own events, so a display can name each
+    /// file with its size. Moves no count and is never folded: bytes ride
+    /// `Payload` only.
+    FileSize {
+        path: String,
+        raw: Option<Vec<u8>>,
+        size: u64,
+    },
     /// Phase signal (clp-2): the DESTINATION has diffed the whole
     /// source manifest, so the `ManifestBatch` denominator is final.
     /// Zero needed files after this means "up to date", not "still
@@ -206,7 +217,9 @@ impl ProgressTotals {
             // Phase signals carry no counts by construction (clp-2).
             ProgressEvent::DiffComplete | ProgressEvent::DeleteBegin => {}
             // Names for a job log; the summary owns these counts.
-            ProgressEvent::FileFailed { .. } | ProgressEvent::Deleted { .. } => {}
+            ProgressEvent::FileFailed { .. }
+            | ProgressEvent::Deleted { .. }
+            | ProgressEvent::FileSize { .. } => {}
         }
     }
 
@@ -1277,6 +1290,19 @@ impl RemoteTransferProgress {
             });
         }
         let _ = self.sender.send(ProgressEvent::Deleted { path, raw });
+    }
+
+    /// Say how long the file of the manifest entry `header` is — see
+    /// [`ProgressEvent::FileSize`]. UI lane only, and only where a display
+    /// reads it.
+    pub fn report_file_size(&self, header: &crate::generated::FileHeader) {
+        if self.ui {
+            let _ = self.sender.send(ProgressEvent::FileSize {
+                path: header.relative_path.clone(),
+                raw: header.raw_relative_path.clone(),
+                size: header.size,
+            });
+        }
     }
 
     /// Report that the destination's diff has consumed the whole source

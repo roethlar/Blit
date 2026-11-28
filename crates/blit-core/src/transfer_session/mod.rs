@@ -2283,6 +2283,8 @@ async fn source_recv_half(
                                     h.size
                                         .saturating_add(crate::windows_metadata::payload_bytes(&h)),
                                 );
+                                // json-progress-not-json: and its size.
+                                p.report_file_size(&h);
                             }
                             let path = h.relative_path.clone();
                             let event = if entry.resume {
@@ -6247,6 +6249,10 @@ async fn destination_session_inner(
                         reason,
                     );
                     continue;
+                }
+                // json-progress-not-json: the entry's size, for a display.
+                if let Some(p) = &progress {
+                    p.report_file_size(&header);
                 }
                 // Contract v7 (D-F, A13): a name this destination cannot
                 // create from its bytes is reported at intake, whatever the
