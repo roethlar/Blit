@@ -91,18 +91,51 @@ pub(crate) fn failure_block_styled(
     unretried: u64,
     palette: Palette,
 ) -> Option<String> {
-    failure_block_of(false, files_failed, failures, unretried, palette)
+    failure_block_of(
+        false,
+        files_failed,
+        failures,
+        unretried,
+        Clashes::default(),
+        palette,
+    )
 }
+
+/// TRANSFER_RULINGS T2: how many of a block's failures are clashes, by the
+/// structured clash list a summary carries — the ones it lists, and whether
+/// it was cut short (`clashes_truncated`) — never by a failure's words.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Clashes {
+    pub listed: usize,
+    pub cut: bool,
+}
+
+impl Clashes {
+    pub(crate) fn of(listed: usize, cut: bool) -> Self {
+        Self { listed, cut }
+    }
+
+    fn any(self) -> bool {
+        self.listed > 0 || self.cut
+    }
+}
+
+/// What settles a clash: running again never does.
+pub(crate) const A_CLASH_IS_SETTLED_BY: &str = "A name that is the same file as another at the \
+     destination is not copied however often the command runs: rename one of the two at the \
+     source.";
 
 /// TRANSFER_RULINGS T2 (a dry run): the block as a run says it, or — a dry
 /// run, which writes nothing — as what a run would do: the files it would
 /// not copy, the clashes it can see among them, and everything else that
-/// it would copy.
+/// it would copy. And where the block holds a clash (`clashes`), what
+/// settles it — not running again, which settles the other failures only.
 fn failure_block_of(
     dry_run: bool,
     files_failed: u64,
     failures: &[FileFailure],
     unretried: u64,
+    clashes: Clashes,
     palette: Palette,
 ) -> Option<String> {
     if files_failed == 0 {
@@ -139,14 +172,28 @@ fn failure_block_of(
             &format!("\n  … and {elided} more — see destination log"),
         ));
     }
-    block.push_str(&palette.paint(
-        Role::Muted,
-        if dry_run {
-            "\nEverything else in the manifest would be copied."
-        } else {
+    // TRANSFER_RULINGS T2: running again converges every failure but a
+    // clash. Failures past the clash list's cut may be either: those are
+    // taken as others, which running again may settle.
+    let others = clashes.cut || files_failed > clashes.listed as u64;
+    let ending = match (dry_run, clashes.any(), others) {
+        (true, false, _) => "\nEverything else in the manifest would be copied.".to_string(),
+        (true, true, _) => {
+            format!("\nEverything else in the manifest would be copied. {A_CLASH_IS_SETTLED_BY}")
+        }
+        (false, false, _) => {
             "\nEverything else in the manifest landed; re-run the same command to converge."
-        },
-    ));
+                .to_string()
+        }
+        (false, true, false) => {
+            format!("\nEverything else in the manifest landed. {A_CLASH_IS_SETTLED_BY}")
+        }
+        (false, true, true) => format!(
+            "\nEverything else in the manifest landed; re-run the same command to converge \
+             the rest. {A_CLASH_IS_SETTLED_BY}"
+        ),
+    };
+    block.push_str(&palette.paint(Role::Muted, &ending));
     Some(block)
 }
 
@@ -159,8 +206,13 @@ fn not_retried(unretried: u64) -> String {
 ///
 /// clp-3: the block goes to STDOUT, so the palette is resolved against
 /// stdout's own terminal state — not the live row's, which owns stderr.
-pub(crate) fn print_failure_block(files_failed: u64, failures: &[FileFailure], unretried: u64) {
-    print_failure_block_of(false, files_failed, failures, unretried);
+pub(crate) fn print_failure_block(
+    files_failed: u64,
+    failures: &[FileFailure],
+    unretried: u64,
+    clashes: Clashes,
+) {
+    print_failure_block_of(false, files_failed, failures, unretried, clashes);
 }
 
 /// [`print_failure_block`] for a run that writes, or for a dry run
@@ -170,9 +222,12 @@ pub(crate) fn print_failure_block_of(
     files_failed: u64,
     failures: &[FileFailure],
     unretried: u64,
+    clashes: Clashes,
 ) {
     let palette = Palette::detect(console::Term::stdout().features().colors_supported());
-    if let Some(block) = failure_block_of(dry_run, files_failed, failures, unretried, palette) {
+    if let Some(block) =
+        failure_block_of(dry_run, files_failed, failures, unretried, clashes, palette)
+    {
         outln!("{block}");
     }
 }
@@ -289,14 +344,24 @@ mod tests {
             reason: "not copied: y.txt is the same file as x.txt at the destination".into(),
             ..FileFailure::default()
         };
-        let block = failure_block_of(true, 1, &[clash], 0, Palette::disabled()).expect("block");
+        let block = failure_block_of(
+            true,
+            1,
+            &[clash],
+            0,
+            Clashes::of(1, false),
+            Palette::disabled(),
+        )
+        .expect("block");
         assert!(
             block.starts_with("1 file(s) would not be copied:"),
             "{block}"
         );
         assert!(block.contains("y.txt is the same file as x.txt"), "{block}");
         assert!(
-            block.ends_with("Everything else in the manifest would be copied."),
+            block.ends_with(&format!(
+                "Everything else in the manifest would be copied. {A_CLASH_IS_SETTLED_BY}"
+            )),
             "{block}"
         );
         assert!(!block.contains("land"), "{block}");
@@ -316,6 +381,54 @@ mod tests {
             more: 2,
         });
         assert!(more.contains("and 2 more"), "{more}");
+    }
+
+    /// TRANSFER_RULINGS T2: running again never settles a clash, so a block
+    /// that holds one — by the clash list, never by a reason's words — says
+    /// what does; one with other failures too says running again settles
+    /// the rest; one with no clash keeps its ending, whatever its reasons say.
+    #[test]
+    fn a_clash_is_not_said_to_be_settled_by_running_again() {
+        let block = |failed: u64, clashes: Clashes| {
+            failure_block_of(
+                false,
+                failed,
+                &[failure(
+                    "y.txt",
+                    "not copied: y.txt is the same file as x.txt at the destination",
+                )],
+                0,
+                clashes,
+                Palette::disabled(),
+            )
+            .expect("block")
+        };
+        let only = block(1, Clashes::of(1, false));
+        assert!(
+            only.ends_with(&format!(
+                "\nEverything else in the manifest landed. {A_CLASH_IS_SETTLED_BY}"
+            )),
+            "{only}"
+        );
+        assert!(!only.contains("re-run"), "{only}");
+        let both = block(3, Clashes::of(1, false));
+        assert!(
+            both.ends_with(&format!(
+                "\nEverything else in the manifest landed; re-run the same command to converge \
+                 the rest. {A_CLASH_IS_SETTLED_BY}"
+            )),
+            "{both}"
+        );
+        let cut = block(1, Clashes::of(0, true));
+        assert!(cut.contains("converge the rest") && cut.contains(A_CLASH_IS_SETTLED_BY));
+        let none = block(1, Clashes::default());
+        assert!(
+            none.ends_with(
+                "\nEverything else in the manifest landed; re-run the same command to converge."
+            ),
+            "by the list, not the words: {none}"
+        );
+        assert!(A_CLASH_IS_SETTLED_BY.contains("rename one of the two at the source"));
     }
 
     #[test]

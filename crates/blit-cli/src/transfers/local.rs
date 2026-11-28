@@ -144,6 +144,10 @@ fn emit_summary(
             summary.files_failed,
             &summary.failures,
             unretried,
+            crate::transfers::failures::Clashes::of(
+                summary.clashes.len(),
+                summary.clashes_truncated,
+            ),
         );
     } else {
         print_summary(options, summary, elapsed);
@@ -153,6 +157,10 @@ fn emit_summary(
             summary.files_failed,
             &summary.failures,
             unretried,
+            crate::transfers::failures::Clashes::of(
+                summary.clashes.len(),
+                summary.clashes_truncated,
+            ),
         );
     }
     // TRANSFER_RULINGS T2 (a dry run): and, once, that a clash at a place

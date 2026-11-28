@@ -1217,3 +1217,48 @@ fn a_dry_run_says_a_clash_where_nothing_stands_is_found_only_by_a_run() {
     );
     record_guard(&name, Ok(()));
 }
+
+// ---------------------------------------------------------------------
+// TRANSFER_RULINGS T2: a clash is not said to be settled by running again.
+// ---------------------------------------------------------------------
+
+/// A run whose only failure is a clash says what settles it — renaming one
+/// of the two at the source — and never that running again converges; one
+/// with another failure too says running again settles the rest.
+#[test]
+fn a_clash_is_not_said_to_be_settled_by_running_again() {
+    for route in ROUTES {
+        let rig = Rig::new(route);
+        source(&rig, "x.txt", b"the source's x, the larger of the two");
+        source(&rig, "y.txt", b"the source's y");
+        linked(&rig, "x.txt", "y.txt", b"what the destination held");
+        let output = rig.copy(&["--retries", "0"]);
+        assert_eq!(output.status.code(), Some(2), "{}", rig.said(&output));
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            said.contains(
+                "Everything else in the manifest landed. A name that is the same file as \
+                 another at the destination is not copied however often the command runs: \
+                 rename one of the two at the source."
+            ) && !said.contains("re-run the same command"),
+            "{}",
+            rig.said(&output)
+        );
+
+        // And a second failure of another kind: a folder where a file goes.
+        source(&rig, "z.txt", b"blocked");
+        fs::create_dir_all(rig.dst_dir.join("z.txt/inside")).unwrap();
+        let output = rig.copy(&["--retries", "0"]);
+        assert_eq!(output.status.code(), Some(2), "{}", rig.said(&output));
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            said.contains(
+                "Everything else in the manifest landed; re-run the same command to converge \
+                 the rest. A name that is the same file as another at the destination is not \
+                 copied however often the command runs: rename one of the two at the source."
+            ),
+            "{}",
+            rig.said(&output)
+        );
+    }
+}

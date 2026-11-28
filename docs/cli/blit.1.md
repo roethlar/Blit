@@ -723,7 +723,8 @@ Between two local paths, to a daemon and from one:
   there — are written once: one is copied, the other is not, and is
   reported as `not copied: NAME is the same file as OTHER at the
   destination`; the exit status is 2. Which of the two is copied is not
-  promised. Neither a retry pass nor `blit jobs retry` sends such a name
+  promised. Running again does not settle it, and the report says so:
+  rename one of the two at the source. Neither a retry pass nor `blit jobs retry` sends such a name
   again: it is reported again the same way, exit 2. (A Windows
   destination does not yet tell: there the second is written over the
   first, as before.)

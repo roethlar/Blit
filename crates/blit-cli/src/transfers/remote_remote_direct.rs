@@ -120,6 +120,10 @@ pub fn print_deferred_delegated_result(
             state.files_failed(),
             &state.contained_failures(),
             unretried,
+            super::failures::Clashes::of(
+                state.summary.clashes.len(),
+                state.summary.clashes_truncated,
+            ),
         );
     }
 }
