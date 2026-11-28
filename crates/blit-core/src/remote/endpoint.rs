@@ -364,6 +364,21 @@ impl IpLiteral<'_> {
     }
 }
 
+/// A peer's address as it is judged and shown (mapped-ipv4-not-loopback):
+/// an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`) is the IPv4 address it
+/// is. A daemon listening on `::` serves both families, and sees an IPv4
+/// peer in that mapped form: `127.0.0.1` was then no loopback, and the same
+/// client was shown two ways by daemons bound to the two families.
+pub fn peer_address(addr: std::net::SocketAddr) -> std::net::SocketAddr {
+    match addr {
+        std::net::SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => std::net::SocketAddr::new(std::net::IpAddr::V4(v4), v6.port()),
+            None => addr,
+        },
+        v4 => v4,
+    }
+}
+
 /// The host text that names exactly `addr`'s address (cr-r47-5): an IPv4
 /// address, or an IPv6 address with its zone's number when it has one —
 /// so [`dial_target`] of it, with any port, is an address `SocketAddr`
@@ -901,6 +916,28 @@ mod tests {
                 assert_eq!(dialed.scope_id(), addr.scope_id(), "the zone, {target}");
             }
         }
+    }
+
+    /// mapped-ipv4-not-loopback: a peer is judged and shown as the address
+    /// it is — an IPv4-mapped IPv6 address as its IPv4 address, port kept;
+    /// every other address as it came.
+    #[test]
+    fn a_mapped_ipv4_peer_is_the_ipv4_address_it_is() {
+        for (seen, is) in [
+            ("[::ffff:127.0.0.1]:34210", "127.0.0.1:34210"),
+            ("[::ffff:10.1.2.3]:9031", "10.1.2.3:9031"),
+            ("127.0.0.1:34210", "127.0.0.1:34210"),
+            ("[::1]:34210", "[::1]:34210"),
+            ("[fe80::1%2]:34210", "[fe80::1%2]:34210"),
+            // IPv4-compatible (deprecated, `::a.b.c.d`) is no mapped address.
+            ("[::127.0.0.1]:34210", "[::7f00:1]:34210"),
+        ] {
+            let seen: std::net::SocketAddr = seen.parse().unwrap();
+            assert_eq!(peer_address(seen).to_string(), is, "{seen}");
+        }
+        assert!(peer_address("[::ffff:127.0.0.1]:1".parse().unwrap())
+            .ip()
+            .is_loopback());
     }
 
     /// The dial target reaches an IPv6 socket, bare or bracketed — and,

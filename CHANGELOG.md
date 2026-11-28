@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- On a daemon listening on `::`, `blit jobs cancel 127.0.0.1 …` was
+  refused as not the transfer's owner, and IPv4 clients were listed as
+  `::ffff:…`. An IPv4 client is the IPv4 address it is.
 - `blit-daemon --bind` took a link-local address's interface by number
   only, and an allowlist entry written with an interface started the
   daemon and then allowed nothing. `--bind` takes the name too; such an

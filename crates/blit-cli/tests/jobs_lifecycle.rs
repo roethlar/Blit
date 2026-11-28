@@ -533,6 +533,135 @@ fn cancel_of_active_delegated_job_exits_zero() {
     );
 }
 
+/// mapped-ipv4-not-loopback, through the real binaries: a daemon listening
+/// on `::` serves both families, and sees a client at 127.0.0.1 as
+/// `::ffff:127.0.0.1`. A job started from `[::1]` and cancelled from
+/// 127.0.0.1 — loopback, which may always cancel — is cancelled; it was
+/// refused, "may only be cancelled by the peer that started it". And a
+/// client at 127.0.0.1 is listed as 127.0.0.1, as a daemon listening on an
+/// IPv4 address lists it. Skipped, loudly, where there is no IPv6 loopback
+/// or `::` serves no IPv4 here (an IPv6 socket the system makes IPv6-only).
+#[test]
+fn a_daemon_on_both_families_takes_127_0_0_1_for_loopback() {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+    let Ok(probe) = TcpListener::bind("[::]:0") else {
+        eprintln!("SKIPPED: no IPv6 here");
+        return;
+    };
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let fake = spawn_stalling_source();
+    common::ensure_daemon_built();
+    let work = tempfile::tempdir().unwrap();
+    let module = work.path().join("module");
+    fs::create_dir_all(&module).unwrap();
+    let config = work.path().join("dst.toml");
+    fs::write(
+        &config,
+        toml::to_string(&common::DaemonConfig {
+            daemon: common::DaemonSection {
+                bind: "::".into(),
+                port,
+                no_mdns: true,
+            },
+            modules: vec![common::ModuleSection {
+                name: "test".into(),
+                path: module.clone(),
+                comment: None,
+                read_only: false,
+                delegation_allowed: true,
+            }],
+            delegation: Some(common::DelegationSection {
+                allow_delegated_pull: true,
+                allowed_source_hosts: vec!["127.0.0.1".into()],
+            }),
+        })
+        .unwrap(),
+    )
+    .unwrap();
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut daemon = Daemon(
+        Command::new(common::daemon_bin())
+            .arg("--config")
+            .arg(&config)
+            .args(["--bind", "::", "--port", &port.to_string()])
+            .env("STATE_DIRECTORY", work.path().join("state"))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the daemon"),
+    );
+    let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+    let started = std::time::Instant::now();
+    while TcpStream::connect(v6).is_err() {
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "the daemon did not start on [::]:{port}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(30), "no daemon");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).is_err() {
+        eprintln!("SKIPPED: a daemon listening on `::` serves no IPv4 here");
+        return;
+    }
+
+    let blit = |words: &[&str]| {
+        let mut cmd = common::cli_command();
+        cmd.args(words);
+        run_with_timeout(cmd, Duration::from_secs(60))
+    };
+    let detach = |destination: String| {
+        let source = format!("127.0.0.1:{}:/test/", fake.port);
+        let output = blit(&["copy", &source, &destination, "--detach", "--json"]);
+        assert!(output.status.success(), "{output:?}");
+        let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        json["transfer_id"].as_str().unwrap().to_string()
+    };
+    // One job started from [::1], one from 127.0.0.1.
+    let from_v6 = detach(format!("[::1]:{port}:/test/a/"));
+    let from_v4 = detach(format!("127.0.0.1:{port}:/test/b/"));
+
+    let list = blit(&["jobs", "list", "--json", &format!("127.0.0.1:{port}")]);
+    assert!(list.status.success(), "{list:?}");
+    let state: serde_json::Value = serde_json::from_slice(&list.stdout).unwrap();
+    let peer_of = |id: &str| {
+        state["active"]
+            .as_array()
+            .and_then(|active| active.iter().find(|job| job["transfer_id"] == id))
+            .and_then(|job| job["peer"].as_str())
+            .unwrap_or_else(|| panic!("{id} is not active: {state}"))
+            .to_string()
+    };
+    let v4_peer: SocketAddr = peer_of(&from_v4).parse().unwrap();
+    assert_eq!(
+        v4_peer.ip(),
+        std::net::IpAddr::V4(Ipv4Addr::LOCALHOST),
+        "the client at 127.0.0.1 is listed as itself: {state}"
+    );
+    let v6_peer: SocketAddr = peer_of(&from_v6).parse().unwrap();
+    assert_eq!(v6_peer.ip(), std::net::IpAddr::V6(Ipv6Addr::LOCALHOST));
+
+    // 127.0.0.1 is loopback: it cancels the job [::1] started.
+    let cancel = blit(&["jobs", "cancel", &format!("127.0.0.1:{port}"), &from_v6]);
+    assert_eq!(
+        cancel.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&cancel.stdout),
+        String::from_utf8_lossy(&cancel.stderr)
+    );
+    let cancel = blit(&["jobs", "cancel", &format!("[::1]:{port}"), &from_v4]);
+    assert_eq!(cancel.status.code(), Some(0), "{cancel:?}");
+}
+
 // ---------------------------------------------------------------
 // Fake stalling source: a tonic server whose Transfer open never
 // answers. Everything else is unimplemented. Served through the

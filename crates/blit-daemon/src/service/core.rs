@@ -1392,11 +1392,13 @@ fn delegated_run_info(req: &DelegatedPullRequest) -> blit_core::job_log::RunInfo
 
 /// Format the remote peer of a tonic request as `<ip>:<port>`,
 /// or `"unknown"` when the transport didn't surface one (eg.
-/// in-process tests that bypass the network).
+/// in-process tests that bypass the network). An IPv4 peer of a daemon
+/// listening on `::` is shown as the IPv4 address it is, as a daemon
+/// listening on an IPv4 address shows it (mapped-ipv4-not-loopback).
 fn peer_addr_string<T>(request: &Request<T>) -> String {
     request
         .remote_addr()
-        .map(|a| a.to_string())
+        .map(|a| blit_core::remote::endpoint::peer_address(a).to_string())
         .unwrap_or_else(|| "unknown".to_string())
 }
 

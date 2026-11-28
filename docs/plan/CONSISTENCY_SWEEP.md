@@ -361,7 +361,7 @@ Measured by an agent that ran the release build of `b319a4ac` as a user would an
 | F57 | `--bind`, the client and the allowlist each read a zone differently; an allowlist entry with a zone is accepted and admits nothing | `ipv6-zone-three-readings`, MEDIUM, fixed 2026-11-29 |
 | F58 | the daemon's log line for a delegated pull is the one place an endpoint is not written `HOST:PORT:/MODULE/PATH` | `daemon-log-source-form`, LOW, admitted |
 | F59 | `-v` lists a single pulled file as an empty line | `pull-v-single-file-empty-name`, LOW, admitted |
-| F60 | a dual-stack daemon judges and prints IPv4 peers in mapped form: loopback may not cancel | `mapped-ipv4-not-loopback`, MEDIUM, admitted |
+| F60 | a dual-stack daemon judges and prints IPv4 peers in mapped form: loopback may not cancel | `mapped-ipv4-not-loopback`, MEDIUM, fixed 2026-11-29 |
 | F61 | an attached run that is cancelled records 0 copied and 0 deleted whatever landed or was deleted | `cancelled-record-zero-counts`, MEDIUM, admitted |
 | F62 | a retry of a cancelled or interrupted run says "failed no files; nothing to retry" and exits 0 | `retry-of-unfinished-run-noop`, HIGH, admitted |
 | F63 | a cancel is told six ways, twice as something else, and `--json` carries it only as words | `cancel-has-no-kind`, MEDIUM, admitted |

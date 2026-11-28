@@ -1317,15 +1317,20 @@ fn unix_ms_now() -> u64 {
 /// - An owner string that doesn't parse as a `SocketAddr` (e.g. it was
 ///   `"unknown"` because the transfer was started over UDS) → deny any
 ///   non-loopback caller (a remote client can't claim a local transfer).
+///
+/// mapped-ipv4-not-loopback: each address is judged as the address it is —
+/// an IPv4 caller of a daemon listening on `::` arrives as
+/// `::ffff:127.0.0.1`, and was no loopback.
 fn cancel_peer_authorized(caller: Option<SocketAddr>, owner: &str) -> bool {
-    let Some(caller) = caller else {
+    use blit_core::remote::endpoint::peer_address;
+    let Some(caller) = caller.map(peer_address) else {
         return true;
     };
     if caller.ip().is_loopback() {
         return true;
     }
     match owner.parse::<SocketAddr>() {
-        Ok(owner_addr) => caller.ip() == owner_addr.ip(),
+        Ok(owner_addr) => caller.ip() == peer_address(owner_addr).ip(),
         Err(_) => false,
     }
 }
@@ -1967,6 +1972,41 @@ mod tests {
             token.is_cancelled(),
             "authorized cancel must fire the token"
         );
+    }
+
+    /// mapped-ipv4-not-loopback: a daemon listening on `::` sees an IPv4
+    /// caller as `::ffff:a.b.c.d`, and judges it as the IPv4 address it is:
+    /// `127.0.0.1` so written is loopback, and may cancel; an IPv4 owner
+    /// is met by its caller in either form; a mapped stranger is still no
+    /// owner.
+    #[test]
+    fn a_mapped_ipv4_caller_is_judged_as_the_ipv4_address_it_is() {
+        use super::cancel_peer_authorized;
+        let mapped = |text: &str| -> std::net::SocketAddr { text.parse().unwrap() };
+        assert!(cancel_peer_authorized(
+            Some(mapped("[::ffff:127.0.0.1]:40000")),
+            "[::1]:5000"
+        ));
+        assert!(cancel_peer_authorized(
+            Some(mapped("[::ffff:127.0.0.2]:40000")),
+            "10.0.0.1:5000"
+        ));
+        assert!(cancel_peer_authorized(
+            Some(mapped("[::ffff:10.0.0.1]:40000")),
+            "10.0.0.1:5000"
+        ));
+        assert!(cancel_peer_authorized(
+            Some(mapped("10.0.0.1:40000")),
+            "[::ffff:10.0.0.1]:5000"
+        ));
+        assert!(!cancel_peer_authorized(
+            Some(mapped("[::ffff:10.0.0.2]:40000")),
+            "10.0.0.1:5000"
+        ));
+        assert!(!cancel_peer_authorized(
+            Some(mapped("[::ffff:10.0.0.2]:40000")),
+            "unknown"
+        ));
     }
 
     /// audit-9: loopback callers and address-less (Unix-socket) callers
