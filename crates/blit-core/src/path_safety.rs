@@ -1006,9 +1006,12 @@ impl ContainedPathCache {
         };
         let Anchored { anchor, shape } = anchored;
         let cell = self.anchor_cell(&anchor);
-        if cell.get().is_some() {
-            // `prepare` found it proven for another shape: a stale
-            // generation, which goes.
+        if let Some(proof) = cell.get() {
+            if proof.canonical_root == canonical_root && proof.shape == shape {
+                // Proven by another since `prepare` looked.
+                return Ok(target);
+            }
+            // Proven for another shape: a stale generation, which goes.
             self.invalidate(&anchor, &cell);
         }
         let cell = self.anchor_cell(&anchor);
@@ -1062,9 +1065,13 @@ impl ContainedPathCache {
         };
         let Anchored { anchor, shape } = anchored;
         let cell = self.anchor_cell(&anchor);
-        if cell.get().is_some() {
-            // `prepare` found it unproven or proven for another shape: a
-            // stale generation, which goes.
+        if let Some(proof) = cell.get() {
+            if proof.canonical_root == canonical_root && proof.shape == shape {
+                // Proven by another since `prepare` looked: taken away as
+                // stale, a checker that had just proven it was walked again.
+                return Ok(target);
+            }
+            // Proven for another shape: a stale generation, which goes.
             self.invalidate(&anchor, &cell);
         }
         match self.walk(canonical_root, &anchor) {
@@ -2344,6 +2351,78 @@ mod contained_path_cache_symlink_tests {
                 assert!(after.is_ok(), "believed, the root held: {after:?}");
             } else {
                 let refused = after.expect_err("the new parent's walk follows the link out");
+                assert_eq!(
+                    refused.downcast_ref::<Uncontained>().map(|u| u.kind),
+                    Some(UncontainedKind::LeadsOutside),
+                    "{refused:#}"
+                );
+            }
+        }
+    }
+
+    /// batch-member-walk-uncached (mend 1): where nothing is held, a place
+    /// not there yet cannot be signed, and each entry below it takes its own
+    /// walk — every time, as sf-3d's did: what re-resolves the destination
+    /// root's own path for it. The root held, its anchor answers.
+    #[test]
+    fn a_place_not_there_yet_takes_its_own_walk_where_nothing_is_held() {
+        for held in [false, true] {
+            let tmp = tempdir().unwrap();
+            let (root, canonical) = dest(tmp.path());
+            let cache = if held {
+                ContainedPathCache::beneath_a_held_root()
+            } else {
+                ContainedPathCache::new()
+            };
+            for _ in 0..2 {
+                for wire in ["fresh/x/f", "fresh/y/f", "made/x/f"] {
+                    cache
+                        .safe_join_contained_named_blocking(&canonical, &root, wire, None)
+                        .unwrap();
+                }
+            }
+            let expected = if held { 1 } else { 6 };
+            assert_eq!(cache.walks(), expected, "held {held}");
+        }
+    }
+
+    /// batch-member-walk-uncached (mend 1), the comparison's form: the root
+    /// proven, then the destination root's path given to another directory —
+    /// its ancestor exchanged for a link to an empty one elsewhere — and an
+    /// entry whose first directory is not there. Nothing held (Windows, every
+    /// write by its path), its own walk re-resolves the root's path and
+    /// refuses it; answered by the root's proof, it was believed and written
+    /// there. The root held, the root's proof answers (and the write beneath
+    /// the hold lands in the directory held: `sink.rs`).
+    #[test]
+    fn the_roots_path_given_away_is_seen_below_a_part_not_there_where_nothing_is_held() {
+        for held in [false, true] {
+            let tmp = tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let root = base.join("area").join("dst");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::create_dir_all(base.join("elsewhere/dst")).unwrap();
+            let canonical = canonical_dest_root(&root).unwrap();
+            let cache = if held {
+                ContainedPathCache::beneath_a_held_root()
+            } else {
+                ContainedPathCache::new()
+            };
+            // The root's proof: a file directly in it.
+            cache
+                .safe_join_contained_named_blocking(&canonical, &root, "first.txt", None)
+                .unwrap();
+            std::fs::rename(base.join("area"), base.join("area.old")).unwrap();
+            symlink(base.join("elsewhere"), base.join("area")).unwrap();
+            let after = cache.safe_join_contained_named_blocking(&canonical, &root, "a/b/f", None);
+            if held {
+                assert_eq!(
+                    after.unwrap(),
+                    root.join("a/b/f"),
+                    "believed, the root held"
+                );
+            } else {
+                let refused = after.expect_err("its own walk re-resolves the root's path");
                 assert_eq!(
                     refused.downcast_ref::<Uncontained>().map(|u| u.kind),
                     Some(UncontainedKind::LeadsOutside),

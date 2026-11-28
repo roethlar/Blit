@@ -2871,6 +2871,9 @@ impl TransferSink for FsTransferSink {
                 let within = self.within.clone();
                 let source = self.source.clone();
                 let config = self.config.clone();
+                // batch-member-walk-uncached: the members' places resolved
+                // through this sink's cache, as every other writer's are.
+                let containment = Arc::clone(&self.containment);
                 let tar_probe = self
                     .small_file_probe
                     .as_ref()
@@ -2887,6 +2890,7 @@ impl TransferSink for FsTransferSink {
                         source.as_deref(),
                         &dst_root,
                         within.as_deref(),
+                        Some(&containment),
                         &header,
                         &config,
                     ),
@@ -2914,6 +2918,7 @@ impl TransferSink for FsTransferSink {
                             &src_root,
                             &dst_root,
                             within.as_deref(),
+                            Some(&containment),
                             &headers,
                             &data,
                             &config,
@@ -3546,6 +3551,9 @@ fn write_file_payload(
     source: Option<&crate::rooted::SourceRoot>,
     dst_root: &Path,
     within: Option<&crate::copy::Within>,
+    // batch-member-walk-uncached: the sink's containment cache, when the
+    // check is to be its; `None` walks the place alone.
+    containment: Option<&crate::path_safety::ContainedPathCache>,
     header: &FileHeader,
     config: &FsSinkConfig,
 ) -> Result<SinkOutcome> {
@@ -3575,13 +3583,24 @@ fn write_file_payload(
     // write_file_stream uses.
     let raw = header.raw_relative_path.as_deref();
     before_a_writer_checks(dst_root, &header.relative_path);
-    let dst = match within.map(crate::copy::Within::path) {
-        Some(canonical) => match crate::path_safety::safe_join_contained_named(
-            canonical,
-            dst_root,
-            &header.relative_path,
-            raw,
-        ) {
+    let resolved = within
+        .map(crate::copy::Within::path)
+        .map(|canonical| match containment {
+            Some(cache) => cache.safe_join_contained_named_blocking(
+                canonical,
+                dst_root,
+                &header.relative_path,
+                raw,
+            ),
+            None => crate::path_safety::safe_join_contained_named(
+                canonical,
+                dst_root,
+                &header.relative_path,
+                raw,
+            ),
+        });
+    let dst = match resolved {
+        Some(resolved) => match resolved {
             Ok(dst) => dst,
             // TREE_FIDELITY slice 2: a link come to its place since the
             // comparison fails this entry alone.
@@ -5778,6 +5797,9 @@ fn write_tar_shard_payload(
     src_root: &Path,
     dst_root: &Path,
     within: Option<&crate::copy::Within>,
+    // batch-member-walk-uncached: the sink's containment cache, when each
+    // member's check is to be its; `None` walks each place alone.
+    containment: Option<&crate::path_safety::ContainedPathCache>,
     headers: &[FileHeader],
     data: &[u8],
     config: &FsSinkConfig,
@@ -5826,7 +5848,27 @@ fn write_tar_shard_payload(
         let mut kept = Vec::with_capacity(extracted.len());
         for f in extracted {
             before_a_writer_checks(dst_root, &f.rel);
-            match crate::path_safety::verify_contained(canonical, &f.dest_path) {
+            // batch-member-walk-uncached: through the sink's cache, by the
+            // member's name — whose place is the one the extraction joined;
+            // were it another, the member's own place is walked.
+            let verified = match containment {
+                Some(cache) => cache
+                    .safe_join_contained_named_blocking(
+                        canonical,
+                        dst_root,
+                        &f.rel,
+                        f.raw.as_deref(),
+                    )
+                    .and_then(|place| {
+                        if place == f.dest_path {
+                            Ok(())
+                        } else {
+                            crate::path_safety::verify_contained(canonical, &f.dest_path)
+                        }
+                    }),
+                None => crate::path_safety::verify_contained(canonical, &f.dest_path),
+            };
+            match verified {
                 Ok(()) => kept.push(f),
                 Err(error) => match entry_refused(dst_root, &f.rel, &error) {
                     Some(words) => refused.push((f.name(), eyre::Report::msg(words))),
@@ -7090,8 +7132,16 @@ mod tests {
         let dst = tmp.path().join("dst.bin");
         std::fs::write(&src, b"root payload").unwrap();
         let header = make_file_header("", b"root payload".len() as u64);
-        let outcome =
-            write_file_payload(&src, None, &dst, None, &header, &FsSinkConfig::default()).unwrap();
+        let outcome = write_file_payload(
+            &src,
+            None,
+            &dst,
+            None,
+            None,
+            &header,
+            &FsSinkConfig::default(),
+        )
+        .unwrap();
         assert_eq!(outcome.files_written, 1);
         assert_eq!(std::fs::read(&dst).unwrap(), b"root payload");
     }
@@ -7524,6 +7574,425 @@ mod tests {
                 );
             }
             assert_eq!(std::fs::read(dst.join("shared/second.txt")).unwrap(), b"b");
+        }
+    }
+
+    /// batch-member-walk-uncached: the members of a small-file batch — a tar
+    /// shard's, and a file payload's — and the place each is written.
+    #[cfg(unix)]
+    fn batch_members() -> Vec<(String, Option<Vec<u8>>)> {
+        let mut members: Vec<(String, Option<Vec<u8>>)> = [
+            "top.txt",
+            "ok/f",
+            "fresh/deep/f",
+            "wayout/f",
+            "wayout/sub/f",
+            "inlink/f",
+            "dangle/f",
+            "dangleout/f",
+            "back/dst/ok/g",
+            "back/outside/f",
+            "blocker/f",
+            "leafout",
+            "loop1/f",
+        ]
+        .into_iter()
+        .map(|name| (name.to_string(), None))
+        .collect();
+        if cfg!(target_os = "linux") {
+            members.push(("raw\u{FFFD}/f".to_string(), Some(b"raw\xff/f".to_vec())));
+            members.push((
+                "raw\u{FFFD}/new/f".to_string(),
+                Some(b"raw\xff/new/f".to_vec()),
+            ));
+        }
+        members
+    }
+
+    /// The destination every case of the differential guard writes into, at
+    /// `base/dst`, with `base/outside` beside it; and the source of each
+    /// member, at `base/src`.
+    #[cfg(unix)]
+    fn batch_tree(base: &Path) {
+        use std::os::unix::fs::symlink;
+        let (dst, outside, src) = (base.join("dst"), base.join("outside"), base.join("src"));
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        std::fs::write(outside.join("victim"), b"v").unwrap();
+        std::fs::create_dir_all(dst.join("ok")).unwrap();
+        std::fs::write(dst.join("blocker"), b"a file").unwrap();
+        symlink(outside.join("victim"), dst.join("leafout")).unwrap();
+        symlink(&outside, dst.join("wayout")).unwrap();
+        symlink(dst.join("nowhere"), dst.join("dangle")).unwrap();
+        symlink(base.join("nowhere"), dst.join("dangleout")).unwrap();
+        symlink("ok", dst.join("inlink")).unwrap();
+        symlink(base, dst.join("back")).unwrap();
+        symlink("loop2", dst.join("loop1")).unwrap();
+        symlink("loop1", dst.join("loop2")).unwrap();
+        if cfg!(target_os = "linux") {
+            use std::os::unix::ffi::OsStrExt as _;
+            std::fs::create_dir_all(dst.join(std::ffi::OsStr::from_bytes(b"raw\xff"))).unwrap();
+        }
+        for (name, raw) in batch_members() {
+            use std::os::unix::ffi::OsStrExt as _;
+            let rel = match &raw {
+                Some(bytes) => PathBuf::from(std::ffi::OsStr::from_bytes(bytes)),
+                None => PathBuf::from(&name),
+            };
+            let at = src.join(rel);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(&at, name.as_bytes()).unwrap();
+        }
+    }
+
+    /// What a batch writer did: each member's failure, by name, its words
+    /// with the case's own directory taken out; how many it wrote; and every
+    /// name now outside the destination.
+    #[cfg(unix)]
+    fn batch_said(
+        base: &Path,
+        outcome: &SinkOutcome,
+    ) -> (Vec<(String, String)>, usize, Vec<String>) {
+        let shown = base.display().to_string();
+        let mut failed: Vec<(String, String)> = outcome
+            .failures
+            .iter()
+            .map(|failure| {
+                (
+                    failure.relative_path.clone(),
+                    failure.reason.replace(&shown, "<base>"),
+                )
+            })
+            .collect();
+        failed.sort();
+        let mut outside: Vec<String> = Vec::new();
+        let mut walk = vec![base.join("outside")];
+        while let Some(at) = walk.pop() {
+            for entry in std::fs::read_dir(&at).unwrap().flatten() {
+                outside.push(entry.path().display().to_string().replace(&shown, "<base>"));
+                if entry.file_type().unwrap().is_dir() {
+                    walk.push(entry.path());
+                }
+            }
+        }
+        outside.sort();
+        (failed, outcome.files_written, outside)
+    }
+
+    /// batch-member-walk-uncached, the differential guard at the batch
+    /// writers: a tar shard's members, and file payloads, written through
+    /// the sink's cache — the root held, and nothing held — fail and land
+    /// exactly as they do walking each place alone, over every case the
+    /// cache's own differential guard has: the same members refused, by the
+    /// same words, the same written, and nothing outside either way.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_batch_writers_cached_verdicts_are_their_uncached_ones() {
+        let members = batch_members();
+        let headers: Vec<FileHeader> = members
+            .iter()
+            .map(|(name, raw)| FileHeader {
+                raw_relative_path: raw.clone(),
+                ..make_file_header(name, name.len() as u64)
+            })
+            .collect();
+        let mut builder = tar::Builder::new(Vec::new());
+        for (name, _) in &members {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(name.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, name, name.as_bytes())
+                .unwrap();
+        }
+        let tar_data = builder.into_inner().unwrap();
+        let config = FsSinkConfig::default();
+        for held in [true, false] {
+            for shard in [true, false] {
+                let mut said = Vec::new();
+                for cached in [false, true] {
+                    let tmp = tempdir().unwrap();
+                    let base = std::fs::canonicalize(tmp.path()).unwrap();
+                    batch_tree(&base);
+                    let dst = base.join("dst");
+                    let canonical = crate::path_safety::canonical_dest_root(&dst).unwrap();
+                    let within = if held {
+                        crate::copy::Within::hold(canonical)
+                    } else {
+                        crate::copy::Within::unheld(canonical)
+                    };
+                    assert_eq!(within.holds_a_directory(), held);
+                    let cache = containment_for(Some(&within));
+                    let containment = cached.then_some(&cache);
+                    let outcome = if shard {
+                        write_tar_shard_payload(
+                            &base.join("src"),
+                            &dst,
+                            Some(&within),
+                            containment,
+                            &headers,
+                            &tar_data,
+                            &config,
+                            None,
+                        )
+                        .unwrap()
+                    } else {
+                        let mut outcome = SinkOutcome::default();
+                        for header in &headers {
+                            outcome.merge(
+                                &write_file_payload(
+                                    &base.join("src"),
+                                    None,
+                                    &dst,
+                                    Some(&within),
+                                    containment,
+                                    header,
+                                    &config,
+                                )
+                                .unwrap(),
+                            );
+                        }
+                        outcome
+                    };
+                    if cached {
+                        assert!(
+                            cache.walks() > 0,
+                            "held {held}, shard {shard}: the cache was asked"
+                        );
+                    }
+                    said.push(batch_said(&base, &outcome));
+                }
+                assert!(
+                    !said[0].0.is_empty(),
+                    "held {held}, shard {shard}: the cases refuse members"
+                );
+                assert_eq!(
+                    said[0].2,
+                    ["<base>/outside/sub", "<base>/outside/victim"],
+                    "held {held}, shard {shard}: nothing outside"
+                );
+                assert_eq!(
+                    said[1], said[0],
+                    "held {held}, shard {shard}: cached against walked alone"
+                );
+            }
+        }
+    }
+
+    /// batch-member-walk-uncached: a member whose place a link out came to
+    /// after its parent was proven — a first write through the cache, then
+    /// the directory exchanged before the next member's check — fails alone,
+    /// nothing written outside, and the rest of its batch lands: a tar
+    /// shard's member and a file payload alike, the root held and nothing
+    /// held (as on Windows, where the check is the only line).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_batch_member_whose_place_a_link_came_to_after_its_proof_fails_alone() {
+        for held in [true, false] {
+            for shard in [true, false] {
+                let case = format!("held {held}, shard {shard}");
+                let tmp = tempdir().unwrap();
+                let base = std::fs::canonicalize(tmp.path()).unwrap();
+                let (dst, outside, src) =
+                    (base.join("dst"), base.join("outside"), base.join("src"));
+                std::fs::create_dir_all(dst.join("a")).unwrap();
+                std::fs::create_dir_all(&outside).unwrap();
+                for name in ["a/first", "a/x", "other/y"] {
+                    std::fs::create_dir_all(src.join(name).parent().unwrap()).unwrap();
+                    std::fs::write(src.join(name), name.as_bytes()).unwrap();
+                }
+                let sink = FsTransferSink::new(src.clone(), dst.clone(), FsSinkConfig::default());
+                let sink = if held { sink } else { sink.with_nothing_held() };
+                assert_eq!(sink.containment.is_beneath_a_held_root(), held, "{case}");
+                // The proof: a first member of `a/`, written.
+                let first = sink
+                    .write_payload(PreparedPayload::File(make_file_header("a/first", 7)))
+                    .await
+                    .unwrap();
+                assert_eq!(first.files_written, 1, "{case}: {first:?}");
+                let walks = sink.containment_walks();
+                let _seam = a_link_put_in_place_before_the_writer_checks(&dst, "a", &outside);
+                let names = ["a/x", "other/y"];
+                let headers: Vec<FileHeader> = names
+                    .iter()
+                    .map(|name| make_file_header(name, name.len() as u64))
+                    .collect();
+                let outcome = if shard {
+                    let mut builder = tar::Builder::new(Vec::new());
+                    for name in names {
+                        let mut header = tar::Header::new_gnu();
+                        header.set_size(name.len() as u64);
+                        header.set_mode(0o644);
+                        header.set_cksum();
+                        builder
+                            .append_data(&mut header, name, name.as_bytes())
+                            .unwrap();
+                    }
+                    sink.write_payload(PreparedPayload::TarShard {
+                        headers,
+                        data: builder.into_inner().unwrap(),
+                        skipped: Vec::new(),
+                    })
+                    .await
+                    .unwrap()
+                } else {
+                    let mut outcome = SinkOutcome::default();
+                    for header in headers {
+                        outcome.merge(
+                            &sink
+                                .write_payload(PreparedPayload::File(header))
+                                .await
+                                .unwrap(),
+                        );
+                    }
+                    outcome
+                };
+                assert!(
+                    sink.containment_walks() > walks,
+                    "{case}: the changed way walked again"
+                );
+                assert_eq!(
+                    std::fs::read_dir(&outside).unwrap().count(),
+                    0,
+                    "{case}: nothing outside"
+                );
+                assert_eq!(outcome.failures.len(), 1, "{case}: {outcome:?}");
+                assert_eq!(outcome.failures[0].relative_path, "a/x", "{case}");
+                assert_eq!(
+                    std::fs::read(dst.join("other/y")).unwrap(),
+                    b"other/y",
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// batch-member-walk-uncached (mend 1), at each batch writer: the root
+    /// proven by a first member directly in it, then the destination root's
+    /// path given to another directory — its ancestor exchanged for a link
+    /// to an empty one elsewhere — and a member whose first directory is not
+    /// there. Nothing held (Windows, every write by its path): refused, by its
+    /// own walk, and nothing written elsewhere. The root held: believed, and
+    /// made beneath the hold, in the directory held — a file payload lands
+    /// there; a tar member's completion, looking by the destination's path,
+    /// finds another file and removes its copy. Nothing elsewhere either way.
+    #[cfg(unix)]
+    #[test]
+    fn a_batch_member_below_a_part_not_there_sees_the_roots_path_given_away() {
+        for held in [false, true] {
+            for shard in [true, false] {
+                let case = format!("held {held}, shard {shard}");
+                let tmp = tempdir().unwrap();
+                let base = std::fs::canonicalize(tmp.path()).unwrap();
+                let (dst, elsewhere, src) = (
+                    base.join("area").join("dst"),
+                    base.join("elsewhere").join("dst"),
+                    base.join("src"),
+                );
+                std::fs::create_dir_all(&dst).unwrap();
+                std::fs::create_dir_all(&elsewhere).unwrap();
+                for name in ["first.txt", "a/b/f"] {
+                    std::fs::create_dir_all(src.join(name).parent().unwrap()).unwrap();
+                    std::fs::write(src.join(name), name.as_bytes()).unwrap();
+                }
+                let canonical = crate::path_safety::canonical_dest_root(&dst).unwrap();
+                let within = if held {
+                    crate::copy::Within::hold(canonical)
+                } else {
+                    crate::copy::Within::unheld(canonical)
+                };
+                let cache = containment_for(Some(&within));
+                assert_eq!(cache.is_beneath_a_held_root(), held, "{case}");
+                let config = FsSinkConfig::default();
+                let write = |name: &str| -> SinkOutcome {
+                    let header = make_file_header(name, name.len() as u64);
+                    if shard {
+                        let mut builder = tar::Builder::new(Vec::new());
+                        let mut tar_header = tar::Header::new_gnu();
+                        tar_header.set_size(name.len() as u64);
+                        tar_header.set_mode(0o644);
+                        tar_header.set_cksum();
+                        builder
+                            .append_data(&mut tar_header, name, name.as_bytes())
+                            .unwrap();
+                        write_tar_shard_payload(
+                            &src,
+                            &dst,
+                            Some(&within),
+                            Some(&cache),
+                            &[header],
+                            &builder.into_inner().unwrap(),
+                            &config,
+                            None,
+                        )
+                        .unwrap()
+                    } else {
+                        write_file_payload(
+                            &src,
+                            None,
+                            &dst,
+                            Some(&within),
+                            Some(&cache),
+                            &header,
+                            &config,
+                        )
+                        .unwrap()
+                    }
+                };
+                let first = write("first.txt");
+                assert_eq!(first.files_written, 1, "{case}: {first:?}");
+                std::fs::rename(base.join("area"), base.join("area.old")).unwrap();
+                std::os::unix::fs::symlink(base.join("elsewhere"), base.join("area")).unwrap();
+                let outcome = write("a/b/f");
+                assert_eq!(
+                    std::fs::read_dir(&elsewhere).unwrap().count(),
+                    0,
+                    "{case}: nothing written elsewhere"
+                );
+                if held && !shard {
+                    // A file payload: written beneath the hold, in the
+                    // directory held.
+                    assert_eq!(outcome.files_written, 1, "{case}: {outcome:?}");
+                    assert_eq!(
+                        std::fs::read(base.join("area.old/dst/a/b/f")).unwrap(),
+                        b"a/b/f",
+                        "{case}: written in the directory held"
+                    );
+                } else if held {
+                    // A tar member: made beneath the hold, in the directory
+                    // held — where its completion, which looks at the file by
+                    // the destination's path, finds another there, removes its
+                    // copy and fails the member alone.
+                    assert_eq!(outcome.files_written, 0, "{case}: {outcome:?}");
+                    assert!(
+                        outcome
+                            .removed_incomplete()
+                            .contains(&EntryName::of("a/b/f", None)),
+                        "{case}: {outcome:?}"
+                    );
+                    assert!(
+                        base.join("area.old/dst/a/b").is_dir(),
+                        "{case}: its directories made in the directory held"
+                    );
+                    assert_eq!(
+                        std::fs::read_dir(base.join("area.old/dst/a/b"))
+                            .unwrap()
+                            .count(),
+                        0,
+                        "{case}: and its copy not left there"
+                    );
+                } else {
+                    assert_eq!(outcome.files_written, 0, "{case}: {outcome:?}");
+                    assert_eq!(outcome.failures.len(), 1, "{case}: {outcome:?}");
+                    assert!(
+                        outcome.failures[0]
+                            .reason
+                            .contains("at the destination is a link that leads outside"),
+                        "{case}: {}",
+                        outcome.failures[0].reason
+                    );
+                }
+            }
         }
     }
 

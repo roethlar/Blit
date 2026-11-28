@@ -762,6 +762,11 @@ it.
 
 ### Fixes
 
+- A first copy of many small files takes about a quarter less time on
+  Linux and macOS, on every route (500,000 files: 7.2 s to 5.3 s between
+  two local folders, 7.9 s to 5.8 s pushed): each small file's place is
+  checked against what the run already proved of its folder. On Windows
+  the check is renewed for every folder not made yet, as before.
 - Between two local folders, a run with nothing to do takes about a third
   less time (500,000 files: 2.8 s to 1.8 s): the check that each entry's
   place lies inside the destination is proven once for a tree there too,
