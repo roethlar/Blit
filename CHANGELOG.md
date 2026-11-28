@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- A local copy with nothing to send said `Copy complete … Copied: 0
+  file(s)` (`"outcome": "transferred"`) under `--checksum` or
+  `--size-only`, and `Up to date` otherwise. It is `Up to date` either way.
 - `blit jobs watch HOST ID` and `blit jobs log HOST ID`, given a retry
   pass's ID, showed the first pass's failures and log. An ID's failures and
   log are now that pass's own, and the run's other passes are named.

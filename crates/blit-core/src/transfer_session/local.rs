@@ -1070,12 +1070,14 @@ pub async fn run_local_session(
         .map(ToString::to_string)
         .collect();
 
-    // Outcome classification mirrors the old fast-path gate (strategy
-    // gate: mirror / checksum / non-SizeMtime compare all
-    // forced streaming, which always reported Transferred).
-    let fast_path_shape = !options.mirror
-        && !options.checksum
-        && matches!(options.compare_mode, LocalCompareMode::SizeMtime);
+    // json-transferred-zero: a copy that sent nothing and failed nothing is
+    // up to date (or found an empty source) whatever its comparison. The
+    // classification mirrored the old fast-path gate, which a checksum or a
+    // comparison other than size and time skipped: such a run with nothing
+    // to do said "Copy complete", "Copied: 0 file(s)", and `transferred` in
+    // `--json`. A mirror is not classified (its closing line is the
+    // owner's question of one report for every route).
+    let classified = !options.mirror;
     let copied_files = outcome.summary.files_transferred as usize;
     // TRANSFER_RULINGS T1: "up to date" says every file is of the source's
     // size and second — never of a run in which a file failed, which is
@@ -1083,14 +1085,13 @@ pub async fn run_local_session(
     // cr-r50-5: and "empty" says the scan found nothing to carry — never of
     // one that selected an entry and could not carry it (a time it could
     // not read), which is a run with a failure.
-    let outcome_class =
-        if fast_path_shape && scanned_files == 0 && outcome.summary.files_failed == 0 {
-            TransferOutcome::SourceEmpty
-        } else if fast_path_shape && copied_files == 0 && outcome.summary.files_failed == 0 {
-            TransferOutcome::UpToDate
-        } else {
-            TransferOutcome::Transferred
-        };
+    let outcome_class = if classified && scanned_files == 0 && outcome.summary.files_failed == 0 {
+        TransferOutcome::SourceEmpty
+    } else if classified && copied_files == 0 && outcome.summary.files_failed == 0 {
+        TransferOutcome::UpToDate
+    } else {
+        TransferOutcome::Transferred
+    };
 
     let summary = LocalMirrorSummary {
         planned_files: outcome.needed_paths.len(),
@@ -3966,5 +3967,89 @@ mod tests {
             "the directory it is in, and nothing the list does not name: {:?}",
             summary.unreadable_paths
         );
+    }
+
+    /// json-transferred-zero: a copy that sent nothing and failed nothing
+    /// is up to date — or found its source empty — whatever its comparison;
+    /// one in which a file failed is neither. Under a checksum or another
+    /// comparison than size and time such a run was `Transferred`.
+    #[tokio::test]
+    async fn nothing_to_do_is_up_to_date_whatever_the_comparison() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let (src_root, dst_root) = (tmp.path().join("src"), tmp.path().join("dst"));
+        std::fs::create_dir_all(&src_root).expect("mkdir src");
+        std::fs::write(src_root.join("a.txt"), b"one").expect("write");
+        std::fs::write(src_root.join("b.txt"), b"two").expect("write");
+        let run = |src: PathBuf, options: LocalMirrorOptions| {
+            let dst = dst_root.clone();
+            async move {
+                run_local_session(
+                    &src,
+                    &dst,
+                    LocalMirrorOptions {
+                        perf_history: false,
+                        ..options
+                    },
+                )
+                .await
+                .expect("the run completes")
+            }
+        };
+        run(src_root.clone(), LocalMirrorOptions::default()).await;
+        let comparisons = [
+            LocalMirrorOptions::default(),
+            LocalMirrorOptions {
+                checksum: true,
+                compare_mode: LocalCompareMode::Checksum,
+                ..Default::default()
+            },
+            LocalMirrorOptions {
+                compare_mode: LocalCompareMode::SizeOnly,
+                ..Default::default()
+            },
+            LocalMirrorOptions {
+                checksum: true,
+                compare_mode: LocalCompareMode::Checksum,
+                ignore_existing: true,
+                ..Default::default()
+            },
+        ];
+        for options in comparisons.clone() {
+            let case = format!("{:?} {:?}", options.compare_mode, options.checksum);
+            let summary = run(src_root.clone(), options).await;
+            assert_eq!(
+                (summary.copied_files, summary.outcome),
+                (0, TransferOutcome::UpToDate),
+                "{case}"
+            );
+        }
+
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&empty).expect("mkdir");
+        for options in comparisons.clone() {
+            let summary = run(empty.clone(), options).await;
+            assert_eq!(summary.outcome, TransferOutcome::SourceEmpty);
+        }
+
+        // A directory stands where a changed file goes: it fails, and
+        // nothing is copied.
+        std::fs::write(src_root.join("c.txt"), b"three").expect("write");
+        std::fs::create_dir_all(dst_root.join("c.txt/in")).expect("block");
+        for options in comparisons {
+            let case = format!("{:?} {:?}", options.compare_mode, options.checksum);
+            let summary = run(src_root.clone(), options).await;
+            assert_eq!(
+                (summary.copied_files, summary.files_failed),
+                (0, 1),
+                "{case}"
+            );
+            assert!(
+                !matches!(
+                    summary.outcome,
+                    TransferOutcome::UpToDate | TransferOutcome::SourceEmpty
+                ),
+                "{case}: a run with a failure is neither up to date nor empty"
+            );
+        }
     }
 }

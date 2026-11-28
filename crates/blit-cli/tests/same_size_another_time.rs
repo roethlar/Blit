@@ -562,3 +562,36 @@ fn pull_compares_size_and_second_exactly() {
 fn daemon_to_daemon_compares_size_and_second_exactly() {
     the_default_comparison_on(Route::DaemonToDaemon);
 }
+
+/// json-transferred-zero: a local copy with nothing to do is up to date
+/// whatever the comparison — in its words and in `--json`. Under
+/// `--checksum` or `--size-only` it said "Copy complete", "Copied: 0
+/// file(s)" and `"outcome": "transferred"`; by default, `up_to_date`.
+#[test]
+fn a_local_copy_with_nothing_to_do_is_up_to_date_whatever_the_comparison() {
+    let rig = Rig::new(Route::Local);
+    write_at(&rig.src_dir.join("a.txt"), b"one", (B, 0));
+    write_at(&rig.src_dir.join("b.txt"), b"two", (B, 0));
+    assert_eq!(rig.copied("copy", &[]), 2);
+    for extra in [
+        &[][..],
+        &["--checksum"][..],
+        &["--size-only"][..],
+        &["--checksum", "--ignore-existing"][..],
+    ] {
+        let words = String::from_utf8_lossy(&rig.transfer("copy", extra).stdout).into_owned();
+        assert!(
+            words.starts_with("Up to date: 2 files examined, 0 changed"),
+            "{extra:?}: {words}"
+        );
+        let mut with_json = vec!["--json"];
+        with_json.extend_from_slice(extra);
+        let doc: serde_json::Value =
+            serde_json::from_slice(&rig.transfer("copy", &with_json).stdout).expect("JSON");
+        assert_eq!(
+            (&doc["outcome"], &doc["files_transferred"]),
+            (&serde_json::json!("up_to_date"), &serde_json::json!(0)),
+            "{extra:?}: {doc}"
+        );
+    }
+}
