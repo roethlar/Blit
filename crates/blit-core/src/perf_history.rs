@@ -340,9 +340,12 @@ impl PerformanceRecord {
 /// append and every compaction in this process runs under this lock,
 /// so concurrent session completions (the daemon spawns served
 /// transfers independently) cannot interleave an append with a
-/// rotation and lose a record. Cross-process writers are covered by
-/// the append being a single O_APPEND write plus compaction being an
-/// atomic rename that is skipped when a concurrent append is detected.
+/// rotation and lose a record. Across processes nothing is locked: an
+/// append is an O_APPEND write, each rewrite is staged in a file of its
+/// own and renamed into place whole (perf-history-shared-temp-name), and
+/// a rotation is skipped when it sees the file grow while it trimmed. An
+/// append another process makes after that check, or into the file the
+/// rename has just replaced, is lost with it.
 static WRITER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// One performance-history store rooted at a directory (ph-1).
@@ -923,21 +926,34 @@ pub fn clear_history() -> Result<bool> {
     HistoryStore::user()?.clear()
 }
 
-/// Sibling temp path used to stage an atomic rewrite of `path`
-/// (`perf_local.jsonl` → `perf_local.jsonl.tmp`).
-fn temp_path_for(path: &Path) -> PathBuf {
-    let mut name = path.file_name().map(OsString::from).unwrap_or_default();
-    name.push(".tmp");
-    path.with_file_name(name)
+/// perf-history-shared-temp-name: a temp file of this rewrite's own,
+/// beside `path` — `.<file name>.<random id>.tmp`, as the run records and
+/// the daemon's recent transfers are staged. [`stage_lines`] makes it new,
+/// so no other writer, in this process or another, can have it. Every
+/// rewrite went through one fixed name, `perf_local.jsonl.tmp`, guarded
+/// only by this process's lock: two processes trimming one history at once
+/// wrote into one file and renamed it into place torn, and a rename that
+/// failed left it behind.
+fn staged_path(path: &Path) -> Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| eyre::eyre!("{} names no file", path.display()))?;
+    let mut staged = OsString::from(".");
+    staged.push(name);
+    staged.push(format!(".{}.tmp", crate::job_log::new_run_id()?));
+    Ok(path.with_file_name(staged))
 }
 
-/// Write `lines` to `tmp` and `sync_all` the result, removing the partial
-/// file if anything fails. On success `tmp` is a complete history file on
-/// disk, ready to be renamed over the live one.
+/// Write `lines` to `tmp`, a file made new here, and `sync_all` the result,
+/// removing it if anything fails after it was made. On success `tmp` is a
+/// complete history file on disk, ready to be renamed over the live one.
 fn stage_lines(tmp: &Path, lines: &[String]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(tmp)
+        .with_context(|| format!("failed to stage history rewrite at {}", tmp.display()))?;
     let staged = (|| -> Result<()> {
-        let mut file = File::create(tmp)
-            .with_context(|| format!("failed to stage history rewrite at {}", tmp.display()))?;
         for line in lines {
             writeln!(file, "{line}")?;
         }
@@ -945,32 +961,36 @@ fn stage_lines(tmp: &Path, lines: &[String]) -> Result<()> {
             .with_context(|| format!("failed to flush staged history {}", tmp.display()))?;
         Ok(())
     })();
+    drop(file);
     if staged.is_err() {
         let _ = fs::remove_file(tmp);
     }
     staged
 }
 
-/// Rename a staged file over the live history file.
+/// Rename a staged file over the live history file, removing the staged
+/// file if the rename fails.
 fn swap_into_place(tmp: &Path, path: &Path) -> Result<()> {
-    fs::rename(tmp, path).with_context(|| {
-        format!(
-            "failed to swap staged history {} over {}",
-            tmp.display(),
-            path.display()
-        )
-    })
+    fs::rename(tmp, path)
+        .inspect_err(|_| {
+            let _ = fs::remove_file(tmp);
+        })
+        .with_context(|| {
+            format!(
+                "failed to swap staged history {} over {}",
+                tmp.display(),
+                path.display()
+            )
+        })
 }
 
 /// Replace `path`'s contents with `lines` atomically: stage to a sibling temp
-/// file, flush it, then rename. The live file is never truncated in place, so
-/// readers and crash recovery see either the whole old file or the whole new
-/// one.
-///
-/// Callers hold [`WRITER_LOCK`], which is what keeps two in-process rewrites
-/// from racing over the single temp path.
+/// file of this rewrite's own ([`staged_path`]), flush it, then rename. The
+/// live file is never truncated in place, so readers and crash recovery see
+/// either the whole old file or the whole new one, and two rewrites at once
+/// each put a whole file in place, the last one standing.
 fn write_lines_atomically(path: &Path, lines: &[String]) -> Result<()> {
-    let tmp = temp_path_for(path);
+    let tmp = staged_path(path)?;
     stage_lines(&tmp, lines)?;
     swap_into_place(&tmp, path)
 }
@@ -988,7 +1008,8 @@ fn history_len_unchanged(path: &Path, observed_len: u64) -> bool {
 ///
 /// Callers hold [`WRITER_LOCK`] — both call sites ([`HistoryStore::append`]
 /// and this module's tests) take it before calling — so the lock covers
-/// in-process races; [`history_len_unchanged`] covers cross-process ones.
+/// in-process races; [`history_len_unchanged`] narrows cross-process ones
+/// (what it leaves open: [`WRITER_LOCK`]).
 fn enforce_size_cap(path: &Path, max_bytes: u64) -> Result<()> {
     let metadata = match fs::metadata(path) {
         Ok(meta) => meta,
@@ -1025,10 +1046,10 @@ fn enforce_size_cap(path: &Path, max_bytes: u64) -> Result<()> {
         total_size = lines.iter().map(|l| l.len() + 1).sum();
     }
 
-    // Stage the trimmed history in a sibling temp file first: truncating the
-    // live file in place would expose a window where a crash or a concurrent
-    // reader sees a half-written history.
-    let tmp = temp_path_for(path);
+    // Stage the trimmed history in a sibling temp file of this rotation's own
+    // first: truncating the live file in place would expose a window where a
+    // crash or a concurrent reader sees a half-written history.
+    let tmp = staged_path(path)?;
     let survivors: Vec<String> = lines.into_iter().collect();
     stage_lines(&tmp, &survivors)?;
 
@@ -1523,8 +1544,9 @@ mod tests {
             fs::metadata(&path).expect("metadata").len() <= cap,
             "rotation must bring the file under the cap"
         );
-        assert!(
-            !temp_path_for(&path).exists(),
+        assert_eq!(
+            entries_of(dir.path()),
+            ["perf_local.jsonl"],
             "staging file must not survive rotation"
         );
 
@@ -1573,6 +1595,129 @@ mod tests {
             !history_len_unchanged(&path, observed),
             "an append while trimming must abort rotation"
         );
+    }
+
+    /// The names in `dir`, sorted.
+    fn entries_of(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// perf-history-shared-temp-name: many rewriters of one history at once,
+    /// as processes are — threads stand in for them here, for each rewrite's
+    /// temp file is named at random and none takes this process's lock. Each
+    /// rewrites the history with lines of its own, trims it under a cap and
+    /// reads it back. Every read, and the file afterwards, is the newest
+    /// lines of one writer, each line whole, in order; no temp file is left.
+    /// Through the one fixed name `perf_local.jsonl.tmp` the writers wrote
+    /// into one file at once: torn lines, writers mixed, renames that found
+    /// nothing to rename.
+    #[test]
+    fn rewriters_at_once_never_tear_the_history() {
+        const WRITERS: usize = 8;
+        const WRITES: usize = 40;
+        const LINES: usize = 40;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("perf_local.jsonl");
+        // Writer `w`'s lines: each record names the writer and its place.
+        let lines_of = |w: usize| -> Vec<String> {
+            (0..LINES)
+                .map(|i| serde_json::to_string(&sample_record(w * 1000 + i)).expect("serialize"))
+                .collect()
+        };
+        // A cap that keeps about half of a writer's lines.
+        let cap = (lines_of(WRITERS)[0].len() as u64 + 1) * (LINES as u64 / 2);
+        // Whether `text` is the newest lines of one writer, each whole.
+        let whole = |text: &str| -> bool {
+            let places: Option<Vec<usize>> = text
+                .lines()
+                .map(|line| {
+                    serde_json::from_str::<PerformanceRecord>(line)
+                        .ok()
+                        .map(|record| record.file_count)
+                })
+                .collect();
+            let Some(places) = places else {
+                return false;
+            };
+            let Some(&last) = places.last() else {
+                return false;
+            };
+            let writer = last / 1000;
+            last == writer * 1000 + LINES - 1
+                && places
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .all(|(back, &place)| place + back == last)
+        };
+        let failures = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for w in 0..WRITERS {
+                let (path, failures, lines) = (&path, &failures, lines_of(w));
+                scope.spawn(move || {
+                    for _ in 0..WRITES {
+                        let rewritten = write_lines_atomically(path, &lines)
+                            .and_then(|()| enforce_size_cap(path, cap));
+                        if let Err(error) = rewritten {
+                            failures.lock().unwrap().push(format!("write: {error:#}"));
+                            continue;
+                        }
+                        match fs::read_to_string(path) {
+                            Ok(text) if whole(&text) => {}
+                            Ok(text) => failures.lock().unwrap().push(format!("torn: {text:?}")),
+                            Err(error) => failures.lock().unwrap().push(format!("read: {error}")),
+                        }
+                    }
+                });
+            }
+        });
+        let failures = failures.into_inner().unwrap();
+        // On Windows a rename may be refused while another replaces the
+        // same file; such a rewrite fails whole, its temp file removed, and
+        // the history stays the other's. Anywhere, nothing is ever torn.
+        let failed: Vec<_> = failures
+            .iter()
+            .filter(|failure| cfg!(unix) || !failure.starts_with("write: "))
+            .collect();
+        assert!(
+            failed.is_empty(),
+            "{} of {} rewrites went wrong ({} read back torn), the first: {}",
+            failed.len(),
+            WRITERS * WRITES,
+            failed.iter().filter(|f| f.starts_with("torn: ")).count(),
+            failed[0]
+        );
+        assert!(whole(&fs::read_to_string(&path).expect("read back")));
+        assert_eq!(
+            entries_of(dir.path()),
+            ["perf_local.jsonl"],
+            "no temp file is left"
+        );
+    }
+
+    /// perf-history-shared-temp-name: a rewrite that fails leaves no temp
+    /// file — here its rename, over a directory where the history should be.
+    /// The fixed-name rewrite left `perf_local.jsonl.tmp` behind.
+    #[test]
+    fn a_rewrite_that_fails_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("perf_local.jsonl");
+        fs::create_dir(&path).expect("a directory where the history goes");
+        fs::write(path.join("inside"), b"x").expect("write inside");
+        let line = serde_json::to_string(&sample_record(1)).expect("serialize");
+        let _ = write_lines_atomically(&path, &[line]).expect_err("a directory stands there");
+        assert_eq!(entries_of(dir.path()), ["perf_local.jsonl"]);
     }
 
     /// Settings live inside each store's directory, so the toggle
