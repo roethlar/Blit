@@ -1815,7 +1815,7 @@ fn log_run_end(args: &TransferArgs, totals: blit_core::run_log::RunTotals, inter
     if let Some(run) = &args.run {
         run.note_totals(totals);
         if interrupted {
-            run.note_interrupted(retry::INTERRUPTED_NOTE.to_string());
+            run.note_interrupted(retry::INTERRUPTED_DETAIL.to_string());
         }
     }
 }

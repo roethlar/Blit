@@ -1145,6 +1145,157 @@ fn an_interrupt_during_the_retry_wait_still_prints_the_report() {
     assert_eq!(record["failures"][0]["path"], "blocked.txt", "{record}");
 }
 
+/// retry-wait-silent: at a terminal a run said nothing for the whole of a
+/// retry wait — "retrying 1 file(s)" came once the wait was over — and the
+/// record of a run interrupted in that wait kept the terminal's words, "the
+/// files listed above", where nothing is listed above. The run says, as
+/// the wait begins, how many files it will try again and in how long; the
+/// record's words stand on their own.
+#[cfg(unix)]
+#[test]
+fn a_retry_wait_is_said_as_it_begins_and_its_interruption_recorded_in_words_of_its_own() {
+    use std::io::BufRead as _;
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (src, dst) = one_blocked_file_fixture(temp.path());
+    let config = temp.path().join("config");
+    let mut child = Command::new(common::cli_bin())
+        .arg("--config-dir")
+        .arg(&config)
+        .args(["copy", "--retries", "1", "--retry-wait", "3600"])
+        .arg(format!("{}/", src.display()))
+        .arg(format!("{}/", dst.display()))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn blit");
+    let (lines_tx, lines) = std::sync::mpsc::channel::<String>();
+    let stderr = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            let _ = lines_tx.send(line);
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut seen = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) => {
+                let announced =
+                    line.contains("waiting 3600 s, then retrying 1 file(s) (pass 1 of 1)");
+                seen.push(line);
+                if announced {
+                    break;
+                }
+            }
+            Err(_) => {
+                let _ = child.kill();
+                panic!(
+                    "the wait was never announced as it began:\n{}",
+                    seen.join("\n")
+                );
+            }
+        }
+    }
+    let status = Command::new("kill")
+        .arg("-INT")
+        .arg(child.id().to_string())
+        .status()
+        .expect("send SIGINT");
+    assert!(status.success());
+    let status = child.wait().expect("the command ends");
+    reader.join().unwrap();
+    assert_eq!(status.code(), Some(130));
+    let runs = config.join("jobs").join("runs");
+    let record_file = fs::read_dir(&runs)
+        .expect("the runs folder")
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| path.to_string_lossy().ends_with(".run.json"))
+        .expect("a run record");
+    let record: serde_json::Value =
+        serde_json::from_slice(&fs::read(record_file).unwrap()).unwrap();
+    let detail = record["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.contains("Ctrl-C during the retries") && !detail.contains("listed above"),
+        "{record}"
+    );
+}
+
+/// retry-wait-silent: on a terminal, with the live row drawn (`-p`), the
+/// wait's words come out whole on a line of their own — never torn into
+/// the row.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_retry_wait_beside_a_live_row_is_said_whole() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (src, dst) = one_blocked_file_fixture(temp.path());
+    let mut cmd = Command::new(common::cli_bin());
+    cmd.arg("--config-dir")
+        .arg(temp.path().join("config"))
+        .args(["copy", "-p", "--retries", "1", "--retry-wait", "1"])
+        .arg(format!("{}/", src.display()))
+        .arg(format!("{}/", dst.display()));
+    let run = common::on_terminal(cmd, 80, "xterm-256color", &[]);
+    let text = String::from_utf8_lossy(&run.bytes).into_owned();
+    let shown = visible_lines(&text);
+    let words = "waiting 1 s, then retrying 1 file(s) (pass 1 of 1)";
+    assert!(
+        shown.iter().any(|line| line == words),
+        "{words:?} is not a line of its own: {shown:#?}\n{text:?}"
+    );
+}
+
+/// What a terminal shows of `text`, line by line: a carriage return goes
+/// back to the start of the line, `ESC [ K` erases, and what is written
+/// after overwrites what was there; colours show nothing.
+#[cfg(target_os = "linux")]
+fn visible_lines(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw in text.split('\n') {
+        let mut line: Vec<char> = Vec::new();
+        let mut col = 0;
+        let mut chars = raw.chars();
+        while let Some(character) = chars.next() {
+            match character {
+                '\r' => col = 0,
+                '\u{1b}' => {
+                    if chars.next() == Some('[') {
+                        let mut params = String::new();
+                        for next in chars.by_ref() {
+                            if ('@'..='~').contains(&next) {
+                                if next == 'K' {
+                                    match params.as_str() {
+                                        "" | "0" => line.truncate(col),
+                                        _ => line.clear(),
+                                    }
+                                }
+                                break;
+                            }
+                            params.push(next);
+                        }
+                    }
+                }
+                c if c.is_control() => {}
+                c => {
+                    while line.len() < col {
+                        line.push(' ');
+                    }
+                    if col < line.len() {
+                        line[col] = c;
+                    } else {
+                        line.push(c);
+                    }
+                    col += 1;
+                }
+            }
+        }
+        lines.push(line.into_iter().collect::<String>().trim_end().to_string());
+    }
+    lines
+}
+
 /// cr-ecm13-3: a retry asks for the file that failed, by its own name. A
 /// name that is not text — `dup` and the byte `FF` — was asked for by the
 /// text it is shown as, `dup` and U+FFFD, which is another name: with a

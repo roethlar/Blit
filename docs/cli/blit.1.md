@@ -731,7 +731,8 @@ contents match.
   list names the command that lists them all: `blit jobs log RUN_ID`, or
   `blit jobs log HOST RUN_ID` when the destination is a daemon.
 - `-W`, `--retry-wait SECONDS` — wait before each retry pass (default 30).
-  Ctrl-C during the passes or the waits ends the command at once; see EXIT
+  As a wait begins the run says how many files it will try again, and in
+  how long. Ctrl-C during the passes or the waits ends the command at once; see EXIT
   STATUS.
 - `--retry N` — run the whole transfer again, up to N times, after a
   network failure such as a dropped connection or a stall (default 0).

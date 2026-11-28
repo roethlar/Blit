@@ -1,21 +1,29 @@
-# retry-wait-silent: nothing on screen says a run is waiting to retry
+# retry-wait-silent: a retry wait is said as it begins, and its interruption recorded in words of its own
 
 **Severity**: LOW
-**Status**: Admitted — open
+**Status**: Fixed; awaiting review
 **Branch**: — (default-branch mode; fixes land on master)
-**Commit**: —
-**Reviewer**: none — measured by the consistency sweep's third pass (an Opus 5.5 agent that ran the program and changed nothing), 2026-11-28, build `b319a4ac`, Linux; for the next openreview once fixed.
+**Commit**: this commit (`Fix retry-wait-silent`)
+**Reviewer**: none — measured by the consistency sweep's third pass, 2026-11-28; fixed by an Opus 5.5 agent in a checkout of its own, brought by it onto what had landed meanwhile, stacked and checked by the working agent (D-2026-11-27-6); for the next openreview.
 
 ## Evidence
-`blit copy --retries 1 --retry-wait 20 …` with one unreadable file, at a terminal: two warnings, then nothing for 20 s — no word that it is waiting; piped, "retrying 1 file(s) (pass 1 of 1)" comes AFTER the wait. And the record of a run interrupted in that wait keeps the terminal's words: "interrupted: … the files listed above did not land" — in `jobs list` nothing is listed above.
-
-(Scripts and transcripts of the measuring: `target/agents/sweep4-target/scripts/` and `transcripts/` on the machine that made them — not in the repository.)
+`blit copy --retries 1 --retry-wait 20 …` with one unreadable file, at a terminal: two warnings, then nothing for 20 s; piped, "retrying 1 file(s) (pass 1 of 1)" came AFTER the wait. The record of a run interrupted in that wait kept the terminal's words — "the files listed above did not land" — where nothing is listed above.
 
 ## Intake
 Admitted.
 
-## The fix to be made
-As a wait begins the run says, once, how many files it will try again and in how long; the record's words stand on their own.
+## What
+- As a wait begins: "waiting N s, then retrying K file(s) (pass P of T)", through the line sink a live row keeps, as a warning is. Not under `--json`.
+- The record of a run interrupted in a wait says it in words that stand on their own.
+
+## Guard proof
+- Real binaries: `retry_pass::a_retry_wait_is_said_as_it_begins_and_its_interruption_recorded_in_words_of_its_own`.
+- `a_retry_wait_beside_a_live_row_is_said_whole` (Linux, a pseudo-terminal) **cannot go red as the code stands** — the main pass's row is gone when the wait begins; printed straight to standard error it stayed green. A regression check, not a proof.
+- The working agent's own: the wait not said at all — both guards red (the first proves the line is said as the wait begins; neither proves it comes out whole beside a row). Restored: green.
+
+## Files changed
+- `crates/blit-cli/src/transfers/retry.rs`, `mod.rs`; the guards.
+- `docs/cli/blit.1.md`, `docs/plan/CONSISTENCY_SWEEP.md` — the words.
 
 ## Known gaps
-- Not fixed.
+- Under `--json` a wait is not an event.

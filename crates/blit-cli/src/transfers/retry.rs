@@ -947,6 +947,13 @@ pub(crate) const INTERRUPTED_NOTE: &str =
     "blit: interrupted during the retries — the files listed \
      above did not land and were not retried further; re-run the same command to converge";
 
+/// retry-wait-silent: what the record of a run interrupted during its
+/// retries says — on its own, with no report above it: it kept "the files
+/// listed above", and in `blit jobs list` nothing is listed above.
+pub(crate) const INTERRUPTED_DETAIL: &str =
+    "stopped by Ctrl-C during the retries; the files that had failed did not land and were not \
+     tried again";
+
 /// The exit code of a run interrupted during its retries (128 + SIGINT).
 pub(crate) const INTERRUPTED_EXIT: u8 = 130;
 
@@ -1120,6 +1127,17 @@ where
         let total = retries;
         let n = set.len();
         let given = set.clone();
+        // retry-wait-silent: a wait is said as it begins — how many files,
+        // and in how long — not once it is over: a run at a terminal showed
+        // nothing for the whole wait.
+        // Through the line sink a live row keeps, as a warning is, so it
+        // comes out whole beside the row.
+        let wait = waited(args);
+        if !args.json && wait > 0 {
+            blit_core::stderr_log::route_line(&format!(
+                "waiting {wait} s, then retrying {n} file(s) (pass {pass} of {total})"
+            ));
+        }
         tokio::select! {
             biased;
             () = interrupt.as_mut() => {
@@ -1218,10 +1236,20 @@ where
 /// never wait for real.
 async fn wait_before_pass(args: &TransferArgs, _pass: u32) {
     blit_core::remote::instrumentation::record_retry_wait_seconds(args.retry_wait);
-    if args.retry_wait == 0 || args.diagnostics_no_retry_wait {
-        return;
+    match waited(args) {
+        0 => {}
+        seconds => tokio::time::sleep(Duration::from_secs(seconds)).await,
     }
-    tokio::time::sleep(Duration::from_secs(args.retry_wait)).await;
+}
+
+/// How long the wait before a retry pass is, in seconds: `--retry-wait`,
+/// or none under the hidden diagnostics switch.
+fn waited(args: &TransferArgs) -> u64 {
+    if args.diagnostics_no_retry_wait {
+        0
+    } else {
+        args.retry_wait
+    }
 }
 
 #[cfg(test)]
