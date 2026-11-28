@@ -342,9 +342,43 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
 | C55 | a temporary file left by a command killed in the middle of a rewrite (seeds, settings, history, recent transfers) is never swept | noted: a few bytes each, named apart from the files they were for |
 | C56 | the daemon's own settings file has no command that sets it | with the seventeenth question |
 
+## Intake 4 — the sweep's third pass: IPv6 daemons, `jobs cancel`, a real terminal (2026-11-28)
+
+Measured by an agent that ran the release build of `b319a4ac` as a user would and changed nothing: daemons bound to `::1`, `::`, a link-local address and a local one; transfers cancelled and interrupted in every phase, through relays that slow a link; every command under a pseudo-terminal of 40, 80 and 200 columns. Twenty-two faults, each admitted with its record; three questions for the owner.
+
+| # | What | Becomes |
+|---|---|---|
+| F56 | an IPv6 address without brackets is read as another address and dialled | `ipv6-unbracketed-misread`, MEDIUM, admitted |
+| F57 | `--bind`, the client and the allowlist each read a zone differently; an allowlist entry with a zone is accepted and admits nothing | `ipv6-zone-three-readings`, MEDIUM, admitted |
+| F58 | the daemon's log line for a delegated pull is the one place an endpoint is not written `HOST:PORT:/MODULE/PATH` | `daemon-log-source-form`, LOW, admitted |
+| F59 | `-v` lists a single pulled file as an empty line | `pull-v-single-file-empty-name`, LOW, admitted |
+| F60 | a dual-stack daemon judges and prints IPv4 peers in mapped form: loopback may not cancel | `mapped-ipv4-not-loopback`, MEDIUM, admitted |
+| F61 | an attached run that is cancelled records 0 copied and 0 deleted whatever landed or was deleted | `cancelled-record-zero-counts`, MEDIUM, admitted |
+| F62 | a retry of a cancelled or interrupted run says "failed no files; nothing to retry" and exits 0 | `retry-of-unfinished-run-noop`, HIGH, admitted |
+| F63 | a cancel is told six ways, twice as something else, and `--json` carries it only as words | `cancel-has-no-kind`, MEDIUM, admitted |
+| F64 | a pull reported cancelled keeps changing the destination for 13 to 16 s | `cancelled-pull-keeps-writing`, MEDIUM, admitted |
+| F65 | an in-stream push under `--resume` that is cut leaves nothing: the manual says the partial stays | `resume-push-cut-leaves-no-partial`, MEDIUM, admitted |
+| F66 | the in-stream carrier has no stall limit at the client: a silent link hangs the command for good | `grpc-carrier-no-stall-limit`, HIGH, admitted |
+| F67 | a refused cancel exits 1 (the manual's "no such ID"), prints no JSON, and the rule is nowhere said | `cancel-refusal-wrong-exit`, MEDIUM, admitted |
+| F68 | the retry wait looks like a hang; its record says "listed above" | `retry-wait-silent`, LOW, admitted |
+| F69 | `jobs list HOST` orders text and `--json` oppositely | `jobs-list-json-order`, LOW, admitted |
+| F70 | `jobs watch` restarts the transfer's counts at zero when it attaches | `jobs-watch-counts-from-watch-start`, LOW, admitted |
+| F71 | names with control characters reach the terminal raw from listings, `-v` lists and remote warnings; one name is shown three ways | `names-raw-on-terminal`, HIGH, admitted |
+| F72 | `-p` draws two different displays, and the remote one overruns 80 columns | `remote-progress-not-fitted`, MEDIUM, admitted |
+| F73 | a push's progress counts what was sent, not what landed | `remote-progress-counts-sent`, LOW, admitted |
+| F74 | `--json -p` prints text locally, zero bytes for every file, and different events by route | `json-progress-not-json`, MEDIUM, admitted |
+| F75 | `NO_COLOR` does not reach the error report; an empty `NO_COLOR` counts as set | `color-rules-two`, LOW, admitted |
+| F76 | the question's end-of-input words are wrong at a terminal | `question-eof-words`, LOW, admitted |
+| F77 | "see destination log" names nothing a person can run | `failure-block-names-no-log-command`, LOW, admitted |
+| C57 | a command blit prints to be pasted (`blit jobs cancel [::1]:47602 ID`) is not quoted: zsh refuses it, and bash takes it for a pattern | the batch's twenty-first question |
+| C58 | Ctrl-C in the main pass ends the command at once: files being written are left half written (a rerun mends them), and the daemon tells a client that went away in two different ways | the batch's twenty-second question |
+| C59 | the listing verbs print a name as it is on a terminal, by the manual's own rule | the batch's twenty-third question (with `names-raw-on-terminal`) |
+
+Found RIGHT, so known to be covered: every address form the manual gives, on every verb; a name that resolves to both families falling through to the one that answers; the data plane going to the address the control connection reached; daemon to daemon across families; a cancel's own words and status; a `move` cancelled during its copy keeping its whole source; a `mirror` cancelled before its delete pass deleting nothing; the question's place, its answers, and its ends.
+
 ## Still to sweep
 
-The second pass is made (Intake 3). Owed before the sweep is called made: Windows and macOS, where a host answers; progress output and the question on a real terminal; `jobs cancel` of a transfer still running; IPv6 daemons.
+The third pass is made (Intake 4). Owed before the sweep is called made: Windows and macOS, where a host answers; a second machine (the cancel's owner rule, an IPv6-only host); a terminal emulator of the owner's own.
 
 ## For the owner — the batch (drafted; not yet asked; none blocks work in hand)
 
@@ -370,6 +404,9 @@ In plain words, each with what the program does today and a recommendation. What
 18. **The flush at the end of a resume.** When `--resume` has written into a file, blit waits until those bytes are on the disk before it calls the file finished; a copy without `--resume` never waits. The wait is what makes a resumed file safe after a power cut: a resume writes inside a file that already has its full length, so without the wait a power cut seconds later can leave a file with the right size and date holding old data or zeros — and the next run would call it up to date. But the wait is also why a resume that writes much is slower than starting over, which you ruled it should not be: measured on a fast disk, 2 GiB rewritten whole takes about 0.7 s with `--resume` against 0.3 s without; a file three quarters there, 0.06 to 0.25 s more than starting over; a resume that changes one block, or is a clone, nothing. Keep the wait, or drop it and let a resume be exactly as safe as a plain copy's first write? *Recommended: keep it — a file that looks finished and is not is the worst thing this program can leave; and say in the manual that a resume which rewrites most of a file is slower than a plain copy.*
 19. **A file whose beginning changed.** `--resume` now compares 16 MiB first; if less than half of that matches, it takes the file at the destination for a different file, stops comparing, and sends everything — as a copy without `--resume` would. So a destination file whose first part differs and whose rest is the same (say, three quarters of it) is now sent whole, where before the matching three quarters were reused: four times the bytes on a slow link, in return for never hashing a whole wrong file before finding out. *Recommended: keep it — it is the rule that makes a resume never send more than starting over; a later run could look further before giving up if this case turns out to matter.*
 20. **Clones for a resume on macOS and Windows.** On Linux a local `--resume` is now a clone where the disk makes one — nothing is copied. On macOS (APFS) and Windows (ReFS) it is not built, because it cannot be run here: there a local resume still compares and rewrites, and so is slower than a plain copy, which clones. Build it once a machine of each kind can test it? *Recommended: yes.*
+21. **Commands blit prints for you to paste.** After a detached copy to an IPv6 address, blit prints `blit jobs cancel [::1]:47602 ID`. Pasted into zsh that fails ("no matches found"), and in bash the brackets are a pattern that can match a file. ssh and scp users quote such addresses by hand. Should blit print them quoted — `blit jobs cancel '[::1]:47602' ID` — wherever it prints a command to paste? *Recommended: yes, and the manual says to quote a bracketed address.*
+22. **Ctrl-C while files are being copied.** Ctrl-C during the copy ends blit at once: a file it was writing is left half written (the next run copies it again, so nothing stays wrong), and nothing is printed. During the wait before a retry pass, Ctrl-C already ends tidily — exit 130, with the summary. Should Ctrl-C during the copy end the same way: stop, remove the files it was in the middle of (or leave them marked unfinished under `--resume`), say what was and was not copied, exit 130? *Recommended: yes.*
+23. **Strange file names on your terminal.** A file's name can hold characters that move the cursor, change colours or set the window's title. `blit ls`, `find`, `du` and `check` print names exactly as they are — the manual says so, so that what they print can be passed back as a path — and a name on someone else's daemon can therefore overwrite lines on your screen or hide another name (measured). GNU `ls` shows such characters in a quoted form when it prints to a terminal, and exactly as they are when it prints to a pipe or a file. Do the same — escape them on a terminal only? (blit's own messages — warnings, progress, failure lists — are being fixed to never pass such characters, without waiting for this.) *Recommended: yes — as GNU `ls` does.*
 
 Said, not asked — each follows from a rule you have already given: `copy link dst/` will carry the link itself; a FAT destination has the files whose times it rounded copied again each run (`--size-only` avoids it); on macOS a local `--resume` within one volume stays slower than starting over; `check A B` will read its two paths exactly as `copy A B` does; a command whose output is closed will end quietly, as the system's tools do; `df -h -k` will follow the last option given, as the system's does; the question before a deletion will go to the screen, not into the output.
 
