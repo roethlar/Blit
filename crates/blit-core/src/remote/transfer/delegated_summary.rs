@@ -85,6 +85,11 @@ pub fn delegated_summary_from_session(
         // made, and whether the source named nothing but its root.
         directories_made: summary.directories_made,
         source_empty: summary.source_empty,
+        // TREE_FIDELITY D9 (slice 4): what the source did not carry, by
+        // kind, and the sample of it by name.
+        not_carried: summary.not_carried.clone(),
+        not_carried_named: summary.not_carried_named.clone(),
+        not_carried_named_truncated: summary.not_carried_named_truncated,
     }
 }
 
@@ -141,6 +146,9 @@ mod tests {
             directories_made: 0,
             source_empty: false,
             failed_paths_directory: Vec::new(),
+            not_carried: Vec::new(),
+            not_carried_named: Vec::new(),
+            not_carried_named_truncated: false,
         }
     }
 
@@ -352,6 +360,48 @@ mod tests {
             })
             .collect();
         let failed_paths_place = places_to_wire(&places);
+        // TREE_FIDELITY D9 (slice 4): what was not carried — every kind at
+        // its largest count, and the sample of names at its own bound, as
+        // the destination's intake fills it: each name not text, at the
+        // report's path bound, its text the longer lossy form.
+        let mut not_carried = crate::not_carried::NotCarriedAtDestination::default();
+        let entries = (0..crate::not_carried::MAX_NOT_CARRIED_NAMED * 4)
+            .map(|at| {
+                let raw = raw_name("z", at);
+                crate::generated::NotCarriedEntry {
+                    relative_path: text_of(&raw),
+                    raw_relative_path: Some(raw),
+                    kind: crate::not_carried::NotCarriedKind::ALL
+                        [at % crate::not_carried::NotCarriedKind::ALL.len()]
+                    .to_wire() as i32,
+                }
+            })
+            .chain(
+                (0..crate::not_carried::MAX_NOT_CARRIED_NAMED * 4).map(|at| {
+                    crate::generated::NotCarriedEntry {
+                        relative_path: format!("s{at:05}"),
+                        raw_relative_path: None,
+                        kind: crate::not_carried::NotCarriedKind::Fifo.to_wire() as i32,
+                    }
+                }),
+            )
+            .collect();
+        not_carried
+            .take(crate::generated::ManifestNotCarried { entries }, |_, _| {})
+            .expect("a frame the source sends");
+        let (not_carried_named, not_carried_named_truncated) = not_carried.named();
+        let mut every_kind = crate::not_carried::NotCarriedCounts::default();
+        for kind in crate::not_carried::NotCarriedKind::ALL {
+            every_kind.add(kind);
+        }
+        let not_carried_counts: Vec<crate::generated::NotCarriedCount> = every_kind
+            .to_wire()
+            .into_iter()
+            .map(|count| crate::generated::NotCarriedCount {
+                count: u64::MAX,
+                ..count
+            })
+            .collect();
         let summary = TransferSummary {
             files_transferred: u64::MAX,
             bytes_transferred: u64::MAX,
@@ -377,6 +427,9 @@ mod tests {
             directories_made: u64::MAX,
             source_empty: true,
             failed_paths_directory,
+            not_carried: not_carried_counts,
+            not_carried_named,
+            not_carried_named_truncated,
         };
         // Each list really is at its ceiling: cut by its own bound.
         assert!(summary.failed_paths_truncated, "the failed paths are cut");
@@ -404,6 +457,10 @@ mod tests {
         );
         assert!(summary.clashes_truncated, "the clash list is cut");
         assert!(
+            summary.not_carried_named_truncated && !summary.not_carried_named.is_empty(),
+            "the sample of what was not carried is cut"
+        );
+        assert!(
             !summary.failed_paths_place.is_empty()
                 && summary.failed_paths_place.len() < summary.failed_paths.len(),
             "the place list is cut"
@@ -426,7 +483,8 @@ mod tests {
         let part = |each: TransferSummary| each.encoded_len();
         eprintln!(
             "worst-case lists: failures {}, failed paths {} + raw {} + unread {} + directory {}, \
-             left in place {} + raw {}, removed (with raw) {}, clashes {}, places {}",
+             left in place {} + raw {}, removed (with raw) {}, clashes {}, places {}, \
+             not carried {}",
             part(TransferSummary {
                 failures: summary.failures.clone(),
                 ..TransferSummary::default()
@@ -466,6 +524,12 @@ mod tests {
             }),
             part(TransferSummary {
                 failed_paths_place: summary.failed_paths_place.clone(),
+                ..TransferSummary::default()
+            }),
+            part(TransferSummary {
+                not_carried: summary.not_carried.clone(),
+                not_carried_named: summary.not_carried_named.clone(),
+                not_carried_named_truncated: true,
                 ..TransferSummary::default()
             }),
         );

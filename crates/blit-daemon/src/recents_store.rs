@@ -160,6 +160,7 @@ mod tests {
             entries_deleted: 0,
             cancelled: false,
             directories_made: 0,
+            not_carried: Default::default(),
         }
     }
 

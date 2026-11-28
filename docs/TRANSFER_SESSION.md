@@ -2,7 +2,16 @@
 
 **Status**: Active (contract; the session is the ONLY remote transfer
 path since cutover, otp-10c-2)
-**Contract version**: 39 (v39 = directories are carried: `FileHeader.kind`
+**Contract version**: 40 (v40 = what is not carried is counted, said and
+protecting: after its last manifest entry and before `ManifestComplete`, on
+every session, the source sends every entry its walk met below its root and
+did not carry that the run selects by name — a link, a FIFO, a socket, a
+device — by its exact name and kind (`ManifestNotCarried`, frame 24), in as
+many frames as it takes, each bounded, and on a mirror every directory it
+has and did not carry (`kept_directories`); the destination counts them by
+kind (`TransferSummary.not_carried`, with a bounded sample of names) and a
+mirror deletes nothing standing at such a name, nor a directory the source
+has for being empty; v39 = directories are carried: `FileHeader.kind`
 says what an entry is — a file, what an entry without it means, or a
 directory, which has no payload — and the source's manifest names every
 directory it carries, each after what is beneath it, the source's own root
@@ -161,7 +170,7 @@ INITIATOR                                RESPONDER
   |   regardless of which end opened the RPC)                       |
   |                                                                 |
   |  SOURCE streams:  ManifestEntry* ManifestPruned*               |
-  |                   ManifestComplete                             |
+  |                   ManifestNotCarried* ManifestComplete         |
   |  DEST streams:    NeedBatch* ... NeedComplete                  |
   |  SOURCE TCP data-plane payload may overlap the still-open      |
   |  manifest after its matching NeedBatch; in-stream payload      |
@@ -311,7 +320,8 @@ a daemon-to-daemon request.
 | 21 | `FileFailure file_skipped` | SOURCE | payload phase (contract v7) |
 | 22 | `RecordEnd file_end` | SOURCE | in-stream carrier, closes every file record (contract v7) |
 | 23 | `ManifestPruned manifest_pruned` | SOURCE | streaming, before `ManifestComplete`; filtered-subset mirror only (contract v8) |
-| 27 | `ResumeWindowRequest resume_window` | SOURCE | resume, after a `BlockHashList` that says `more`: the next window's blocks, or 0 to stop (contract v37; 24 to 26 are unused) |
+| 24 | `ManifestNotCarried manifest_not_carried` | SOURCE | streaming, before `ManifestComplete`; every session (contract v40) |
+| 27 | `ResumeWindowRequest resume_window` | SOURCE | resume, after a `BlockHashList` that says `more`: the next window's blocks, or 0 to stop (contract v37; 25 and 26 are unused) |
 
 Shared messages (`FileHeader`, `FileData`, `TarShard*`,
 `BlockTransfer*`, `BlockHashList`, `ManifestComplete`,
@@ -484,6 +494,36 @@ size.
   `FilterSpec` pair above rides that raise. The session's opening and its
   summary ride boxed in `TransferFrame` — a matter of the generated types, not
   of the wire.
+
+### What is not carried (contract v40)
+
+- The SOURCE's walk records each entry below its root that is neither a file
+  nor a directory — a link (until links are carried), a FIFO, a socket, a
+  character or block device, what the system has no name for — where the
+  run's selection takes it by its name (includes, excludes, a list; size and
+  age limits take none of them), by the kind its listing gave or, where the
+  listing types no entry, its look's mode: no call is made for it. A
+  directory exchanged for a link while the walk reaches it is a link. The
+  root operand is not such an entry, whatever it is.
+- After its last manifest entry (and after `ManifestPruned`) and before
+  `ManifestComplete`, on EVERY session, it sends them: `ManifestNotCarried {
+  entries: [NotCarriedEntry { relative_path, raw_relative_path, kind }] }`,
+  each name exact (its bytes where it is not text), in frames of at most 1
+  MiB of names each, as many as it takes; none is dropped.
+- The DESTINATION refuses, as a `PROTOCOL_VIOLATION`, a frame after
+  `ManifestComplete`, an entry of `NOT_CARRIED_KIND_UNSPECIFIED` or a kind
+  it does not have, and a name that is no relative path below the root — by
+  the rules every manifest name is held to, for its text and its bytes, and
+  never the root's own.
+- It counts every entry by kind: `TransferSummary.not_carried` (25,
+  `NotCarriedCount { kind, count }`, each kind at most once, none of 0),
+  exact; `not_carried_named` (26) a sample for people of at most 64 names in
+  16 KiB, `not_carried_named_truncated` (27) when it could not hold them
+  all. `DelegatedPullSummary` carries the three (26, 27, 28),
+  `TransferRecord.not_carried` (21) the counts. Each entry is told to the
+  destination's log of the run. `source_empty` is false where anything was
+  not carried.
+- Spec version 20 carries the same to a daemon-to-daemon request.
 
 ### `TransferSummary` per-file failure report (contract v6)
 

@@ -500,6 +500,13 @@ pub fn print_deferred_push_result(
             Some(clashes) => outln!("{}", super::retry::nothing_left_line(clashes)),
             None => describe_push_result(&state.summary, &state.destination),
         }
+        // TREE_FIDELITY D9 (slice 4): what was not carried, after the
+        // summary; the destination's log of the run names every one.
+        print_not_carried_of(
+            &state.summary,
+            args.verbose,
+            super::failed_files_log(args, Some(&state.daemon)).as_deref(),
+        );
         // pfc-5: the end-of-operation block follows the summary, never
         // replaces it — a partial run still reports what landed.
         super::failures::print_failure_block(
@@ -705,6 +712,34 @@ pub async fn run_remote_pull_transfer_deferred(
     .await
 }
 
+/// TREE_FIDELITY D9 (slice 4): the not-carried block of a session's
+/// summary, as every route prints it.
+fn print_not_carried_of(
+    summary: &blit_core::generated::TransferSummary,
+    verbose: bool,
+    log: Option<&str>,
+) {
+    let counts = blit_core::not_carried::NotCarriedCounts::from_wire(&summary.not_carried);
+    let named = blit_core::not_carried::named_from_wire(&summary.not_carried_named);
+    super::not_carried::print_not_carried(
+        super::not_carried::NotCarried::of(&counts, &named, summary.not_carried_named_truncated),
+        verbose,
+        log,
+    );
+}
+
+/// TREE_FIDELITY D9 (slice 4): the `not_carried` object of a session's
+/// summary, as every route's `--json` gives it.
+fn not_carried_json_of(summary: &blit_core::generated::TransferSummary) -> serde_json::Value {
+    let counts = blit_core::not_carried::NotCarriedCounts::from_wire(&summary.not_carried);
+    let named = blit_core::not_carried::named_from_wire(&summary.not_carried_named);
+    super::not_carried::not_carried_json(super::not_carried::NotCarried::of(
+        &counts,
+        &named,
+        summary.not_carried_named_truncated,
+    ))
+}
+
 pub fn print_deferred_pull_result(
     args: &TransferArgs,
     state: &DeferredPullState,
@@ -720,6 +755,13 @@ pub fn print_deferred_pull_result(
             Some(clashes) => outln!("{}", super::retry::nothing_left_line(clashes)),
             None => describe_pull_result(&state.summary, &state.dest_root),
         }
+        // TREE_FIDELITY D9 (slice 4): see the push's — this end is the
+        // destination, and its own log names every one.
+        print_not_carried_of(
+            &state.summary,
+            args.verbose,
+            super::failed_files_log(args, None).as_deref(),
+        );
         // pfc-5: the end-of-operation block follows the summary, never
         // replaces it — a partial run still reports what landed.
         super::failures::print_failure_block(
@@ -880,6 +922,7 @@ fn print_pull_json(
     let summary = json!({
         "operation": "pull",
         "destination": dest_root.to_string_lossy(),
+        "not_carried": not_carried_json_of(summary),
         "files_transferred": summary.files_transferred,
         "bytes_transferred": summary.bytes_transferred,
         "files_resumed": summary.files_resumed,
@@ -915,6 +958,7 @@ fn print_push_json(
     let summary = json!({
         "operation": "push",
         "destination": destination,
+        "not_carried": not_carried_json_of(summary),
         "files_transferred": summary.files_transferred,
         "bytes_transferred": summary.bytes_transferred,
         "files_resumed": summary.files_resumed,

@@ -19,7 +19,8 @@ target path. See blit(1) for the full table.";
 /// of `copy` and `mirror` — the default comparison and what a destination of
 /// coarser times means for it (T1), two names that are one file at the
 /// destination (T2), and a destination name that is a link, with
-/// `--resume`'s difference. The manual says each in full.
+/// `--resume`'s difference; and (TREE_FIDELITY D9, D10, slice 4) what is
+/// not carried. The manual says each in full.
 const WHICH_FILES_HELP: &str = "\
 WHICH FILES ARE SENT:
   A file is sent when the destination has no file of its name, or one of
@@ -33,7 +34,10 @@ WHICH FILES ARE SENT:
   A destination name that is a hard link, or a link to a place inside the
   destination, is written through: the other name shows the new contents.
   With --resume, on Linux and macOS, a file that has a second name is
-  replaced by a fresh file instead. See blit(1).";
+  replaced by a fresh file instead.
+  A symbolic link, a FIFO, a socket or a device is not carried: it is
+  counted by kind and said (-v names each), and the exit status is 2.
+  mirror keeps what stands at its name at the destination. See blit(1).";
 
 /// EXCLUDE_CASE_MATCHING slice 4 (AC-7, AC-10): how a pattern is read, in
 /// the `--help` of the verbs that take patterns — `copy`, `mirror` and
@@ -1247,7 +1251,9 @@ mod tests {
     /// (T1); what becomes of two names that are one file there (T2); that a
     /// destination name which is a link is written through, and `--resume`'s
     /// difference; and `--ignore-existing` says both ends of a failed write.
-    /// `move` takes no comparison option and is not shown the section.
+    /// And (TREE_FIDELITY slice 4) what is not carried: counted, said, exit
+    /// 2, and what stands at its name kept by `mirror`. `move` takes no
+    /// comparison option and is not shown the section.
     #[test]
     fn the_help_says_which_files_are_sent() {
         for verb in ["copy", "mirror"] {
@@ -1261,6 +1267,9 @@ mod tests {
                 "With --resume, on Linux and macOS, a file that has a second name",
                 "removes the partial file it",
                 "is kept, and the file is reported as not copied",
+                "A symbolic link, a FIFO, a socket or a device is not carried",
+                "counted by kind and said (-v names each), and the exit status is 2",
+                "mirror keeps what stands at its name at the destination",
             ] {
                 assert!(help.contains(said), "{verb} --help lacks {said:?}:\n{help}");
             }

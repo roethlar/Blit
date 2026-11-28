@@ -21,7 +21,7 @@ cr-ssc2-2): `PreparedPayload::TarShard` gained `skipped` and
 `files_from_unnamed`; `client::connect_with_timeout` and
 `connect_transfer_client` return a `BlitClient<client::BlitChannel>`
 (the channel behind `client::BoundedResponses`). The wire
-protocol is contract 39: a peer on any other contract version (every 0.1.x
+protocol is contract 40: a peer on any other contract version (every 0.1.x
 release) is refused at session open, by design; two 1.0.0 builds from any
 channel talk to each other.
 
@@ -703,6 +703,34 @@ called two trees that differed in them the same.
   carried; the opening and the summary of a session's frames are boxed
   (`Frame::Open`, `Frame::Summary`); `check::compare_trees` compares
   directories.
+
+### What is not carried is said, counted, and kept
+
+A link, a FIFO, a socket or a device in the source was passed over in
+silence, exit 0, and under `mirror` whatever stood at its name at the
+destination was deleted as extraneous — a whole directory with what was in
+it.
+
+- Every such entry the filters take by its name is counted by kind and said
+  after the summary (`Not carried: 3 (1 link, 1 FIFO, 1 socket)`), each
+  named with `-v`; `--json` gives `not_carried`. The exit status is 2 on
+  every route, a dry run too; `move` keeps its own (1). The run's record,
+  `blit jobs` and a daemon's record keep the counts; the log of the run
+  names every one. Until links are carried a symbolic link is one of them;
+  on Windows a junction is read as a link.
+- **Both ends must be this build or later.** The wire contract is 40 and
+  the daemon-to-daemon request is version 20: an older or newer peer is
+  refused before anything changes.
+- For a program built on `blit-core`: the new module `not_carried`
+  (`NotCarriedKind`, `NotCarriedCounts`, `PassedOver`, `NamedNotCarried`,
+  `frames`, `named_from_wire`); `ManifestNotCarried`, `NotCarriedEntry`,
+  `KeptDirectory`, `NotCarriedCount` and `NotCarriedKind` on the wire;
+  `not_carried`, `not_carried_named` and `not_carried_named_truncated` on
+  `TransferSummary` and `DelegatedPullSummary`, `not_carried` on
+  `TransferRecord`, `LocalMirrorSummary`, `RunTotals`, `RunRecord` and
+  `job_log::Summary`; `ProgressEvent::NotCarried` and
+  `EventBody::NotCarried` (variants of public enums);
+  `SourceScan::passing_over` and `take_passed_over`.
 
 ### Fixes
 

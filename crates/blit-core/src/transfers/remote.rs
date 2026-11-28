@@ -1341,6 +1341,9 @@ mod tests {
             directories_made: 0,
             source_empty: false,
             failed_paths_directory: Vec::new(),
+            not_carried: Vec::new(),
+            not_carried_named: Vec::new(),
+            not_carried_named_truncated: false,
         };
         let endpoint = delegated_endpoint(RemotePath::Module {
             module: "mod".to_string(),

@@ -458,6 +458,12 @@ pub struct FileEnumerator {
     /// The name a root that is ONE FILE is filtered under, when it is not
     /// that file's own ([`Self::answering_to`]).
     root_file_name: Option<std::ffi::OsString>,
+    /// TREE_FIDELITY D9 (slice 4): where the walk records each entry below
+    /// its root that it does not carry — a link it does not give, a FIFO, a
+    /// socket, a device — and the run selects by name
+    /// ([`Self::passing_over`]). `None`: passed over in silence, as every
+    /// walk but a transfer's source's.
+    passed_over: Option<std::sync::Arc<crate::not_carried::PassedOver>>,
     /// How many directories the walk by descriptor holds at most: the
     /// guards' own bound.
     #[cfg(all(test, unix))]
@@ -472,9 +478,23 @@ impl FileEnumerator {
             include_symlinks: false,
             excluded_subtree: None,
             root_file_name: None,
+            passed_over: None,
             #[cfg(all(test, unix))]
             holds: None,
         }
+    }
+
+    /// TREE_FIDELITY D9 (slice 4): the walk records, in `record`, each entry
+    /// below its root it does not carry that the run selects by its name —
+    /// by the entry's kind as the walk's own look found it, at no cost of a
+    /// system call: a listing's type where it gives one, else the look the
+    /// walk takes of every entry it cannot type.
+    pub(crate) fn passing_over(
+        mut self,
+        record: Option<std::sync::Arc<crate::not_carried::PassedOver>>,
+    ) -> Self {
+        self.passed_over = record;
+        self
     }
 
     /// A root that is one file is filtered under `name` and not under its
@@ -852,6 +872,15 @@ impl FileEnumerator {
                     || fs::read_link(path).ok(),
                     &opener,
                 )?;
+            } else if let Some(kind) = crate::not_carried::NotCarriedKind::of_listed(
+                crate::listing::Kind::of(entry.file_type()),
+            ) {
+                // TREE_FIDELITY D9 (slice 4): what is neither file nor
+                // directory is not carried — a link, a FIFO, a socket, a
+                // device; on Windows any reparse point the system reads as
+                // a link, a junction among them — and is said, by the type
+                // the listing gave.
+                walk.passed_over(rel, path, kind);
             }
         }
         leave_to(&mut open, 0)?;
@@ -1043,7 +1072,9 @@ impl FileEnumerator {
                     LookedKind::File => Kind::File,
                     LookedKind::Directory => Kind::Directory,
                     LookedKind::Symlink => Kind::Link,
-                    LookedKind::Other => Kind::Other,
+                    // TREE_FIDELITY D9 (slice 4): what it is, by the look's
+                    // own mode — a FIFO the listing could not type is a FIFO.
+                    LookedKind::Other => special_kind(metadata.mode()),
                 },
                 (_, Some(kind)) => kind,
                 (Some(Err(_)), None) => {
@@ -1099,16 +1130,23 @@ impl FileEnumerator {
                             })?;
                             // TREE_FIDELITY D2: a directory become a link by
                             // the time the walk reaches it is a link — not
-                            // entered, and said nothing of, as any link the
-                            // walk meets. Anything else is the directory's
-                            // failure, and the rest is walked.
+                            // entered — and (D9, slice 4) not carried, said
+                            // and counted as any link the walk meets.
+                            // Anything else is the directory's failure, and
+                            // the rest is walked.
                             let a_link = matches!(
                                 error.raw_os_error(),
                                 Some(libc::ELOOP | libc::ENOTDIR | libc::EMLINK)
                             ) && directory
                                 .stat(&listed)
                                 .is_ok_and(|found| EntryMetadata::of_stat(&found).is_symlink());
-                            if !a_link {
+                            if a_link {
+                                walk.passed_over(
+                                    rel,
+                                    &path,
+                                    crate::not_carried::NotCarriedKind::Link,
+                                );
+                            } else {
                                 let shown = path.display().to_string();
                                 let message = format!("IO error for operation on {shown}: {error}");
                                 walk.unread(Some(rel), shown, message, error.into());
@@ -1126,11 +1164,35 @@ impl FileEnumerator {
                         &opener,
                     )?;
                 }
-                _ => {}
+                // TREE_FIDELITY D9 (slice 4): what is neither file nor
+                // directory is not carried — a link, a FIFO, a socket, a
+                // device — and is said, by the kind its listing or its look
+                // gave: no call is made for it.
+                other => {
+                    if let Some(kind) = crate::not_carried::NotCarriedKind::of_listed(other) {
+                        walk.passed_over(rel, &path, kind);
+                    }
+                }
             }
         }
 
         Ok(walk.outcome)
+    }
+}
+
+/// TREE_FIDELITY D9 (slice 4): what an entry that is no file, no directory
+/// and no link is, by its whole `mode` — what a look found where its
+/// listing gave no type.
+#[cfg(unix)]
+#[allow(clippy::unnecessary_cast)]
+fn special_kind(mode: u32) -> crate::listing::Kind {
+    use crate::listing::Kind;
+    match mode & (libc::S_IFMT as u32) {
+        kind if kind == libc::S_IFIFO as u32 => Kind::Fifo,
+        kind if kind == libc::S_IFSOCK as u32 => Kind::Socket,
+        kind if kind == libc::S_IFCHR as u32 => Kind::CharDevice,
+        kind if kind == libc::S_IFBLK as u32 => Kind::BlockDevice,
+        _ => Kind::Other,
     }
 }
 
@@ -1696,6 +1758,23 @@ where
         )
     }
 
+    /// TREE_FIDELITY D9 (slice 4): an entry below the root the walk does not
+    /// carry, of `kind` — recorded where the walk records such entries and
+    /// the run selects it by its name (D4: as a file's name is read; sizes
+    /// and ages take none of them); else left out, as an excluded file is.
+    fn passed_over(&mut self, rel: PathBuf, path: &Path, kind: crate::not_carried::NotCarriedKind) {
+        let Some(record) = self.enumerator.passed_over.as_deref() else {
+            return;
+        };
+        if self.filter.allows_name(&rel, path)
+            && self.filter.selects_file(&rel, self.root, None, None)
+        {
+            record.not_carried(&rel, kind);
+        } else {
+            self.filter.note_pruned(&rel);
+        }
+    }
+
     /// A file's or a link's own look failed: its failure where the rules
     /// that read a name take it, else left out.
     fn look_failed(&mut self, rel: &Path, path: &Path, error: Unlooked) {
@@ -2094,6 +2173,9 @@ pub(crate) mod walk_by_descriptor_tests {
         /// order — how many entries it had given by then, the directory,
         /// whether it was physically empty and whether it was read whole.
         pub(crate) left: Vec<(usize, PathBuf, bool, bool)>,
+        /// TREE_FIDELITY D9 (slice 4): each entry the walk did not carry
+        /// that the run selects by name, in order, by its name and kind.
+        pub(crate) passed_over: Vec<crate::generated::NotCarriedEntry>,
     }
 
     impl Walked {
@@ -2123,9 +2205,11 @@ pub(crate) mod walk_by_descriptor_tests {
         by_path: bool,
     ) -> std::result::Result<Walked, Ended> {
         let pruned = Arc::new(PrunedPaths::default());
+        let passed_over = Arc::new(crate::not_carried::PassedOver::default());
         let mut enumerator = enumerator.clone();
         enumerator.filter = enumerator.filter.clone_without_cache();
         enumerator.filter.pruned = Some(Arc::clone(&pruned));
+        enumerator.passed_over = Some(Arc::clone(&passed_over));
         let entries = std::cell::RefCell::new(Vec::new());
         let left = std::cell::RefCell::new(Vec::new());
         let visit = |entry: EnumeratedEntry, _: &EntryOpener<'_>| {
@@ -2179,6 +2263,7 @@ pub(crate) mod walk_by_descriptor_tests {
             reread: outcome.reread_seen,
             pruned: pruned.take(),
             left,
+            passed_over: passed_over.take(),
         })
     }
 
@@ -2525,6 +2610,127 @@ pub(crate) mod walk_by_descriptor_tests {
         );
     }
 
+    /// TREE_FIDELITY D9 (slice 4): the walk records every entry below its
+    /// root that it does not carry — each link (where links are not given),
+    /// FIFO and socket, by its exact name and its kind — and only those the
+    /// run selects by name: an exclude leaves one out, a size bound takes
+    /// none of them. Walked by path and by descriptor alike, and on a
+    /// filesystem whose listing types no entry, where the look's mode says
+    /// what it is. Where links are given, a link is no such entry.
+    #[test]
+    fn the_walk_records_what_it_does_not_carry_by_kind_and_name() {
+        use crate::not_carried::NotCarriedKind as K;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("tree");
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        write(&root.join("d/f.txt"), 3);
+        let fifo = |path: &Path| {
+            let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path that outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0);
+        };
+        fifo(&root.join("pipe"));
+        fifo(&root.join("d/inner.p"));
+        fifo(&root.join("skip.p"));
+        let _socket = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
+        symlink("d/f.txt", root.join("to-file")).unwrap();
+        symlink("d", root.join("to-dir")).unwrap();
+        symlink("nothing", root.join("dangling")).unwrap();
+        let raw = root.join(OsStr::from_bytes(b"p\xff"));
+        let raw_made = std::ffi::CString::new(raw.as_os_str().as_bytes())
+            .ok()
+            .is_some_and(|name| unsafe { libc::mkfifo(name.as_ptr(), 0o644) } == 0);
+        let recorded = |walked: &Walked| {
+            let mut recorded: Vec<(String, Option<Vec<u8>>, i32)> = walked
+                .passed_over
+                .iter()
+                .map(|entry| {
+                    (
+                        entry.relative_path.clone(),
+                        entry.raw_relative_path.clone(),
+                        entry.kind,
+                    )
+                })
+                .collect();
+            recorded.sort();
+            recorded
+        };
+        let mut expected: Vec<(String, Option<Vec<u8>>, i32)> = [
+            ("d/inner.p", K::Fifo),
+            ("dangling", K::Link),
+            ("pipe", K::Fifo),
+            ("skip.p", K::Fifo),
+            ("sock", K::Socket),
+            ("to-dir", K::Link),
+            ("to-file", K::Link),
+        ]
+        .into_iter()
+        .map(|(name, kind)| (name.to_string(), None, kind.to_wire() as i32))
+        .collect();
+        if raw_made {
+            expected.push((
+                "p\u{fffd}".to_string(),
+                Some(b"p\xff".to_vec()),
+                K::Fifo.to_wire() as i32,
+            ));
+        }
+        expected.sort();
+        let mut filtered = FileFilter::default();
+        filtered.exclude_files = vec!["skip.*".into()];
+        filtered.min_size = Some(1_000_000);
+        let without_skip: Vec<_> = expected
+            .iter()
+            .filter(|(name, _, _)| name != "skip.p")
+            .cloned()
+            .collect();
+        for no_kind_listed in [false, true] {
+            crate::held::NO_KIND_LISTED.with(|none| none.set(no_kind_listed));
+            for by_path in [true, false] {
+                let case = format!("by path {by_path}, no kind listed {no_kind_listed}");
+                let all =
+                    walked(&FileEnumerator::new(FileFilter::default()), &root, by_path).unwrap();
+                assert_eq!(recorded(&all), expected, "{case}");
+                let some = walked(
+                    &FileEnumerator::new(filtered.clone_without_cache()),
+                    &root,
+                    by_path,
+                )
+                .unwrap();
+                assert_eq!(recorded(&some), without_skip, "{case}: by name, not size");
+                let links = walked(
+                    &FileEnumerator::new(FileFilter::default()).include_symlinks(true),
+                    &root,
+                    by_path,
+                )
+                .unwrap();
+                assert!(
+                    recorded(&links)
+                        .iter()
+                        .all(|(_, _, kind)| *kind != K::Link.to_wire() as i32),
+                    "{case}: a link given is not passed over"
+                );
+            }
+        }
+        crate::held::NO_KIND_LISTED.with(|none| none.set(false));
+    }
+
+    /// TREE_FIDELITY D9 (slice 4): what a look's whole mode says an entry is
+    /// that is no file, directory or link.
+    #[test]
+    #[allow(clippy::unnecessary_cast)]
+    fn a_special_files_kind_is_read_from_its_mode() {
+        use crate::listing::Kind;
+        for (mode, kind) in [
+            (libc::S_IFIFO as u32 | 0o644, Kind::Fifo),
+            (libc::S_IFSOCK as u32 | 0o755, Kind::Socket),
+            (libc::S_IFCHR as u32 | 0o600, Kind::CharDevice),
+            (libc::S_IFBLK as u32 | 0o660, Kind::BlockDevice),
+            (0o170000 & !(libc::S_IFMT as u32) | 0o644, Kind::Other),
+        ] {
+            assert_eq!(special_kind(mode), kind, "{mode:o}");
+        }
+    }
+
     /// The tree of a source `src` holding `good.txt`, `d/f.txt` (six
     /// bytes) and `d/in/g.txt`; and outside it `outside/` holding a
     /// `f.txt` of nine bytes, `in/g.txt` and `secret.txt` — the same names,
@@ -2591,8 +2797,24 @@ pub(crate) mod walk_by_descriptor_tests {
         assert_eq!(names, ["d", "good.txt"].map(PathBuf::from));
         assert!(
             raced.errors.is_empty(),
-            "a link is said nothing of: {:?}",
+            "a link is no failure: {:?}",
             raced.errors
+        );
+        // TREE_FIDELITY D9 (slice 4): and it is the link it became — not
+        // carried, said and counted as one (ledger C80). Nothing exchanged,
+        // nothing is.
+        assert!(control.passed_over.is_empty(), "{:?}", control.passed_over);
+        assert_eq!(
+            raced
+                .passed_over
+                .iter()
+                .map(|entry| (entry.relative_path.as_str(), entry.kind))
+                .collect::<Vec<_>>(),
+            [(
+                "d",
+                crate::not_carried::NotCarriedKind::Link.to_wire() as i32
+            )],
+            "the directory become a link is a link not carried"
         );
     }
 

@@ -144,6 +144,7 @@ fn emit_summary(
         );
     } else if let Some(clashes) = nothing_left {
         outln!("{}", super::retry::nothing_left_line(clashes));
+        print_local_not_carried(options, summary, log);
         crate::transfers::failures::print_failure_block_of(
             summary.dry_run,
             summary.files_failed,
@@ -157,6 +158,9 @@ fn emit_summary(
         );
     } else {
         print_summary(options, summary, elapsed);
+        // TREE_FIDELITY D9 (slice 4): what was not carried, after the
+        // summary — the same in a dry run.
+        print_local_not_carried(options, summary, log);
         // TRANSFER_RULINGS T2 (a dry run): said as what a run would do.
         crate::transfers::failures::print_failure_block_of(
             summary.dry_run,
@@ -179,6 +183,24 @@ fn emit_summary(
             crate::transfers::failures::unseen_clash_note(clash)
         );
     }
+}
+
+/// TREE_FIDELITY D9 (slice 4): a local run's not-carried block, as every
+/// route prints it.
+fn print_local_not_carried(
+    options: SummaryOptions,
+    summary: &LocalMirrorSummary,
+    log: Option<&str>,
+) {
+    super::not_carried::print_not_carried(
+        super::not_carried::NotCarried::of(
+            &summary.not_carried,
+            &summary.not_carried_named,
+            summary.not_carried_named_truncated,
+        ),
+        options.verbose,
+        log,
+    );
 }
 
 async fn run_local_transfer_inner(
@@ -400,7 +422,9 @@ impl LiveRowState {
             // A file that did not land names nothing to show as
             // copying; the row keeps its phase, and a file's size is the
             // JSON lines' alone.
-            ProgressEvent::FileFailed { .. } | ProgressEvent::FileSize { .. } => self.phase,
+            ProgressEvent::FileFailed { .. }
+            | ProgressEvent::FileSize { .. }
+            | ProgressEvent::NotCarried { .. } => self.phase,
             // The mirror's delete pass — no longer "copying".
             ProgressEvent::DeleteBegin | ProgressEvent::Deleted { .. } => LivePhase::Deleting,
             // pfc-4: the summary reconciliation only corrects the
@@ -1665,6 +1689,11 @@ fn print_summary_json(
     // document that otherwise looks like a clean run.
     let output = json!({
         "operation": if mirror { "mirror" } else { "copy" },
+        "not_carried": super::not_carried::not_carried_json(super::not_carried::NotCarried::of(
+            &summary.not_carried,
+            &summary.not_carried_named,
+            summary.not_carried_named_truncated,
+        )),
         "source": src.to_string_lossy(),
         "destination": dst.to_string_lossy(),
         "files_transferred": summary.copied_files,

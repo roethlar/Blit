@@ -472,6 +472,14 @@ pub struct LocalMirrorSummary {
     /// destination that folds case, which only a run can find
     /// ([`super::UnseenClash`]). Always `None` for a run that writes.
     pub unseen_clash: Option<super::UnseenClash>,
+    /// TREE_FIDELITY D9 (slice 4): what the source's walk met and did not
+    /// carry, by kind (`TransferSummary.not_carried`) — the same in a dry
+    /// run.
+    pub not_carried: crate::not_carried::NotCarriedCounts,
+    /// A sample of them by name (`TransferSummary.not_carried_named`), and
+    /// whether it could not hold them all.
+    pub not_carried_named: Vec<crate::not_carried::NamedNotCarried>,
+    pub not_carried_named_truncated: bool,
 }
 
 /// Process-local destination extension: apply needed files in-process
@@ -1135,10 +1143,14 @@ pub async fn run_local_session(
     // not read), which is a run with a failure.
     // TREE_FIDELITY D3, D9 (slice 3): and "empty" is of a source with no
     // directory below it either; "up to date" of a run that made none.
+    // TREE_FIDELITY D9 (slice 4): and "empty" never of a source that holds
+    // what is not carried.
+    let not_carried = crate::not_carried::NotCarriedCounts::from_wire(&outcome.summary.not_carried);
     let outcome_class = if classified
         && scanned_files == 0
         && scanned_dirs == 0
         && outcome.summary.files_failed == 0
+        && not_carried.is_empty()
     {
         TransferOutcome::SourceEmpty
     } else if classified
@@ -1199,6 +1211,10 @@ pub async fn run_local_session(
         // than the wire summary the carriers exchange.
         files_repaired: outcome.files_repaired,
         source_ticket,
+        // TREE_FIDELITY D9 (slice 4): what the source did not carry.
+        not_carried,
+        not_carried_named: crate::not_carried::named_from_wire(&outcome.summary.not_carried_named),
+        not_carried_named_truncated: outcome.summary.not_carried_named_truncated,
     };
 
     record_local_history(&summary, &options, dst_root, checker_pool.settled_limit());

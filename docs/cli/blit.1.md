@@ -790,8 +790,24 @@ Between two local paths, to a daemon and from one:
   status is 2 — under `copy` and `mirror` alike, with `--ignore-existing`
   too; what stands there is not deleted. A retry makes a directory that
   failed once nothing stands in its way.
-- A symbolic link is not carried: neither the link nor what it points to,
-  for a link to a file or to a directory. Nothing is said about it.
+- What is neither a file nor a directory is not carried: a symbolic link
+  (neither the link nor what it points to, for a link to a file or to a
+  directory), a FIFO, a socket, a device — on Windows a junction is read as
+  a link. Each one the filters take by its name is counted by what it is and
+  said after the summary — `Not carried: 3 (1 link, 1 FIFO, 1 socket)` — and
+  with `-v` each is named on a line of its own, with what it is; past 64
+  names the list says how many more there are and the command that lists
+  them all (the log of the run names every one). `--json` gives
+  `not_carried`: its `total`, the count of each kind (`by_kind`: `link`,
+  `fifo`, `socket`, `char_device`, `block_device`, `other`), the names it
+  carries (`entries`, each with its `kind`, and `bytes` for a name that is
+  not text) and whether that list was cut (`truncated`). The exit status is
+  2, on every route; a dry run says the same. The run's record keeps the
+  counts, and `blit jobs` shows them, as does a daemon's record of its job.
+  A size or age limit takes none of these entries: only the filters that
+  read a name do. A directory that holds only what is not carried is not
+  made. (A source that is itself such an entry is passed over as before: the
+  source is said to be empty.)
 - A file is read from where the source was found to hold it. A file, or a
   directory on the way to it, that is replaced by a symbolic link while
   the run is reading is not read through: that file fails, by its name,
@@ -801,13 +817,15 @@ Between two local paths, to a daemon and from one:
   its name in the directory that holds it, never through a symbolic link.
   A directory replaced by a symbolic link before the walk comes to it is
   the link it has become: it is not entered, nothing below what it points
-  to is listed or copied, and, as of any link, nothing is said. One
+  to is listed or copied, and, as any link, it is counted and said as a
+  link not carried, and the exit status is 2. One
   replaced and put back before the walk could read it is a directory that
   could not be read. `check` walks its two trees so. (On Windows the
   source is still walked by its path.)
 - `move` leaves at its source what it did not carry — symbolic links and
   special files, and the directories that hold one — names each, and
-  exits 1. An empty directory is carried, and moves.
+  exits 1, as before; its summary of what it copied says what was not
+  carried, as `copy`'s does. An empty directory is carried, and moves.
 - Two source names that are one file at the destination — `A` and `a` on a
   disk that ignores case, or two names that are hard links to one file
   there — are written once: one is copied, the other is not, and is
@@ -920,7 +938,9 @@ job.json` looks for a saved job called `job.json`.
 `blit jobs list [--recent-limit N] [--json] [HOST]`
 
 Without HOST: the runs made here, newest first, each with how it ended,
-then the saved jobs. A `--detach` run's outcome is asked of its daemon.
+then the saved jobs. A run that did not carry everything says
+`not carried: N (…)` beside its counts, by kind; with HOST, a daemon's job
+says it after how it ended. `--json` gives the counts (`not_carried`). A `--detach` run's outcome is asked of its daemon.
 Under a saved job that has a note, the note, on a line of its own after
 `note:`; a line break, a tab, or any other character that would move the
 line or the text around it is shown as `\n`, `\t` or `\u{…}`. `--json`
@@ -1061,12 +1081,15 @@ question, and exits 1.
 `copy`, `mirror` (and `jobs run`, `jobs retry`, which end as the command
 they run):
 
-- `0` — every file landed, or nothing needed sending.
+- `0` — every file landed, or nothing needed sending, and everything the
+  source held was carried.
 - `1` — the transfer did not run, or stopped: a refused option or
   location, a daemon that could not be reached or refused, a full
   destination, no answer to the question.
 - `2` — the transfer ran to its end, and the files it lists did not land
-  (under `--dry-run`: would not be copied).
+  (under `--dry-run`: would not be copied), or the source held what is not
+  carried — a symbolic link, a FIFO, a socket, a device (WHAT A TRANSFER
+  CARRIES).
 - `130` — Ctrl-C during the retry passes or their waits. The files listed
   did not land.
 

@@ -107,6 +107,16 @@ pub enum ProgressEvent {
         raw: Option<Vec<u8>>,
         size: u64,
     },
+    /// DESTINATION side, audit lane only (TREE_FIDELITY D9, slice 4): the
+    /// entry at the wire `path` — `raw`, its exact bytes where its name is
+    /// not text — was met by the source's walk and not carried, being a
+    /// `kind`; so a job log names every one. Moves no count: the summary's
+    /// `not_carried` is authoritative.
+    NotCarried {
+        path: String,
+        raw: Option<Vec<u8>>,
+        kind: crate::not_carried::NotCarriedKind,
+    },
     /// Phase signal (clp-2): the DESTINATION has diffed the whole
     /// source manifest, so the `ManifestBatch` denominator is final.
     /// Zero needed files after this means "up to date", not "still
@@ -219,7 +229,8 @@ impl ProgressTotals {
             // Names for a job log; the summary owns these counts.
             ProgressEvent::FileFailed { .. }
             | ProgressEvent::Deleted { .. }
-            | ProgressEvent::FileSize { .. } => {}
+            | ProgressEvent::FileSize { .. }
+            | ProgressEvent::NotCarried { .. } => {}
         }
     }
 
@@ -1302,6 +1313,19 @@ impl RemoteTransferProgress {
             });
         }
         let _ = self.sender.send(ProgressEvent::Deleted { path, raw });
+    }
+
+    /// TREE_FIDELITY D9 (slice 4): report an entry the source did not carry
+    /// — see [`ProgressEvent::NotCarried`]. Audit lane only: the run's log
+    /// names every one; what a person is shown is the summary's.
+    pub async fn report_not_carried(
+        &self,
+        path: String,
+        raw: Option<Vec<u8>>,
+        kind: crate::not_carried::NotCarriedKind,
+    ) {
+        self.audit(ProgressEvent::NotCarried { path, raw, kind })
+            .await;
     }
 
     /// Say how long the file of the manifest entry `header` is — see

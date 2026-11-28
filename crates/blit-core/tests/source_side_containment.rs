@@ -1079,6 +1079,112 @@ async fn manifest_pruned_is_refused_outside_a_filtered_mirror_or_after_the_manif
     }
 }
 
+/// TREE_FIDELITY D9, D10 (slice 4, contract 40): `ManifestNotCarried` — what
+/// the source's walk did not carry, every name exact — is accepted on any
+/// session, and only before `ManifestComplete`; an entry of a kind the
+/// contract does not have, or one whose name is no relative path below the
+/// root (the root itself, a `..`, by its text or its bytes), is a protocol
+/// violation, never absorbed.
+#[tokio::test]
+async fn manifest_not_carried_is_refused_after_the_manifest_or_unless_well_formed() {
+    use blit_core::generated::{ManifestNotCarried, NotCarriedEntry};
+    let entry = |path: &str, raw: Option<&[u8]>, kind: i32| NotCarriedEntry {
+        relative_path: path.into(),
+        raw_relative_path: raw.map(<[u8]>::to_vec),
+        kind,
+    };
+    let fifo = blit_core::not_carried::NotCarriedKind::Fifo.to_wire() as i32;
+    let cases: Vec<(bool, bool, ManifestNotCarried, &str)> = vec![
+        (
+            false,
+            true,
+            ManifestNotCarried {
+                entries: vec![entry("p", None, fifo)],
+            },
+            "ManifestNotCarried after ManifestComplete",
+        ),
+        (
+            false,
+            false,
+            ManifestNotCarried {
+                entries: vec![entry("p", None, 0)],
+            },
+            "of a kind this contract does not have",
+        ),
+        (
+            false,
+            false,
+            ManifestNotCarried {
+                entries: vec![entry("../out", None, fifo)],
+            },
+            "no relative path",
+        ),
+        (
+            false,
+            false,
+            ManifestNotCarried {
+                entries: vec![entry("", None, fifo)],
+            },
+            "names the source's own root",
+        ),
+        (
+            false,
+            false,
+            ManifestNotCarried {
+                entries: vec![entry("a", Some(b"../\xff"), fifo)],
+            },
+            "no relative path",
+        ),
+    ];
+    for (mirror, after_complete, frame, needle) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst_root = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst_root).unwrap();
+        let dest_cfg = DestinationSessionConfig {
+            hello: HelloConfig::default(),
+            endpoint: SessionEndpoint::Responder,
+            data_plane_host: None,
+            receiver_capacity: None,
+            instruments: Default::default(),
+            local_apply: None,
+        };
+        let (mut peer, dest_transport) = loopback_pair();
+        let dest = tokio::spawn(run_destination(
+            dest_cfg,
+            dest_transport,
+            DestinationTarget::Fixed(dst_root),
+        ));
+        peer.send(hello_frame()).await.unwrap();
+        assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
+        let mut open = open_for(TransferRole::Source, Carrier::InStream);
+        if mirror {
+            open.mirror_enabled = true;
+            open.mirror_kind = MirrorMode::FilteredSubset as i32;
+        }
+        peer.send(wire(Frame::Open(Box::new(open)))).await.unwrap();
+        assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
+        if after_complete {
+            peer.send(wire(Frame::ManifestComplete(ManifestComplete {
+                scan_complete: true,
+                ..Default::default()
+            })))
+            .await
+            .unwrap();
+            loop {
+                match recv_or_panic(&mut peer).await {
+                    Frame::NeedComplete(_) => break,
+                    Frame::NeedBatch(_) => {}
+                    other => panic!("expected need choreography, got {other:?}"),
+                }
+            }
+        }
+        peer.send(wire(Frame::ManifestNotCarried(frame)))
+            .await
+            .unwrap();
+        expect_violation(&mut peer, dest, needle).await;
+    }
+}
+
 #[tokio::test]
 async fn source_done_with_a_need_never_delivered_nor_skipped_is_a_violation() {
     let tmp = tempfile::tempdir().unwrap();

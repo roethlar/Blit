@@ -115,6 +115,8 @@ pub struct RunTotals {
     /// .failed_paths_directory`); a shorter list says it of none of the
     /// rest.
     pub failed_paths_directory: Vec<bool>,
+    /// TREE_FIDELITY D9 (slice 4): what the source did not carry, by kind.
+    pub not_carried: crate::not_carried::NotCarriedCounts,
 }
 
 impl RunTotals {
@@ -126,6 +128,7 @@ impl RunTotals {
         self.files_failed += other.files_failed;
         self.bytes_copied += other.bytes_copied;
         self.files_resumed += other.files_resumed;
+        self.not_carried.add_all(&other.not_carried);
         self.in_stream_carrier = match (self.in_stream_carrier, other.in_stream_carrier) {
             (Some(a), Some(b)) => Some(a || b),
             (a, b) => a.or(b),
@@ -335,6 +338,7 @@ impl From<&TransferSummary> for RunTotals {
             left_in_place_raw: summary.left_in_place_raw.clone(),
             failed_paths_place: summary.failed_paths_place.clone(),
             failed_paths_directory: summary.failed_paths_directory.clone(),
+            not_carried: crate::not_carried::NotCarriedCounts::from_wire(&summary.not_carried),
         }
     }
 }
@@ -772,6 +776,13 @@ impl RunLog {
                     path: path.clone(),
                     raw: raw.as_deref().map(crate::raw_name::escape_raw),
                 }],
+                // TREE_FIDELITY D9 (slice 4): every entry the source did not
+                // carry, by its exact name and its kind.
+                ProgressEvent::NotCarried { path, raw, kind } => vec![EventBody::NotCarried {
+                    path: path.clone(),
+                    raw: escaped(raw),
+                    entry: *kind,
+                }],
                 ProgressEvent::DiffComplete => vec![EventBody::Diagnostic {
                     message: format!(
                         "compared the whole source list: {planned_files} file(s), {} to send",
@@ -1115,6 +1126,9 @@ impl RunLog {
                 files_failed: totals.files_failed,
                 bytes_copied: if written { totals.bytes_copied } else { 0 },
                 elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+                // TREE_FIDELITY D9 (slice 4): a dry run says the same of what
+                // is not carried as a run.
+                not_carried: totals.not_carried,
                 // cr-ecm41-1: said where it is known — the relay drained.
                 all_events_logged: !(relay_cut || unlogged),
             }));

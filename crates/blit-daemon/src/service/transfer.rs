@@ -716,6 +716,7 @@ pub(crate) async fn run_transfer_session(
             );
             job_progress.note_files_failed(summary.files_failed);
             job_progress.note_directories_made(summary.directories_made);
+            job_progress.note_not_carried(&summary.not_carried);
             Ok(())
         }
         Err(report) => {

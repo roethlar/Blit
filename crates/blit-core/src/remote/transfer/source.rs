@@ -68,6 +68,9 @@ pub struct SourceScan {
     /// looked at, by its own bytes ([`Self::reread_seen`]); complete once
     /// [`Self::finish`] returns.
     reread_seen: Option<RereadSeen>,
+    /// TREE_FIDELITY D9, D10 (slice 4): what THIS scan's walk did not carry
+    /// ([`Self::take_passed_over`]); complete once [`Self::finish`] returns.
+    passed_over: Option<Arc<crate::not_carried::PassedOver>>,
 }
 
 /// cr-r49-4: what a walk records of the entries a retry's list reads
@@ -84,7 +87,27 @@ impl SourceScan {
             pruned: None,
             sightings: None,
             reread_seen: None,
+            passed_over: None,
         }
+    }
+
+    /// TREE_FIDELITY D9, D10 (slice 4): this scan's walk records what it does
+    /// not carry into `record`. Public, as [`Self::seeing`] is, for a source
+    /// outside this crate that walks a disk of its own.
+    pub fn passing_over(mut self, record: Arc<crate::not_carried::PassedOver>) -> Self {
+        self.passed_over = Some(record);
+        self
+    }
+
+    /// TREE_FIDELITY D9, D10 (slice 4): every entry this scan's walk met and
+    /// did not carry that the run selects by name, each by its exact name and
+    /// kind — none from a source whose walk does not say them. Complete after
+    /// [`Self::finish`]; taken, so a second call is empty.
+    pub fn take_passed_over(&self) -> Vec<crate::generated::NotCarriedEntry> {
+        self.passed_over
+            .as_ref()
+            .map(|record| record.take())
+            .unwrap_or_default()
     }
 
     /// cr-r49-4: this scan's walk records the entries a retry's list reads
@@ -565,6 +588,7 @@ impl TransferSource for FsTransferSource {
         unreadable_paths: Arc<Mutex<Vec<crate::remote::transfer::source::Unreadable>>>,
     ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
         let seen = RereadSeen::default();
+        let passed_over = Arc::new(crate::not_carried::PassedOver::default());
         let (headers, task) = spawn_manifest_task_with(
             self.root.clone(),
             Some(Arc::clone(&self.rooted)),
@@ -577,8 +601,14 @@ impl TransferSource for FsTransferSource {
             self.excluded_subtree.clone(),
             None,
             Some(Arc::clone(&seen)),
+            Some(Arc::clone(&passed_over)),
         );
-        (headers, SourceScan::new(task).reading_again(seen))
+        (
+            headers,
+            SourceScan::new(task)
+                .reading_again(seen)
+                .passing_over(passed_over),
+        )
     }
 
     fn scan_without_windows_metadata(
@@ -587,6 +617,7 @@ impl TransferSource for FsTransferSource {
         unreadable_paths: Arc<Mutex<Vec<crate::remote::transfer::source::Unreadable>>>,
     ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
         let seen = RereadSeen::default();
+        let passed_over = Arc::new(crate::not_carried::PassedOver::default());
         let (headers, task) = spawn_manifest_task_with(
             self.root.clone(),
             Some(Arc::clone(&self.rooted)),
@@ -599,8 +630,14 @@ impl TransferSource for FsTransferSource {
             self.excluded_subtree.clone(),
             None,
             Some(Arc::clone(&seen)),
+            Some(Arc::clone(&passed_over)),
         );
-        (headers, SourceScan::new(task).reading_again(seen))
+        (
+            headers,
+            SourceScan::new(task)
+                .reading_again(seen)
+                .passing_over(passed_over),
+        )
     }
 
     async fn prepare_payload(&self, payload: TransferPayload) -> Result<PreparedPayload> {
@@ -650,6 +687,7 @@ impl TransferSource for FsTransferSource {
         // cr-uv6-4: this scan's own record, and nobody else's.
         let sightings = Arc::new(crate::moved::Sightings::default());
         let seen = RereadSeen::default();
+        let passed_over = Arc::new(crate::not_carried::PassedOver::default());
         let (headers, task) = spawn_manifest_task_with(
             self.root.clone(),
             Some(Arc::clone(&self.rooted)),
@@ -662,10 +700,14 @@ impl TransferSource for FsTransferSource {
             self.excluded_subtree.clone(),
             Some(Arc::clone(&sightings)),
             Some(Arc::clone(&seen)),
+            Some(Arc::clone(&passed_over)),
         );
         (
             headers,
-            SourceScan::new(task).seeing(sightings).reading_again(seen),
+            SourceScan::new(task)
+                .seeing(sightings)
+                .reading_again(seen)
+                .passing_over(passed_over),
         )
     }
 }
@@ -827,6 +869,7 @@ fn spawn_manifest_task(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -946,6 +989,7 @@ fn spawn_manifest_task_with(
     excluded_subtree: Option<PathBuf>,
     sightings: Option<Arc<crate::moved::Sightings>>,
     reread_seen: Option<RereadSeen>,
+    passed_over: Option<Arc<crate::not_carried::PassedOver>>,
 ) -> (
     mpsc::Receiver<FileHeader>,
     tokio::task::JoinHandle<Result<u64>>,
@@ -961,7 +1005,9 @@ fn spawn_manifest_task_with(
         // time, the file itself gone at its open, its Windows metadata — can
         // fail it (`FileFilter::selects_file`).
         let selection_rules = filter.clone_without_cache();
-        let enumerator = FileEnumerator::new(filter).with_excluded_subtree(excluded_subtree);
+        let enumerator = FileEnumerator::new(filter)
+            .with_excluded_subtree(excluded_subtree)
+            .passing_over(passed_over);
         heartbeat.begin();
         let mut enumerated: u64 = 0;
         // cr-uv5-2: each file as this walk's own look finds it, for a
@@ -2140,6 +2186,7 @@ mod scan_open_tests {
             EnumerationHeartbeat::new(None, false),
             LocalPhaseProbe::disabled(),
             scan_open,
+            None,
             None,
             None,
             None,

@@ -2,6 +2,7 @@ mod endpoints;
 pub(crate) mod failures;
 mod left_at_source;
 mod local;
+pub(crate) mod not_carried;
 mod remote;
 mod remote_remote_direct;
 pub(crate) mod retry;
@@ -73,7 +74,7 @@ use eyre::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use failures::{exit_for_failures, refuse_source_delete_on_failures};
+use failures::{exit_for_outcome, refuse_source_delete_on_failures};
 use left_at_source::SourceOutcome;
 
 use crate::rm::delete_remote_path;
@@ -1015,7 +1016,12 @@ async fn run_transfer_inner(
                 sayln!("{}", retry::INTERRUPTED_NOTE);
                 return Ok(ExitCode::from(retry::INTERRUPTED_EXIT));
             }
-            Ok(exit_for_failures(summary.files_failed))
+            // TREE_FIDELITY D9 (slice 4): and 2 when anything was not
+            // carried.
+            Ok(exit_for_outcome(
+                summary.files_failed,
+                summary.not_carried.total(),
+            ))
         }
         TransferRoute::LocalToRemote { src, dst, mirror } => {
             if !src.exists() {
@@ -1079,7 +1085,10 @@ async fn run_transfer_inner(
                 sayln!("{}", retry::INTERRUPTED_NOTE);
                 return Ok(ExitCode::from(retry::INTERRUPTED_EXIT));
             }
-            Ok(exit_for_failures(state.summary.files_failed))
+            Ok(exit_for_outcome(
+                state.summary.files_failed,
+                not_carried_total(&state.summary.not_carried),
+            ))
         }
         TransferRoute::RemoteToLocal { src, dst, mirror } => {
             let mut state = remote::run_remote_pull_transfer_deferred(
@@ -1140,7 +1149,10 @@ async fn run_transfer_inner(
                 sayln!("{}", retry::INTERRUPTED_NOTE);
                 return Ok(ExitCode::from(retry::INTERRUPTED_EXIT));
             }
-            Ok(exit_for_failures(state.summary.files_failed))
+            Ok(exit_for_outcome(
+                state.summary.files_failed,
+                not_carried_total(&state.summary.not_carried),
+            ))
         }
         TransferRoute::RemoteToRemoteDelegated { src, dst, mirror } => {
             // ssc-6: `--detach` hands the transfer to the daemon and exits
@@ -1218,9 +1230,18 @@ async fn run_transfer_inner(
             // cr-pfc4-1's accessor: the delegated re-encode is a second
             // summary message, so the count is read through it rather than
             // off a `TransferSummary`.
-            Ok(exit_for_failures(state.files_failed()))
+            Ok(exit_for_outcome(
+                state.files_failed(),
+                not_carried_total(&state.summary.not_carried),
+            ))
         }
     }
+}
+
+/// TREE_FIDELITY D9 (slice 4): how many entries a wire summary says were not
+/// carried.
+fn not_carried_total(counts: &[blit_core::generated::NotCarriedCount]) -> u64 {
+    blit_core::not_carried::NotCarriedCounts::from_wire(counts).total()
 }
 
 /// Move's status is `ExitCode::SUCCESS` or an `Err`: the source-deletion

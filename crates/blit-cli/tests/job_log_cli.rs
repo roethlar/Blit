@@ -202,7 +202,12 @@ fn a_local_copy_keeps_its_log_on_this_machine() {
         .find(|line| line.trim_start().starts_with(&id))
         .unwrap_or_else(|| panic!("no row for {id}:\n{human}"));
     assert!(row.contains("  copy  "), "{row}");
-    assert!(row.ends_with("ok (2 copied, 0 deleted, 0 failed)"), "{row}");
+    // TREE_FIDELITY D9: the directories made — `dst` and `dst/sub` — beside
+    // the files, as every other record of a run keeps them.
+    assert!(
+        row.ends_with("ok (2 copied, 2 dir(s) made, 0 deleted, 0 failed)"),
+        "{row}"
+    );
 
     let shown = run(&ctx, &["jobs", "log", &id]);
     assert!(shown.status.success(), "{}", text(&shown.stderr));

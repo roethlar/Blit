@@ -363,7 +363,21 @@ use transport::{FrameRx, FrameTransport, FrameTx};
 /// directory's entry for a file of no bytes and, on a mirror, remove the
 /// empty directories both sides have, so the two are refused each other
 /// before anything is written.
-pub const CONTRACT_VERSION: u32 = 39;
+/// v40: what is not carried is counted and said (TREE_FIDELITY
+/// slice 4, D9, D10) — after its last manifest entry and before
+/// `ManifestComplete`, on every session, the source sends every entry its
+/// walk met below its root and did not carry that the run selects by name —
+/// a link, a FIFO, a socket, a device — by its exact name and its kind
+/// (`ManifestNotCarried`, a new frame, 24; `NotCarriedEntry`,
+/// `NotCarriedKind`), in as many frames as it takes, each bounded. The
+/// destination counts them by kind in its summary
+/// (`TransferSummary.not_carried`, with a bounded sample of names,
+/// `not_carried_named`; `DelegatedPullSummary` and the daemon's record
+/// carry them too), and names every one in its log of the run. A peer of
+/// contract 39 would end the session on the new frame, and as a source
+/// would send none and say nothing was left out, so the two are refused
+/// each other before anything is written.
+pub const CONTRACT_VERSION: u32 = 40;
 
 /// cr-g3fix6-2: ceiling on one `ManifestPruned` frame's encoded paths. The
 /// pruned set scales with the excluded entries, so it rides as many frames
@@ -1026,6 +1040,7 @@ fn frame_name(f: &Option<Frame>) -> &'static str {
         Some(Frame::FileEnd(_)) => "FileEnd",
         Some(Frame::ManifestPruned(_)) => "ManifestPruned",
         Some(Frame::ResumeWindow(_)) => "ResumeWindowRequest",
+        Some(Frame::ManifestNotCarried(_)) => "ManifestNotCarried",
         None => "empty frame",
     }
 }
@@ -1704,7 +1719,10 @@ enum SourceEvent {
     /// send half applies the accepted membership change through the common
     /// SOURCE data plane and settles the live dial from the actual count.
     ResizeAck(DataPlaneResizeAck),
-    Summary(TransferSummary),
+    /// The destination's summary, boxed as its frame carries it: it is the
+    /// largest event by far (TREE_FIDELITY slice 4 grew it again), and
+    /// comes once.
+    Summary(Box<TransferSummary>),
     Fault(SessionFault),
 }
 
@@ -2454,7 +2472,7 @@ async fn source_recv_half(
                 let _ = events.send(SourceEvent::ResizeAck(ack));
             }
             Some(Frame::Summary(summary)) => {
-                let _ = events.send(SourceEvent::Summary(*summary));
+                let _ = events.send(SourceEvent::Summary(summary));
                 return;
             }
             Some(Frame::Error(err)) => {
@@ -3008,6 +3026,13 @@ async fn source_send_half(
             tx.send(frame(Frame::ManifestPruned(ManifestPruned { paths })))
                 .await?;
         }
+        // TREE_FIDELITY D9, D10 (slice 4): and what the walk did not carry,
+        // every name exact, in frames bounded each — on every session, for
+        // the destination to count and to say.
+        let not_carried = scan.take_passed_over();
+        for names in crate::not_carried::frames(not_carried) {
+            tx.send(frame(Frame::ManifestNotCarried(names))).await?;
+        }
         manifest_sent.store(true, Ordering::Release);
         // cr-uv3-1: the initiator will ask this end to remove the source.
         // What it may then remove is what this manifest holds, and this
@@ -3408,7 +3433,7 @@ async fn source_send_half(
                 // session holds the source, and its caller removes it:
                 // the ticket for this end's account goes back with the
                 // summary — this end's own, never what a peer said.
-                let mut summary = summary;
+                let mut summary = *summary;
                 if !removed_by_peer {
                     summary.source_ticket = move_ticket;
                 }
@@ -6450,6 +6475,10 @@ async fn destination_session_inner(
     let mut directories_to_make: Vec<FileHeader> = Vec::new();
     let mut directories_would_make: u64 = 0;
     let mut named_beyond_root = false;
+    // TREE_FIDELITY D9, D10 (slice 4): what the source did not carry —
+    // counted, a sample named, and on a mirror every name kept. Boxed, and
+    // here, off the session's own frame (tests/stack_budget.rs).
+    let mut not_carried = Box::<crate::not_carried::NotCarriedAtDestination>::default();
     loop {
         let received = match transport.recv().await? {
             Some(f) => f,
@@ -6601,6 +6630,33 @@ async fn destination_session_inner(
                     ));
                 }
                 pruned_paths.extend(pruned.paths);
+            }
+            Some(Frame::ManifestNotCarried(names)) => {
+                // TREE_FIDELITY D9, D10 (slice 4): what the source's walk did
+                // not carry, before its manifest's end, on any session: each
+                // counted by its kind, named on this end's lane for the run's
+                // log, and on a mirror kept by its exact name.
+                if manifest_complete {
+                    return Err(violation("ManifestNotCarried after ManifestComplete".into()));
+                }
+                let mut told = Vec::new();
+                let logged = progress.is_some();
+                not_carried
+                    .take(names, |entry, kind| {
+                        if logged {
+                            told.push((
+                                entry.relative_path.clone(),
+                                entry.raw_relative_path.clone(),
+                                kind,
+                            ));
+                        }
+                    })
+                    .map_err(|breach| violation(breach.0))?;
+                if let Some(p) = progress.as_ref() {
+                    for (path, raw, kind) in told {
+                        p.report_not_carried(path, raw, kind).await;
+                    }
+                }
             }
             Some(Frame::ManifestComplete(complete)) => {
                 if let Some(trace) = &phase_trace {
@@ -7634,8 +7690,15 @@ async fn destination_session_inner(
                     directories_made: sink
                         .directories_made()
                         .saturating_add(directories_would_make),
-                    // TREE_FIDELITY D3: nothing but the source's own root.
-                    source_empty: !named_beyond_root,
+                    // TREE_FIDELITY D3: nothing but the source's own root —
+                    // and (D9, slice 4) nothing it did not carry either: a
+                    // source holding only a FIFO is not empty.
+                    source_empty: !named_beyond_root && not_carried.counts.is_empty(),
+                    // TREE_FIDELITY D9 (slice 4): what the source did not
+                    // carry, by kind, and a sample of it by name.
+                    not_carried: not_carried.counts.to_wire(),
+                    not_carried_named: not_carried.named().0,
+                    not_carried_named_truncated: not_carried.named().1,
                 };
                 // ph-1c: this end is the scorer and its score is now
                 // final — signal terminal state before the send, whose

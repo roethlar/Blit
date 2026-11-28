@@ -113,6 +113,20 @@ pub fn print_deferred_delegated_result(
             Some(clashes) => outln!("{}", super::retry::nothing_left_line(clashes)),
             None => describe_delegated_result(&state.summary, &state.src, &state.dst),
         }
+        // TREE_FIDELITY D9 (slice 4): what was not carried, after the
+        // summary; the destination daemon's log of the run names every one.
+        let counts =
+            blit_core::not_carried::NotCarriedCounts::from_wire(&state.summary.not_carried);
+        let named = blit_core::not_carried::named_from_wire(&state.summary.not_carried_named);
+        super::not_carried::print_not_carried(
+            super::not_carried::NotCarried::of(
+                &counts,
+                &named,
+                state.summary.not_carried_named_truncated,
+            ),
+            args.verbose,
+            super::failed_files_log(args, Some(&state.dst.host_port_display())).as_deref(),
+        );
         // pfc-5 / cr-pfc4-1: the delegated re-encode carries the same
         // report, read through the outcome's accessors, and renders through
         // the one block every route shares.
@@ -249,6 +263,9 @@ async fn run_remote_to_remote_direct_inner(
             clashes_truncated: false,
             failed_paths_place: Vec::new(),
             failed_paths_directory: Vec::new(),
+            not_carried: Vec::new(),
+            not_carried_named: Vec::new(),
+            not_carried_named_truncated: false,
         };
         let state = DeferredDelegatedState {
             summary,
@@ -323,8 +340,15 @@ fn print_delegated_json(
     // pfc-5: same two fields, same shape, as every other route's document.
     let failures =
         blit_core::remote::transfer::delegated_summary::delegated_summary_failures(summary);
+    let counts = blit_core::not_carried::NotCarriedCounts::from_wire(&summary.not_carried);
+    let named = blit_core::not_carried::named_from_wire(&summary.not_carried_named);
     let body = json!({
         "operation": "delegated_pull",
+        "not_carried": super::not_carried::not_carried_json(super::not_carried::NotCarried::of(
+            &counts,
+            &named,
+            summary.not_carried_named_truncated,
+        )),
         "source": format_remote_endpoint(src),
         "destination": format_remote_endpoint(dst),
         "files_transferred": summary.files_transferred,

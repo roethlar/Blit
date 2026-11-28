@@ -354,6 +354,46 @@ message ManifestComplete {
 message ManifestPruned {
   repeated string paths = 1;
 }
+
+// Contract 40 (TREE_FIDELITY D9, slice 4): what an entry the SOURCE's walk
+// met below its root, and did not carry, is — a field, never read from
+// words. Until links are carried (a later contract) a symbolic link is one.
+// A peer sends no other value; 0 is never sent.
+enum NotCarriedKind {
+  NOT_CARRIED_KIND_UNSPECIFIED = 0;
+  NOT_CARRIED_KIND_LINK = 1;
+  NOT_CARRIED_KIND_FIFO = 2;
+  NOT_CARRIED_KIND_SOCKET = 3;
+  NOT_CARRIED_KIND_CHAR_DEVICE = 4;
+  NOT_CARRIED_KIND_BLOCK_DEVICE = 5;
+  // What the source's system has no name for here.
+  NOT_CARRIED_KIND_OTHER = 6;
+}
+
+// Contract 40: one entry not carried, by its exact name — its text, and its
+// bytes where it is not text (`/`-separated, below the source's root; never
+// the empty path) — and what it is.
+message NotCarriedEntry {
+  string relative_path = 1;
+  optional bytes raw_relative_path = 2;
+  NotCarriedKind kind = 3;
+}
+
+// Contract 40 (TREE_FIDELITY D9, D10): what the SOURCE's walk did not carry,
+// every name exact — on EVERY session, after the last manifest entry and
+// before `ManifestComplete`, in as many frames as it takes, each bounded far
+// below the 4 MiB frame limit (as `ManifestPruned`). None may be dropped:
+// the destination counts every one, and its log of the run names every one.
+// Rejected after `ManifestComplete`.
+message ManifestNotCarried {
+  repeated NotCarriedEntry entries = 1;
+}
+
+// Contract 40: how many entries of one kind were not carried.
+message NotCarriedCount {
+  NotCarriedKind kind = 1;
+  uint64 count = 2;
+}
 // Progress: enumeration discovered X files (reused by
 // DelegatedPullProgress and TransferProgress).
 message ManifestBatch {
@@ -1301,6 +1341,12 @@ message DelegatedPullSummary {
   // Contract 39 (TREE_FIDELITY D7): see
   // TransferSummary.failed_paths_directory, re-encoded verbatim.
   repeated bool failed_paths_directory = 25;
+  // Contract 40 (TREE_FIDELITY D9): `TransferSummary`'s `not_carried`,
+  // `not_carried_named` and `not_carried_named_truncated`, carried as they
+  // are.
+  repeated NotCarriedCount not_carried = 26;
+  repeated NotCarriedEntry not_carried_named = 27;
+  bool not_carried_named_truncated = 28;
 }
 
 message DelegatedPullError {
@@ -1481,6 +1527,10 @@ message TransferRecord {
   // made, from the session's summary. Zero from a daemon of a build before
   // it.
   uint64 directories_made = 20;
+  // Contract 40 (TREE_FIDELITY D9): what the job's source did not carry, by
+  // kind, from the session's summary. None from a daemon of a build before
+  // it.
+  repeated NotCarriedCount not_carried = 21;
 }
 
 message Counters {
@@ -1962,6 +2012,16 @@ message TransferSummary {
   // a path as a directory to make (`FilterSpec.files_from_directories`),
   // and for every other as itself.
   repeated bool failed_paths_directory = 24;
+  // Contract 40 (TREE_FIDELITY D9): how many entries the source's walk met
+  // and did not carry, by kind (`ManifestNotCarried`) — each kind at most
+  // once, none of a count of 0; the counts are exact.
+  repeated NotCarriedCount not_carried = 25;
+  // A bounded sample of them by their exact names, for people: at most
+  // MAX_NOT_CARRIED_NAMED (64) entries in MAX_WIRE_NOT_CARRIED_NAMED_BYTES
+  // (16 KiB); `not_carried_named_truncated` says it could not hold them all.
+  // The destination's log of the run names every one.
+  repeated NotCarriedEntry not_carried_named = 26;
+  bool not_carried_named_truncated = 27;
 }
 
 // Structured refusal/abort — an end says why before closing.
@@ -2041,9 +2101,13 @@ message TransferFrame {
     // mirror's deletion scope; SOURCE, before ManifestComplete.
     ManifestPruned manifest_pruned = 23;
     // Contract 37 (TRANSFER_RULINGS T3): the SOURCE asks for the next
-    // window of a resumed file's hashes, or stops comparing. 24-26 are
+    // window of a resumed file's hashes, or stops comparing. 25-26 are
     // left free.
     ResumeWindowRequest resume_window = 27;
+    // Contract 40 (TREE_FIDELITY D9, D10): what the SOURCE's walk did not
+    // carry, every name exact; SOURCE, before ManifestComplete, on every
+    // session.
+    ManifestNotCarried manifest_not_carried = 24;
   }
 }
 

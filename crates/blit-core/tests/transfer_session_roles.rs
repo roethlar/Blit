@@ -3358,6 +3358,103 @@ async fn a_peer_that_does_not_carry_directories_as_this_one_does_is_refused() {
     }
 }
 
+/// TREE_FIDELITY D9, D10 (slice 4): what the source does not carry is sent,
+/// counted and protecting since contract 40 — every name not carried
+/// travels to the destination (`ManifestNotCarried`), and a mirror keeps
+/// what stands at each. A peer of contract 39 would read none of them, and
+/// as the destination of a mirror delete what they protect; a peer of a
+/// contract after 40 (one that carries links) would send what this one
+/// cannot read. At either end, both ways, it is refused at HELLO, naming
+/// both versions, and nothing at the destination is touched — the
+/// directory standing at a FIFO's name keeps what is in it, on a mirror of
+/// either delete scope.
+#[tokio::test]
+async fn a_peer_that_does_not_keep_what_is_not_carried_is_refused() {
+    let contract = std::hint::black_box(CONTRACT_VERSION);
+    assert!(
+        contract >= 40,
+        "what is not carried protects its name since contract 40, not {contract}"
+    );
+    for other in [39, contract + 1] {
+        for older in [TransferRole::Source, TransferRole::Destination] {
+            for scope in [MirrorMode::FilteredSubset, MirrorMode::All] {
+                let tmp = tempfile::tempdir().unwrap();
+                let src_root = tmp.path().join("src");
+                let dst_root = tmp.path().join("dst");
+                write_tree(&src_root, &[("a.txt", b"source".to_vec(), 1_600_000_000)]);
+                #[cfg(unix)]
+                {
+                    let fifo = std::ffi::CString::new(std::os::unix::ffi::OsStrExt::as_bytes(
+                        src_root.join("pipe").as_os_str(),
+                    ))
+                    .unwrap();
+                    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+                }
+                std::fs::create_dir_all(dst_root.join("pipe")).unwrap();
+                std::fs::write(dst_root.join("pipe/kept"), b"kept").unwrap();
+                let version_of = |end: TransferRole| if end == older { other } else { contract };
+                let mut open = basic_open(TransferRole::Source);
+                open.mirror_enabled = true;
+                open.mirror_kind = scope as i32;
+                let source_cfg = SourceSessionConfig {
+                    instruments: Default::default(),
+                    hello: HelloConfig {
+                        build_id: HelloConfig::default().build_id,
+                        contract_version: version_of(TransferRole::Source),
+                    },
+                    endpoint: SessionEndpoint::initiator(open),
+                    plan_options: PlanOptions::default(),
+                    data_plane_host: None,
+                };
+                let dest_cfg = DestinationSessionConfig {
+                    hello: HelloConfig {
+                        build_id: HelloConfig::default().build_id,
+                        contract_version: version_of(TransferRole::Destination),
+                    },
+                    endpoint: SessionEndpoint::Responder,
+                    data_plane_host: None,
+                    receiver_capacity: None,
+                    instruments: Default::default(),
+                    local_apply: None,
+                };
+                let (a, b) = loopback_pair();
+                let source = Arc::new(FsTransferSource::new(src_root.clone()));
+                let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
+                    tokio::join!(
+                        run_source(source_cfg, a, source),
+                        run_destination(dest_cfg, b, DestinationTarget::Fixed(dst_root.clone())),
+                    )
+                })
+                .await
+                .unwrap();
+                for (end, err) in [
+                    ("source", source_result.unwrap_err()),
+                    ("destination", dest_result.err().unwrap()),
+                ] {
+                    let fault = fault_of(&err);
+                    assert_eq!(
+                        fault.code,
+                        session_error::Code::BuildMismatch,
+                        "{end} refuses a peer of contract {other} (that end {older:?})"
+                    );
+                    assert!(
+                        fault.message.contains(&format!("v{other}"))
+                            && fault.message.contains(&format!("v{contract}")),
+                        "{end} names both contracts: {}",
+                        fault.message
+                    );
+                }
+                assert_eq!(
+                    std::fs::read(dst_root.join("pipe/kept")).unwrap(),
+                    b"kept",
+                    "nothing at the destination is touched on a refused handshake"
+                );
+                assert!(!dst_root.join("a.txt").exists(), "nothing is copied");
+            }
+        }
+    }
+}
+
 /// TRANSFER_RULINGS T1: what the default comparison means changed at
 /// contract 35 — a destination of the source's size and another time,
 /// newer too, is copied, and every second is stamped, those at and before

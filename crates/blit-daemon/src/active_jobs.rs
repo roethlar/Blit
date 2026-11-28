@@ -85,6 +85,7 @@
 //! try_lock-then-spawn pattern; the reviewer caught it.
 
 use blit_core::generated::DaemonEvent;
+use blit_core::not_carried::NotCarriedCounts;
 use blit_core::remote::transfer::{ByteProgressSink, ProgressEvent};
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
@@ -273,6 +274,11 @@ pub struct TransferRecord {
     /// zero.
     #[serde(default)]
     pub directories_made: u64,
+    /// TREE_FIDELITY D9 (slice 4): what the job's source did not carry, by
+    /// kind, from its summary. A record from before this field reads as
+    /// none.
+    #[serde(default, skip_serializing_if = "NotCarriedCounts::is_empty")]
+    pub not_carried: NotCarriedCounts,
     /// `true` if the handler reported success (Subscribe-era
     /// `TransferComplete`); `false` if it failed or the
     /// guard drained without a recorded outcome (panic,
@@ -315,6 +321,9 @@ struct JobProgressCounters {
     /// TREE_FIDELITY D9 (slice 3): directories the destination made, from
     /// the summary.
     directories_made: AtomicU64,
+    /// TREE_FIDELITY D9 (slice 4): what the source did not carry, by kind,
+    /// from the summary.
+    not_carried: Mutex<NotCarriedCounts>,
 }
 
 /// Cumulative progress snapshot shared by GetState, daemon events, delegated
@@ -333,6 +342,9 @@ pub struct JobProgressSnapshot {
     /// TREE_FIDELITY D9 (slice 3): directories the destination made, from
     /// the summary.
     pub directories_made: u64,
+    /// TREE_FIDELITY D9 (slice 4): what the source did not carry, by kind,
+    /// from the summary.
+    pub not_carried: NotCarriedCounts,
 }
 
 impl JobProgressSnapshot {
@@ -432,7 +444,8 @@ impl ActiveJobProgress {
             | ProgressEvent::DeleteBegin
             | ProgressEvent::FileFailed { .. }
             | ProgressEvent::Deleted { .. }
-            | ProgressEvent::FileSize { .. } => {}
+            | ProgressEvent::FileSize { .. }
+            | ProgressEvent::NotCarried { .. } => {}
         }
     }
 
@@ -473,6 +486,16 @@ impl ActiveJobProgress {
             .store(directories_made, Ordering::Relaxed);
     }
 
+    /// TREE_FIDELITY D9 (slice 4): what the job's source did not carry, by
+    /// kind, from its summary.
+    pub fn note_not_carried(&self, not_carried: &[blit_core::generated::NotCarriedCount]) {
+        *self
+            .counters
+            .not_carried
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = NotCarriedCounts::from_wire(not_carried);
+    }
+
     pub fn snapshot(&self) -> JobProgressSnapshot {
         progress_snapshot(&self.counters)
     }
@@ -494,6 +517,10 @@ fn progress_snapshot(counters: &JobProgressCounters) -> JobProgressSnapshot {
         files_failed: counters.files_failed.load(Ordering::Relaxed),
         entries_deleted: counters.entries_deleted.load(Ordering::Relaxed),
         directories_made: counters.directories_made.load(Ordering::Relaxed),
+        not_carried: *counters
+            .not_carried
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
     }
 }
 
@@ -1374,6 +1401,7 @@ fn build_record(
         entries_deleted: progress.entries_deleted,
         cancelled,
         directories_made: progress.directories_made,
+        not_carried: progress.not_carried,
     }
 }
 
@@ -1795,6 +1823,7 @@ mod tests {
             entries_deleted: 0,
             cancelled: false,
             directories_made: 0,
+            not_carried: Default::default(),
         }
     }
 

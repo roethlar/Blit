@@ -1661,8 +1661,15 @@ fn local_row(record: &RunRecord) -> String {
             } else {
                 String::new()
             };
+            // TREE_FIDELITY D9 (slice 4): and what was not carried, where
+            // anything was not.
+            let not_carried = if record.not_carried.is_empty() {
+                String::new()
+            } else {
+                format!(", not carried: {}", record.not_carried.said())
+            };
             status.push_str(&format!(
-                " ({} copied{made}, {} deleted, {} failed)",
+                " ({} copied{made}, {} deleted, {} failed{not_carried})",
                 record.files_copied, record.files_deleted, record.files_failed
             ));
         }
@@ -2142,7 +2149,7 @@ fn emit_human_active(a: &blit_core::generated::ActiveTransfer, note: Option<&str
 /// own ran to its end but did not succeed (jl-1c).
 fn finished_status(r: &blit_core::generated::TransferRecord) -> String {
     // cancel-has-no-kind: by its kind, in its own word.
-    if r.cancelled {
+    let status = if r.cancelled {
         "CANCELLED".to_string()
     } else if !r.ok {
         // jobs-daemon-words-raw: a daemon's words can hold a file's name.
@@ -2151,7 +2158,25 @@ fn finished_status(r: &blit_core::generated::TransferRecord) -> String {
         format!("FAILED: {} file(s) did not land", r.files_failed)
     } else {
         "ok".to_string()
+    };
+    // TREE_FIDELITY D9 (slice 4): and what its source did not carry.
+    let not_carried = blit_core::not_carried::NotCarriedCounts::from_wire(&r.not_carried);
+    if not_carried.is_empty() {
+        status
+    } else {
+        format!("{status}; not carried: {}", not_carried.said())
     }
+}
+
+/// TREE_FIDELITY D9 (slice 4): what a daemon's record says was not carried,
+/// in `--json`: the total and each kind's count.
+fn not_carried_json(r: &blit_core::generated::TransferRecord) -> serde_json::Value {
+    let counts = blit_core::not_carried::NotCarriedCounts::from_wire(&r.not_carried);
+    let by_kind: serde_json::Map<String, serde_json::Value> = counts
+        .by_kind()
+        .map(|(kind, count)| (kind.word().to_string(), serde_json::json!(count)))
+        .collect();
+    serde_json::json!({ "total": counts.total(), "by_kind": by_kind })
 }
 
 /// `jobs watch`'s exit for a finished job: 0 only when it ran to its end
@@ -2400,6 +2425,8 @@ fn watch_json(snap: &WatchSnapshot) -> serde_json::Value {
             "files_deleted": r.entries_deleted,
             // TREE_FIDELITY D9 (slice 3): beside the files.
             "directories_made": r.directories_made,
+            // TREE_FIDELITY D9 (slice 4): and what was not carried.
+            "not_carried": not_carried_json(r),
         }),
         WatchSnapshot::NotFound => json!({
             "state": "not_found",
@@ -2553,6 +2580,8 @@ fn print_json(state: &DaemonState) -> Result<()> {
                 "files_deleted": r.entries_deleted,
                 // TREE_FIDELITY D9 (slice 3): beside the files.
                 "directories_made": r.directories_made,
+                // TREE_FIDELITY D9 (slice 4): and what was not carried.
+                "not_carried": not_carried_json(r),
             })
         })
         .collect();

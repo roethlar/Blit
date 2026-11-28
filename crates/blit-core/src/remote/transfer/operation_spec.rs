@@ -187,7 +187,15 @@ use crate::generated::{
 ///     retry's directories, `FilterSpec.files_from_directories` and
 ///     `files_from_directories_raw` — the failed entries it asks for again
 ///     as the directories they are, where a list's other names carry none.
-pub const SUPPORTED_SPEC_VERSION: u32 = 19;
+///   - 20: what is not carried is counted and said (TREE_FIDELITY
+///     slice 4): on the daemon-to-daemon route too, the source sends every
+///     entry its walk met and did not carry — a link, a FIFO, a socket, a
+///     device — by its exact name and kind; the destination counts them by
+///     kind in its summary (`DelegatedPullSummary.not_carried`, with a
+///     sample of names). A version-19 daemon would not read the names, and
+///     could not count them; the request names the version it expects, and
+///     each refuses the other's number.
+pub const SUPPORTED_SPEC_VERSION: u32 = 20;
 
 /// Normalized, internal-friendly view of a transfer operation. Folds
 /// proto-`Unspecified` into concrete defaults, converts `FilterSpec`
@@ -1443,6 +1451,32 @@ mod tests {
             "directories are carried since version 19, not {version}"
         );
         for other in [18, version + 1] {
+            let mut spec = empty_spec();
+            spec.spec_version = other;
+            let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();
+            let said = error.to_string();
+            assert!(
+                said.contains(&format!("spec_version {other}"))
+                    && said.contains(&format!("expected {version}")),
+                "{said}"
+            );
+        }
+    }
+
+    /// TREE_FIDELITY D9, D10 (slice 4): what the source does not carry is
+    /// sent, counted and protecting since version 20 on the daemon-to-daemon
+    /// route too. A daemon of version 19, which would read none of those
+    /// names and whose mirror would delete what they protect, is not asked
+    /// by this build, and does not answer it; nor does one of a later
+    /// version: each refuses the other's number, naming both.
+    #[test]
+    fn a_daemon_that_does_not_keep_what_is_not_carried_is_not_asked() {
+        let version = std::hint::black_box(SUPPORTED_SPEC_VERSION);
+        assert!(
+            version >= 20,
+            "what is not carried protects its name since version 20, not {version}"
+        );
+        for other in [19, version + 1] {
             let mut spec = empty_spec();
             spec.spec_version = other;
             let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();

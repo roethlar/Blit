@@ -297,6 +297,15 @@ pub enum EventBody {
         raw: Option<String>,
         place: PlaceAtEnd,
     },
+    /// TREE_FIDELITY D9 (slice 4): an entry the source's walk met and did
+    /// not carry — a link, a FIFO, a socket, a device — and what it is
+    /// (`entry`, never read from words). Written by the end that received.
+    NotCarried {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        raw: Option<String>,
+        entry: crate::not_carried::NotCarriedKind,
+    },
     /// Work outstanding but nothing moving for `idle_ms`.
     Stall { idle_ms: u64, detail: String },
     /// A line of what `-v` shows — scan time, rate, workers, the plan, how
@@ -474,6 +483,9 @@ pub struct Summary {
     pub files_failed: u64,
     pub bytes_copied: u64,
     pub elapsed_ms: u64,
+    /// TREE_FIDELITY D9 (slice 4): what the source did not carry, by kind.
+    /// A log from a blit before the field reads as none.
+    pub not_carried: crate::not_carried::NotCarriedCounts,
     /// cr-ecm41-1: every event the run's transfer reported reached the log
     /// before this summary — its relay drained at the close. False where the
     /// relay was cut, and in a log from a blit before the field: nothing
@@ -1696,18 +1708,29 @@ fn describe(body: &EventBody) -> String {
         EventBody::FilePlace { path, raw, place } => {
             format!("place    {}: {}", shown(path, raw), place.said())
         }
+        EventBody::NotCarried { path, raw, entry } => {
+            format!("not carried  {} ({})", shown(path, raw), entry.said())
+        }
         EventBody::Stall { idle_ms, detail } => {
             format!("stall    nothing moved for {}: {detail}", seconds(*idle_ms))
         }
         EventBody::Diagnostic { message } => format!("info     {message}"),
-        EventBody::Summary(summary) => format!(
-            "summary  {} copied ({}), {} deleted, {} failed, in {}",
-            summary.files_copied,
-            crate::display::format_bytes(summary.bytes_copied),
-            summary.files_deleted,
-            summary.files_failed,
-            seconds(summary.elapsed_ms),
-        ),
+        EventBody::Summary(summary) => {
+            // TREE_FIDELITY D9 (slice 4): and what was not carried.
+            let not_carried = if summary.not_carried.is_empty() {
+                String::new()
+            } else {
+                format!(", not carried: {}", summary.not_carried.said())
+            };
+            format!(
+                "summary  {} copied ({}), {} deleted, {} failed{not_carried}, in {}",
+                summary.files_copied,
+                crate::display::format_bytes(summary.bytes_copied),
+                summary.files_deleted,
+                summary.files_failed,
+                seconds(summary.elapsed_ms),
+            )
+        }
         EventBody::RunEnd { outcome, detail } => {
             let outcome = outcome.as_str();
             match detail {
@@ -2636,6 +2659,7 @@ mod tests {
                 elapsed_ms: 10,
                 all_events_logged: true,
                 directories_made: 0,
+                not_carried: Default::default(),
             }),
             EventBody::Phase {
                 name: "transfer".into(),
@@ -3551,6 +3575,7 @@ mod tests {
                 elapsed_ms: 1500,
                 all_events_logged: true,
                 directories_made: 0,
+                not_carried: Default::default(),
             })),
             "summary  2 copied (2.00 KiB), 1 deleted, 0 failed, in 1.5s"
         );

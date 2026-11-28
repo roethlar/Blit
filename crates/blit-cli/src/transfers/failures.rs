@@ -32,8 +32,17 @@ pub(crate) const EXIT_PARTIAL_FAILURE: u8 = 2;
 
 /// Process exit status for a completed operation, from the
 /// destination-attested count of files that did not land.
+#[cfg(test)]
 pub(crate) fn exit_for_failures(files_failed: u64) -> ExitCode {
-    if files_failed == 0 {
+    exit_for_outcome(files_failed, 0)
+}
+
+/// TREE_FIDELITY D9 (slice 4): the exit status of a completed `copy` or
+/// `mirror` — [`EXIT_PARTIAL_FAILURE`] when a file did not land, and when the
+/// source held anything that was `not_carried`, on every route; `0` only when
+/// everything was carried and landed.
+pub(crate) fn exit_for_outcome(files_failed: u64, not_carried: u64) -> ExitCode {
+    if files_failed == 0 && not_carried == 0 {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(EXIT_PARTIAL_FAILURE)

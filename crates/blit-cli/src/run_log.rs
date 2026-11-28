@@ -798,6 +798,10 @@ fn finish_record(
         record.files_deleted = totals.files_deleted;
         record.files_failed = totals.files_failed;
         record.bytes_copied = totals.bytes_copied;
+        // TREE_FIDELITY D9 (slice 4): and what the source did not carry — and
+        // the directories made, which slice 3 counted everywhere but here.
+        record.not_carried = totals.not_carried;
+        record.directories_made = totals.directories_made;
         // Each failed file once, by its identity — review cr-jl3afix1-1: by
         // its own bytes when it has them, else the bytes the log knows for its
         // text — from the one join the log uses too (cr-ecm35-3).
@@ -1036,6 +1040,7 @@ pub fn totals_from_local(summary: &blit_core::transfer_session::LocalMirrorSumma
         left_in_place_raw: summary.left_in_place_raw.clone(),
         failed_paths_place: summary.failed_paths_place.clone(),
         failed_paths_directory: summary.failed_paths_directory.clone(),
+        not_carried: summary.not_carried,
     }
 }
 
@@ -1105,6 +1110,7 @@ pub fn totals_from_delegated(summary: &blit_core::generated::DelegatedPullSummar
         left_in_place_raw: summary.left_in_place_raw.clone(),
         failed_paths_place: summary.failed_paths_place.clone(),
         failed_paths_directory: summary.failed_paths_directory.clone(),
+        not_carried: blit_core::not_carried::NotCarriedCounts::from_wire(&summary.not_carried),
     }
 }
 
