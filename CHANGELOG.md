@@ -672,6 +672,8 @@ holding one entry.
 
 ### Fixes
 
+- Between two daemons, `--retry` did not try again when this command's own
+  connection to the destination daemon was reset or lost. It does now.
 - `blit check` said nothing of a file at the destination where the source
   has a directory. It is a difference now, whichever side has which.
 - A local copy with nothing to send said `Copy complete … Copied: 0

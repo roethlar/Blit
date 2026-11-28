@@ -649,6 +649,22 @@ fn delegated_report(outcome: TransferLifecycleOutcome, message: impl Into<String
     eyre::Report::new(TransferLifecycleFailure::new(outcome, message))
 }
 
+/// d2d-cli-connection-kind-lost: the report of a gRPC status on this
+/// command's OWN connection to the destination daemon — the delegated
+/// RPC's opening, or its stream — with the status's outcome and the kind
+/// of the transport failure beneath it, read from the status's chain of
+/// sources ([`crate::remote::retry::io_kind_in`]) as every other route
+/// reads it. The status was formatted as words alone, and a destination
+/// that reset the connection ("operation was canceled") was never tried
+/// again. A status the daemon answered has no I/O beneath it and carries
+/// no kind: it stays final.
+fn delegated_status_report(status: &tonic::Status, message: impl Into<String>) -> eyre::Report {
+    eyre::Report::new(
+        TransferLifecycleFailure::new(delegated_status_outcome(status), message)
+            .with_io_kind(crate::remote::retry::io_kind_in(status)),
+    )
+}
+
 fn delegated_status_outcome(status: &tonic::Status) -> TransferLifecycleOutcome {
     match status.code() {
         Code::PermissionDenied
@@ -811,7 +827,7 @@ where
                     status.message()
                 )
             };
-            return Err(delegated_report(outcome, message));
+            return Err(delegated_status_report(&status, message));
         }
     };
     let mut stream = response.into_inner();
@@ -832,7 +848,7 @@ where
                 } else {
                     format!("delegation stream failed: {}", status.message())
                 };
-                failure = Some(delegated_report(failure_outcome, message));
+                failure = Some(delegated_status_report(&status, message));
                 break;
             }
         };
@@ -984,6 +1000,11 @@ pub async fn run_delegated_pull_until_started(
             );
             response
         }
+        // d2d-cli-connection-kind-lost: unlike `run_delegated_pull`'s, a
+        // detached run's lost connection keeps no kind, and `--retry` does
+        // not run it again: the destination runs a detached transfer
+        // whether or not this command hears it start, so a second attempt
+        // could run it twice at once. An open question for the owner.
         Err(status) => {
             let outcome = delegated_status_outcome(&status);
             lifecycle_trace.record("delegated_rpc_open_end", Some(outcome));
@@ -1134,6 +1155,42 @@ mod tests {
             err.to_string().contains("requires execution.detach=true"),
             "got: {err}"
         );
+    }
+
+    /// d2d-cli-connection-kind-lost: a status on the command's own
+    /// connection to the destination daemon keeps the kind of the
+    /// transport failure beneath it, so `--retry` acts on it, and keeps
+    /// its outcome; a status the daemon answered carries none, whatever
+    /// its words, and stays final.
+    #[test]
+    fn a_status_on_the_destination_connection_keeps_its_kind() {
+        use crate::remote::retry::is_retryable;
+        use crate::remote::transfer::lifecycle_trace::outcome_for_report;
+        let reset = tonic::Status::from_error(Box::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset",
+        )));
+        let lost = delegated_status_report(&reset, "delegation stream lost");
+        assert!(is_retryable(&lost), "{lost:#}");
+        assert_eq!(
+            lost.downcast_ref::<TransferLifecycleFailure>()
+                .and_then(TransferLifecycleFailure::io_kind),
+            Some(std::io::ErrorKind::ConnectionReset)
+        );
+        assert_eq!(outcome_for_report(&lost), TransferLifecycleOutcome::Error);
+        for meant in [
+            tonic::Status::permission_denied("connection reset by the gate"),
+            tonic::Status::unimplemented("broken pipe"),
+            tonic::Status::unavailable("operation was canceled"),
+        ] {
+            let report = delegated_status_report(&meant, meant.message().to_string());
+            assert!(!is_retryable(&report), "{meant:?}");
+            assert_eq!(
+                outcome_for_report(&report),
+                delegated_status_outcome(&meant),
+                "{meant:?}"
+            );
+        }
     }
 
     // Delegated-pull helper tests — moved from

@@ -679,7 +679,10 @@ contents match.
   connection, resets it or cannot be reached is tried again like any
   other network failure; a name that does not resolve is not, and neither
   is a refusal the daemon meant (an unknown or read-only module, another
-  version). Between two daemons the same holds for the destination
+  version). Between two daemons the same holds for this command's own
+  connection to the destination daemon — refused, reset, or lost before or
+  during the transfer (a `--detach`ed transfer whose connection is lost is
+  not tried again: it may be running) — and for the destination
   daemon's own connection to the source: a source it cannot reach, or
   whose connection is refused, reset or lost, is tried again; a source it
   does not allow is not.

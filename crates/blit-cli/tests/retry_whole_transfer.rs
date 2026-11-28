@@ -74,19 +74,15 @@ fn a_refused_connection_is_tried_again() {
     assert_eq!(reruns(&counters), [1, 2], "{}", said(&output));
 }
 
-/// A listener that resets every connection it accepts: the transfer runs
-/// three times — the first run and two more — each offered a connection.
+/// A listener that resets every connection it accepts, on the port it
+/// returns, counting the connections it was offered.
 #[cfg(unix)]
-#[test]
-fn a_reset_connection_is_tried_again() {
+fn resetting_listener() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     use std::io::Read;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
-    let work = tempfile::tempdir().unwrap();
-    let src = source(work.path());
-    let counters = work.path().join("counters");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -105,12 +101,92 @@ fn a_reset_connection_is_tried_again() {
             reset(&stream);
         }
     });
+    (port, accepted)
+}
+
+/// A listener that resets every connection it accepts: the transfer runs
+/// three times — the first run and two more — each offered a connection.
+#[cfg(unix)]
+#[test]
+fn a_reset_connection_is_tried_again() {
+    let work = tempfile::tempdir().unwrap();
+    let src = source(work.path());
+    let counters = work.path().join("counters");
+    let (port, accepted) = resetting_listener();
     let output = copy_retrying(&src, &format!("127.0.0.1:{port}:/test/x/"), &counters);
     assert_eq!(output.status.code(), Some(1), "{}", said(&output));
     assert_eq!(reruns(&counters), [1, 2], "{}", said(&output));
     // Each run is offered at least one connection (a run may open more).
-    let offered = accepted.load(Ordering::SeqCst);
+    let offered = accepted.load(std::sync::atomic::Ordering::SeqCst);
     assert!(offered >= 3, "{offered} connections\n{}", said(&output));
+}
+
+/// d2d-cli-connection-kind-lost: daemon to daemon, the DESTINATION daemon
+/// resets every connection the command opens to it — the command's own
+/// connection, not the destination's to the source. The transfer is run
+/// again as many times as asked, as a reset of a direct route's is. It
+/// ended at once, "delegated remote-to-remote transfer failed: operation
+/// was canceled", the status's kind dropped for its words. (A `--detach`ed
+/// run is not: an open question — see `run_delegated_pull_until_started`.)
+#[cfg(unix)]
+#[test]
+fn a_destination_daemon_that_resets_is_tried_again() {
+    let work = tempfile::tempdir().unwrap();
+    let counters = work.path().join("counters");
+    let source = TestContext::new();
+    fs::write(source.module_dir.join("a"), b"a").unwrap();
+    let (port, accepted) = resetting_listener();
+    let output = copy_retrying_from(
+        &format!("127.0.0.1:{}:/test/", source.daemon_port),
+        &format!("127.0.0.1:{port}:/test/x/"),
+        &counters,
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", said(&output));
+    assert_eq!(reruns(&counters), [1, 2], "{}", said(&output));
+    let offered = accepted.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(offered >= 3, "{offered} connections\n{}", said(&output));
+}
+
+/// d2d-cli-connection-kind-lost: daemon to daemon, the command's own
+/// connection to the destination daemon is reset in mid-transfer, after
+/// the destination's first message reached it ("delegation stream lost").
+/// The transfer is run again, through a relay that is whole again, and
+/// lands. It ended at once, exit 1.
+#[cfg(unix)]
+#[test]
+fn a_delegation_stream_lost_in_mid_transfer_is_tried_again() {
+    let work = tempfile::tempdir().unwrap();
+    let counters = work.path().join("counters");
+    let source = TestContext::new();
+    for i in 0..5 {
+        fs::write(
+            source.module_dir.join(format!("f{i}.txt")),
+            format!("small {i}"),
+        )
+        .unwrap();
+    }
+    let dst = TestContext::builder().delegation(true).build();
+    let relay = FrameCuttingRelay::to(dst.daemon_port);
+    let mut cmd = cli_command();
+    cmd.arg("--diagnostics-counter-file").arg(&counters);
+    cmd.args(["copy", "--retry", "1", "--wait", "1", "--retries", "0"]);
+    cmd.arg(format!("127.0.0.1:{}:/test/", source.daemon_port))
+        .arg(format!("127.0.0.1:{}:/test/x/", relay.port));
+    let output = run_with_timeout(cmd, Duration::from_secs(120));
+    assert_eq!(relay.cuts(), 1, "the relay cut once\n{}", said(&output));
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert_eq!(
+        reruns(&counters),
+        [1],
+        "the cut must have made the run try again\n{}",
+        said(&output)
+    );
+    for i in 0..5 {
+        assert_eq!(
+            fs::read_to_string(dst.module_dir.join(format!("x/f{i}.txt"))).unwrap(),
+            format!("small {i}")
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -465,4 +541,125 @@ fn a_pull_tried_again_after_a_cut_writes_where_its_first_attempt_did() {
         .collect();
     assert_eq!(starting.len(), 2, "{}", said(&output));
     assert_eq!(starting[0], starting[1], "{}", said(&output));
+}
+
+/// A relay to a daemon that reads what the daemon sends frame by frame —
+/// HTTP/2's own framing: a nine-byte header that says how many bytes
+/// follow — and cuts the first connection to carry a DATA frame of a
+/// stream, the first message of a response: once that frame has reached
+/// the command whole, with an RST, as a dropped network or a daemon killed
+/// leaves. Every other connection, and the command's bytes on every
+/// connection, it relays as they come. The place of the cut is counted in
+/// frames, never in time: it lands inside the transfer every run.
+#[cfg(unix)]
+struct FrameCuttingRelay {
+    port: u16,
+    cuts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(unix)]
+impl FrameCuttingRelay {
+    fn to(upstream: u16) -> Self {
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cuts = Arc::new(AtomicUsize::new(0));
+        let fired = Arc::new(AtomicBool::new(false));
+        let counted = Arc::clone(&cuts);
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { continue };
+                let Ok(daemon) = TcpStream::connect(("127.0.0.1", upstream)) else {
+                    continue;
+                };
+                let (fired, counted) = (Arc::clone(&fired), Arc::clone(&counted));
+                std::thread::spawn(move || Self::relay(client, daemon, &fired, &counted));
+            }
+        });
+        Self { port, cuts }
+    }
+
+    /// How many connections it has cut.
+    fn cuts(&self) -> usize {
+        self.cuts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn relay(
+        client: std::net::TcpStream,
+        mut daemon: std::net::TcpStream,
+        fired: &std::sync::atomic::AtomicBool,
+        cuts: &std::sync::atomic::AtomicUsize,
+    ) {
+        use std::io::{ErrorKind, Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        // The command's bytes to the daemon, as they come, until told to
+        // stop (a short read timeout, so it sees that at once).
+        let stop = Arc::new(AtomicBool::new(false));
+        client
+            .set_read_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let upward = {
+            let (mut from, mut to) = (client.try_clone().unwrap(), daemon.try_clone().unwrap());
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 16 * 1024];
+                while !stop.load(Ordering::SeqCst) {
+                    match from.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(read) => {
+                            if to.write_all(&buf[..read]).is_err() {
+                                break;
+                            }
+                        }
+                        Err(e)
+                            if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+                        Err(_) => break,
+                    }
+                }
+                let _ = to.shutdown(std::net::Shutdown::Write);
+            })
+        };
+        // The daemon's frames to the command, each whole.
+        let mut to = client;
+        let mut header = [0u8; 9];
+        loop {
+            if daemon.read_exact(&mut header).is_err() {
+                break;
+            }
+            let length = (usize::from(header[0]) << 16)
+                | (usize::from(header[1]) << 8)
+                | usize::from(header[2]);
+            let stream =
+                u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+            let mut payload = vec![0u8; length];
+            if daemon.read_exact(&mut payload).is_err() {
+                break;
+            }
+            // DATA (type 0) of a stream, carrying a message.
+            let a_message = header[3] == 0 && stream != 0 && length > 1;
+            if a_message && !fired.swap(true, Ordering::SeqCst) {
+                let _ = to.write_all(&header);
+                let _ = to.write_all(&payload);
+                // The command reads it before the reset, which could
+                // otherwise overtake it.
+                std::thread::sleep(Duration::from_millis(300));
+                stop.store(true, Ordering::SeqCst);
+                let _ = upward.join();
+                // The last descriptor of the command's end, closed with no
+                // lingering: an RST.
+                reset(&to);
+                cuts.fetch_add(1, Ordering::SeqCst);
+                return;
+            }
+            if to.write_all(&header).is_err() || to.write_all(&payload).is_err() {
+                break;
+            }
+        }
+        let _ = to.shutdown(std::net::Shutdown::Write);
+    }
 }
