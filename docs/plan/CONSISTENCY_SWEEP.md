@@ -122,7 +122,7 @@ A measuring agent ran the built program (the tree of `47a0ba0f`, Linux, Btrfs; d
 | F27 | `question-on-stdout`, MEDIUM, admitted 2026-11-27 |
 | F9, F28 | `closed-output-endings`, MEDIUM, admitted 2026-11-27 |
 | F20 | `jobs-watch-other-pass`, MEDIUM, admitted 2026-11-27 |
-| F21 | `move-refusal-late`, MEDIUM, admitted 2026-11-27 (a read-only module is `cr-r50-3`, in hand) |
+| F21 | `move-refusal-late`, MEDIUM, fixed 2026-11-28 for what can be told on this machine (Linux); a read-only module is `cr-r50-3`, fixed |
 | F29 | `daemon-listening-then-fails`, LOW, admitted 2026-11-27 |
 | F30 | `check-file-dir-empty-name`, LOW, admitted 2026-11-27 |
 | F31 | `df-drops-reason`, LOW, admitted 2026-11-27 |

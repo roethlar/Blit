@@ -945,3 +945,155 @@ fn local_move_rejects_null_sink() {
         "src/file.txt must survive — move rejected before any work"
     );
 }
+
+/// `blit [--config-dir CONFIG] move ARGS` in `dir`, answering `y` to any
+/// question on its standard input.
+fn move_answering_yes(dir: &Path, config: Option<&Path>, args: &[&str]) -> Output {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut cmd = match config {
+        Some(config) => {
+            let mut cmd = std::process::Command::new(common::cli_bin());
+            cmd.arg("--config-dir").arg(config);
+            cmd
+        }
+        None => cli_command(),
+    };
+    cmd.current_dir(dir).arg("move").args(args);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn blit");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let _ = stdin.write_all(b"y\n");
+    drop(stdin);
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        if child.try_wait().expect("wait").is_some() {
+            return child.wait_with_output().expect("output");
+        }
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("blit move did not end");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// move-refusal-late: a source in a directory this user may not write can
+/// never be removed, and a move of it is refused before it asks anything
+/// or copies anything — on this machine and to a daemon. It asked, copied
+/// the file, removed `src/a.txt`, and then refused to remove `src` itself:
+/// `cannot remove './ro/src': Permission denied; 1 entries were removed`,
+/// exit 1.
+///
+/// Linux only: the question is asked of the system there alone, and a
+/// privileged run writes the directory anyway — the test skips itself
+/// then, saying so.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_move_from_a_directory_it_may_not_write_is_refused_before_the_question() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let ctx = common::TestContext::new();
+    let tmp = tempdir().expect("tempdir");
+    let ro = tmp.path().join("ro");
+    fs::create_dir_all(ro.join("src/sub")).unwrap();
+    fs::write(ro.join("src/a.txt"), b"a").unwrap();
+    fs::write(ro.join("src/sub/b.txt"), b"b").unwrap();
+    fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+    struct Writable(std::path::PathBuf);
+    impl Drop for Writable {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+        }
+    }
+    let _writable = Writable(ro.clone());
+    if fs::write(ro.join("probe"), b"").is_ok() {
+        eprintln!("skipping: running privileged, mode 555 does not stop a removal");
+        return;
+    }
+    let remote = format!("127.0.0.1:{}:/test/pushed/", ctx.daemon_port);
+    for (route, destination, landed) in [
+        ("local", "./dst/".to_string(), tmp.path().join("dst")),
+        ("push", remote, ctx.module_dir.join("pushed")),
+    ] {
+        for source in ["./ro/src", "./ro/src/"] {
+            let output = move_answering_yes(tmp.path(), None, &[source, &destination]);
+            let what = format!("{route}, move {source}\n{}", said(&output));
+            assert_eq!(output.status.code(), Some(1), "{what}");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains(&format!(
+                    "source '{source}' cannot be removed once it is copied: it is in './ro', \
+                     which you may not write"
+                )),
+                "{what}"
+            );
+            assert!(
+                !String::from_utf8_lossy(&output.stdout).contains("Continue?"),
+                "refused before the question\n{what}"
+            );
+            assert!(!landed.exists(), "nothing was copied\n{what}");
+            for kept in ["src/a.txt", "src/sub/b.txt"] {
+                assert!(ro.join(kept).exists(), "{kept} stays\n{what}");
+            }
+        }
+    }
+}
+
+/// move-refusal-late: a source a move refuses for what it is — a link —
+/// is refused before a job is saved, before a run is recorded and before
+/// the question: `move -y --save NAME LINK DST` printed `saved job NAME`
+/// and then refused, and the job it saved could never run.
+#[test]
+fn a_move_of_a_source_it_cannot_remove_saves_no_job_and_asks_nothing() {
+    let tmp = tempdir().expect("tempdir");
+    let config = tmp.path().join("config");
+    fs::create_dir_all(&config).unwrap();
+    fs::create_dir_all(tmp.path().join("real")).unwrap();
+    fs::write(tmp.path().join("real/inner.txt"), b"inner").unwrap();
+    if !symlink("real", &tmp.path().join("alias"), true) {
+        return;
+    }
+    let listing = || {
+        let mut cmd = std::process::Command::new(common::cli_bin());
+        cmd.arg("--config-dir").arg(&config);
+        cmd.args(["jobs", "list", "--json"]);
+        let listed = run_with_timeout(cmd, Duration::from_secs(60));
+        assert!(listed.status.success(), "{}", said(&listed));
+        serde_json::from_slice::<serde_json::Value>(&listed.stdout).unwrap()
+    };
+    let rows = |listing: &serde_json::Value, key: &str| {
+        listing[key].as_array().map(Vec::len).unwrap_or_default()
+    };
+    let before = listing();
+    for args in [
+        &["-y", "--save", "f21job", "./alias", "./dst/"][..],
+        &["--save", "f21job", "./alias", "./dst/"],
+    ] {
+        let output = move_answering_yes(tmp.path(), Some(&config), args);
+        let what = format!("move {args:?}\n{}", said(&output));
+        assert_ne!(output.status.code(), Some(0), "{what}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("source './alias' is a symbolic link, which a move does not carry"),
+            "{what}"
+        );
+        assert!(!stderr.contains("saved job"), "no job is saved\n{what}");
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains("Continue?"),
+            "refused before the question\n{what}"
+        );
+        assert!(
+            !tmp.path().join("dst").exists(),
+            "nothing was copied\n{what}"
+        );
+    }
+    let after = listing();
+    assert_eq!(rows(&after, "saved"), 0, "no job saved: {after}");
+    assert_eq!(
+        rows(&after, "jobs"),
+        rows(&before, "jobs"),
+        "no run recorded: {after}"
+    );
+}

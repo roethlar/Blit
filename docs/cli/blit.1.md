@@ -111,8 +111,10 @@ counts: the daemon is not asked whether a directory is there. On Windows
 
 `move` removes what it carried from SOURCE as typed — the directory itself
 included, also when SOURCE ends in `/`. A SOURCE that is itself a symbolic
-link, with or without a `/` after it, is refused before anything is
-copied, and so are `..` and a filesystem's root. `.` — and a module's own
+link, with or without a `/` after it, is refused before it asks, saves a
+job or copies anything, and so are `..`, a filesystem's root and — on
+Linux — a SOURCE on this machine in a directory you may not write, whose
+name the move could never remove. `.` — and a module's own
 root, `HOST:/module/` — moves what is in it and leaves the directory.
 
 A source and destination that are the same path are refused, and so is a

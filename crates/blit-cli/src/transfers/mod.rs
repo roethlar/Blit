@@ -704,9 +704,31 @@ pub(crate) fn refuse_unrunnable(
     if is_move {
         reject_move_options(args)?;
         reject_unsupported_checker_pin(args, &prepared.route)?;
-        reject_unsupported_for_route(args, &prepared.route)
+        reject_unsupported_for_route(args, &prepared.route)?;
+        // move-refusal-late: and a source on this machine the move could
+        // never remove — before a job is saved or a run recorded.
+        refuse_a_local_move_source(&prepared.route)
     } else {
         reject_transfer_options(args, mode, &prepared.route)
+    }
+}
+
+/// cr-uv2-1, cr-r46-6, move-refusal-late: a move's source on this machine
+/// that its removal could never take — a link, `..`, a root, one in a
+/// directory this user may not write
+/// ([`blit_core::moved::refuse_a_local_source_a_move_cannot_remove`]) — is
+/// refused before the question is asked, a job saved or a run recorded,
+/// and so before anything is copied. It was asked where the move was
+/// dispatched, after the question and the save. A source on a daemon is
+/// that daemon's to refuse, when the move's session opens.
+fn refuse_a_local_move_source(route: &TransferRoute) -> Result<()> {
+    match route {
+        TransferRoute::LocalToLocal { src, .. } | TransferRoute::LocalToRemote { src, .. } => {
+            blit_core::moved::refuse_a_local_source_a_move_cannot_remove(src)
+        }
+        TransferRoute::RemoteToLocal { .. } | TransferRoute::RemoteToRemoteDelegated { .. } => {
+            Ok(())
+        }
     }
 }
 
@@ -1104,6 +1126,9 @@ async fn run_move_inner(
     // asks the operator to authorise deleting the source.
     reject_unsupported_checker_pin(args, &route)?;
     reject_unsupported_for_route(args, &route)?;
+    // move-refusal-late: a source the removal could never take, before the
+    // question (asked by `run_command` too, before a job is saved).
+    refuse_a_local_move_source(&route)?;
 
     warn_if_dropping_windows_metadata(args);
 
@@ -1141,8 +1166,8 @@ async fn run_move_inner(
             // never goes through one. cr-r46-6: and so is every source the
             // removal cannot take — a link however typed, `..`, a root —
             // refused before anything is copied. `.` is moved by what is
-            // in it.
-            blit_core::moved::refuse_a_local_source_a_move_cannot_remove(&src_path)?;
+            // in it. move-refusal-late: asked before the question
+            // (`refuse_a_local_move_source`).
             // R46-F1 (data-loss): pass `mirror=false` here. `move`
             // means "copy + delete source," NOT "purge unrelated
             // destination entries."
@@ -1360,8 +1385,8 @@ async fn run_move_inner(
                 bail!("source path does not exist: {}", src_path.display());
             }
             // cr-uv2-1, cr-r46-6, as on every route: a source the removal
-            // cannot take is refused before anything is copied.
-            blit_core::moved::refuse_a_local_source_a_move_cannot_remove(&src_path)?;
+            // cannot take is refused before anything is copied — before the
+            // question (move-refusal-late, `refuse_a_local_move_source`).
             // Push uses local-source scanning on the CLI side,
             // which routes through spawn_manifest_task's unreadable
             // accumulator and surfaces failures pre-transfer.
@@ -2003,6 +2028,42 @@ mod tests {
             .unwrap()
             .dst_display;
         assert_ne!(unsettled, first);
+    }
+
+    /// move-refusal-late: the dispatch refuses a source its removal could
+    /// never take before the question, as `run_command` does before a job
+    /// is saved. `yes: true` first, so a refusal that comes too late fails
+    /// at once rather than waiting on a question; then `yes: false`, so the
+    /// refusal is shown to come before it.
+    #[cfg(unix)]
+    #[test]
+    fn the_move_dispatch_refuses_a_source_it_cannot_remove_before_its_question() {
+        let tmp = tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("real")).unwrap();
+        std::fs::write(tmp.path().join("real/a"), b"a").unwrap();
+        let link = tmp.path().join("alias");
+        std::os::unix::fs::symlink("real", &link).unwrap();
+        let dst = tmp.path().join("dst");
+        for yes in [true, false] {
+            let args = gate_args(
+                link.to_str().unwrap(),
+                &format!("{}/", dst.display()),
+                false,
+                yes,
+            );
+            let err = runtime()
+                .block_on(run_move_inner(
+                    &ctx(),
+                    &args,
+                    &TransferLifecycleTrace::disabled(),
+                ))
+                .expect_err("a link source must be refused");
+            assert!(
+                format!("{err:#}").contains("is a symbolic link, which a move does not carry"),
+                "refused for the wrong reason (yes={yes}): {err:#}"
+            );
+            assert!(!dst.exists(), "nothing was copied (yes={yes})");
+        }
     }
 
     #[test]

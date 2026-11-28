@@ -1069,6 +1069,19 @@ pub fn a_link_as_the_source(typed: &str) -> String {
     )
 }
 
+/// move-refusal-late: why a move refuses a source on this machine, before
+/// anything is copied, when it stands in a directory this user may not
+/// write: the removal takes the source by its name from that directory,
+/// and never could. It was copied, the source's contents removed, and the
+/// source itself then refused.
+pub fn a_source_in_a_directory_this_user_may_not_write(typed: &str, parent: &str) -> String {
+    format!(
+        "source '{typed}' cannot be removed once it is copied: it is in '{parent}', which you \
+         may not write, and a move removes its source by its name there. Nothing was copied. \
+         Copy it instead, or make '{parent}' writable first"
+    )
+}
+
 /// cr-r50-3: why a daemon refuses a move from one of its modules that is
 /// read-only, when the move's session opens and before anything is
 /// copied: a move removes its source once it is copied, and nothing may be
@@ -1109,12 +1122,21 @@ pub fn is_the_current_directory(path: &Path) -> bool {
 ///   [`a_link_typed_as_a_directory`] when it was typed as a directory and
 ///   leads to one, [`a_link_as_the_source`] otherwise;
 /// - a source whose last name is `..`, or that is a root
-///   ([`no_name_a_move_removes`]).
+///   ([`no_name_a_move_removes`]);
+/// - move-refusal-late: a source that stands in a directory this user may
+///   not write ([`a_source_in_a_directory_this_user_may_not_write`]) — the
+///   removal takes the source by its name from that directory, and could
+///   never. Asked on Linux, of the system, for this user as the process
+///   runs (`faccessat`, `AT_EACCESS`); only "permission denied" refuses.
+///   A read-only mount, a directory whose sticky bit keeps another's
+///   entries, and what is below the source are not asked: what cannot be
+///   removed of them is said once the copy is made, as before.
 ///
 /// The current directory (`.`, [`is_the_current_directory`]) is not
 /// refused: its contents are moved, and it stays. Asked by the entry
 /// itself — the name with nothing after it, so that the system does not
-/// resolve the link for the look.
+/// resolve the link for the look. A source that is not there is not
+/// refused here: the transfer says so.
 pub fn refuse_a_local_source_a_move_cannot_remove(source: &Path) -> eyre::Result<()> {
     let typed = source.to_string_lossy();
     if is_the_current_directory(source) {
@@ -1124,7 +1146,8 @@ pub fn refuse_a_local_source_a_move_cannot_remove(source: &Path) -> eyre::Result
         eyre::bail!(no_name_a_move_removes(&typed));
     }
     let itself: PathBuf = source.components().collect();
-    if std::fs::symlink_metadata(&itself).is_ok_and(|entry| entry.is_symlink()) {
+    let entry = std::fs::symlink_metadata(&itself);
+    if entry.as_ref().is_ok_and(|entry| entry.is_symlink()) {
         if crate::path_posix::typed_as_directory(source)
             && std::fs::metadata(source).is_ok_and(|found| found.is_dir())
         {
@@ -1132,7 +1155,50 @@ pub fn refuse_a_local_source_a_move_cannot_remove(source: &Path) -> eyre::Result
         }
         eyre::bail!(a_link_as_the_source(&typed));
     }
+    if entry.is_ok() {
+        if let Some(parent) = a_parent_this_user_may_not_write(&itself) {
+            eyre::bail!(a_source_in_a_directory_this_user_may_not_write(
+                &typed,
+                &parent.to_string_lossy()
+            ));
+        }
+    }
     Ok(())
+}
+
+/// move-refusal-late: the directory `itself` (a source, its name last) is
+/// named in, when the system says this user may not write it — remove
+/// names from it, which takes write and search permission. `None` when it
+/// may, and when the answer is anything but "permission denied".
+#[cfg(target_os = "linux")]
+fn a_parent_this_user_may_not_write(itself: &Path) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let parent = match itself.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    let named = std::ffi::CString::new(parent.as_os_str().as_bytes()).ok()?;
+    // SAFETY: a valid C string for the path, and no buffer is written.
+    let answer = unsafe {
+        libc::faccessat(
+            libc::AT_FDCWD,
+            named.as_ptr(),
+            libc::W_OK | libc::X_OK,
+            libc::AT_EACCESS,
+        )
+    };
+    if answer == 0 {
+        return None;
+    }
+    (std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied)
+        .then_some(parent)
+}
+
+/// Elsewhere the question is not asked (move-refusal-late: Linux only, as
+/// it is run and proved there).
+#[cfg(not(target_os = "linux"))]
+fn a_parent_this_user_may_not_write(_itself: &Path) -> Option<PathBuf> {
+    None
 }
 
 /// An entry's path below the removed path as a transfer's manifest writes

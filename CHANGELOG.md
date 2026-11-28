@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- A `move` whose source it could never remove — one in a directory you may
+  not write (Linux) — copied everything and then failed; and a move of a
+  source it refuses saved the job first. Both are refused before the
+  question is asked, before a job is saved and before anything is copied.
 - **A pull that `--retry` tried again could land one level deeper.** Into a
   destination that was not there, the first attempt made it, and the second
   took it for an existing directory and wrote the tree under the source's
