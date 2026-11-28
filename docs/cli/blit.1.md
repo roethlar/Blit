@@ -642,8 +642,10 @@ where the request was found to name it — never from its path again: if
 that path has been given to another directory or to a link since,
 `mirror` deletes nothing and ends with an error. What is to be deleted is
 found by reading that same directory, by name in each directory below it
-and never through a symbolic link. (On Windows an entry is still found,
-checked and deleted by its path.)
+and never through a symbolic link — and so is what is kept: the spelling
+a disk that ignores case gives an excluded name (`Cache` for `--exclude
+cache`), and whether a directory holds something the filter leaves out.
+(On Windows an entry is still found, checked and deleted by its path.)
 
 `mirror` does not take `--files-from`: a list chooses files, and a mirror
 would delete what it does not name. It is refused before anything is read

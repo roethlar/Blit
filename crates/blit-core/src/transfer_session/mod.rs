@@ -19,6 +19,8 @@ pub mod dir_stat;
 pub mod local;
 mod need_ledger;
 pub mod phase_probe;
+#[cfg(all(test, unix))]
+mod scope_tests;
 pub mod transport;
 
 pub use checkers::{CheckerPool, DEFAULT_CHECKERS, MAX_CHECKERS};
@@ -5656,7 +5658,7 @@ fn mirror_delete_pass_keeping(
     // held, from the path, as before.
     let plan_root = match crate::deletion::the_root_held_to_plan(dst_root, held) {
         None => None,
-        Some(Ok(root)) => Some(root),
+        Some(Ok(root)) => Some(Arc::new(root)),
         Some(Err(gone)) if gone.kind() == std::io::ErrorKind::NotFound => {
             eyre::bail!("enumeration root does not exist: {}", dst_root.display())
         }
@@ -5671,7 +5673,10 @@ fn mirror_delete_pass_keeping(
             ))
         }
     };
-    let filter = crate::transfers::filter::destination_scope(filter, dst_root, pruned);
+    // TREE_FIDELITY D10 (slice 2): the destination's own spellings of what
+    // the filter leaves out are read beneath the root held too.
+    let disk = crate::transfers::filter::DestinationDisk::of(dst_root, plan_root.as_ref());
+    let filter = crate::transfers::filter::destination_scope_on(filter, dst_root, pruned, &disk);
     // cr-r50-1: a failed entry is shielded by its exact name (`shielded`, or
     // its bytes in `shielded_raw`) with the directories above it; and
     // TRANSFER_RULINGS T2: of what remains, a file the run claimed stays.
@@ -5684,7 +5689,7 @@ fn mirror_delete_pass_keeping(
             shielded_raw,
             crate::raw_name::destination_can_store_raw_names(),
             &filter,
-            plan_root.as_ref(),
+            plan_root.as_deref(),
         )?;
     // TRANSFER_RULINGS T2: one look at each file to be deleted — itself,
     // never through a link — for which file it is; one the run claimed stays.
@@ -5693,7 +5698,7 @@ fn mirror_delete_pass_keeping(
     // path leads to now.
     if !claims.is_empty() {
         #[cfg(unix)]
-        let mut looks = plan_root.as_ref().map(crate::rooted::LooksBeneath::of);
+        let mut looks = plan_root.as_deref().map(crate::rooted::LooksBeneath::of);
         plan.files.retain(|candidate| {
             #[cfg(unix)]
             let identity = match looks.as_mut() {

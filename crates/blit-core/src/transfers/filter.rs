@@ -965,30 +965,32 @@ fn spelled_below(
 /// listing cannot pair. `pub(crate)`: the mirror's deletion scope spells
 /// its patterns against the destination with it too.
 pub(crate) fn stored_name(path: &Path) -> Vec<String> {
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+    stored_name_on(&DestinationDisk::ByPath, path)
+}
+
+/// [`stored_name`], read on `disk`: by path, or beneath the root a `mirror`
+/// pass holds, by name ([`DestinationDisk`]).
+fn stored_name_on(disk: &DestinationDisk, path: &Path) -> Vec<String> {
+    let Some(found) = disk.look(path) else {
         return Vec::new();
     };
-    let listed = listed_name(path, &metadata);
-    if !listed.is_empty() || metadata.file_type().is_symlink() {
+    let listed = listed_name(disk, path, found.is_dir);
+    if !listed.is_empty() || found.is_symlink {
         return listed;
     }
-    std::fs::canonicalize(path)
-        .ok()
-        .and_then(|resolved| resolved.file_name()?.to_str().map(str::to_string))
-        .into_iter()
-        .collect()
+    disk.canonical_name(path).into_iter().collect()
 }
 
 /// cr-g3fix2-1, cr-g3fix3-1, cr-g3fix4-1: the names `path`'s parent
-/// directory lists for the entry `path` denotes — `metadata` is its own
-/// `symlink_metadata` — or none when the listing or the identity cannot be
-/// read, or nothing pairs. The filesystem's rule made the typed path
-/// resolve, so the filesystem decides the pairing, through the entry's
-/// identity ([`entry_identity`]) on every platform; no text rule
-/// reproduces every filesystem's table (APFS pairs final sigma `ς` with
-/// `σ` and NFC with NFD, NTFS upcases both sigmas alike). Runs once per
-/// typed component of an absolute exclude, when the filter is built.
-fn listed_name(path: &Path, metadata: &std::fs::Metadata) -> Vec<String> {
+/// directory lists for the entry `path` denotes — `is_dir` from its own
+/// look — or none when the listing or the identity cannot be read, or
+/// nothing pairs. The filesystem's rule made the typed path resolve, so
+/// the filesystem decides the pairing, through the entry's identity
+/// ([`entry_identity`]) on every platform; no text rule reproduces every
+/// filesystem's table (APFS pairs final sigma `ς` with `σ` and NFC with
+/// NFD, NTFS upcases both sigmas alike). Runs once per typed component of
+/// an absolute exclude, when the filter is built.
+fn listed_name(disk: &DestinationDisk, path: &Path, is_dir: bool) -> Vec<String> {
     let Some(typed) = path.file_name().and_then(|name| name.to_str()) else {
         return Vec::new();
     };
@@ -996,25 +998,155 @@ fn listed_name(path: &Path, metadata: &std::fs::Metadata) -> Vec<String> {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
-    let Ok(listing) = std::fs::read_dir(parent) else {
+    let Some(names) = disk.names(parent) else {
         return Vec::new();
     };
-    let names: Vec<String> = listing
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .collect();
     if names.iter().any(|name| name == typed) {
         return vec![typed.to_string()];
     }
-    let Some((identity, links)) = entry_identity(path) else {
+    let Some((identity, links)) = disk.identity(path) else {
         return Vec::new();
     };
     // A directory has one name; anything else may be hard-linked under
     // several in this listing.
-    let shared = !metadata.is_dir() && links > 1;
+    let shared = !is_dir && links > 1;
     paired_name(typed, &names, shared, |name| {
-        entry_identity(&parent.join(name)).is_some_and(|(entry, _)| entry == identity)
+        disk.identity(&parent.join(name))
+            .is_some_and(|(entry, _)| entry == identity)
     })
+}
+
+/// TREE_FIDELITY D10 (slice 2): where a `mirror` pass's deletion scope reads
+/// the destination's own spellings of its excluded and pruned names. By
+/// their paths, as it always did — the filter's own respelling of a source
+/// pattern, every caller with no hold, and off Unix. Or, where the pass
+/// holds its root (`mirror_delete_pass_keeping`), beneath THAT directory,
+/// by name a directory at a time, never through a link, whatever the
+/// root's path names now: what decides what may be deleted is read in the
+/// destination the deletions are made in.
+#[derive(Clone)]
+pub(crate) enum DestinationDisk {
+    ByPath,
+    #[cfg(unix)]
+    Held {
+        /// The root's path, as the pass names it: what every path asked
+        /// about lies beneath.
+        named: PathBuf,
+        held: std::sync::Arc<crate::rooted::SourceRoot>,
+        looks: std::sync::Arc<
+            parking_lot::Mutex<
+                crate::rooted::LooksBeneath<std::sync::Arc<crate::rooted::SourceRoot>>,
+            >,
+        >,
+    },
+}
+
+/// What a look at an entry of the destination says of it — the entry
+/// itself, a link being a link.
+struct OnDisk {
+    is_dir: bool,
+    is_symlink: bool,
+}
+
+impl DestinationDisk {
+    /// Where a pass with the root `held` (if any), named `named`, reads:
+    /// beneath it where there is one on Unix, by path otherwise.
+    pub(crate) fn of(
+        named: &Path,
+        held: Option<&std::sync::Arc<crate::rooted::SourceRoot>>,
+    ) -> Self {
+        #[cfg(unix)]
+        if let Some(held) = held {
+            return Self::beneath(named, std::sync::Arc::clone(held));
+        }
+        let _ = (named, held);
+        Self::ByPath
+    }
+
+    /// Reads beneath `held`, the root the pass holds, named `named`.
+    #[cfg(unix)]
+    pub(crate) fn beneath(named: &Path, held: std::sync::Arc<crate::rooted::SourceRoot>) -> Self {
+        Self::Held {
+            named: named.to_path_buf(),
+            looks: std::sync::Arc::new(parking_lot::Mutex::new(crate::rooted::LooksBeneath::of(
+                std::sync::Arc::clone(&held),
+            ))),
+            held,
+        }
+    }
+
+    /// The entry at `path`, itself (`symlink_metadata`).
+    fn look(&self, path: &Path) -> Option<OnDisk> {
+        match self {
+            Self::ByPath => std::fs::symlink_metadata(path).ok().map(|found| OnDisk {
+                is_dir: found.is_dir(),
+                is_symlink: found.file_type().is_symlink(),
+            }),
+            #[cfg(unix)]
+            Self::Held { named, looks, .. } => {
+                let found = looks.lock().look(path.strip_prefix(named).ok()?).ok()?;
+                Some(OnDisk {
+                    is_dir: found.is_dir(),
+                    is_symlink: found.is_symlink(),
+                })
+            }
+        }
+    }
+
+    /// Which entry `path` is, and how many names it has
+    /// ([`entry_identity`]).
+    fn identity(&self, path: &Path) -> Option<((u64, u64), u64)> {
+        match self {
+            Self::ByPath => entry_identity(path),
+            #[cfg(unix)]
+            Self::Held { named, looks, .. } => {
+                let found = looks.lock().look(path.strip_prefix(named).ok()?).ok()?;
+                Some(((found.dev(), found.ino()), found.nlink()))
+            }
+        }
+    }
+
+    /// The names the directory `dir` lists that are text.
+    fn names(&self, dir: &Path) -> Option<Vec<String>> {
+        match self {
+            Self::ByPath => std::fs::read_dir(dir).ok().map(|listing| {
+                listing
+                    .flatten()
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .collect()
+            }),
+            #[cfg(unix)]
+            Self::Held { named, held, .. } => {
+                let relative = if dir == Path::new(".") {
+                    Path::new("")
+                } else {
+                    dir.strip_prefix(named).ok()?
+                };
+                held.list_beneath(relative).ok().map(|listed| {
+                    listed
+                        .into_iter()
+                        .filter_map(|(name, _)| name.into_string().ok())
+                        .collect()
+                })
+            }
+        }
+    }
+
+    /// The last name of `path` as the system resolves it
+    /// (`canonicalize`): asked by path only. Beneath a hold nothing names
+    /// an entry but its directory's listing, which was asked first.
+    fn canonical_name(&self, path: &Path) -> Option<String> {
+        match self {
+            Self::ByPath => std::fs::canonicalize(path)
+                .ok()
+                .and_then(|resolved| resolved.file_name()?.to_str().map(str::to_string)),
+            #[cfg(unix)]
+            Self::Held { .. } => {
+                let _ = path;
+                None
+            }
+        }
+    }
 }
 
 /// cr-g3fix4-1: the identity of the entry `path` names — the entry itself,
@@ -1099,6 +1231,17 @@ fn paired_name(
     matches
 }
 
+/// The deletion scope at `dst_root`, read by its paths (the guards'
+/// way to [`destination_scope_on`]).
+#[cfg(test)]
+pub(crate) fn destination_scope(
+    filter: &FileFilter,
+    dst_root: &Path,
+    pruned: &[String],
+) -> FileFilter {
+    destination_scope_on(filter, dst_root, pruned, &DestinationDisk::ByPath)
+}
+
 /// cr-g3fix4-2: the mirror's deletion scope at a destination — `filter`,
 /// read where the destination is walked, with each exclude also read in
 /// the names the destination stores. The patterns came from the source
@@ -1130,23 +1273,29 @@ fn paired_name(
 /// destination walk, on the local carrier and on a destination daemon
 /// alike. Nothing changes when `files_from` is set (it bypasses the
 /// excludes) or neither an exclude nor a pruned path is given.
-pub(crate) fn destination_scope(
+///
+/// TREE_FIDELITY D10 (slice 2): each spelling is read on `disk` — beneath
+/// the root a `mirror` pass holds, by name and never through a link, where
+/// it holds one ([`DestinationDisk`]); by path where it holds none.
+pub(crate) fn destination_scope_on(
     filter: &FileFilter,
     dst_root: &Path,
     pruned: &[String],
+    disk: &DestinationDisk,
 ) -> FileFilter {
     let mut scoped = filter.clone_without_cache();
     if filter.files_from.is_some() || (filter.exclude_files.is_empty() && pruned.is_empty()) {
         return scoped;
     }
-    let pruned = resolve_pruned_on_disk(dst_root, pruned, cfg!(windows));
+    let pruned = resolve_pruned_on(disk, dst_root, pruned, cfg!(windows));
+    let stored = disk.clone();
     scoped.destination = DestinationNames::new(
         dst_root,
         &filter.exclude_files,
         cfg!(windows),
         filter.ignore_case,
-        || case_insensitive_at(dst_root),
-        Box::new(stored_name),
+        || case_insensitive_on(disk, dst_root),
+        Box::new(move |path| stored_name_on(&stored, path)),
         pruned,
     )
     .map(std::sync::Arc::new);
@@ -1214,20 +1363,31 @@ fn one_name(component: &str, windows: bool) -> bool {
 /// counterpart and costs nothing more; the others are paired through
 /// [`Listings`], so each directory involved is listed once, however many
 /// pruned entries it holds.
+#[cfg(test)]
 fn resolve_pruned_on_disk(
+    root: &Path,
+    pruned: &[String],
+    windows: bool,
+) -> std::collections::HashSet<PathBuf> {
+    resolve_pruned_on(&DestinationDisk::ByPath, root, pruned, windows)
+}
+
+/// [`resolve_pruned_on_disk`], read on `disk`.
+fn resolve_pruned_on(
+    disk: &DestinationDisk,
     root: &Path,
     pruned: &[String],
     windows: bool,
 ) -> std::collections::HashSet<PathBuf> {
     let present: Vec<String> = pruned
         .iter()
-        .filter(|path| std::fs::symlink_metadata(root.join(path)).is_ok())
+        .filter(|path| disk.look(&root.join(path)).is_some())
         .cloned()
         .collect();
     if present.is_empty() {
         return std::collections::HashSet::new();
     }
-    let mut listings = Listings::default();
+    let mut listings = Listings::on(disk);
     resolve_pruned(root, &present, windows, &mut |dir, name| {
         listings.names_in(dir, name)
     })
@@ -1237,8 +1397,8 @@ fn resolve_pruned_on_disk(
 /// listed — and its entries' identities read — at most once, so resolving
 /// every pruned entry of a large directory costs one listing, not one per
 /// entry. Kept for one resolution, then dropped.
-#[derive(Default)]
-struct Listings {
+struct Listings<'a> {
+    disk: &'a DestinationDisk,
     dirs: std::collections::HashMap<PathBuf, Listing>,
 }
 
@@ -1250,23 +1410,24 @@ struct Listing {
     by_identity: Option<std::collections::HashMap<(u64, u64), Vec<String>>>,
 }
 
-impl Listings {
+impl<'a> Listings<'a> {
+    fn on(disk: &'a DestinationDisk) -> Self {
+        Self {
+            disk,
+            dirs: std::collections::HashMap::new(),
+        }
+    }
+
     /// The names `dir` lists for the entry the destination pairs with
     /// `name`, as [`stored_name`] gives them for `dir/name`.
     fn names_in(&mut self, dir: &Path, name: &str) -> Vec<String> {
+        let disk = self.disk;
         let path = dir.join(name);
-        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+        let Some(found) = disk.look(&path) else {
             return Vec::new();
         };
         let listing = self.dirs.entry(dir.to_path_buf()).or_insert_with(|| {
-            let names: Vec<String> = std::fs::read_dir(dir)
-                .map(|listing| {
-                    listing
-                        .flatten()
-                        .filter_map(|entry| entry.file_name().into_string().ok())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let names: Vec<String> = disk.names(dir).unwrap_or_default();
             Listing {
                 exact: names.iter().cloned().collect(),
                 names,
@@ -1277,13 +1438,13 @@ impl Listings {
             return vec![name.to_string()];
         }
         let mut paired = Vec::new();
-        if let Some((identity, links)) = entry_identity(&path) {
+        if let Some((identity, links)) = disk.identity(&path) {
             let names = &listing.names;
             let by_identity = listing.by_identity.get_or_insert_with(|| {
                 let mut by_identity: std::collections::HashMap<(u64, u64), Vec<String>> =
                     std::collections::HashMap::new();
                 for listed in names {
-                    if let Some((entry, _)) = entry_identity(&dir.join(listed)) {
+                    if let Some((entry, _)) = disk.identity(&dir.join(listed)) {
                         by_identity.entry(entry).or_default().push(listed.clone());
                     }
                 }
@@ -1292,7 +1453,7 @@ impl Listings {
             if let Some(same) = by_identity.get(&identity) {
                 // A directory has one name; anything else may be
                 // hard-linked under several in this listing.
-                if !metadata.is_dir() && links > 1 {
+                if !found.is_dir && links > 1 {
                     paired = same.clone();
                     paired.sort();
                 } else {
@@ -1300,14 +1461,10 @@ impl Listings {
                 }
             }
         }
-        if !paired.is_empty() || metadata.file_type().is_symlink() {
+        if !paired.is_empty() || found.is_symlink {
             return paired;
         }
-        std::fs::canonicalize(&path)
-            .ok()
-            .and_then(|resolved| resolved.file_name()?.to_str().map(str::to_string))
-            .into_iter()
-            .collect()
+        disk.canonical_name(&path).into_iter().collect()
     }
 }
 
@@ -1997,11 +2154,20 @@ fn class_holds_a_letter(component: &str) -> bool {
 /// first because its lookup is the destination filesystem's own, even
 /// when `root` is a mount point on a parent of another kind. No name to
 /// swap: false (assumed case-sensitive).
+#[cfg(test)]
 fn case_insensitive_at(root: &Path) -> bool {
-    let probe = |path: &Path| -> Option<bool> {
-        let name = path.file_name()?.to_str()?;
-        let swapped: String = name
-            .chars()
+    case_insensitive_on(&DestinationDisk::ByPath, root)
+}
+
+/// [`case_insensitive_at`], the root's own entries read on `disk` — beneath
+/// the root a `mirror` pass holds, where it holds one. The directories
+/// ABOVE the root, asked last when none of its entries answers, are asked
+/// by their paths in every case: they are no part of the destination, and
+/// what they answer is whether the filesystem that holds the root's name
+/// folds.
+fn case_insensitive_on(disk: &DestinationDisk, root: &Path) -> bool {
+    let swapped_case = |name: &str| -> String {
+        name.chars()
             .map(|c| {
                 if c.is_ascii_lowercase() {
                     c.to_ascii_uppercase()
@@ -2009,7 +2175,11 @@ fn case_insensitive_at(root: &Path) -> bool {
                     c.to_ascii_lowercase()
                 }
             })
-            .collect();
+            .collect()
+    };
+    let probe = |path: &Path| -> Option<bool> {
+        let name = path.file_name()?.to_str()?;
+        let swapped = swapped_case(name);
         if swapped == name {
             return None;
         }
@@ -2019,13 +2189,41 @@ fn case_insensitive_at(root: &Path) -> bool {
                 .is_some_and(|(other, _)| other == identity),
         )
     };
-    if let Ok(listing) = std::fs::read_dir(root) {
-        if let Some(answer) = listing
-            .flatten()
-            .take(64)
-            .find_map(|entry| probe(&entry.path()))
-        {
-            return answer;
+    match disk {
+        DestinationDisk::ByPath => {
+            if let Ok(listing) = std::fs::read_dir(root) {
+                if let Some(answer) = listing
+                    .flatten()
+                    .take(64)
+                    .find_map(|entry| probe(&entry.path()))
+                {
+                    return answer;
+                }
+            }
+        }
+        #[cfg(unix)]
+        DestinationDisk::Held { .. } => {
+            let probe_beneath = |path: &Path| -> Option<bool> {
+                let name = path.file_name()?.to_str()?;
+                let swapped = swapped_case(name);
+                if swapped == name {
+                    return None;
+                }
+                let (identity, _) = disk.identity(path)?;
+                Some(
+                    disk.identity(&path.with_file_name(swapped))
+                        .is_some_and(|(other, _)| other == identity),
+                )
+            };
+            if let Some(names) = disk.names(root) {
+                if let Some(answer) = names
+                    .iter()
+                    .take(64)
+                    .find_map(|name| probe_beneath(&root.join(name)))
+                {
+                    return answer;
+                }
+            }
         }
     }
     root.ancestors().find_map(probe).unwrap_or(false)
@@ -4102,7 +4300,7 @@ mod tests {
         #[cfg(not(unix))]
         let tied = false;
         let insensitive = case_insensitive(dst);
-        let mut listings = Listings::default();
+        let mut listings = Listings::on(&DestinationDisk::ByPath);
         for (parent, name) in [
             ("", "Cache"),
             ("", "cache"),

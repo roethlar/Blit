@@ -487,7 +487,7 @@ impl MirrorPlanner {
 
         let mut plan = plan_from_sets(dest_root, source_set, shield_set, dest_set);
         if !filter.is_empty() {
-            keep_dirs_holding_left_out_entries(&mut plan.dirs, dest_root, &walked, filter);
+            keep_dirs_holding_left_out_entries(&mut plan.dirs, dest_root, &walked, filter, held);
         }
         Ok(plan)
     }
@@ -653,10 +653,27 @@ fn keep_dirs_holding_left_out_entries(
     dest_root: &Path,
     walked: &HashSet<PathBuf>,
     filter: &FileFilter,
+    held: Option<&crate::rooted::SourceRoot>,
 ) {
+    #[cfg(unix)]
+    let mut looks = held.map(crate::rooted::LooksBeneath::of);
+    #[cfg(not(unix))]
+    let _ = held;
     let mut kept: HashSet<PathBuf> = HashSet::new();
     for dir in dirs.iter() {
         if kept.contains(dir) {
+            continue;
+        }
+        // TREE_FIDELITY D10 (slice 2): beneath the root held, where the pass
+        // holds one.
+        #[cfg(unix)]
+        if let (Some(held), Some(looks)) = (held, looks.as_mut()) {
+            let Ok(rel) = dir.strip_prefix(dest_root) else {
+                continue;
+            };
+            if holds_left_out_beneath(held, looks, rel, dir, walked, filter) {
+                keep_with_parents(&mut kept, dir, dest_root);
+            }
             continue;
         }
         let (Ok(rel), Ok(listing)) = (dir.strip_prefix(dest_root), std::fs::read_dir(dir)) else {
@@ -681,19 +698,62 @@ fn keep_dirs_holding_left_out_entries(
             })
         });
         if holds {
-            let mut current = Some(dir.as_path());
-            while let Some(path) = current {
-                if path == dest_root || !path.starts_with(dest_root) {
-                    break;
-                }
-                if !kept.insert(path.to_path_buf()) {
-                    break;
-                }
-                current = path.parent();
-            }
+            keep_with_parents(&mut kept, dir, dest_root);
         }
     }
     dirs.retain(|dir| !kept.contains(dir));
+}
+
+/// `dir` and each directory above it, up to `dest_root`, kept.
+fn keep_with_parents(kept: &mut HashSet<PathBuf>, dir: &Path, dest_root: &Path) {
+    let mut current = Some(dir);
+    while let Some(path) = current {
+        if path == dest_root || !path.starts_with(dest_root) {
+            break;
+        }
+        if !kept.insert(path.to_path_buf()) {
+            break;
+        }
+        current = path.parent();
+    }
+}
+
+/// TREE_FIDELITY D10 (slice 2): whether the planned directory `rel` beneath
+/// the root `held` holds an entry the walk did not list and the filter
+/// leaves out — its listing read in the directory reached by name from the
+/// root held, each entry looked at by its name there, never through a link:
+/// what [`keep_dirs_holding_left_out_entries`] asks by path, of the
+/// directory the deletions are made in. `dir` is its path, for the filter.
+#[cfg(unix)]
+fn holds_left_out_beneath(
+    held: &crate::rooted::SourceRoot,
+    looks: &mut crate::rooted::LooksBeneath<&crate::rooted::SourceRoot>,
+    rel: &Path,
+    dir: &Path,
+    walked: &HashSet<PathBuf>,
+    filter: &FileFilter,
+) -> bool {
+    let Ok(listing) = held.list_beneath(rel) else {
+        return false;
+    };
+    listing.into_iter().any(|(name, kind)| {
+        let child = rel.join(&name);
+        if walked.contains(&child) {
+            return false;
+        }
+        let path = dir.join(&name);
+        let mut looked = || looks.look(&child).ok();
+        let is_dir = match kind {
+            Some(kind) => kind == crate::listing::Kind::Directory,
+            None => looked().is_some_and(|found| found.is_dir()),
+        };
+        if is_dir {
+            return !filter.allows_dir(&child, &path);
+        }
+        looked().is_some_and(|found| {
+            !filter.allows_entry(Some(&child), &path, found.len(), found.modified().ok())
+        })
+    })
 }
 
 /// Insert `path` and each of its non-empty ancestors into `set`, calling

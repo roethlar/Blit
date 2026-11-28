@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- On a disk that ignores case, `mirror` with `--exclude` looked up the
+  spelling an excluded name is stored under by the destination's path:
+  with that path given to another directory as the deleting began, the
+  excluded entry was deleted. It is read in the directory the run holds
+  (Linux and macOS).
 - What `mirror` deletes was found by reading the destination from its
   path again, though the deleting started from the directory the run
   holds: a path given to another directory in between had that one's

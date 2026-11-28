@@ -345,21 +345,36 @@ impl SourceRoot {
 
 /// TREE_FIDELITY D10 (slice 2): looks at entries beneath a held root by
 /// their names — each directory on the way opened in the one before, never
-/// through a link, and the entry looked at in the last, itself — keeping
-/// the directory last reached for the next look in it. What it finds is
-/// what lies beneath the held directory, whatever a path to it names.
+/// through a link, and the entry looked at in the last, itself. What it
+/// finds is what lies beneath the held directory, whatever a path to it
+/// names. `R` is how the root is held: borrowed, or shared (`Arc`) by a
+/// reader that outlives the borrow.
+///
+/// The directories on the way to the last entry looked at are kept, held,
+/// at most [`LooksBeneath::HOLDS`] of them from the root down: a look in a
+/// directory below them, or beside the last, opens only the names it does
+/// not share with the last look's way — one, where looks follow a walk
+/// that goes down a directory at a time.
 #[cfg(unix)]
-pub(crate) struct LooksBeneath<'a> {
-    root: &'a SourceRoot,
-    /// The directory last looked in, by its place below the root, held —
-    /// none held for the root itself.
-    parent: Option<(PathBuf, Option<std::os::unix::io::OwnedFd>)>,
+pub(crate) struct LooksBeneath<R: std::borrow::Borrow<SourceRoot>> {
+    root: R,
+    /// The directories from the root down to the one last looked in, each
+    /// by its name and held.
+    chain: Vec<(std::ffi::OsString, std::os::unix::io::OwnedFd)>,
 }
 
 #[cfg(unix)]
-impl<'a> LooksBeneath<'a> {
-    pub(crate) fn of(root: &'a SourceRoot) -> Self {
-        Self { root, parent: None }
+impl<R: std::borrow::Borrow<SourceRoot>> LooksBeneath<R> {
+    /// At most this many directories of the way are kept held — the walk's
+    /// own bound ([`crate::enumeration::WALK_HOLDS`]); a deeper way is
+    /// opened below them for each look.
+    const HOLDS: usize = crate::enumeration::WALK_HOLDS;
+
+    pub(crate) fn of(root: R) -> Self {
+        Self {
+            root,
+            chain: Vec::new(),
+        }
     }
 
     /// The entry at `relative` beneath the root, itself.
@@ -371,25 +386,39 @@ impl<'a> LooksBeneath<'a> {
         let (Some(name), Some(parent)) = (relative.file_name(), relative.parent()) else {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         };
-        let root = self.root.held_directory()?;
-        if self
-            .parent
-            .as_ref()
-            .is_none_or(|(place, _)| place.as_path() != parent)
-        {
-            self.parent = None;
-            let mut here: Option<std::os::unix::io::OwnedFd> = None;
-            for component in parent.components() {
-                let std::path::Component::Normal(step) = component else {
-                    return Err(io::Error::from(io::ErrorKind::InvalidInput));
-                };
-                let at = here.as_ref().map_or(root, |fd| fd.as_raw_fd());
-                here = Some(crate::held::search_in(at, step)?);
+        let steps: Vec<&std::ffi::OsStr> = parent
+            .components()
+            .map(|component| match component {
+                std::path::Component::Normal(step) => Ok(step),
+                _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
+            })
+            .collect::<io::Result<_>>()?;
+        let root = self.root.borrow().held_directory()?;
+        // The part of the way the last look shares is held already.
+        let shared = self
+            .chain
+            .iter()
+            .zip(&steps)
+            .take_while(|((held, _), step)| held.as_os_str() == **step)
+            .count();
+        self.chain.truncate(shared);
+        let mut below: Option<std::os::unix::io::OwnedFd> = None;
+        for step in &steps[shared..] {
+            let at = below
+                .as_ref()
+                .or(self.chain.last().map(|(_, held)| held))
+                .map_or(root, |fd| fd.as_raw_fd());
+            let reached = crate::held::search_in(at, step)?;
+            if below.is_none() && self.chain.len() < Self::HOLDS {
+                self.chain.push((step.to_os_string(), reached));
+            } else {
+                below = Some(reached);
             }
-            self.parent = Some((parent.to_path_buf(), here));
         }
-        let (_, held) = self.parent.as_ref().expect("reached just above");
-        let at = held.as_ref().map_or(root, |fd| fd.as_raw_fd());
+        let at = below
+            .as_ref()
+            .or(self.chain.last().map(|(_, held)| held))
+            .map_or(root, |fd| fd.as_raw_fd());
         crate::held::stat_in(at, name)
             .map(|found| crate::enumeration::EntryMetadata::of_stat(&found))
     }
@@ -399,6 +428,56 @@ impl<'a> LooksBeneath<'a> {
         self.look(relative)
             .ok()
             .map(|found| (found.dev(), found.ino()))
+    }
+
+    /// How many directories of the way it holds now (for the guards).
+    #[cfg(test)]
+    pub(crate) fn held_now(&self) -> usize {
+        self.chain.len()
+    }
+}
+
+#[cfg(unix)]
+impl SourceRoot {
+    /// TREE_FIDELITY D10 (slice 2): the names the directory at `relative`
+    /// beneath the root lists (up to an error the listing meets), each with
+    /// its kind where the listing says —
+    /// the directory reached a name at a time from the root held, never
+    /// through a link on the way or at its own name; the root itself for
+    /// an empty `relative`.
+    pub(crate) fn list_beneath(
+        &self,
+        relative: &Path,
+    ) -> io::Result<Vec<(std::ffi::OsString, Option<crate::listing::Kind>)>> {
+        use std::os::unix::io::AsRawFd as _;
+        let root = self.held_directory()?;
+        let names: Vec<&std::ffi::OsStr> = relative
+            .components()
+            .map(|component| match component {
+                std::path::Component::Normal(name) => Ok(name),
+                _ => Err(io::Error::from(io::ErrorKind::InvalidInput)),
+            })
+            .collect::<io::Result<_>>()?;
+        let path = self.path.join(relative);
+        let mut listing = match names.split_last() {
+            None => crate::held::Directory::of_held_root(root, path)?,
+            Some((last, on_the_way)) => {
+                let mut here: Option<std::os::unix::io::OwnedFd> = None;
+                for name in on_the_way {
+                    let at = here.as_ref().map_or(root, |fd| fd.as_raw_fd());
+                    here = Some(crate::held::search_in(at, name)?);
+                }
+                let at = here.as_ref().map_or(root, |fd| fd.as_raw_fd());
+                crate::held::Directory::named_in(at, last, path)?
+            }
+        };
+        // What the listing gave before any error it met, as a listing by
+        // path read whole gives what it could (`read_dir(…).flatten()`).
+        let mut listed = Vec::new();
+        while let Some(Ok(entry)) = listing.next_entry() {
+            listed.push((entry.name().to_os_string(), entry.kind()));
+        }
+        Ok(listed)
     }
 }
 
@@ -640,6 +719,80 @@ mod tests {
             "nothing is looked at through a link: {through:?}"
         );
         assert_eq!(looks.identity(Path::new("away/sub/file")), None);
+    }
+
+    /// TREE_FIDELITY D10 (slice 2): looks that follow a walk down a tree
+    /// deeper than the directories they keep held answer each entry
+    /// rightly — the same as a look by its path — and never hold more than
+    /// their bound.
+    #[test]
+    fn looks_beneath_a_hold_keep_their_way_within_a_bound() {
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let mut here = top.clone();
+        let mut places = Vec::new();
+        for level in 0..(LooksBeneath::<&SourceRoot>::HOLDS + 6) {
+            for sibling in ["a", "z"] {
+                std::fs::create_dir_all(here.join(format!("{sibling}{level}"))).unwrap();
+                std::fs::write(here.join(format!("{sibling}{level}/f")), vec![b'x'; level])
+                    .unwrap();
+                places.push(here.join(format!("{sibling}{level}/f")));
+            }
+            here = here.join(format!("a{level}"));
+        }
+        let hold = std::os::unix::io::OwnedFd::from(std::fs::File::open(&top).unwrap());
+        let root = SourceRoot::held_beneath(&top, &hold, Path::new("")).unwrap();
+        let mut looks = LooksBeneath::of(&root);
+        for place in places.iter().chain(places.iter().rev()) {
+            let relative = place.strip_prefix(&top).unwrap();
+            let found = looks.look(relative).expect("looked at");
+            assert_eq!(
+                found.len(),
+                std::fs::symlink_metadata(place).unwrap().len(),
+                "{relative:?}"
+            );
+            assert!(
+                looks.held_now() <= LooksBeneath::<&SourceRoot>::HOLDS,
+                "{relative:?}: {} held",
+                looks.held_now()
+            );
+        }
+    }
+
+    /// TREE_FIDELITY D10 (slice 2): a listing beneath a hold is of the
+    /// directory at the name, never of what a link standing there points
+    /// to; and a look at a name that is a link sees the link itself.
+    #[test]
+    fn a_listing_or_a_look_beneath_a_hold_is_never_through_a_link_at_its_name() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let top = tmp.path().canonicalize().unwrap();
+        let (held_at, outside) = (top.join("held"), top.join("outside"));
+        std::fs::create_dir_all(held_at.join("real")).unwrap();
+        std::fs::write(held_at.join("real/inside"), b"inside").unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), b"outside").unwrap();
+        symlink(&outside, held_at.join("away")).unwrap();
+        let hold = std::os::unix::io::OwnedFd::from(std::fs::File::open(&held_at).unwrap());
+        let root = SourceRoot::held_beneath(&held_at, &hold, Path::new("")).unwrap();
+        let names = |listed: Vec<(std::ffi::OsString, Option<crate::listing::Kind>)>| {
+            listed
+                .into_iter()
+                .map(|(name, _)| name.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(root.list_beneath(Path::new("real")).unwrap()),
+            ["inside"]
+        );
+        let through = root.list_beneath(Path::new("away")).map(names);
+        assert!(
+            through.is_err(),
+            "a link at the name is not listed through: {through:?}"
+        );
+        let mut looks = LooksBeneath::of(&root);
+        let link = looks.look(Path::new("away")).expect("the link itself");
+        assert!(link.is_symlink(), "a look sees the link, not its target");
     }
     use std::os::unix::fs::symlink;
 
