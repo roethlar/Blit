@@ -15,6 +15,26 @@ A trailing slash on SRC means \"copy the contents\". Without one, the basename i
 appended when DEST is (or ends in) a directory; otherwise DEST is the exact
 target path. See blit(1) for the full table.";
 
+/// TRANSFER_RULINGS T5 (AC-7): which files a transfer sends, in the `--help`
+/// of `copy` and `mirror` — the default comparison and what a destination of
+/// coarser times means for it (T1), two names that are one file at the
+/// destination (T2), and a destination name that is a link, with
+/// `--resume`'s difference. The manual says each in full.
+const WHICH_FILES_HELP: &str = "\
+WHICH FILES ARE SENT:
+  A file is sent when the destination has no file of its name, or one of
+  another size, or one of the same size whose modification time differs,
+  counted in whole seconds - older or newer. Otherwise it is up to date, and
+  neither file is read. (A destination that keeps coarser times, as FAT does,
+  has such files sent again on every run: use --size-only there.)
+  Two source names that are one file at the destination - A and a on a disk
+  that ignores case, or two hard links to one file there - are written once:
+  the other is reported as not copied, and the exit status is 2.
+  A destination name that is a hard link, or a link to a place inside the
+  destination, is written through: the other name shows the new contents.
+  With --resume, on Linux and macOS, a file that has a second name is
+  replaced by a fresh file instead. See blit(1).";
+
 /// EXCLUDE_CASE_MATCHING slice 4 (AC-7, AC-10): how a pattern is read, in
 /// the `--help` of the verbs that take patterns — `copy`, `mirror` and
 /// `check`; `move` takes none and is not shown it.
@@ -79,7 +99,7 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Commands {
     /// Copy files between local and/or remote locations (rsync-style slash semantics)
-    #[command(after_long_help = format!("{PATH_SEMANTICS_HELP}\n\n{PATTERN_HELP}"))]
+    #[command(after_long_help = format!("{PATH_SEMANTICS_HELP}\n\n{WHICH_FILES_HELP}\n\n{PATTERN_HELP}"))]
     Copy(TransferArgs),
     /// Mirror a directory, deleting extraneous files at destination (rsync-style slash semantics)
     // mirror-list-deletes-unlisted: `mirror` takes no `--files-from` — a
@@ -87,7 +107,7 @@ pub enum Commands {
     // refuses it by name (`transfers::reject_mirror_list`); its help does
     // not offer it. It still parses, which is what lets the refusal say why
     // and what to use instead.
-    #[command(after_long_help = format!("{PATH_SEMANTICS_HELP}\n\n{PATTERN_HELP}"))]
+    #[command(after_long_help = format!("{PATH_SEMANTICS_HELP}\n\n{WHICH_FILES_HELP}\n\n{PATTERN_HELP}"))]
     #[command(mut_arg("files_from", |arg| arg.hide(true)))]
     Mirror(TransferArgs),
     /// Move files (copy, then remove from the source what was carried; rsync-style slash semantics)
@@ -478,7 +498,10 @@ pub struct TransferArgs {
     /// Transfer all files unconditionally, ignoring size and modification time
     #[arg(long, conflicts_with_all = ["checksum", "size_only"], help_heading = "Comparison")]
     pub ignore_times: bool,
-    /// Skip files that already exist on the destination (regardless of differences)
+    /// Skip files that already exist on the destination (regardless of
+    /// differences). A write that fails under it removes the partial file it
+    /// made, so a retry starts that file again; a partial that cannot be
+    /// removed is kept, and the file is reported as not copied
     #[arg(long, conflicts_with = "force", help_heading = "Comparison")]
     pub ignore_existing: bool,
     /// Transfer every file, whatever the destination already holds
@@ -1204,6 +1227,37 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .collect()
+    }
+
+    /// TRANSFER_RULINGS T5 (AC-7): the help of `copy` and `mirror` says when
+    /// a file is up to date, with what a destination of coarser times means
+    /// (T1); what becomes of two names that are one file there (T2); that a
+    /// destination name which is a link is written through, and `--resume`'s
+    /// difference; and `--ignore-existing` says both ends of a failed write.
+    /// `move` takes no comparison option and is not shown the section.
+    #[test]
+    fn the_help_says_which_files_are_sent() {
+        for verb in ["copy", "mirror"] {
+            let help = rendered_help(verb, true);
+            for said in [
+                "WHICH FILES ARE SENT:",
+                "counted in whole seconds - older or newer",
+                "use --size-only there",
+                "the other is reported as not copied, and the exit status is 2",
+                "is written through: the other name shows the new contents",
+                "With --resume, on Linux and macOS, a file that has a second name",
+                "removes the partial file it",
+                "is kept, and the file is reported as not copied",
+            ] {
+                assert!(help.contains(said), "{verb} --help lacks {said:?}:\n{help}");
+            }
+            let short = rendered_help(verb, false);
+            assert!(
+                !short.contains("WHICH FILES ARE SENT"),
+                "{verb} -h stays short:\n{short}"
+            );
+        }
+        assert!(!rendered_help("move", true).contains("WHICH FILES ARE SENT"));
     }
 
     fn rendered_help(verb: &str, long: bool) -> String {

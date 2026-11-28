@@ -765,9 +765,13 @@ At the destination:
   same way. The DESTINATION argument itself may be a link to a directory.
 - A write that fails removes the file it was writing; no half-written file
   is left (except under `--resume`, above). Under `--ignore-existing` a
-  write that fails removes the partial file it made. Without
-  `--ignore-existing`, when the write was replacing an older file of that
-  name, the older file is gone too.
+  write that fails removes the partial file it made, with `--resume` too:
+  a retry starts that file again. Where the partial could not be removed,
+  it is kept and the file is reported as not copied (`an incomplete copy
+  was left at the destination`); a retry keeps what stands there, and
+  copies the file once nothing does. Without `--ignore-existing`, when the
+  write was replacing an older file of that name, the older file is gone
+  too.
 - A write that fails for one file — a limit on one file's size, say —
   fails that file: the rest of the transfer goes on, and a retry pass tries
   it again.

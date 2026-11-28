@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- `copy --help` and `mirror --help` say which files are sent — the default
+  comparison, two names that are one file at the destination, a
+  destination name that is a link — and the manual says what is left when
+  a write fails under `--ignore-existing` and its partial cannot be
+  removed.
 - `--resume` hashed all of what stood at the destination before anything
   was sent — and where that was not the file's, sent everything anyway. It
   now compares a window at a time and stops where a window is not the
