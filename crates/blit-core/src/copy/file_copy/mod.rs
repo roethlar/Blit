@@ -1,6 +1,8 @@
 mod clone;
 mod metadata;
 mod mmap;
+#[cfg(unix)]
+mod parents;
 pub mod resume;
 
 pub use mmap::mmap_copy_file;
@@ -355,24 +357,25 @@ fn create_regular_with(
 ) -> std::io::Result<File> {
     use std::os::unix::fs::MetadataExt as _;
     let (file, made) = acquire_to_write(dst, within)?;
-    // Which file was made, taken before anything else is asked of it: the
-    // look below may be what fails.
+    // Which file was made, and what it is, from one look at what was opened
+    // (TREE_FIDELITY slice 2: one call, where there were two of the same
+    // handle): which file it is is had before the look is judged, which may
+    // be what fails.
+    let found = file.metadata();
     let mine = made
         .as_ref()
-        .and_then(|_| file.metadata().ok())
-        .map(|found| identity_of(&found));
-    let looked = create_look_fault(dst)
-        .and_then(|()| file.metadata())
-        .and_then(|found| {
-            if found.is_file() {
-                Ok(found)
-            } else {
-                Err(std::io::Error::other(format!(
-                    "{} is not a regular file",
-                    dst.display()
-                )))
-            }
-        });
+        .and_then(|_| found.as_ref().ok())
+        .map(identity_of);
+    let looked = create_look_fault(dst).and(found).and_then(|found| {
+        if found.is_file() {
+            Ok(found)
+        } else {
+            Err(std::io::Error::other(format!(
+                "{} is not a regular file",
+                dst.display()
+            )))
+        }
+    });
     if let Ok(found) = &looked {
         // TRANSFER_RULINGS T2: claimed first, from this look. Held by
         // another name, it is that name's — left exactly as it is. And (a
@@ -516,14 +519,11 @@ impl MadeAt {
 /// name, not found, and the file it names never made.
 #[cfg(unix)]
 fn a_link_at(dst: &Path, within: Option<&Within>) -> bool {
-    #[cfg(target_os = "linux")]
     if let Some(within) = within {
         if let Some(resolved) = resume::resolve_beneath(within, dst, false) {
             return resolved.is_ok_and(|resolved| resolved.is_link());
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = within;
     std::fs::symlink_metadata(dst).is_ok_and(|there| there.file_type().is_symlink())
 }
 
@@ -585,11 +585,20 @@ fn acquire_to_write(
 
 /// cr-ecm37-1: a transfer's destination root as the transfer holds it — its
 /// canonical path, for every check made by path; the name the transfer gave
-/// it; and, on Linux, the directory itself, held open from the transfer's
+/// it; and, on Unix, the directory itself, held open from the transfer's
 /// start, that every open and every directory made beneath it starts from.
 /// Held by its name for each thread, a worker of a later transfer wrote into
 /// the directory an earlier one had held, another having since taken its
 /// name.
+///
+/// TREE_FIDELITY D5 (slice 2): held on every Unix — off Linux too, where the
+/// kernel has no walk beneath a directory (`openat2`) and every entry is
+/// reached from the root a name at a time, never through a link that leads
+/// out; and with it, there and wherever the kernel cannot walk so, the
+/// parents its entries are in, held for the run (`parents`): the next entry
+/// in a directory reached is opened by its name there. Off Linux, opens and
+/// the making of directories went by the name, and a link come onto the way
+/// between a writer's check and its write was followed.
 #[derive(Debug)]
 pub struct Within {
     path: std::path::PathBuf,
@@ -597,8 +606,10 @@ pub struct Within {
     /// `path` — the part of it not yet made, where `path` is its deepest
     /// made ancestor.
     named: Option<(std::path::PathBuf, std::path::PathBuf)>,
-    #[cfg(target_os = "linux")]
-    held: Option<std::os::unix::io::OwnedFd>,
+    #[cfg(unix)]
+    held: Option<std::sync::Arc<std::os::unix::io::OwnedFd>>,
+    #[cfg(unix)]
+    parents: parents::Parents,
 }
 
 impl Within {
@@ -606,9 +617,28 @@ impl Within {
     pub fn hold(root: impl Into<std::path::PathBuf>) -> Self {
         let path = root.into();
         Self {
-            #[cfg(target_os = "linux")]
-            held: hold_directory(&path),
+            #[cfg(unix)]
+            held: hold_directory(&path).map(std::sync::Arc::new),
+            #[cfg(unix)]
+            parents: parents::Parents::default(),
             path,
+            named: None,
+        }
+    }
+
+    /// TREE_FIDELITY D12 (slice 2): `root` (canonical) as `directory` holds
+    /// it — reached by whoever opened it (a daemon, from its module's root
+    /// by descriptor, never through a link), and never looked up again by
+    /// its path.
+    #[cfg(unix)]
+    pub fn held(
+        root: impl Into<std::path::PathBuf>,
+        directory: std::os::unix::io::OwnedFd,
+    ) -> Self {
+        Self {
+            held: Some(std::sync::Arc::new(directory)),
+            parents: parents::Parents::default(),
+            path: root.into(),
             named: None,
         }
     }
@@ -629,12 +659,25 @@ impl Within {
         &self.path
     }
 
+    /// This root's held parents bounded at `most` (for the guards).
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_parents_bound(mut self, most: usize) -> Self {
+        self.parents = parents::Parents::bounded(most);
+        self
+    }
+
+    /// How many parents this root holds now (for the guards).
+    #[cfg(all(test, unix))]
+    pub(crate) fn parents_held(&self) -> usize {
+        self.parents.len()
+    }
+
     /// Where `at` lies beneath the root by its path alone — beneath the name
     /// the transfer gave its root, or beneath the canonical root — or `None`
     /// where it lies beneath neither so. Nothing is looked up, and nothing
     /// remembered: what the path names is the kernel's to find, from the
     /// root held.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn place(&self, at: &Path) -> Option<std::path::PathBuf> {
         if let Some((named, tail)) = &self.named {
             if let Ok(beneath) = at.strip_prefix(named) {
@@ -647,30 +690,75 @@ impl Within {
         }
         at.strip_prefix(&self.path).ok().map(Path::to_path_buf)
     }
+
+    /// `place`, beneath the root held, opened by the kernel's own walk
+    /// ([`openat2_beneath`]) — or `ENOSYS` where there is no such walk to be
+    /// had: off Linux, and wherever it is switched off ([`kernel_walk_off`]).
+    #[cfg(unix)]
+    fn kernel_open(
+        &self,
+        place: &Path,
+        flags: libc::c_int,
+        mode: u64,
+    ) -> std::io::Result<std::os::unix::io::OwnedFd> {
+        use std::os::unix::io::AsRawFd as _;
+        let Some(held) = self.held.as_ref() else {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR));
+        };
+        if kernel_walk_off(&self.path) {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSYS));
+        }
+        openat2_beneath(held.as_raw_fd(), place, flags, mode)
+    }
+}
+
+/// Whether an answer from the kernel's walk says only that there is no such
+/// walk here — no `openat2` (a kernel before 5.6, or a filter that refuses
+/// it), or none at all (off Linux).
+#[cfg(unix)]
+fn no_kernel_walk(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(libc::ENOSYS) | Some(libc::EPERM))
+}
+
+/// TREE_FIDELITY slice 2: whether opens beneath the root at `_root` go
+/// without the kernel's walk — always off Linux, which has none; in a build
+/// made with `BLIT_DIAG_NO_OPENAT2` set (a diagnostic build, for measuring
+/// what a system without it pays; no option of a shipped build); and, under
+/// test, where a guard switches it off ([`NO_OPENAT2`], this thread's;
+/// [`no_openat2_beneath`], every thread's opens beneath a path).
+#[cfg(unix)]
+pub(crate) fn kernel_walk_off(_root: &Path) -> bool {
+    let off = cfg!(not(target_os = "linux")) || option_env!("BLIT_DIAG_NO_OPENAT2").is_some();
+    #[cfg(all(test, target_os = "linux"))]
+    let off = off
+        || NO_OPENAT2.with(std::cell::Cell::get)
+        || NO_OPENAT2_BENEATH
+            .lock()
+            .is_ok_and(|beneath| beneath.iter().any(|under| _root.starts_with(under)));
+    off
 }
 
 /// One of the opener's two opens of `dst` to write it, without waiting:
 /// `make`, by a creation that fails if the name is taken; else what has the
-/// name. cr-ecm36-1, cr-ecm37-1: with a root, on Linux, made beneath the
-/// root the transfer holds — the kernel's own walk from it refusing any way
+/// name. cr-ecm36-1, cr-ecm37-1: with a root, made beneath the root the
+/// transfer holds — on Linux the kernel's own walk from it refusing any way
 /// out (`openat2`, `RESOLVE_BENEATH`): a directory on the way replaced by a
 /// link out since cannot lead the open out. Where the kernel cannot walk so
-/// (no `openat2`), or sees a way out that may lead back in (an absolute
-/// link), by the destination's own resolution, its directory held. Without
-/// a root, and off Linux, by the name.
+/// (off Linux, no `openat2`), or sees a way out that may lead back in (an
+/// absolute link), by the destination's own resolution, its directory held
+/// — TREE_FIDELITY D5: off Linux, the parent held for the run, and the name
+/// opened in it. Without a root, by the name.
 #[cfg(unix)]
 pub fn open_to_write(dst: &Path, within: Option<&Within>, make: bool) -> std::io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    #[cfg(target_os = "linux")]
+    before_a_write_opens(dst);
     if let Some(within) = within {
         match open_beneath(dst, within, make) {
             Beneath::Opened(opened) => return opened,
-            Beneath::Resolve => return open_resolved(dst, within, make),
+            Beneath::Resolve => return open_resolved(dst, within, make, true),
             Beneath::ByName => {}
         }
     }
-    #[cfg(not(target_os = "linux"))]
-    let _ = within;
     let mut open = std::fs::OpenOptions::new();
     open.write(true).custom_flags(libc::O_NONBLOCK);
     if make {
@@ -679,25 +767,97 @@ pub fn open_to_write(dst: &Path, within: Option<&Within>, make: bool) -> std::io
     open.open(dst)
 }
 
+#[cfg(all(test, unix))]
+pub(crate) type BeforeAWriteOpens = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
+/// Test seam (TREE_FIDELITY slice 2): hooks run just before a writer opens
+/// an entry it checked — after its check, before its act — each keyed by a
+/// path the entry's starts with, on whatever thread the write runs.
+/// Production never sets it.
+#[cfg(all(test, unix))]
+pub(crate) static BEFORE_A_WRITE_OPENS: std::sync::Mutex<
+    Vec<(std::path::PathBuf, BeforeAWriteOpens)>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn before_a_write_opens(_dst: &Path) {
+    #[cfg(test)]
+    {
+        let hooks: Vec<BeforeAWriteOpens> = BEFORE_A_WRITE_OPENS
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(under, _)| _dst.starts_with(under))
+                    .map(|(_, hook)| std::sync::Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(_dst);
+        }
+    }
+}
+
+/// Test helper (TREE_FIDELITY slice 2): before the first open of an entry
+/// beneath `root/name` — after its writer's check — that directory is
+/// exchanged for a link to `to` (moved aside to `root/name.saved`): the race
+/// the held parent closes, made certain.
+#[cfg(all(test, unix))]
+pub(crate) fn exchange_for_a_link_before_the_write_opens(
+    root: &Path,
+    name: &str,
+    to: &Path,
+) -> impl Drop {
+    struct Cleared(std::path::PathBuf);
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            if let Ok(mut hooks) = BEFORE_A_WRITE_OPENS.lock() {
+                hooks.retain(|(under, _)| under != &self.0);
+            }
+        }
+    }
+    let (at, saved, to) = (
+        root.join(name),
+        root.join(format!("{name}.saved")),
+        to.to_path_buf(),
+    );
+    let hook_at = at.clone();
+    // Once, however many writers meet it at once: each waits until the link
+    // stands.
+    let once = std::sync::Once::new();
+    BEFORE_A_WRITE_OPENS.lock().expect("write seams").push((
+        at.clone(),
+        std::sync::Arc::new(move |_: &Path| {
+            once.call_once(|| {
+                if std::fs::symlink_metadata(&hook_at).is_ok_and(|found| found.is_dir()) {
+                    std::fs::rename(&hook_at, &saved).expect("move the directory aside");
+                    std::os::unix::fs::symlink(&to, &hook_at).expect("a link in its place");
+                }
+            });
+        }),
+    ));
+    Cleared(at)
+}
+
 /// How an open beneath the root went.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 enum Beneath {
     /// Opened, or refused, beneath it.
     Opened(std::io::Result<File>),
     /// The kernel cannot open beneath it here: by the destination's own
-    /// resolution.
+    /// resolution, the parent held.
     Resolve,
     /// No directory is held — a destination that is one file: by the name.
     ByName,
 }
 
 /// [`open_to_write`] beneath the root `within` holds.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn open_beneath(dst: &Path, within: &Within, make: bool) -> Beneath {
-    use std::os::unix::io::AsRawFd as _;
-    let Some(held) = within.held.as_ref() else {
+    if within.held.is_none() {
         return Beneath::ByName;
-    };
+    }
     // cr-ecm39-5: a name written as a directory — a `/` after it — is no
     // file, as the name itself says to the system: its place found from the
     // root by its names alone, the `/` was lost and a regular file made.
@@ -738,26 +898,19 @@ fn open_beneath(dst: &Path, within: &Within, make: bool) -> Beneath {
     if make {
         flags |= libc::O_CREAT | libc::O_EXCL;
     }
-    match openat2_beneath(
-        held.as_raw_fd(),
-        &place,
-        flags,
-        if make { 0o666 } else { 0 },
-    ) {
+    match within.kernel_open(&place, flags, if make { 0o666 } else { 0 }) {
         Ok(opened) => Beneath::Opened(Ok(File::from(opened))),
-        Err(error) => match error.raw_os_error() {
-            // No `openat2` here (a kernel before 5.6, or a filter that
-            // refuses it).
-            Some(libc::ENOSYS) | Some(libc::EPERM) => Beneath::Resolve,
-            // cr-ecm37-4: a way out, as the kernel sees every absolute link —
-            // one that leads back into the destination among them: opened
-            // where the destination's own resolution finds it within, and
-            // refused where that leads out. Refused outright, an absolute
-            // link to a file within the destination failed a copy it had
-            // always taken.
-            Some(libc::EXDEV) => Beneath::Opened(open_resolved(dst, within, make)),
-            _ => Beneath::Opened(Err(error)),
-        },
+        Err(error) if no_kernel_walk(&error) => Beneath::Resolve,
+        // cr-ecm37-4: a way out, as the kernel sees every absolute link —
+        // one that leads back into the destination among them: opened
+        // where the destination's own resolution finds it within, and
+        // refused where that leads out. Refused outright, an absolute
+        // link to a file within the destination failed a copy it had
+        // always taken.
+        Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+            Beneath::Opened(open_resolved(dst, within, make, false))
+        }
+        Err(error) => Beneath::Opened(Err(error)),
     }
 }
 
@@ -767,23 +920,45 @@ fn open_beneath(dst: &Path, within: &Within, make: bool) -> Beneath {
 /// name in the directory reached, never through a link. To be made, the name
 /// itself is not followed: what stands there, a link among them, fails the
 /// creation.
-#[cfg(target_os = "linux")]
-fn open_resolved(dst: &Path, within: &Within, make: bool) -> std::io::Result<File> {
+///
+/// TREE_FIDELITY D5 (slice 2): where the kernel cannot walk beneath the root
+/// at all (`held_parents`), the directory the name is in is first had as the
+/// run holds it ([`resume::held_parent_of`]) and the name opened there, never
+/// through a link; only a link AT the name, to be followed, takes the
+/// resolution's whole walk.
+#[cfg(unix)]
+fn open_resolved(
+    dst: &Path,
+    within: &Within,
+    make: bool,
+    held_parents: bool,
+) -> std::io::Result<File> {
+    let mut flags = libc::O_WRONLY | libc::O_NONBLOCK;
+    if make {
+        flags |= libc::O_CREAT | libc::O_EXCL;
+    }
+    let mode = if make { 0o666 } else { 0 };
+    if held_parents {
+        if let Some(Ok(resolved)) = resume::held_parent_of(within, dst) {
+            match resolved.open_as(flags, mode) {
+                // A link at the name: followed, below, as the resolution
+                // follows one.
+                Err(error) if !make && error.raw_os_error() == Some(libc::ELOOP) => {}
+                opened => return opened,
+            }
+        }
+    }
     let resolved = match resume::resolve_beneath(within, dst, !make) {
         Some(resolved) => resolved?,
         None => resume::resolve_by_path(dst, Some(within.path()), !make)
             .map_err(resume::system_error)?,
     };
-    let mut flags = libc::O_WRONLY | libc::O_NONBLOCK;
-    if make {
-        flags |= libc::O_CREAT | libc::O_EXCL;
-    }
-    resolved.open_as(flags, if make { 0o666 } else { 0 })
+    resolved.open_as(flags, mode)
 }
 
-/// A directory held to be walked from (`O_PATH`), or `None` where it cannot
-/// be: a root that is one file.
-#[cfg(target_os = "linux")]
+/// A directory held to be walked from (to be searched: `O_PATH` on Linux),
+/// or `None` where it cannot be: a root that is one file.
+#[cfg(unix)]
 fn hold_directory(path: &Path) -> Option<std::os::unix::io::OwnedFd> {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::{FromRawFd as _, OwnedFd};
@@ -792,7 +967,7 @@ fn hold_directory(path: &Path) -> Option<std::os::unix::io::OwnedFd> {
     let fd = unsafe {
         libc::open(
             name.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            crate::held::TO_SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -807,6 +982,35 @@ thread_local! {
     /// Test seam (cr-ecm37-1): this thread's opens beneath a root are told
     /// the kernel has no `openat2`. Production never sets it.
     pub(crate) static NO_OPENAT2: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test seam (TREE_FIDELITY slice 2): every thread's opens beneath a root
+/// at or below one of these paths are told the kernel has no `openat2` — a
+/// whole session's, its workers' among them, for a guard to run as a system
+/// without it runs. Production never sets it.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) static NO_OPENAT2_BENEATH: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Switch the kernel's walk off for every open beneath `under` while the
+/// guard lives ([`NO_OPENAT2_BENEATH`]).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn no_openat2_beneath(under: &Path) -> impl Drop {
+    struct Cleared(std::path::PathBuf);
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            if let Ok(mut beneath) = NO_OPENAT2_BENEATH.lock() {
+                beneath.retain(|at| at != &self.0);
+            }
+        }
+    }
+    // Canonical, as every root held is named.
+    let under = std::fs::canonicalize(under).unwrap_or_else(|_| under.to_path_buf());
+    NO_OPENAT2_BENEATH
+        .lock()
+        .expect("no-openat2 seams")
+        .push(under.clone());
+    Cleared(under)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -847,6 +1051,18 @@ fn openat2_beneath(
         mode,
         libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS,
     )
+}
+
+/// Off Linux there is no walk by the kernel beneath a directory: always the
+/// answer that says so.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn openat2_beneath(
+    _directory: std::os::unix::io::RawFd,
+    _place: &Path,
+    _flags: libc::c_int,
+    _mode: u64,
+) -> std::io::Result<std::os::unix::io::OwnedFd> {
+    Err(std::io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
 /// [`openat2_beneath`], the kernel's walk held to `resolve`
@@ -916,55 +1132,51 @@ pub(crate) fn openat2_resolving(
 }
 
 /// cr-ecm37-1: `directory` and every directory above it that is missing,
-/// made. With a root, on Linux, beneath the root the transfer holds: each
+/// made. With a root, beneath the root the transfer holds: on Linux each
 /// directory found from the root by the kernel's own walk, which refuses
 /// any way out, and each missing one made in the one found above it. By its
 /// name, a directory on the way that had become a link out of the
 /// destination had the missing ones made outside it. Where the kernel
-/// cannot walk so, by the name, the part of it that stands first found
-/// within the root. Without a root, and off Linux, by the name.
+/// cannot walk so — off Linux, TREE_FIDELITY D5 — from the root held a name
+/// at a time, each missing one made in the one above it (`mkdirat`), and
+/// the one made held for the run's files in it. Without a root, by the name.
 pub fn create_dirs_within(directory: &Path, within: Option<&Within>) -> std::io::Result<()> {
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let Some(within) = within {
         return make_beneath(directory, within);
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(unix))]
     let _ = within;
     std::fs::create_dir_all(directory)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn make_beneath(directory: &Path, within: &Within) -> std::io::Result<()> {
-    use std::os::unix::io::AsRawFd as _;
-    let (Some(held), Some(place)) = (within.held.as_ref(), within.place(directory)) else {
+    let (Some(_), Some(place)) = (within.held.as_ref(), within.place(directory)) else {
         return made_by_name_within(directory, within);
     };
     if place.as_os_str().is_empty() {
         return Ok(());
     }
     // There already, as the common case is: one walk, by the kernel.
-    if openat2_beneath(
-        held.as_raw_fd(),
-        &place,
-        libc::O_PATH | libc::O_DIRECTORY,
-        0,
-    )
-    .is_ok()
-    {
-        return Ok(());
-    }
+    let held_parents =
+        match within.kernel_open(&place, crate::held::TO_SEARCH | libc::O_DIRECTORY, 0) {
+            Ok(_) => return Ok(()),
+            Err(error) => no_kernel_walk(&error),
+        };
     // cr-ecm38-2: else from the root held, one name at a time — links walked
     // within it, the missing made in the one found above them — whether the
     // kernel cannot walk beneath it (no `openat2`), or sees a link it cannot
     // follow so. By the name, the fallback made them in whatever had taken
-    // the root's name since.
-    resume::make_dirs_beneath(within, &place, directory)
+    // the root's name since. TREE_FIDELITY D5: where it cannot walk at all,
+    // one the run holds already is there, and one made is held.
+    resume::make_dirs_beneath(within, &place, directory, held_parents)
 }
 
 /// `directory` made by its name, once the part of it that stands is found
 /// within the root — or above it, on the way to it: the directory that
 /// holds a destination that is one file is no way out of it.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn made_by_name_within(directory: &Path, within: &Within) -> std::io::Result<()> {
     let mut standing = directory;
     loop {
@@ -2921,5 +3133,193 @@ mod fallback_tests {
             "after clonefile EEXIST, fcopyfile must handle the copy (clone_succeeded), \
              not the buffered tail"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod held_parent_tests {
+    //! TREE_FIDELITY D5 (slice 2): a destination's writers open, make and
+    //! look beneath the root they hold — on every Unix, by the kernel's walk
+    //! where there is one (Linux) and a name at a time where there is none
+    //! (macOS; Linux without `openat2`), the parents of what they write held
+    //! for the run.
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// Each way of reaching a place beneath the root: the kernel's walk
+    /// (Linux), and a name at a time — the only way off Linux, Linux's
+    /// without `openat2`.
+    fn each_way(mut check: impl FnMut(&str)) {
+        #[cfg(target_os = "linux")]
+        check("by the kernel's walk");
+        #[cfg(target_os = "linux")]
+        super::NO_OPENAT2.with(|no| no.set(true));
+        check("a name at a time");
+        #[cfg(target_os = "linux")]
+        super::NO_OPENAT2.with(|no| no.set(false));
+    }
+
+    /// A destination root `dst` (canonical) and, beside it, `outside`.
+    fn tree() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("dst")).unwrap();
+        std::fs::create_dir_all(dir.path().join("outside")).unwrap();
+        let root = std::fs::canonicalize(dir.path().join("dst")).unwrap();
+        let outside = std::fs::canonicalize(dir.path().join("outside")).unwrap();
+        (dir, root, outside)
+    }
+
+    /// The race the held parent closes: a writer's directory, made and held,
+    /// then exchanged for a link out of the destination before the next file
+    /// in it is opened. Nothing is written outside — and nothing in the
+    /// directory exchanged away either, for the place no longer leads there.
+    /// Beside it, nothing exchanged, the file lands.
+    #[test]
+    fn a_directory_exchanged_for_a_link_after_it_was_held_is_not_written_through() {
+        each_way(|way| {
+            let (_dir, root, outside) = tree();
+            let within = Within::hold(&root);
+            create_dirs_within(&root.join("d"), Some(&within)).unwrap();
+            drop(create_regular_within(&root.join("d/first.bin"), Some(&within)).unwrap());
+            assert!(root.join("d/first.bin").is_file(), "{way}");
+            std::fs::rename(root.join("d"), root.join("d.saved")).unwrap();
+            symlink(&outside, root.join("d")).unwrap();
+            let refused = create_regular_within(&root.join("d/second.bin"), Some(&within));
+            assert!(refused.is_err(), "{way}: {refused:?}");
+            let made = create_dirs_within(&root.join("d/below"), Some(&within));
+            assert!(made.is_err(), "{way}: {made:?}");
+            assert_eq!(
+                std::fs::read_dir(&outside).unwrap().count(),
+                0,
+                "{way}: nothing outside"
+            );
+            assert!(
+                !root.join("d.saved/second.bin").exists(),
+                "{way}: nor in the directory exchanged away"
+            );
+            // The control: nothing exchanged.
+            create_dirs_within(&root.join("e/f"), Some(&within)).unwrap();
+            drop(create_regular_within(&root.join("e/f/x.bin"), Some(&within)).unwrap());
+            drop(open_to_write(&root.join("e/f/x.bin"), Some(&within), false).unwrap());
+            assert!(root.join("e/f/x.bin").is_file(), "{way}");
+        });
+    }
+
+    /// The same at the moment between the held parent's look and its open
+    /// (the seam runs after the writer's check): what is opened is in the
+    /// directory the look found — never through the link come since.
+    #[test]
+    fn a_directory_exchanged_just_before_the_open_is_never_written_through() {
+        each_way(|way| {
+            let (_dir, root, outside) = tree();
+            let within = Within::hold(&root);
+            create_dirs_within(&root.join("d"), Some(&within)).unwrap();
+            let _seam = exchange_for_a_link_before_the_write_opens(&root, "d", &outside);
+            let opened = create_regular_within(&root.join("d/f.bin"), Some(&within));
+            assert!(
+                std::fs::symlink_metadata(root.join("d")).is_ok_and(|d| d.is_symlink()),
+                "{way}: the seam ran"
+            );
+            assert!(opened.is_err(), "{way}: {opened:?}");
+            assert_eq!(
+                std::fs::read_dir(&outside).unwrap().count(),
+                0,
+                "{way}: nothing outside"
+            );
+        });
+    }
+
+    /// A link within the destination on the way is still gone through, as
+    /// it always was (TREE_FIDELITY D7), and its directory held as itself.
+    #[test]
+    fn a_link_within_the_destination_is_still_gone_through() {
+        each_way(|way| {
+            let (_dir, root, _outside) = tree();
+            std::fs::create_dir(root.join("real")).unwrap();
+            symlink("real", root.join("alias")).unwrap();
+            let within = Within::hold(&root);
+            create_dirs_within(&root.join("alias"), Some(&within)).unwrap();
+            for name in ["a.bin", "b.bin"] {
+                drop(
+                    create_regular_within(&root.join("alias").join(name), Some(&within))
+                        .unwrap_or_else(|e| panic!("{way}: {name}: {e}")),
+                );
+                assert!(root.join("real").join(name).is_file(), "{way}: {name}");
+            }
+        });
+    }
+
+    /// FAST: a name at a time, the files of one directory cost one walk to
+    /// it, not one each — the parent is held for the run.
+    #[test]
+    fn the_files_of_one_directory_walk_to_it_once() {
+        let (_dir, root, _outside) = tree();
+        let within = Within::hold(&root);
+        #[cfg(target_os = "linux")]
+        super::NO_OPENAT2.with(|no| no.set(true));
+        create_dirs_within(&root.join("a/b/c"), Some(&within)).unwrap();
+        let before = resume::PARENT_WALKS.with(std::cell::Cell::get);
+        for n in 0..50 {
+            let at = root.join(format!("a/b/c/{n}.bin"));
+            drop(create_regular_within(&at, Some(&within)).unwrap());
+        }
+        let walks = resume::PARENT_WALKS.with(std::cell::Cell::get) - before;
+        #[cfg(target_os = "linux")]
+        super::NO_OPENAT2.with(|no| no.set(false));
+        assert!(walks <= 1, "{walks} walks for 50 files in one directory");
+        assert_eq!(std::fs::read_dir(root.join("a/b/c")).unwrap().count(), 50);
+    }
+
+    /// The directories open beneath `root` now — strictly beneath it, so the
+    /// root itself and what other tests hold are not counted (Linux:
+    /// `/proc/self/fd`).
+    #[cfg(target_os = "linux")]
+    fn held_beneath(root: &Path) -> usize {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter_map(|fd| std::fs::read_link(fd.path()).ok())
+            .filter(|at| at.starts_with(root) && at != root)
+            .count()
+    }
+
+    /// The parents held are bounded: a tree deeper and wider than the bound
+    /// lands whole, and no more directories are held at once than it.
+    #[test]
+    fn a_tree_deeper_and_wider_than_the_bound_lands_whole() {
+        const BOUND: usize = 4;
+        each_way(|way| {
+            let (_dir, root, _outside) = tree();
+            let within = Within::hold(&root).with_parents_bound(BOUND);
+            let mut most = 0;
+            for top in 0..12 {
+                let directory = root.join(format!("t{top}/one/two/three/four/five"));
+                create_dirs_within(&directory, Some(&within)).unwrap();
+                for n in 0..3 {
+                    drop(
+                        create_regular_within(&directory.join(format!("{n}.bin")), Some(&within))
+                            .unwrap_or_else(|e| panic!("{way}: {e}")),
+                    );
+                    most = most.max(within.parents_held());
+                    #[cfg(target_os = "linux")]
+                    {
+                        let open = held_beneath(&root);
+                        assert!(open <= BOUND, "{way}: {open} directories held");
+                    }
+                }
+            }
+            assert!(most <= BOUND, "{way}: {most} held");
+            for top in 0..12 {
+                let directory = root.join(format!("t{top}/one/two/three/four/five"));
+                assert_eq!(
+                    std::fs::read_dir(&directory).unwrap().count(),
+                    3,
+                    "{way}: {top}"
+                );
+            }
+            drop(within);
+            #[cfg(target_os = "linux")]
+            assert_eq!(held_beneath(&root), 0, "{way}: let go with the root");
+        });
     }
 }

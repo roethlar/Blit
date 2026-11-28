@@ -60,7 +60,7 @@ impl Looked {
 }
 
 #[cfg(unix)]
-pub(crate) use imp::directory_unlinked;
+pub(crate) use imp::{directory_unlinked, TO_SEARCH};
 pub(crate) use imp::{Directory, Listed, Start};
 
 /// An entry a directory lists: its name, and its kind where the listing
@@ -133,16 +133,16 @@ mod imp {
     /// How a directory on the way to a start is opened: to be searched and
     /// no more, where the system has such a way (as `rm`'s passages are).
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    const TO_SEARCH: libc::c_int = libc::O_PATH;
+    pub(crate) const TO_SEARCH: libc::c_int = libc::O_PATH;
     #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
-    const TO_SEARCH: libc::c_int = libc::O_SEARCH;
+    pub(crate) const TO_SEARCH: libc::c_int = libc::O_SEARCH;
     #[cfg(not(any(
         target_os = "linux",
         target_os = "android",
         target_vendor = "apple",
         target_os = "freebsd"
     )))]
-    const TO_SEARCH: libc::c_int = libc::O_RDONLY;
+    pub(crate) const TO_SEARCH: libc::c_int = libc::O_RDONLY;
 
     const TO_LIST: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC;
 

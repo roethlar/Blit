@@ -236,6 +236,26 @@ impl SourceRoot {
         let root = self.directory()?;
         let to_read = libc::O_RDONLY | libc::O_NONBLOCK;
         #[cfg(target_os = "linux")]
+        if !crate::copy::kernel_walk_off(&self.path) {
+            if let Some(opened) = self.open_by_the_kernel(root, relative, to_read)? {
+                return Ok(opened);
+            }
+        }
+        unix::walk(root, &names, to_read).map_err(|error| match error {
+            unix::Walked::ThroughALink => self.through_a_link(relative),
+            unix::Walked::Failed(error) => error,
+        })
+    }
+
+    /// [`Self::open_beneath`] by the kernel's walk (Linux): `Ok(None)` where
+    /// there is no such walk to be had, for the walk a name at a time.
+    #[cfg(target_os = "linux")]
+    fn open_by_the_kernel(
+        &self,
+        root: std::os::unix::io::RawFd,
+        relative: &Path,
+        to_read: libc::c_int,
+    ) -> io::Result<Option<std::os::unix::io::OwnedFd>> {
         match crate::copy::openat2_resolving(
             root,
             relative,
@@ -243,20 +263,18 @@ impl SourceRoot {
             0,
             libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS,
         ) {
-            Ok(opened) => return Ok(opened),
+            Ok(opened) => Ok(Some(opened)),
             // No `openat2` here (a kernel before 5.6, or a filter that
-            // refuses it): a name at a time, below.
-            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {}
+            // refuses it): a name at a time.
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {
+                Ok(None)
+            }
             // `RESOLVE_NO_SYMLINKS`: a link met anywhere on the way.
             Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-                return Err(self.through_a_link(relative))
+                Err(self.through_a_link(relative))
             }
-            Err(error) => return Err(error),
+            Err(error) => Err(error),
         }
-        unix::walk(root, &names, to_read).map_err(|error| match error {
-            unix::Walked::ThroughALink => self.through_a_link(relative),
-            unix::Walked::Failed(error) => error,
-        })
     }
 
     /// A root that is one file, held by its directory: the file itself,

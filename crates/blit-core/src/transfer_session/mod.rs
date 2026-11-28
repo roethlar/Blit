@@ -13640,6 +13640,104 @@ mod tests {
         }
     }
 
+    /// Each way a destination reaches a place beneath its root: the kernel's
+    /// walk (Linux), and a name at a time — macOS's only way, Linux's
+    /// without `openat2`. Whether the kernel's walk is to be switched off.
+    #[cfg(unix)]
+    const EACH_WAY: &[(&str, bool)] = if cfg!(target_os = "linux") {
+        &[("by the kernel's walk", false), ("a name at a time", true)]
+    } else {
+        &[("a name at a time", false)]
+    };
+
+    /// With `off`, the kernel's walk switched off for every thread's opens
+    /// beneath `root` — a session's workers among them — while the value
+    /// lives.
+    #[cfg(unix)]
+    fn kernel_walk_switched(root: &Path, off: bool) -> Option<impl Drop> {
+        #[cfg(target_os = "linux")]
+        return off.then(|| crate::copy::no_openat2_beneath(root));
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (root, off);
+            None::<Box<u8>>
+        }
+    }
+
+    /// TREE_FIDELITY D5 (slice 2), on the wire in both layouts and each way a
+    /// destination reaches a place: a destination directory exchanged for a
+    /// link out of the destination AFTER the writers checked its entries —
+    /// between each writer's check and its open — fails each of those
+    /// entries alone: nothing is written outside, nor in the directory
+    /// moved aside, and the rest lands. Off Linux the open went by the name,
+    /// and the link was followed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_put_on_the_way_after_the_writers_check_is_never_written_through() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = tmp.path().canonicalize().expect("canonical tempdir");
+            for &(way, off) in EACH_WAY {
+                let _switched = kernel_walk_switched(&root, off);
+                let (src_root, dst_root, outside) = (
+                    root.join(format!("src-{}", way.len())),
+                    root.join(format!("dst-{}", way.len())),
+                    root.join(format!("outside-{}", way.len())),
+                );
+                std::fs::create_dir_all(src_root.join("a")).unwrap();
+                std::fs::create_dir_all(dst_root.join("a")).unwrap();
+                std::fs::create_dir_all(&outside).unwrap();
+                std::fs::write(src_root.join("good.txt"), b"good").unwrap();
+                std::fs::write(src_root.join("a/small.txt"), b"small").unwrap();
+                std::fs::write(src_root.join("a/big.bin"), vec![b'b'; 3 << 20]).unwrap();
+                let _seam = crate::copy::exchange_for_a_link_before_the_write_opens(
+                    &dst_root, "a", &outside,
+                );
+                let open = SessionOpen {
+                    initiator_role: initiator_role as i32,
+                    compare_mode: ComparisonMode::SizeMtime as i32,
+                    in_stream_bytes: true,
+                    ..Default::default()
+                };
+                let (source_result, destination_result) = run_in_stream_session(
+                    open,
+                    Arc::new(FsTransferSource::new(src_root.clone())),
+                    &dst_root,
+                )
+                .await;
+                source_result
+                    .unwrap_or_else(|e| panic!("{initiator_role:?}, {way}: source: {e:#}"));
+                let summary = destination_result
+                    .unwrap_or_else(|e| panic!("{initiator_role:?}, {way}: destination: {e:#}"))
+                    .summary;
+                assert!(
+                    std::fs::symlink_metadata(dst_root.join("a")).is_ok_and(|a| a.is_symlink()),
+                    "{initiator_role:?}, {way}: the seam ran"
+                );
+                assert_eq!(
+                    std::fs::read_dir(&outside).unwrap().count(),
+                    0,
+                    "{initiator_role:?}, {way}: nothing is written outside the destination"
+                );
+                assert_eq!(
+                    std::fs::read_dir(dst_root.join("a.saved")).unwrap().count(),
+                    0,
+                    "{initiator_role:?}, {way}: nor in the directory moved aside"
+                );
+                assert_eq!(
+                    std::fs::read(dst_root.join("good.txt")).unwrap(),
+                    b"good",
+                    "{initiator_role:?}, {way}"
+                );
+                assert_eq!(
+                    (summary.files_transferred, summary.files_failed),
+                    (1, 2),
+                    "{initiator_role:?}, {way}: {summary:?}"
+                );
+            }
+        }
+    }
+
     /// TREE_FIDELITY slice 2, the same under `--resume`, on the wire in both
     /// layouts: a partial the comparison hashed, whose directory is then
     /// exchanged for a link out of the destination before its partial is

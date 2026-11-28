@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- Where the system has no way to open a file beneath a folder in one step
+  (macOS; an older Linux), a destination's files were opened and its
+  folders made by name: a link put on the way between blit's check and
+  its write was followed. They are opened beneath folders the run holds.
 - `copy --help` and `mirror --help` say which files are sent — the default
   comparison, two names that are one file at the destination, a
   destination name that is a link — and the manual says what is left when

@@ -763,6 +763,9 @@ At the destination:
   destination that cannot be looked up (a chain of links longer than the
   system follows, a directory that may not be searched) fails its file the
   same way. The DESTINATION argument itself may be a link to a directory.
+  (On macOS a copy between two folders of one machine, and on Windows
+  every copy, still write a file by its path: a link that comes onto the
+  way while it is being written is followed there.)
 - A write that fails removes the file it was writing; no half-written file
   is left (except under `--resume`, above). Under `--ignore-existing` a
   write that fails removes the partial file it made, with `--resume` too:

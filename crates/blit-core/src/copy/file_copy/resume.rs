@@ -670,7 +670,9 @@ pub struct Place {
 /// followed out and the file made there.
 #[cfg(unix)]
 pub(crate) struct Resolved {
-    directory: std::os::unix::io::OwnedFd,
+    /// The directory held — shared with the run's held parents where it is
+    /// one of them (TREE_FIDELITY D5).
+    directory: std::sync::Arc<std::os::unix::io::OwnedFd>,
     name: std::ffi::CString,
 }
 
@@ -709,7 +711,7 @@ pub(crate) fn resolve_destination_following(
     if typed_as_directory(dst) {
         return not_a_file();
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if let Some(resolved) = within.and_then(|within| resolve_beneath(within, dst, follow)) {
         let resolved = resolved.map_err(|error| {
             if error.raw_os_error() == Some(libc::ENOTDIR) && follow {
@@ -836,14 +838,14 @@ pub(crate) fn resolve_by_path(dst: &Path, within: Option<&Path>, follow: bool) -
     let held = crate::held::directory_unlinked(&directory)
         .with_context(|| format!("holding the directory {}", directory.display()))?;
     let resolved = Resolved {
-        directory: held,
+        directory: std::sync::Arc::new(held),
         name: c_string(&name)?,
     };
     after_a_destination_is_resolved(dst);
     Ok(resolved)
 }
 
-/// cr-ecm38-2 (Linux): `dst` resolved from the root `within` holds — one name
+/// cr-ecm38-2: `dst` resolved from the root `within` holds — one name
 /// at a time from the held directory, never through a link it does not read
 /// itself. A link is read and its target walked in its place: a relative one
 /// from where it stands, an absolute one from the root when it names a place
@@ -852,7 +854,12 @@ pub(crate) fn resolve_by_path(dst: &Path, within: Option<&Path>, follow: bool) -
 /// when `follow`. `None` where the root holds no directory, or `dst` lies
 /// beneath neither of its names by its path: resolved by its path, then.
 /// By its path, a fallback opened what had since taken the root's name.
-#[cfg(target_os = "linux")]
+///
+/// TREE_FIDELITY D5 (slice 2): on every Unix — off Linux, where it was
+/// resolved by its path — and, where the kernel cannot walk beneath the root
+/// at all, the directory the name is in had as the run holds it
+/// ([`held_parent_of`]).
+#[cfg(unix)]
 pub(crate) fn resolve_beneath(
     within: &super::Within,
     dst: &Path,
@@ -873,26 +880,29 @@ pub(crate) fn resolve_beneath(
         // own walk beneath the root, in one call; the walk below serves what
         // that cannot — a link at the name to follow, an absolute link on
         // the way, no `openat2`. Taken for every resume, the walk ran out of
-        // descriptors on a deep path.
+        // descriptors on a deep path. TREE_FIDELITY D5: with no walk by the
+        // kernel, the directory as the run holds it.
         let direct = if names.is_empty() {
-            open_directory_at(held.as_raw_fd(), c".")
+            Ok(std::sync::Arc::clone(held))
         } else {
             let parent: std::path::PathBuf = names.iter().collect();
-            super::openat2_beneath(
-                held.as_raw_fd(),
-                &parent,
-                libc::O_PATH | libc::O_DIRECTORY,
-                0,
-            )
+            match within.kernel_open(&parent, crate::held::TO_SEARCH | libc::O_DIRECTORY, 0) {
+                Ok(directory) => Ok(std::sync::Arc::new(directory)),
+                Err(error) if super::no_kernel_walk(&error) => held_parent(within, &parent, dst),
+                Err(error) => Err(error),
+            }
         };
         if let Ok(directory) = direct {
             let name = name_of(&last)?;
+            if !follow {
+                return Ok(Resolved { directory, name });
+            }
             let a_link = match stat_at(directory.as_raw_fd(), &name) {
                 Ok(found) => found.st_mode & libc::S_IFMT == libc::S_IFLNK,
                 Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => false,
                 Err(error) => return Err(error),
             };
-            if !follow || !a_link {
+            if !a_link {
                 return Ok(Resolved { directory, name });
             }
         }
@@ -931,26 +941,185 @@ pub(crate) fn resolve_beneath(
             return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
         }
         Ok(Resolved {
-            directory: walk.into_directory()?,
+            directory: std::sync::Arc::new(walk.into_directory()?),
             name: name_of(&last)?,
         })
     })())
 }
 
-/// cr-ecm38-2 (Linux): every directory of `place` (beneath the root `within`
+/// TREE_FIDELITY D5 (slice 2): the directory `dst` is in and its name there,
+/// the directory had as the run holds it ([`held_parent`]) and the name not
+/// followed — for an open, a look or a removal made by the name in it.
+/// `None` as [`resolve_beneath`] says none.
+#[cfg(unix)]
+pub(crate) fn held_parent_of(
+    within: &super::Within,
+    dst: &Path,
+) -> Option<std::io::Result<Resolved>> {
+    let place = within.place(dst)?;
+    within.held.as_ref()?;
+    if typed_as_directory(dst) {
+        return Some(Err(std::io::Error::from_raw_os_error(libc::EISDIR)));
+    }
+    Some((|| {
+        let mut names = Walk::names(&place);
+        let Some(last) = names.pop_back() else {
+            return Err(std::io::Error::other(format!(
+                "{} names no file",
+                dst.display()
+            )));
+        };
+        let parent: std::path::PathBuf = names.iter().collect();
+        Ok(Resolved {
+            directory: held_parent(within, &parent, dst)?,
+            name: name_of(&last)?,
+        })
+    })())
+}
+
+/// TREE_FIDELITY D5 (slice 2): the directory at `parent` beneath the root
+/// `within` holds — the root itself where `parent` is empty — reached as
+/// [`resolve_beneath`]'s walk reaches it, from the root a name at a time,
+/// and held for the run in its held parents (`parents`): asked again, it is
+/// had from there while `parent` still leads to it, the kernel asked what
+/// `parent` names now in one call from the root held; and walked again from
+/// the root where it no longer does.
+#[cfg(unix)]
+pub(crate) fn held_parent(
+    within: &super::Within,
+    parent: &Path,
+    shown: &Path,
+) -> std::io::Result<std::sync::Arc<std::os::unix::io::OwnedFd>> {
+    use std::os::unix::io::AsRawFd as _;
+    let Some(held) = within.held.as_ref() else {
+        return Err(std::io::Error::other("no directory is held"));
+    };
+    if parent.as_os_str().is_empty() {
+        return Ok(std::sync::Arc::clone(held));
+    }
+    if let Some(directory) = within
+        .parents
+        .get(parent, |identity| leads_there(within, parent, identity))
+    {
+        return Ok(directory);
+    }
+    #[cfg(test)]
+    PARENT_WALKS.with(|walks| walks.set(walks.get() + 1));
+    let mut walk = Walk::new(within, held.as_raw_fd(), shown);
+    walk.enter(Walk::names(parent), false)?;
+    let directory = std::sync::Arc::new(walk.into_directory()?);
+    hold_for_the_run(within, parent, &directory)?;
+    Ok(directory)
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    /// Test seam (TREE_FIDELITY slice 2): how often this thread's writers
+    /// walked from the root to a parent the run did not hold.
+    pub(crate) static PARENT_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `parent`, beneath the root `within` holds, leads now to the
+/// directory `identity` is — the kernel asked, in one call from the root.
+#[cfg(unix)]
+fn leads_there(within: &super::Within, parent: &Path, identity: super::parents::Identity) -> bool {
+    use std::os::unix::io::AsRawFd as _;
+    let (Some(held), Ok(place)) = (within.held.as_ref(), name_of(parent.as_os_str())) else {
+        return false;
+    };
+    before_a_held_parent_is_used(within.path(), parent);
+    // SAFETY: `stat` is plain integers, filled by the call.
+    let mut found: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `held` is open for the call; `place` is NUL-terminated and
+    // `found` a properly sized `stat`, both outliving it.
+    let looked = unsafe { libc::fstatat(held.as_raw_fd(), place.as_ptr(), &mut found, 0) };
+    #[allow(clippy::unnecessary_cast)]
+    let now = (found.st_dev as u64, found.st_ino as u64);
+    looked == 0 && found.st_mode & libc::S_IFMT == libc::S_IFDIR && now == identity
+}
+
+/// `directory`, reached at `parent`, held for the run.
+#[cfg(unix)]
+fn hold_for_the_run(
+    within: &super::Within,
+    parent: &Path,
+    directory: &std::sync::Arc<std::os::unix::io::OwnedFd>,
+) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd as _;
+    let (device, inode) = identity_of(directory.as_raw_fd())?;
+    #[allow(clippy::unnecessary_cast)]
+    within.parents.put(
+        parent.to_path_buf(),
+        std::sync::Arc::clone(directory),
+        (device as u64, inode as u64),
+    );
+    Ok(())
+}
+
+/// Test seam (TREE_FIDELITY slice 2): runs before a held parent is asked
+/// whether its place still leads to it — for a guard to exchange something
+/// on the way. Keyed by the root's canonical path, any it lies beneath.
+/// Production never sets it.
+#[cfg(all(test, unix))]
+pub(crate) type BeforeAHeldParentIsUsed = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(all(test, unix))]
+pub(crate) static BEFORE_A_HELD_PARENT_IS_USED: std::sync::Mutex<
+    Vec<(std::path::PathBuf, BeforeAHeldParentIsUsed)>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn before_a_held_parent_is_used(_root: &Path, _parent: &Path) {
+    #[cfg(test)]
+    {
+        let hooks: Vec<BeforeAHeldParentIsUsed> = BEFORE_A_HELD_PARENT_IS_USED
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(under, _)| _root.starts_with(under))
+                    .map(|(_, hook)| std::sync::Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(_parent);
+        }
+    }
+}
+
+/// cr-ecm38-2: every directory of `place` (beneath the root `within`
 /// holds) that is missing, made — each in the one found above it, from the
 /// held directory, links walked as [`resolve_beneath`] walks them.
-#[cfg(target_os = "linux")]
+/// TREE_FIDELITY D5: with `held_parents` (the kernel cannot walk beneath
+/// the root at all), one the run holds already is there, and the one made
+/// is held.
+#[cfg(unix)]
 pub(crate) fn make_dirs_beneath(
     within: &super::Within,
     place: &Path,
     shown: &Path,
+    held_parents: bool,
 ) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd as _;
     let Some(held) = within.held.as_ref() else {
         return Err(std::io::Error::other("no directory is held"));
     };
-    Walk::new(within, held.as_raw_fd(), shown).enter(Walk::names(place), true)
+    if held_parents
+        && within
+            .parents
+            .get(place, |identity| leads_there(within, place, identity))
+            .is_some()
+    {
+        return Ok(());
+    }
+    let mut walk = Walk::new(within, held.as_raw_fd(), shown);
+    walk.enter(Walk::names(place), true)?;
+    if held_parents {
+        let directory = std::sync::Arc::new(walk.into_directory()?);
+        hold_for_the_run(within, place, &directory)?;
+    }
+    Ok(())
 }
 
 /// A walk from a held root: where it stands, as the names of the directories
@@ -958,7 +1127,7 @@ pub(crate) fn make_dirs_beneath(
 /// descriptor, however deep (cr-ecm39-6): a `..` is walked back by finding
 /// the parent again from the root. Holding every directory on the way, a
 /// path 72 directories deep ran out of descriptors.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 struct Walk<'a> {
     within: &'a super::Within,
     root: std::os::unix::io::RawFd,
@@ -971,10 +1140,10 @@ struct Walk<'a> {
 }
 
 /// A directory a walk holds (counted, under test).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 struct HeldDir(Option<std::os::unix::io::OwnedFd>);
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl HeldDir {
     fn new(fd: std::os::unix::io::OwnedFd) -> Self {
         #[cfg(test)]
@@ -995,7 +1164,7 @@ impl HeldDir {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl Drop for HeldDir {
     fn drop(&mut self) {
         #[cfg(test)]
@@ -1003,7 +1172,7 @@ impl Drop for HeldDir {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 thread_local! {
     /// Test seam (cr-ecm39-6): the directories this thread's walks hold now,
     /// and the most held at once.
@@ -1011,7 +1180,7 @@ thread_local! {
         const { (std::cell::Cell::new(0), std::cell::Cell::new(0)) };
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl<'a> Walk<'a> {
     fn new(within: &'a super::Within, root: std::os::unix::io::RawFd, shown: &'a Path) -> Self {
         Self {
@@ -1068,7 +1237,10 @@ impl<'a> Walk<'a> {
         };
         let place: std::path::PathBuf = self.names.iter().collect();
         let found =
-            match super::openat2_beneath(self.root, &place, libc::O_PATH | libc::O_DIRECTORY, 0) {
+            match self
+                .within
+                .kernel_open(&place, crate::held::TO_SEARCH | libc::O_DIRECTORY, 0)
+            {
                 Ok(found) => HeldDir::new(found),
                 Err(_) => {
                     let mut found: Option<HeldDir> = None;
@@ -1234,7 +1406,7 @@ impl<'a> Walk<'a> {
 }
 
 /// cr-ecm40-3: which directory `directory` is — its device and inode.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn identity_of(directory: std::os::unix::io::RawFd) -> std::io::Result<(libc::dev_t, libc::ino_t)> {
     // SAFETY: `stat` is plain integers, filled by the call.
     let mut found: libc::stat = unsafe { std::mem::zeroed() };
@@ -1283,7 +1455,7 @@ fn identity_of(directory: std::os::unix::io::RawFd) -> std::io::Result<(libc::de
 /// elsewhere — the directory moved since it was entered — the resolution is
 /// refused. Taken for the one above, the place held could lie outside the
 /// destination.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn real_place(
     path: &Path,
     root: (libc::dev_t, libc::ino_t),
@@ -1353,7 +1525,7 @@ pub(crate) fn lies_within(root: &Path, path: &Path) -> std::io::Result<bool> {
 }
 
 /// What a resolution from `/` reached ([`reach`]).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 struct Reached {
     /// The deepest directory entered, held — `/` where none was.
     here: std::os::unix::io::OwnedFd,
@@ -1375,7 +1547,7 @@ struct Reached {
 /// by (see there): links counted on `links` and refused past
 /// [`MAX_FOLLOWED_LINKS`]; a name a `/` or `/.` follows asked to be a
 /// directory; a `..` gone back only into the directory it came down through.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn reach(path: &Path, links: &mut usize) -> std::io::Result<Reached> {
     use std::collections::VecDeque;
     use std::ffi::OsString;
@@ -1495,7 +1667,7 @@ fn reach(path: &Path, links: &mut usize) -> std::io::Result<Reached> {
 /// below the root it came down through and which each was, and the names it
 /// left for the walk: a last name that is no directory or is not there, and
 /// what was not resolved (cr-alr1-2).
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 struct AliasPlace {
     here: Option<std::os::unix::io::OwnedFd>,
     names: Vec<std::ffi::OsString>,
@@ -1503,7 +1675,7 @@ struct AliasPlace {
     rest: std::collections::VecDeque<std::ffi::OsString>,
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 thread_local! {
     /// Test seams (cr-alr1-4), each run once, on this thread: once an alias
     /// is placed, before the walk goes on from it; and before an alias's
@@ -1515,7 +1687,7 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn after_an_alias_is_placed() {
     #[cfg(test)]
     if let Some(hook) = AFTER_AN_ALIAS_IS_PLACED.with(|hook| hook.borrow_mut().take()) {
@@ -1523,7 +1695,7 @@ fn after_an_alias_is_placed() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn before_an_alias_goes_up() {
     #[cfg(test)]
     if let Some(hook) = BEFORE_AN_ALIAS_GOES_UP.with(|hook| hook.borrow_mut().take()) {
@@ -1531,14 +1703,14 @@ fn before_an_alias_goes_up() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn name_of(name: &std::ffi::OsStr) -> std::io::Result<std::ffi::CString> {
     use std::os::unix::ffi::OsStrExt as _;
     std::ffi::CString::new(name.as_bytes())
         .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn stat_at(
     directory: std::os::unix::io::RawFd,
     name: &std::ffi::CStr,
@@ -1573,7 +1745,7 @@ fn stat_at(
 /// which may be one to make — is the walk's own to find, in its own words.
 /// Read and followed by the walk alone, a link the kernel refused to follow
 /// was followed, and the file it named written.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn may_follow(directory: std::os::unix::io::RawFd, name: &std::ffi::CStr) -> std::io::Result<()> {
     // SAFETY: `stat` is plain integers, filled by the call.
     let mut found: libc::stat = unsafe { std::mem::zeroed() };
@@ -1588,7 +1760,7 @@ fn may_follow(directory: std::os::unix::io::RawFd, name: &std::ffi::CStr) -> std
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn read_link_at(
     directory: std::os::unix::io::RawFd,
     name: &std::ffi::CStr,
@@ -1614,7 +1786,7 @@ fn read_link_at(
     )))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn open_directory_at(
     directory: std::os::unix::io::RawFd,
     name: &std::ffi::CStr,
@@ -1625,7 +1797,7 @@ fn open_directory_at(
         libc::openat(
             directory,
             name.as_ptr(),
-            libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            crate::held::TO_SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
     if opened < 0 {
@@ -1667,7 +1839,7 @@ fn after_a_destination_is_resolved(_dst: &Path) {
 #[cfg(unix)]
 impl Resolved {
     /// cr-ecm39-5: whether a link stands at the name, in the held directory.
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     pub(crate) fn is_link(&self) -> bool {
         use std::os::unix::io::AsRawFd as _;
         stat_at(self.directory.as_raw_fd(), &self.name)
