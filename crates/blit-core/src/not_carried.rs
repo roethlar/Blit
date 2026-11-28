@@ -347,30 +347,31 @@ pub const MAX_WIRE_NOT_CARRIED_NAMED_BYTES: usize = 16 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Breach(pub String);
 
-/// The name a frame gives one entry, held to the rules every wire name is:
-/// a relative path of names below the root, never the root itself; its
-/// bytes, where present, held to the same.
+/// The name a frame gives one entry, held to exactly the rules a manifest
+/// entry's name is — the session's own validators
+/// ([`crate::path_safety::validate_wire_name`]: the text, or the bytes
+/// where it carries them, which win), so a rule added there reaches these
+/// too — and never the root itself.
+///
+/// A destination that cannot store a name's bytes refuses every name
+/// carried by its bytes; such a name cannot stand there, which is no breach
+/// of the peer's, and it is held to the same rules by the text its bytes
+/// read as (the same `/`, `..`, NUL and Windows forms, which are text).
 fn checked_name(text: &str, raw: Option<&[u8]>) -> Result<(), Breach> {
     if text.is_empty() && raw.is_none_or(<[u8]>::is_empty) {
         return Err(Breach(
             "a name not carried that names the source's own root".to_string(),
         ));
     }
-    crate::path_safety::validate_wire_path(text)
-        .map_err(|error| Breach(format!("a name not carried is no relative path: {error:#}")))?;
-    if let Some(raw) = raw {
-        if raw.is_empty()
-            || raw.contains(&0)
-            || raw.split(|byte| *byte == b'/').any(|part| part == b"..")
-            || raw.first() == Some(&b'/')
-        {
-            return Err(Breach(format!(
-                "a name not carried is no relative path: {}",
-                crate::raw_name::escape_raw(raw)
-            )));
+    let held = match raw {
+        Some(raw) if crate::raw_name::destination_can_store_raw_names() => {
+            crate::path_safety::validate_wire_name(text, Some(raw))
         }
-    }
-    Ok(())
+        Some(raw) => crate::path_safety::validate_wire_name(&String::from_utf8_lossy(raw), None),
+        None => crate::path_safety::validate_wire_name(text, None),
+    };
+    held.map(drop)
+        .map_err(|error| Breach(format!("a name not carried is no relative path: {error:#}")))
 }
 
 /// TREE_FIDELITY D9, D10 (slice 4): what a destination keeps of the

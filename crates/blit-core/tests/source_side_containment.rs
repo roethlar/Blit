@@ -1083,9 +1083,9 @@ async fn manifest_pruned_is_refused_outside_a_filtered_mirror_or_after_the_manif
 /// the source's walk did not carry, every name exact — is accepted on any
 /// session, and only before `ManifestComplete`; an entry of a kind the
 /// contract does not have, or one whose name is no relative path below the
-/// root (the root itself, a `..`, by its text or its bytes), or directories
-/// kept on a session that does not mirror, is a protocol violation, never
-/// absorbed.
+/// root (the root itself, a `..`, by its text or its bytes — every rule a
+/// manifest entry's name is held to), or directories kept on a session that
+/// does not mirror, is a protocol violation, never absorbed.
 #[tokio::test]
 async fn manifest_not_carried_is_refused_after_the_manifest_or_unless_well_formed() {
     use blit_core::generated::{KeptDirectory, ManifestNotCarried, NotCarriedEntry};
@@ -1152,6 +1152,49 @@ async fn manifest_not_carried_is_refused_after_the_manifest_or_unless_well_forme
                 }],
             },
             "directories kept on a session that does not mirror",
+        ),
+        // Mend 1: held to the session's own validators, as a manifest
+        // entry's name is — what they refuse and a hand-made check did not:
+        // a Windows-absolute form, a UNC form, a name of `.` alone, by its
+        // bytes; and a kept directory's name the same.
+        (
+            false,
+            false,
+            ManifestNotCarried {
+                entries: vec![entry("x", Some(b"C:/x\xff"), fifo)],
+                kept_directories: Vec::new(),
+            },
+            "no relative path",
+        ),
+        (
+            false,
+            false,
+            ManifestNotCarried {
+                entries: vec![entry("x", Some(b"\\\\server\\share\xff"), fifo)],
+                kept_directories: Vec::new(),
+            },
+            "no relative path",
+        ),
+        (
+            false,
+            false,
+            ManifestNotCarried {
+                entries: vec![entry("x", Some(b"./."), fifo)],
+                kept_directories: Vec::new(),
+            },
+            "no relative path",
+        ),
+        (
+            true,
+            false,
+            ManifestNotCarried {
+                entries: Vec::new(),
+                kept_directories: vec![KeptDirectory {
+                    relative_path: "d".into(),
+                    raw_relative_path: Some(b"C:\\d\xff".to_vec()),
+                }],
+            },
+            "no relative path",
         ),
     ];
     for (mirror, after_complete, frame, needle) in cases {
