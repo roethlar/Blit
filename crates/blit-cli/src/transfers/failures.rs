@@ -88,6 +88,7 @@ pub(crate) fn failure_block_styled(
         unretried,
         Clashes::default(),
         palette,
+        None,
     )
 }
 
@@ -120,6 +121,11 @@ pub(crate) const A_CLASH_IS_SETTLED_BY: &str = "A name that is the same file as 
 /// not copy, the clashes it can see among them, and everything else that
 /// it would copy. And where the block holds a clash (`clashes`), what
 /// settles it — not running again, which settles the other failures only.
+///
+/// failure-block-names-no-log-command: `log` is the command that lists every
+/// file the run failed — this machine's log of the run, or the destination
+/// daemon's ([`super::failed_files_log`]) — which the block names when it
+/// names fewer than failed.
 fn failure_block_of(
     dry_run: bool,
     files_failed: u64,
@@ -127,6 +133,7 @@ fn failure_block_of(
     unretried: u64,
     clashes: Clashes,
     palette: Palette,
+    log: Option<&str>,
 ) -> Option<String> {
     if files_failed == 0 {
         return None;
@@ -157,10 +164,11 @@ fn failure_block_of(
         .saturating_sub(failures.len() as u64)
         .saturating_sub(unretried);
     if elided > 0 {
-        block.push_str(&palette.paint(
-            Role::Muted,
-            &format!("\n  … and {elided} more — see destination log"),
-        ));
+        let more = match log {
+            Some(command) => format!("\n  … and {elided} more — `{command}` lists them all"),
+            None => format!("\n  … and {elided} more — see the destination's log of the run"),
+        };
+        block.push_str(&palette.paint(Role::Muted, &more));
     }
     // TRANSFER_RULINGS T2: running again converges every failure but a
     // clash. Failures past the clash list's cut may be either: those are
@@ -201,8 +209,9 @@ pub(crate) fn print_failure_block(
     failures: &[FileFailure],
     unretried: u64,
     clashes: Clashes,
+    log: Option<&str>,
 ) {
-    print_failure_block_of(false, files_failed, failures, unretried, clashes);
+    print_failure_block_of(false, files_failed, failures, unretried, clashes, log);
 }
 
 /// [`print_failure_block`] for a run that writes, or for a dry run
@@ -213,11 +222,18 @@ pub(crate) fn print_failure_block_of(
     failures: &[FileFailure],
     unretried: u64,
     clashes: Clashes,
+    log: Option<&str>,
 ) {
     let palette = Palette::for_stdout();
-    if let Some(block) =
-        failure_block_of(dry_run, files_failed, failures, unretried, clashes, palette)
-    {
+    if let Some(block) = failure_block_of(
+        dry_run,
+        files_failed,
+        failures,
+        unretried,
+        clashes,
+        palette,
+        log,
+    ) {
         outln!("{block}");
     }
 }
@@ -346,6 +362,7 @@ mod tests {
             0,
             Clashes::of(1, false),
             Palette::disabled(),
+            None,
         )
         .expect("block");
         assert!(
@@ -395,6 +412,7 @@ mod tests {
                 0,
                 clashes,
                 Palette::disabled(),
+                None,
             )
             .expect("block")
         };
@@ -545,18 +563,34 @@ mod tests {
             "{block}"
         );
         assert!(
-            !block.contains("more — see destination log"),
+            !block.contains("more — "),
             "an uncapped list has nothing to elide: {block}"
         );
     }
 
     /// Past the carried cap the count stays exact and the block says so,
-    /// pointing at the log that has every entry.
+    /// naming the command that lists every entry
+    /// (failure-block-names-no-log-command).
     #[test]
     fn a_capped_list_reports_the_elided_remainder() {
-        let block = failure_block(70, &[failure("named.bin", "boom")]).expect("block");
+        let named = [failure("named.bin", "boom")];
+        let block = failure_block_of(
+            false,
+            70,
+            &named,
+            0,
+            Clashes::default(),
+            Palette::disabled(),
+            Some("blit jobs log 0123"),
+        )
+        .expect("block");
         assert!(
-            block.contains("  … and 69 more — see destination log"),
+            block.contains("\n  … and 69 more — `blit jobs log 0123` lists them all\n"),
+            "{block}"
+        );
+        let block = failure_block(70, &named).expect("block");
+        assert!(
+            block.contains("  … and 69 more — see the destination's log of the run"),
             "{block}"
         );
     }

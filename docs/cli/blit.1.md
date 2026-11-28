@@ -720,7 +720,9 @@ contents match.
   failed — locked, gone, changed while read, refused at the destination —
   pass after pass, until a pass has no failure or N passes have run
   (default 1; 0 for none). A retry pass deletes nothing. The files still
-  failing are listed at the end.
+  failing are listed at the end; when more failed than are listed, the
+  list names the command that lists them all: `blit jobs log RUN_ID`, or
+  `blit jobs log HOST RUN_ID` when the destination is a daemon.
 - `-W`, `--retry-wait SECONDS` — wait before each retry pass (default 30).
   Ctrl-C during the passes or the waits ends the command at once; see EXIT
   STATUS.

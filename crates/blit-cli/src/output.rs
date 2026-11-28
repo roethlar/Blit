@@ -147,6 +147,20 @@ pub(crate) fn flush() {
     }
 }
 
+/// failure-block-names-no-log-command: Ctrl-C was pressed. The terminal
+/// echoed `^C` and left the cursor after it; what the command says next —
+/// its summary — starts on a line of its own. The line end goes where a
+/// person reads: standard error when it is a terminal, at once, or else
+/// standard output when it is one, in its order with what is held.
+pub(crate) fn after_interrupt() {
+    use std::io::IsTerminal as _;
+    if io::stderr().is_terminal() {
+        let _ = io::stderr().write_all(b"\n");
+    } else if is_terminal() {
+        put(b"\n");
+    }
+}
+
 /// Whether standard output is a terminal.
 #[allow(clippy::disallowed_methods)] // asked, not written
 pub(crate) fn is_terminal() -> bool {

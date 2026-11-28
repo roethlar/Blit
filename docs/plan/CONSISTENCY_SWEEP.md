@@ -378,7 +378,7 @@ Measured by an agent that ran the release build of `b319a4ac` as a user would an
 | F74 | `--json -p` prints text locally, zero bytes for every file, and different events by route | `json-progress-not-json`, MEDIUM, fixed 2026-11-29 |
 | F75 | `NO_COLOR` does not reach the error report; an empty `NO_COLOR` counts as set | `color-rules-two`, LOW, fixed 2026-11-29 |
 | F76 | the question's end-of-input words are wrong at a terminal | `question-eof-words`, LOW, fixed 2026-11-29 |
-| F77 | "see destination log" names nothing a person can run | `failure-block-names-no-log-command`, LOW, admitted |
+| F77 | "see destination log" names nothing a person can run | `failure-block-names-no-log-command`, LOW, fixed 2026-11-29 |
 | C57 | a command blit prints to be pasted (`blit jobs cancel [::1]:47602 ID`) is not quoted: zsh refuses it, and bash takes it for a pattern | the batch's twenty-first question |
 | C58 | Ctrl-C in the main pass ends the command at once: files being written are left half written (a rerun mends them), and the daemon tells a client that went away in two different ways | the batch's twenty-second question |
 | C59 | the listing verbs print a name as it is on a terminal, by the manual's own rule | the batch's twenty-third question (with `names-raw-on-terminal`) |

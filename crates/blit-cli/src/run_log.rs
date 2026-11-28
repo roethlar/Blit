@@ -274,7 +274,7 @@ impl CommandRun {
             .await
     }
 
-    #[cfg(test)]
+    /// The run's ID.
     pub fn run_id(&self) -> &str {
         &self.inner.run_id
     }

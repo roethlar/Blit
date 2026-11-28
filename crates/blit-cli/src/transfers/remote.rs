@@ -479,6 +479,9 @@ pub async fn run_remote_push_transfer_deferred(
 pub struct DeferredPushState {
     pub summary: blit_core::generated::TransferSummary,
     pub destination: String,
+    /// The destination daemon, as `blit jobs` takes it — whose log of the
+    /// run lists every file it failed.
+    pub daemon: String,
 }
 
 pub fn print_deferred_push_result(
@@ -507,6 +510,8 @@ pub fn print_deferred_push_result(
                 state.summary.clashes.len(),
                 state.summary.clashes_truncated,
             ),
+            // The destination's log of the run names every failed file.
+            super::failed_files_log(args, Some(&state.daemon)).as_deref(),
         );
     }
 }
@@ -658,6 +663,7 @@ async fn run_remote_push_transfer_inner(
     let state = DeferredPushState {
         summary: outcome.summary,
         destination: outcome.destination,
+        daemon: remote.host_port_display(),
     };
     if !defer_output {
         super::render_result(lifecycle_trace, || {
@@ -722,6 +728,8 @@ pub fn print_deferred_pull_result(
                 state.summary.clashes.len(),
                 state.summary.clashes_truncated,
             ),
+            // This end is the destination: its own log of the run.
+            super::failed_files_log(args, None).as_deref(),
         );
     }
 }

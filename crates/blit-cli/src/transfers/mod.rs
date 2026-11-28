@@ -121,6 +121,19 @@ use endpoints::{ensure_remote_pull_supported, ensure_remote_push_supported};
 /// `src//foo` when a script appended `/` to an already-trailing-slash
 /// `$SRC`. This is display-only; the actual path handling is unchanged
 /// so rsync trailing-slash semantics still apply.
+/// failure-block-names-no-log-command: the command that lists every file
+/// a run failed — this machine's log of it (`blit jobs log RUN_ID`), or,
+/// where the destination is the daemon `daemon` and keeps the files' own
+/// account, that daemon's (`blit jobs log HOST RUN_ID`). `None` for a run
+/// that keeps no record.
+pub(crate) fn failed_files_log(args: &TransferArgs, daemon: Option<&str>) -> Option<String> {
+    let run = args.run.as_ref()?;
+    Some(match daemon {
+        Some(daemon) => format!("blit jobs log {daemon} {}", run.run_id()),
+        None => format!("blit jobs log {}", run.run_id()),
+    })
+}
+
 fn display_endpoint(e: &Endpoint) -> String {
     // names-raw-on-terminal: for people — the banner, the question, the
     // notes — and so shown as every message shows a name.

@@ -1035,6 +1035,9 @@ where
                 // No handler could be installed: never interrupt.
                 std::future::pending::<()>().await;
             }
+            // failure-block-names-no-log-command: after the `^C` the
+            // terminal echoed, on a line of its own.
+            crate::output::after_interrupt();
         }
     };
     let outcome = run_retry_passes_until(args, main, run, interrupt).await;

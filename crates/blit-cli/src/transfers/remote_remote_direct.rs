@@ -124,6 +124,8 @@ pub fn print_deferred_delegated_result(
                 state.summary.clashes.len(),
                 state.summary.clashes_truncated,
             ),
+            // The destination daemon's log of the run names every file.
+            super::failed_files_log(args, Some(&state.dst.host_port_display())).as_deref(),
         );
     }
 }

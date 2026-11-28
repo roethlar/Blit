@@ -96,6 +96,7 @@ pub fn print_local_transfer_summary(
         unretried,
         move_fields,
         super::retry::nothing_left_to_send(args),
+        super::failed_files_log(args, None).as_deref(),
     );
     Ok(())
 }
@@ -126,6 +127,9 @@ fn emit_summary(
     unretried: u64,
     move_fields: Option<&serde_json::Map<String, serde_json::Value>>,
     nothing_left: Option<usize>,
+    // failure-block-names-no-log-command: the command that lists every
+    // file the run failed.
+    log: Option<&str>,
 ) {
     if json_output {
         print_summary_json(
@@ -149,6 +153,7 @@ fn emit_summary(
                 summary.clashes.len(),
                 summary.clashes_truncated,
             ),
+            log,
         );
     } else {
         print_summary(options, summary, elapsed);
@@ -162,6 +167,7 @@ fn emit_summary(
                 summary.clashes.len(),
                 summary.clashes_truncated,
             ),
+            log,
         );
     }
     // TRANSFER_RULINGS T2 (a dry run): and, once, that a clash at a place
@@ -249,6 +255,7 @@ async fn run_local_transfer_inner(
                     0,
                     None,
                     None,
+                    super::failed_files_log(args, None).as_deref(),
                 );
                 Ok(())
             },
