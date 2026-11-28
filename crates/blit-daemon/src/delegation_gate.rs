@@ -171,13 +171,35 @@ pub(crate) fn parse_allow_entry(raw: &str) -> Result<AllowEntry> {
         return Ok(AllowEntry::Cidr(net));
     }
 
-    // Strip brackets for IPv6 literal forms like "[::1]".
-    let unbracketed = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed);
-    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-        return Ok(AllowEntry::BareIp(normalize_ip(ip)));
+    // An address, in brackets or not, read as the client reads it
+    // (ipv6-zone-three-readings). An entry names an address, never the
+    // interface it is reached through: it is matched whatever interface
+    // that is (cr-r49-6, `"fe80::1"` allows a source written
+    // `fe80::1%eth0`). So an entry written WITH an interface cannot be
+    // what it says — no entry can limit an address to one interface — and
+    // read as the bare address it would admit that address on every link,
+    // where it can be another machine: more than was written, which an
+    // allowlist must never admit. It stops the daemon at start, saying to
+    // write the address alone. (It was kept as a host name, which allows
+    // no address of the ranges a zone belongs to: the daemon started, and
+    // allowed nothing.)
+    if let Some(literal) = blit_core::remote::endpoint::ip_literal(trimmed) {
+        if let Some(zone) = literal.zone {
+            bail!(
+                "'{trimmed}' names the interface `{zone}`: an entry names an address, and is \
+                 matched whatever interface the address is reached through — an entry cannot \
+                 limit an address to one interface. Write the address without its zone: \
+                 \"{ip}\"",
+                ip = literal.ip
+            );
+        }
+        return Ok(AllowEntry::BareIp(normalize_ip(literal.ip)));
+    }
+    if trimmed.contains('%') {
+        bail!(
+            "'{trimmed}' is not an address with a zone (an IPv6 address, then `%` and its \
+             interface: fe80::1%eth0), and no host name holds a `%`"
+        );
     }
 
     // Fall through to hostname.
@@ -358,14 +380,18 @@ pub(crate) async fn validate_source<R: HostResolver + ?Sized>(
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(locator.host);
 
+    // ipv6-zone-three-readings: an address is read as the client reads it.
+    // One with a zone is an address, never a host name: its zone is given
+    // to the system's resolver as written — a host name's normalizing
+    // lowercased an interface's name — and no host-name entry matches it.
     let (normalized_hostname, literal_ip): (Option<String>, Option<IpAddr>) =
-        if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-            (None, Some(normalize_ip(ip)))
-        } else {
-            match normalize_hostname(unbracketed) {
+        match blit_core::remote::endpoint::ip_literal(locator.host) {
+            Some(literal) if literal.zone.is_none() => (None, Some(normalize_ip(literal.ip))),
+            Some(_) => (None, None),
+            None => match normalize_hostname(unbracketed) {
                 Ok(h) => (Some(h), None),
                 Err(_) => return Err(GateDenial::InvalidHost(locator.host.to_string())),
-            }
+            },
         };
 
     // Resolution. For a literal IP we skip DNS entirely. (A literal with a
@@ -374,9 +400,7 @@ pub(crate) async fn validate_source<R: HostResolver + ?Sized>(
     let resolved: Vec<SocketAddr> = if let Some(ip) = literal_ip {
         vec![SocketAddr::new(ip, locator.port)]
     } else {
-        let host = normalized_hostname
-            .as_deref()
-            .expect("hostname or IP must be set");
+        let host = normalized_hostname.as_deref().unwrap_or(unbracketed);
         match resolver.resolve(host, locator.port).await {
             Ok(addrs) if !addrs.is_empty() => addrs
                 .into_iter()
@@ -510,6 +534,125 @@ mod tests {
             AllowEntry::Cidr(net) => assert_eq!(net.to_string(), "10.0.0.0/8"),
             _ => panic!("expected Cidr"),
         }
+    }
+
+    /// ipv6-zone-three-readings: an entry written with a zone — by name
+    /// or by number, in brackets or not — stops the daemon at start, saying
+    /// to write the address alone: an entry is matched whatever interface
+    /// its address is reached through, and cannot limit it to one. Read as
+    /// the bare address, it would admit that address on every link — more
+    /// than was written. (It was kept as a host name, and allowed nothing.)
+    /// The address alone is the entry, and allows a source written with a
+    /// zone (cr-r49-6). A `%` that makes no address with a zone stops the
+    /// daemon at start too: no host name holds one.
+    #[tokio::test]
+    async fn an_entry_with_a_zone_stops_the_daemon_and_says_to_write_the_address_alone() {
+        for (entry, alone) in [
+            ("fe80::1%eth0", "fe80::1"),
+            ("[fe80::1%eth0]", "fe80::1"),
+            ("fe80::1%2", "fe80::1"),
+            ("[fe80::1%2]", "fe80::1"),
+            ("::1%lo", "::1"),
+        ] {
+            let refused = format!("{:#}", parse_allow_entry(entry).unwrap_err());
+            let zone = entry.trim_end_matches(']').rsplit('%').next().unwrap();
+            assert_eq!(
+                refused,
+                format!(
+                    "'{entry}' names the interface `{zone}`: an entry names an address, and \
+                     is matched whatever interface the address is reached through — an entry \
+                     cannot limit an address to one interface. Write the address without its \
+                     zone: \"{alone}\""
+                ),
+                "{entry}"
+            );
+            // What it says to write is an entry.
+            assert_eq!(
+                parse_allow_entry(alone).unwrap(),
+                AllowEntry::BareIp(alone.parse().unwrap()),
+                "{entry}"
+            );
+        }
+        for entry in ["fe80::1%", "10.0.0.1%eth0", "host.lan%eth0", "%eth0"] {
+            assert!(parse_allow_entry(entry).is_err(), "{entry}");
+        }
+
+        // The address alone allows a source written with a zone, by name
+        // or by number; the zone the resolver answered is kept.
+        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            0,
+            0,
+            7,
+        ));
+        let cfg = DelegationConfig {
+            allow_delegated_pull: true,
+            allowed_source_hosts: vec![parse_allow_entry("fe80::1").unwrap()],
+        };
+        for host in ["fe80::1%eth7", "[fe80::1%7]"] {
+            let approved = validate_source(
+                &cfg,
+                &LocatorView { host, port: 9031 },
+                &AnswersWith(vec![scoped]),
+            )
+            .await
+            .unwrap_or_else(|denial| panic!("{host}: {denial:?}"));
+            assert_eq!(
+                approved,
+                SocketAddr::V6(std::net::SocketAddrV6::new(
+                    "fe80::1".parse().unwrap(),
+                    9031,
+                    0,
+                    7
+                )),
+                "{host}"
+            );
+        }
+    }
+
+    /// ipv6-zone-three-readings: a source written with a zone is an address
+    /// — no host-name entry matches it — and its zone goes to the resolver
+    /// as written: a host name's normalizing lowercased an interface's
+    /// name, which the client's own connection does not. The entry naming
+    /// its address allows it, the zone the resolver answered kept.
+    #[tokio::test]
+    async fn a_source_with_a_zone_is_an_address_and_its_zone_is_read_as_written() {
+        struct Records(Mutex<Vec<String>>, SocketAddr);
+        #[async_trait::async_trait]
+        impl HostResolver for Records {
+            async fn resolve(&self, host: &str, _port: u16) -> std::io::Result<Vec<SocketAddr>> {
+                self.0.lock().unwrap().push(host.to_string());
+                Ok(vec![self.1])
+            }
+        }
+        let scoped = SocketAddr::V6(std::net::SocketAddrV6::new(
+            "fe80::1".parse().unwrap(),
+            0,
+            0,
+            7,
+        ));
+        let resolver = Records(Mutex::new(Vec::new()), scoped);
+        let locator = LocatorView {
+            host: "[fe80::1%Eth7]",
+            port: 9031,
+        };
+        let cfg = DelegationConfig {
+            allow_delegated_pull: true,
+            allowed_source_hosts: vec![parse_allow_entry("fe80::1").unwrap()],
+        };
+        let approved = validate_source(&cfg, &locator, &resolver)
+            .await
+            .unwrap_or_else(|denial| panic!("{denial:?}"));
+        assert_eq!(
+            approved,
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                "fe80::1".parse().unwrap(),
+                9031,
+                0,
+                7
+            ))
+        );
+        assert_eq!(*resolver.0.lock().unwrap(), ["fe80::1%Eth7"]);
     }
 
     #[test]

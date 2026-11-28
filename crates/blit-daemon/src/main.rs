@@ -42,7 +42,7 @@ async fn main() -> Result<ExitCode> {
         log::warn!("{warning}");
     }
 
-    let addr = listen_address(&bind_host, port)?;
+    let addr = listen_address(&bind_host, port).await?;
     // daemon-listening-then-fails: the address is taken first, before
     // anything is announced — on the network (mDNS) or to the operator.
     // A daemon that cannot have it says so in one plain line, naming the
@@ -203,21 +203,54 @@ fn say(line: &str) {
 }
 
 /// Where the daemon listens: `bind_host` (an IPv4 or IPv6 address, the
-/// latter bare or in brackets) at `port`. delegated-ipv6-source-uri: by
-/// the one builder — `--bind ::1` was written `::1:9031`, which is no
-/// socket address, and the daemon did not start.
-fn listen_address(bind_host: &str, port: u16) -> Result<SocketAddr> {
-    blit_core::remote::endpoint::authority(bind_host, port)
-        .parse()
-        .map_err(|err| eyre::eyre!("--bind {bind_host}: not an address to listen on ({err})"))
+/// latter bare or in brackets, with its zone by name or by number) at
+/// `port`. delegated-ipv6-source-uri: `--bind ::1` was written `::1:9031`,
+/// which is no socket address, and the daemon did not start.
+/// ipv6-zone-three-readings: an address is read as the client reads it
+/// ([`ip_literal`](blit_core::remote::endpoint::ip_literal)) — a zone's name
+/// was refused here, where the client took it. A link-local address names
+/// no interface without its zone: it is refused for that, before the
+/// system is asked to listen on it and answers only "Invalid argument".
+async fn listen_address(bind_host: &str, port: u16) -> Result<SocketAddr> {
+    use std::net::{IpAddr, SocketAddrV6};
+    let Some(literal) = blit_core::remote::endpoint::ip_literal(bind_host) else {
+        eyre::bail!(
+            "--bind {bind_host}: not an address to listen on (an IPv4 or IPv6 address; \
+             a host name is refused)"
+        );
+    };
+    let addr = match literal.ip {
+        IpAddr::V4(_) => SocketAddr::new(literal.ip, port),
+        IpAddr::V6(ip) => {
+            let zone = literal.zone_index().await.map_err(|err| {
+                eyre::eyre!(
+                    "--bind {bind_host}: this system reads `{}` as no interface to reach {ip} \
+                     through ({err})",
+                    literal.zone.unwrap_or_default()
+                )
+            })?;
+            SocketAddr::V6(SocketAddrV6::new(ip, port, 0, zone))
+        }
+    };
+    if let SocketAddr::V6(v6) = addr {
+        if v6.ip().segments()[0] & 0xffc0 == 0xfe80 && v6.scope_id() == 0 {
+            eyre::bail!(
+                "--bind {bind_host}: a link-local address is reached through one interface, \
+                 and none is named: write the address with its zone, the interface's name or \
+                 number after a `%` ({ip}%eth0, {ip}%2)",
+                ip = v6.ip()
+            );
+        }
+    }
+    Ok(addr)
 }
 
 #[cfg(test)]
 mod listen_address_tests {
     use super::listen_address;
 
-    #[test]
-    fn a_daemon_listens_on_any_form_of_an_address() {
+    #[tokio::test]
+    async fn a_daemon_listens_on_any_form_of_an_address() {
         for (bind, at) in [
             ("127.0.0.1", "127.0.0.1:9031"),
             ("0.0.0.0", "0.0.0.0:9031"),
@@ -227,11 +260,74 @@ mod listen_address_tests {
             ("2001:db8::1", "[2001:db8::1]:9031"),
         ] {
             assert_eq!(
-                listen_address(bind, 9031).unwrap().to_string(),
+                listen_address(bind, 9031).await.unwrap().to_string(),
                 at,
                 "{bind}"
             );
         }
-        assert!(listen_address("not an address", 9031).is_err());
+        assert!(listen_address("not an address", 9031).await.is_err());
+    }
+
+    /// ipv6-zone-three-readings: `--bind` reads a zone as the client does,
+    /// by number and — the system's resolver reading it — by the
+    /// interface's name, bare or in brackets; what it listens on is the
+    /// address with the zone's number, as the daemon prints it and the
+    /// client takes it back. A link-local address with no zone is refused
+    /// for that, and a zone the system reads as no interface is refused.
+    #[tokio::test]
+    async fn a_daemon_takes_a_zone_by_its_number_and_by_its_name() {
+        for (bind, at) in [
+            ("fe80::1%3", "[fe80::1%3]:9031"),
+            ("[fe80::1%3]", "[fe80::1%3]:9031"),
+            ("::1%1", "[::1%1]:9031"),
+        ] {
+            assert_eq!(
+                listen_address(bind, 9031).await.unwrap().to_string(),
+                at,
+                "{bind}"
+            );
+        }
+        for bind in ["fe80::1", "[fe80::1]", "fe80::abcd:1"] {
+            let refused = listen_address(bind, 9031).await.unwrap_err().to_string();
+            assert!(
+                refused.contains("a link-local address is reached through one interface"),
+                "{bind}: {refused}"
+            );
+        }
+        for bind in ["fe80::1%", "10.0.0.1%3", "host%eth0", "localhost"] {
+            let refused = listen_address(bind, 9031).await.unwrap_err().to_string();
+            assert!(
+                refused.contains("not an address to listen on"),
+                "{bind}: {refused}"
+            );
+        }
+        let refused = listen_address("fe80::1%no-such-interface-here", 9031)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("this system reads `no-such-interface-here` as no interface"),
+            "{refused}"
+        );
+
+        // By the interface's name: the loopback's, on Linux, where its
+        // index can be read and the system's resolver reads a link-local
+        // address's zone by name.
+        let Some(lo) = std::fs::read_to_string("/sys/class/net/lo/ifindex")
+            .ok()
+            .and_then(|index| index.trim().parse::<u32>().ok())
+        else {
+            eprintln!(
+                "SKIPPED (by name): no /sys/class/net/lo/ifindex here (this part runs on Linux)"
+            );
+            return;
+        };
+        for bind in ["fe80::1%lo", "[fe80::1%lo]"] {
+            assert_eq!(
+                listen_address(bind, 9031).await.unwrap().to_string(),
+                format!("[fe80::1%{lo}]:9031"),
+                "{bind}"
+            );
+        }
     }
 }

@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- `blit-daemon --bind` took a link-local address's interface by number
+  only, and an allowlist entry written with an interface started the
+  daemon and then allowed nothing. `--bind` takes the name too; such an
+  allowlist entry stops the daemon at start, and says why.
 - An IPv6 address typed without brackets (`::1:/m/`) was read as some
   other host and port, and dialled. It is refused, in words that say to
   write it in brackets.

@@ -358,7 +358,7 @@ Measured by an agent that ran the release build of `b319a4ac` as a user would an
 | # | What | Becomes |
 |---|---|---|
 | F56 | an IPv6 address without brackets is read as another address and dialled | `ipv6-unbracketed-misread`, MEDIUM, fixed 2026-11-29 |
-| F57 | `--bind`, the client and the allowlist each read a zone differently; an allowlist entry with a zone is accepted and admits nothing | `ipv6-zone-three-readings`, MEDIUM, admitted |
+| F57 | `--bind`, the client and the allowlist each read a zone differently; an allowlist entry with a zone is accepted and admits nothing | `ipv6-zone-three-readings`, MEDIUM, fixed 2026-11-29 |
 | F58 | the daemon's log line for a delegated pull is the one place an endpoint is not written `HOST:PORT:/MODULE/PATH` | `daemon-log-source-form`, LOW, admitted |
 | F59 | `-v` lists a single pulled file as an empty line | `pull-v-single-file-empty-name`, LOW, admitted |
 | F60 | a dual-stack daemon judges and prints IPv4 peers in mapped form: loopback may not cancel | `mapped-ipv4-not-loopback`, MEDIUM, admitted |

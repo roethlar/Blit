@@ -404,3 +404,161 @@ fn an_ipv6_address_without_brackets_is_refused_before_anything_is_dialled() {
     let output = run_with_timeout(cmd, Duration::from_secs(60));
     assert!(output.status.success(), "{output:?}");
 }
+
+/// ipv6-zone-three-readings, through the real binaries: one reading of an
+/// address with a zone wherever an address is taken. `--bind` takes the
+/// zone by the interface's name, as the client does — it took a number
+/// alone — and prints what it listens on in a form the client takes back.
+/// An `allowed_source_hosts` entry written with the zone stops the daemon
+/// at start, in words that say to write the address alone: an entry is
+/// matched whatever interface its address is reached through, and cannot
+/// limit it to one. (It was kept as a host name, and allowed nothing.)
+/// Given the address alone, a transfer from the source written with its
+/// zone lands. A link-local `--bind` with no zone is refused for that, in
+/// words, before the system answers "Invalid argument". Runs on Linux,
+/// where the table of addresses can be read; skipped, loudly, elsewhere or
+/// with no link-local address.
+#[test]
+fn an_address_with_a_zone_is_read_one_way_by_the_daemon_and_the_client() {
+    let (link_local, interface) = match link_local_v6() {
+        Ok(found) => found,
+        Err(why) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+    };
+    let probe = TcpListener::bind(link_local).expect("listen on the link-local address");
+    let src_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    ensure_daemon_built();
+    let work = tempfile::tempdir().unwrap();
+    let src_module = work.path().join("src-module");
+    fs::create_dir_all(&src_module).unwrap();
+    fs::write(src_module.join("f"), b"by name").unwrap();
+    let config = work.path().join("src.toml");
+    fs::write(
+        &config,
+        format!(
+            "[daemon]\nno_mdns = true\n\n[[module]]\nname = \"test\"\npath = {:?}\n",
+            src_module.display().to_string()
+        ),
+    )
+    .unwrap();
+    let daemon = |bind: &str| {
+        Command::new(daemon_bin())
+            .arg("--config")
+            .arg(&config)
+            .args(["--bind", bind, "--port", &src_port.to_string()])
+            .env("STATE_DIRECTORY", work.path().join("src-state"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the source daemon")
+    };
+
+    // No zone: refused, in words.
+    let mut refused = daemon(&link_local.ip().to_string());
+    let status = refused.wait().unwrap();
+    let mut said = String::new();
+    use std::io::{BufRead as _, Read as _};
+    refused
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut said)
+        .ok();
+    assert_eq!(status.code(), Some(1), "{said}");
+    assert!(
+        said.contains("a link-local address is reached through one interface, and none is named"),
+        "{said}"
+    );
+
+    // The interface by its name.
+    let named = format!("{}%{interface}", link_local.ip());
+    let mut source = Daemon(daemon(&named));
+    let mut listening = String::new();
+    std::io::BufReader::new(source.0.stdout.take().unwrap())
+        .read_line(&mut listening)
+        .unwrap();
+    let printed = listening
+        .trim()
+        .strip_prefix("blitd v2 listening on ")
+        .unwrap_or_else(|| panic!("{listening:?}"))
+        .to_string();
+    assert_eq!(
+        printed,
+        format!("[{}%{}]:{src_port}", link_local.ip(), link_local.scope_id())
+    );
+    let mut list = cli_command();
+    list.args(["list-modules", &printed]);
+    let output = run_with_timeout(list, Duration::from_secs(60));
+    assert!(output.status.success(), "{printed}: {output:?}");
+
+    // An allowlist entry with the zone stops the daemon at start, saying
+    // to write the address alone.
+    let dst_module = work.path().join("dst-module");
+    fs::create_dir_all(&dst_module).unwrap();
+    let dst_config = |entry: &str, port: u16| {
+        toml::to_string(&DaemonConfig {
+            daemon: DaemonSection {
+                bind: "127.0.0.1".into(),
+                port,
+                no_mdns: true,
+            },
+            modules: vec![ModuleSection {
+                name: "test".into(),
+                path: dst_module.clone(),
+                comment: None,
+                read_only: false,
+                delegation_allowed: true,
+            }],
+            delegation: Some(DelegationSection {
+                allow_delegated_pull: true,
+                allowed_source_hosts: vec![entry.to_string()],
+            }),
+        })
+        .expect("destination config")
+    };
+    let zoned_config = work.path().join("dst-zoned.toml");
+    let alone = link_local.ip().to_string();
+    for entry in [
+        named.clone(),
+        format!("[{named}]"),
+        format!("{}%{}", link_local.ip(), link_local.scope_id()),
+    ] {
+        fs::write(&zoned_config, dst_config(&entry, src_port)).unwrap();
+        let mut stopped = Command::new(daemon_bin());
+        stopped
+            .arg("--config")
+            .arg(&zoned_config)
+            .env("STATE_DIRECTORY", work.path().join("dst-zoned-state"))
+            .stdin(Stdio::null());
+        let output = run_with_timeout(stopped, Duration::from_secs(30));
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{entry}: {said}");
+        let zone = entry.trim_end_matches(']').rsplit('%').next().unwrap();
+        assert!(
+            said.contains(&format!(
+                "names the interface `{zone}`: an entry names an address, and is matched \
+                 whatever interface the address is reached through — an entry cannot limit an \
+                 address to one interface. Write the address without its zone: \"{alone}\""
+            )),
+            "{entry}: {said}"
+        );
+        assert!(!said.contains("listening on"), "{entry}: {said}");
+    }
+
+    // The address alone: a transfer from the source written with its zone
+    // lands.
+    let destination = spawn_daemon_with_config(work.path(), "dst", &dst_module, &[], |port| {
+        dst_config(&alone, port)
+    });
+    let mut copy = cli_command();
+    copy.args(["copy", "--retries", "0"])
+        .arg(format!("[{named}]:{src_port}:/test/"))
+        .arg(format!("127.0.0.1:{}:/test/in/", destination.port));
+    let output = run_with_timeout(copy, Duration::from_secs(60));
+    assert!(output.status.success(), "from [{named}]: {output:?}");
+    assert_eq!(fs::read(dst_module.join("in/f")).unwrap(), b"by name");
+}

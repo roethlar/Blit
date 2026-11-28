@@ -47,7 +47,11 @@ An option given on the command line overrides the configuration file.
   alike.
 - `--bind ADDR` — the address to listen on for clients (default
   `0.0.0.0`): an IPv4 or IPv6 address, the latter with or without
-  brackets (`::1`, `[::1]`). A host name is refused.
+  brackets (`::1`, `[::1]`). A host name is refused. A link-local address
+  names its interface after a `%`, by name or by number (`fe80::1%eth0`,
+  `fe80::1%2`), and is refused without one. The daemon says where it
+  listens with the interface's number (`listening on [fe80::1%2]:9031`),
+  a form `blit` takes.
 - `--port PORT` — the port to listen on for clients (default 9031).
 - `--root PATH` — serve PATH as the default root, read-write. It is served
   whether modules are defined or not.
@@ -148,7 +152,9 @@ daemon at the destination must allow it:
   address is allowed only by an IP or CIDR entry, never by a host name. An
   address is matched without its interface: `"fe80::1"` allows a source
   written `fe80::1%eth0`, and the daemon reaches it on that interface. An
-  entry that cannot be read stops the daemon at start.
+  entry cannot limit an address to one interface: one written with an
+  interface (`"fe80::1%eth0"`) stops the daemon at start, as does any
+  other entry that cannot be read.
 - `delegation_allowed = false` on a module keeps that module from being
   the destination of such a transfer. It cannot allow what the daemon-wide
   switch forbids.

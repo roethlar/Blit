@@ -85,6 +85,8 @@ The rules behind the table:
   `::1:9031`), is refused before anything is dialled: which part would be
   the port cannot be told. A bare word of any other shape with colons in
   it (`a:b:c`) is a local path.
+- A link-local address is written with its interface after a `%`, by name
+  or by number: `[fe80::1%eth0]:/m/`, `[fe80::1%2]:9031:/m/`.
 - A bare HOST, or `HOST:`, names no module and is refused as a source or a
   destination. `HOST:PORT:` with nothing after it is refused for what it
   does not name: write `HOST:PORT` for the daemon, `HOST:PORT:/MODULE/`

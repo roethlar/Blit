@@ -297,6 +297,73 @@ pub fn dial_target(host: &str, port: impl std::fmt::Display) -> String {
     }
 }
 
+/// An IP address as it is written to blit, wherever an address is taken —
+/// the client's operands, `blit-daemon --bind`, `allowed_source_hosts`, a
+/// delegated source (ipv6-zone-three-readings): an IPv4 address, or an IPv6
+/// address bare or in brackets, with or without a zone after a `%` — the
+/// interface it is reached through, by name or by number (`fe80::1%eth0`,
+/// `fe80::1%2`). The client took a zone by name and by number, the daemon's
+/// `--bind` by number alone, and an allowlist entry with a zone was kept as
+/// a host name that allowed nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpLiteral<'a> {
+    /// The address.
+    pub ip: std::net::IpAddr,
+    /// Its zone as written, never empty; only an IPv6 address has one.
+    pub zone: Option<&'a str>,
+}
+
+/// `text` read as an [`IpLiteral`]; `None` when it is no address — a host
+/// name, an empty zone, a zone on an IPv4 address.
+pub fn ip_literal(text: &str) -> Option<IpLiteral<'_>> {
+    let bare = bare_host(text);
+    match bare.split_once('%') {
+        None => bare.parse().ok().map(|ip| IpLiteral { ip, zone: None }),
+        Some((addr, zone)) if !zone.is_empty() => {
+            addr.parse::<std::net::Ipv6Addr>().ok().map(|ip| IpLiteral {
+                ip: std::net::IpAddr::V6(ip),
+                zone: Some(zone),
+            })
+        }
+        Some(_) => None,
+    }
+}
+
+impl IpLiteral<'_> {
+    /// The number of the zone: the number written, or the one the system's
+    /// resolver reads the zone's name as — the reading a connection to the
+    /// address so written gets, since [`dial_target`] leaves a named zone to
+    /// that resolver. No name is looked up: what the resolver reads is an
+    /// address with a zone. `0` with no zone.
+    pub async fn zone_index(&self) -> std::io::Result<u32> {
+        let Some(zone) = self.zone else {
+            return Ok(0);
+        };
+        if zone.bytes().all(|b| b.is_ascii_digit()) {
+            return zone.parse().map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("zone number {zone} is too large"),
+                )
+            });
+        }
+        let written = format!("{}%{zone}", self.ip);
+        let mut read = tokio::net::lookup_host((written.as_str(), 0)).await?;
+        read.find_map(|addr| match addr {
+            std::net::SocketAddr::V6(v6) if std::net::IpAddr::V6(*v6.ip()) == self.ip => {
+                Some(v6.scope_id())
+            }
+            _ => None,
+        })
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("the system's resolver read {written} as no such address"),
+            )
+        })
+    }
+}
+
 /// The host text that names exactly `addr`'s address (cr-r47-5): an IPv4
 /// address, or an IPv6 address with its zone's number when it has one —
 /// so [`dial_target`] of it, with any port, is an address `SocketAddr`
