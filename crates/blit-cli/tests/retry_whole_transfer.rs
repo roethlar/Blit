@@ -249,3 +249,220 @@ fn a_refusal_a_daemon_meant_daemon_to_daemon_is_not_tried_again() {
     assert_eq!(output.status.code(), Some(0), "{}", said(&output));
     assert_eq!(fs::read(delegating.module_dir.join("x/a")).unwrap(), b"a");
 }
+
+/// A relay between the CLI and a daemon that forwards every byte, slowly,
+/// until it is told to cut: then it resets every connection it is relaying
+/// (an RST, as a dropped network or a daemon killed leaves; a plain close
+/// in the middle of a message is not tried again today, a fault of its
+/// own) and forwards every later one at full speed. A pull through it is cut off part-way, and the
+/// next attempt meets a daemon that is there again.
+#[cfg(unix)]
+struct CuttingRelay {
+    port: u16,
+    cut: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The CLI's end of every connection opened before the cut.
+    doomed: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
+}
+
+#[cfg(unix)]
+impl CuttingRelay {
+    fn to(upstream: u16) -> Self {
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cut = Arc::new(AtomicBool::new(false));
+        let doomed: Arc<Mutex<Vec<TcpStream>>> = Arc::default();
+        let (cut_seen, doomed_kept) = (Arc::clone(&cut), Arc::clone(&doomed));
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(client) = client else { continue };
+                let Ok(daemon) = TcpStream::connect(("127.0.0.1", upstream)) else {
+                    continue;
+                };
+                // Short read timeouts, so each pump sees the cut at once.
+                for end in [&client, &daemon] {
+                    end.set_read_timeout(Some(Duration::from_millis(20)))
+                        .unwrap();
+                }
+                let before_cut = !cut_seen.load(Ordering::SeqCst);
+                if before_cut {
+                    doomed_kept
+                        .lock()
+                        .unwrap()
+                        .push(client.try_clone().unwrap());
+                }
+                let doom = before_cut.then(|| Arc::clone(&cut_seen));
+                Self::pump(
+                    client.try_clone().unwrap(),
+                    daemon.try_clone().unwrap(),
+                    doom.clone(),
+                    false,
+                );
+                Self::pump(daemon, client, doom, true);
+            }
+        });
+        Self { port, cut, doomed }
+    }
+
+    /// Copy `from` into `to` until either ends. A connection opened before
+    /// the cut (`doom`) stops at the cut without a word to either end, and
+    /// until then the daemon's bytes (`slow`) pause after every read.
+    fn pump(
+        mut from: std::net::TcpStream,
+        mut to: std::net::TcpStream,
+        doom: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+        slow: bool,
+    ) {
+        use std::io::{ErrorKind, Read, Write};
+        use std::sync::atomic::Ordering;
+        std::thread::spawn(move || {
+            let cut = || doom.as_ref().is_some_and(|cut| cut.load(Ordering::SeqCst));
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                if cut() {
+                    // Dropped, never shut: the reset is the last word.
+                    return;
+                }
+                let read = match from.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                        continue
+                    }
+                    Err(_) => break,
+                };
+                if cut() || to.write_all(&buf[..read]).is_err() {
+                    return;
+                }
+                if slow && doom.is_some() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            let _ = to.shutdown(std::net::Shutdown::Write);
+        });
+    }
+
+    /// Reset every connection opened so far: the CLI's end of each closes
+    /// with no lingering, which is an RST.
+    fn cut(&self) {
+        let doomed: Vec<_> = self.doomed.lock().unwrap().drain(..).collect();
+        for stream in &doomed {
+            reset(stream);
+        }
+        self.cut.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// retry-pull-lands-deeper: `blit copy --retry 1 H:/m/src ./dst`, with
+/// `./dst` not there, cut off after its first attempt has made `./dst`
+/// and written into it, and tried again — the second attempt asked the
+/// disk again where the source goes, found the directory the first had
+/// made, and wrote the whole tree a second time under `./dst/src/`, exit
+/// 0. Where the command writes is settled once, before the first
+/// attempt: one tree, where the first attempt was going, and the same
+/// `starting` line for each attempt.
+#[cfg(unix)]
+#[test]
+fn a_pull_tried_again_after_a_cut_writes_where_its_first_attempt_did() {
+    use std::io::Read as _;
+    let ctx = TestContext::new();
+    let src = ctx.module_dir.join("src");
+    fs::create_dir_all(&src).unwrap();
+    // One file big enough that the first attempt, slowed by the relay,
+    // is still under way when it is cut; and small ones beside it.
+    let big: Vec<u8> = (0..4u32 << 20).map(|i| (i % 251) as u8).collect();
+    fs::write(src.join("big.bin"), &big).unwrap();
+    for i in 0..5 {
+        fs::write(src.join(format!("f{i}.txt")), format!("small {i}")).unwrap();
+    }
+    let relay = CuttingRelay::to(ctx.daemon_port);
+    let work = tempfile::tempdir().unwrap();
+    let dst = work.path().join("dst");
+    let counters = work.path().join("counters");
+
+    let mut cmd = cli_command();
+    cmd.arg("--diagnostics-counter-file").arg(&counters);
+    // `--force-grpc`: every byte through the relay, so the cut lands
+    // inside the transfer.
+    cmd.args([
+        "copy",
+        "--retry",
+        "1",
+        "--wait",
+        "1",
+        "--retries",
+        "0",
+        "--force-grpc",
+    ]);
+    cmd.arg(format!("127.0.0.1:{}:/test/src", relay.port))
+        .arg(&dst);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    // The first attempt has made the destination and written into it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !fs::read_dir(&dst).is_ok_and(|mut entries| entries.next().is_some()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the first attempt never wrote into {}",
+            dst.display()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    relay.cut();
+    let output = {
+        use wait_timeout::ChildExt as _;
+        let status = child
+            .wait_timeout(Duration::from_secs(120))
+            .unwrap()
+            .unwrap_or_else(|| {
+                let _ = child.kill();
+                panic!("the pull did not end");
+            });
+        Output {
+            status,
+            stdout: stdout.join().unwrap(),
+            stderr: stderr.join().unwrap(),
+        }
+    };
+    assert_eq!(output.status.code(), Some(0), "{}", said(&output));
+    assert_eq!(
+        reruns(&counters),
+        [1],
+        "the cut must have made the run try again\n{}",
+        said(&output)
+    );
+    assert!(
+        !dst.join("src").exists(),
+        "the second attempt wrote one level deeper\n{}",
+        said(&output)
+    );
+    assert_eq!(fs::read(dst.join("big.bin")).unwrap(), big);
+    for i in 0..5 {
+        assert_eq!(
+            fs::read_to_string(dst.join(format!("f{i}.txt"))).unwrap(),
+            format!("small {i}")
+        );
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let starting: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.starts_with("starting "))
+        .collect();
+    assert_eq!(starting.len(), 2, "{}", said(&output));
+    assert_eq!(starting[0], starting[1], "{}", said(&output));
+}

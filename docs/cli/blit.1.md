@@ -103,7 +103,8 @@ end of each argument, on every pair of local and remote ends:
 
 A `/` (or `/.`, or the source `.` alone) at the end of SOURCE means its
 contents. Without one, the source's name is added to DESTINATION when
-DESTINATION ends in `/` or is an existing local directory; otherwise
+DESTINATION ends in `/` or is an existing local directory when the command
+starts — every attempt `--retry` makes writes where the first did; otherwise
 DESTINATION is the exact target. For a remote DESTINATION only the slash
 counts: the daemon is not asked whether a directory is there. On Windows
 `\` and `\.` count as a slash.

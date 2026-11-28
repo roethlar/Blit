@@ -276,6 +276,10 @@ async fn run_command(
         // question and run is this one resolution.
         crate::transfers::resolve_excludes_once(&mut args);
     }
+    // retry-pull-lands-deeper: where the command writes is settled here,
+    // once, before anything can make the destination — and every attempt
+    // `--retry` makes, every part, writes there.
+    crate::transfers::settle_destination(&mut args);
     // cr-ecm4-4: and a command refused for what it says is refused HERE,
     // before a run is recorded, a job saved or a job exported. Saving
     // came first, so `move --ignore-case --save nightly`, or a mirror

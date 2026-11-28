@@ -656,6 +656,32 @@ fn select_route(
     })
 }
 
+/// retry-pull-lands-deeper: settle, ONCE and before the command's first
+/// attempt, whether it puts its source under the destination by its name
+/// ([`blit_core::transfers::resolution::destination_nests`]). For a
+/// destination on this machine typed without a `/` that is asked of the
+/// disk — is a directory there now — and the command's first attempt may
+/// make that very directory: a pull cut off and tried again by `--retry`
+/// asked once more, found the directory its first attempt had made, and
+/// wrote the whole tree a second time one level deeper. Every attempt of
+/// the command, every part of it and every refusal asked before it
+/// (`refuse_unrunnable`) reads this one answer; a `jobs retry` is given
+/// the answer of the run it retries, and keeps it.
+///
+/// An endpoint that cannot be read is left for the refusals to name.
+pub(crate) fn settle_destination(args: &mut TransferArgs) {
+    if args.destination_nested.is_some() {
+        return;
+    }
+    if let Ok(destination) = parse_transfer_endpoint(&args.destination) {
+        args.destination_nested = Some(blit_core::transfers::resolution::destination_nests(
+            &args.source,
+            &args.destination,
+            &destination,
+        ));
+    }
+}
+
 /// cr-ecm4-4: refuse a command for what it SAYS — its endpoints, its
 /// options and its filter — before anything is kept of it. `run_command`
 /// asks this before a run is recorded, a job saved (`--save`) or a job
@@ -1943,6 +1969,37 @@ mod tests {
         AppContext {
             perf_history_enabled: false,
         }
+    }
+
+    /// retry-pull-lands-deeper, as every route reads it: the answer settled
+    /// before the destination is made is the one read once it is — the
+    /// local route asks the disk as a pull does, and an attempt after the
+    /// first, asked again, put the source one level deeper.
+    #[test]
+    fn a_destination_settled_before_it_is_made_is_read_after() {
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a"), b"a").unwrap();
+        let dst = tmp.path().join("dst");
+        let words = gate_args(src.to_str().unwrap(), dst.to_str().unwrap(), false, true);
+        let mut settled = words.clone();
+        settle_destination(&mut settled);
+        let first = select_route(&settled, TransferKind::Copy, false)
+            .unwrap()
+            .dst_display;
+        // The first attempt makes the destination.
+        std::fs::create_dir(&dst).unwrap();
+        let again = select_route(&settled, TransferKind::Copy, false)
+            .unwrap()
+            .dst_display;
+        assert_eq!(again, first, "an attempt after the first went elsewhere");
+        assert_eq!(first, collapse_slashes(&dst.display().to_string()));
+        // The fixture bites: the same words unsettled ask the disk again.
+        let unsettled = select_route(&words, TransferKind::Copy, false)
+            .unwrap()
+            .dst_display;
+        assert_ne!(unsettled, first);
     }
 
     #[test]

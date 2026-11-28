@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- **A pull that `--retry` tried again could land one level deeper.** Into a
+  destination that was not there, the first attempt made it, and the second
+  took it for an existing directory and wrote the tree under the source's
+  name inside it, beside the first attempt's files, and reported success.
+  Where a command writes is now settled once, when it starts.
 - `mirror` deleted the file it had just written when the destination's name
   for it was a symbolic link to a file of another name (`report ->
   backing`: `backing` was not in the source, so it went). Nothing a run
