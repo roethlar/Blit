@@ -718,6 +718,9 @@ impl Blit for BlitService {
         request: Request<DelegatedPullRequest>,
     ) -> Result<Response<Self::DelegatedPullStream>, Status> {
         let peer = peer_addr_string(&request);
+        // The address of this daemon the request reached: the destination's
+        // host in the job's log (daemon-log-source-form).
+        let here = request.local_addr();
         let req = request.into_inner();
         // ActiveJobs row mirrors the metrics gauge — both are
         // owned by the spawned task so the row drains on every
@@ -797,7 +800,7 @@ impl Blit for BlitService {
         let job_log = crate::job_logs::JobLog::new(self.job_logs.clone(), job.transfer_id());
         job_log.start(
             blit_core::job_log::Role::Destination,
-            delegated_run_info(&req),
+            delegated_run_info(&req, here),
             blit_core::job_log::RunTag::from_wire(&req.run_id, req.attempt),
         );
         tokio::spawn(async move {
@@ -1359,17 +1362,60 @@ impl Blit for BlitService {
     }
 }
 
-/// What a delegated pull's log names as its run (JOB_LOGS jl-1b).
-fn delegated_run_info(req: &DelegatedPullRequest) -> blit_core::job_log::RunInfo {
+/// What a delegated pull's log names as its run (JOB_LOGS jl-1b): both
+/// ends as blit writes a daemon's path everywhere else and takes it back —
+/// `HOST:PORT:/MODULE/PATH`, `HOST:PORT://PATH` for a default root, the
+/// port left out when it is 9031 — the source by its locator, this daemon
+/// by the address of it the request reached (`here`).
+/// daemon-log-source-form: the source was written `HOST:PORT/MODULE/…`,
+/// with no `:` before the module — a local path, pasted back — and the
+/// destination with no host.
+fn delegated_run_info(
+    req: &DelegatedPullRequest,
+    here: Option<std::net::SocketAddr>,
+) -> blit_core::job_log::RunInfo {
+    use blit_core::remote::endpoint::{authority, host_of, peer_address};
+    // A daemon as `HOST:PORT`, the port left out when it is 9031; a port
+    // no daemon can have (the request is refused for it) as it was sent.
+    let daemon = |host: &str, port: u32| match u16::try_from(port) {
+        Ok(port) => blit_core::remote::RemoteEndpoint {
+            host: host.to_string(),
+            port,
+            path: blit_core::remote::RemotePath::Discovery,
+        }
+        .host_port_display(),
+        Err(_) => authority(host, port),
+    };
+    // A path below a daemon: in its module, or below its default root.
+    let below = |daemon: &str, module: &str, path: &str| {
+        if module.is_empty() {
+            format!("{daemon}://{path}")
+        } else {
+            format!("{daemon}:/{module}/{path}")
+        }
+    };
     let source = match (&req.src, &req.spec) {
-        (Some(src), Some(spec)) => format!(
-            "{}/{}/{}",
-            blit_core::remote::endpoint::authority(&src.host, src.port),
-            spec.module,
-            spec.source_path
-        ),
-        (Some(src), None) => blit_core::remote::endpoint::authority(&src.host, src.port),
+        (Some(src), Some(spec)) => {
+            // `.` is the request's word for the module's root, said of
+            // nothing more: the root is written `HOST:/MODULE/`.
+            let path = match spec.source_path.as_str() {
+                "." => "",
+                path => path,
+            };
+            below(&daemon(&src.host, src.port), &spec.module, path)
+        }
+        (Some(src), None) => daemon(&src.host, src.port),
         _ => String::new(),
+    };
+    let destination = match here.map(peer_address) {
+        Some(here) => below(
+            &daemon(&host_of(here), u32::from(here.port())),
+            &req.dst_module,
+            &req.dst_destination_path,
+        ),
+        // No address to name this daemon by (a transport without one):
+        // the path on it alone, as before.
+        None => format!("/{}/{}", req.dst_module, req.dst_destination_path),
     };
     let options = req.spec.as_ref().map_or_else(Vec::new, |spec| {
         crate::job_logs::option_words(
@@ -1384,7 +1430,7 @@ fn delegated_run_info(req: &DelegatedPullRequest) -> blit_core::job_log::RunInfo
     blit_core::job_log::RunInfo {
         verb: "delegated-pull".into(),
         source,
-        destination: format!("/{}/{}", req.dst_module, req.dst_destination_path),
+        destination,
         options,
         job_id: None,
     }
@@ -1588,6 +1634,67 @@ mod tests {
 
     fn empty_service() -> BlitService {
         BlitService::with_modules(HashMap::new(), false)
+    }
+
+    /// daemon-log-source-form: a delegated pull's log names both ends as
+    /// blit writes a daemon's path everywhere else and takes it back — the
+    /// source by its locator (an IPv6 address in brackets, the port left
+    /// out when it is 9031, the module's root as `HOST:/MODULE/`), this
+    /// daemon by the address of it the request reached (an IPv4 address
+    /// reached on `::` as itself, a zone by its number), a default root as
+    /// `HOST://PATH`. The source was `HOST:PORT/MODULE/PATH` — no `:`
+    /// before the module, a local path pasted back — and the destination
+    /// `/MODULE/PATH`, with no host.
+    #[test]
+    fn a_delegated_pull_names_both_ends_as_blit_takes_them() {
+        use blit_core::generated::{RemoteSourceLocator, TransferOperationSpec};
+        let request = |host: &str, port: u32, module: &str, path: &str, dst: (&str, &str)| {
+            DelegatedPullRequest {
+                dst_module: dst.0.into(),
+                dst_destination_path: dst.1.into(),
+                src: Some(RemoteSourceLocator {
+                    host: host.into(),
+                    port,
+                }),
+                spec: Some(TransferOperationSpec {
+                    module: module.into(),
+                    source_path: path.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+        let at = |text: &str| Some(text.parse::<std::net::SocketAddr>().unwrap());
+        for (req, here, source, destination) in [
+            (
+                request("::1", 47602, "m", "det1/", ("m", "det5")),
+                at("127.0.0.1:47604"),
+                "[::1]:47602:/m/det1/",
+                "127.0.0.1:47604:/m/det5",
+            ),
+            (
+                request("nas.lan", 9031, "m", ".", ("", "rootdet/")),
+                at("[::ffff:10.0.0.5]:9031"),
+                "nas.lan:/m/",
+                "10.0.0.5://rootdet/",
+            ),
+            (
+                request("fe80::1%eth0", 9031, "m", "a.txt", ("m", "")),
+                at("[fe80::2%3]:47603"),
+                "[fe80::1%eth0]:/m/a.txt",
+                "[fe80::2%3]:47603:/m/",
+            ),
+        ] {
+            let run = delegated_run_info(&req, here);
+            assert_eq!(
+                (run.source.as_str(), run.destination.as_str()),
+                (source, destination)
+            );
+            for end in [&run.source, &run.destination] {
+                blit_core::remote::RemoteEndpoint::parse(end)
+                    .unwrap_or_else(|err| panic!("{end}: {err:#}"));
+            }
+        }
     }
 
     /// audit-10: a handler that has completed must win the `biased`

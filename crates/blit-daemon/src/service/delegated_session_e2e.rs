@@ -742,11 +742,27 @@ async fn a_delegated_pull_logs_each_file_and_the_failure() {
         (start.role, start.run.verb.as_str()),
         (Role::Destination, "delegated-pull")
     );
+    // daemon-log-source-form: both ends as blit writes a daemon's path
+    // everywhere else, and takes it back — the source by its locator, this
+    // daemon by the address of it the request reached. The source was
+    // `127.0.0.1:PORT/srcmod/`, a local path pasted back, and the
+    // destination `/dstmod/`, with no host.
     assert_eq!(
-        start.run.source,
-        format!("127.0.0.1:{}/srcmod/", src.port),
+        (start.run.source.as_str(), start.run.destination.as_str()),
+        (
+            format!("127.0.0.1:{}:/srcmod/", src.port).as_str(),
+            format!("127.0.0.1:{}:/dstmod/", dst.port).as_str()
+        ),
         "{start:?}"
     );
+    for end in [&start.run.source, &start.run.destination] {
+        let read = blit_core::remote::RemoteEndpoint::parse(end)
+            .unwrap_or_else(|err| panic!("{end}: {err:#}"));
+        assert!(
+            matches!(read.path, blit_core::remote::RemotePath::Module { .. }),
+            "{end}"
+        );
+    }
     let mut copied: Vec<&str> = log
         .iter()
         .filter_map(|event| match event {
