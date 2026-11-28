@@ -725,8 +725,9 @@ At the destination:
   and the link stays. `mirror` deletes nothing the run wrote or vouched
   for: a file written through such a link is kept, and the run says so.
 - A symbolic link at the destination that points outside the destination —
-  at a file's name, or at a directory on the way to it — is not written
-  through: that file fails, by its name, with words that name the link;
+  at a file's name, or at a directory on the way to it, whether it stood
+  there when the run began or came there while the run was writing — is
+  not written through: that file fails, by its name, with words that name the link;
   every other file is copied, and the exit status is 2. The link and what
   it points to are left as they are, by `mirror` too. A name at the
   destination that cannot be looked up (a chain of links longer than the

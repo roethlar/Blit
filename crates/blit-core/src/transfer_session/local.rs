@@ -3093,6 +3093,47 @@ mod tests {
         assert_eq!(summary.files_failed, 2, "{summary:?}");
     }
 
+    /// TREE_FIDELITY slice 2 (dest-link-out-ends-run's known gap), locally:
+    /// a destination directory the comparison found and granted, exchanged
+    /// for a link out of the destination before the copy reaches its files —
+    /// one copied alone, one in a batch of small files — fails each alone;
+    /// nothing is written outside, and the rest is copied. The writers' own
+    /// checks ended the whole run.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_put_at_an_entrys_place_after_the_comparison_fails_that_entry_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (src_root, dst_root, outside) =
+            (root.join("src"), root.join("dst"), root.join("outside"));
+        std::fs::create_dir_all(src_root.join("a")).unwrap();
+        std::fs::create_dir_all(dst_root.join("a")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(src_root.join("good.txt"), b"good").unwrap();
+        std::fs::write(src_root.join("a/small.txt"), b"small").unwrap();
+        std::fs::write(src_root.join("a/big.bin"), vec![b'b'; 3 << 20]).unwrap();
+        let _seam = crate::remote::transfer::sink::a_link_put_in_place_before_the_writer_checks(
+            &dst_root, "a", &outside,
+        );
+        let summary = run_local_session(&src_root, &dst_root, LocalMirrorOptions::default())
+            .await
+            .expect("the run goes on past the entries it refuses");
+        assert!(
+            std::fs::symlink_metadata(dst_root.join("a")).is_ok_and(|a| a.is_symlink()),
+            "the seam ran"
+        );
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            0,
+            "nothing is written outside the destination"
+        );
+        assert_eq!(std::fs::read(dst_root.join("good.txt")).unwrap(), b"good");
+        assert_eq!(summary.files_failed, 2, "{summary:?}");
+        let mut failed = summary.failed_paths.clone();
+        failed.sort();
+        assert_eq!(failed, ["a/big.bin", "a/small.txt"]);
+    }
+
     #[tokio::test]
     async fn run_local_session_excludes_nested_dest_with_mixed_dot_slash_prefix() {
         let tmp = tempfile::tempdir().unwrap();

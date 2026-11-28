@@ -12240,6 +12240,140 @@ mod tests {
         }
     }
 
+    /// TREE_FIDELITY slice 2 (dest-link-out-ends-run's known gap), on the
+    /// wire in both layouts: a destination directory the comparison found
+    /// and granted, exchanged for a link out of the destination before the
+    /// writers reach its files — a member of a batch of small files and a
+    /// file streamed alone — fails each of those entries alone; nothing is
+    /// written outside, and the rest lands. The writers' own checks ended
+    /// the whole session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_put_at_an_entrys_place_after_the_comparison_fails_that_entry_alone() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = tmp.path().canonicalize().expect("canonical tempdir");
+            let (src_root, dst_root, outside) =
+                (root.join("src"), root.join("dst"), root.join("outside"));
+            std::fs::create_dir_all(src_root.join("a")).unwrap();
+            std::fs::create_dir_all(dst_root.join("a")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(src_root.join("good.txt"), b"good").unwrap();
+            std::fs::write(src_root.join("a/small.txt"), b"small").unwrap();
+            std::fs::write(src_root.join("a/big.bin"), vec![b'b'; 3 << 20]).unwrap();
+            let _seam = crate::remote::transfer::sink::a_link_put_in_place_before_the_writer_checks(
+                &dst_root, "a", &outside,
+            );
+            let open = SessionOpen {
+                initiator_role: initiator_role as i32,
+                compare_mode: ComparisonMode::SizeMtime as i32,
+                in_stream_bytes: true,
+                ..Default::default()
+            };
+            let (source_result, destination_result) = run_in_stream_session(
+                open,
+                Arc::new(FsTransferSource::new(src_root.clone())),
+                &dst_root,
+            )
+            .await;
+            source_result.unwrap_or_else(|e| panic!("{initiator_role:?}: source: {e:#}"));
+            let summary = destination_result
+                .unwrap_or_else(|e| panic!("{initiator_role:?}: destination: {e:#}"))
+                .summary;
+            assert!(
+                std::fs::symlink_metadata(dst_root.join("a")).is_ok_and(|a| a.is_symlink()),
+                "{initiator_role:?}: the seam ran"
+            );
+            assert_eq!(
+                std::fs::read_dir(&outside).unwrap().count(),
+                0,
+                "{initiator_role:?}: nothing is written outside the destination"
+            );
+            assert_eq!(
+                std::fs::read(dst_root.join("good.txt")).unwrap(),
+                b"good",
+                "{initiator_role:?}"
+            );
+            assert_eq!(
+                (summary.files_transferred, summary.files_failed),
+                (1, 2),
+                "{initiator_role:?}: {summary:?}"
+            );
+            let mut failed = summary.failed_paths.clone();
+            failed.sort();
+            assert_eq!(failed, ["a/big.bin", "a/small.txt"], "{initiator_role:?}");
+        }
+    }
+
+    /// TREE_FIDELITY slice 2, the same under `--resume`, on the wire in both
+    /// layouts: a partial the comparison hashed, whose directory is then
+    /// exchanged for a link out of the destination before its partial is
+    /// held, fails alone — no block is written, nothing outside is touched —
+    /// and the rest lands. The writers' own checks ended the session.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_put_at_a_resumed_entrys_place_after_the_comparison_fails_that_entry_alone() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = tmp.path().canonicalize().expect("canonical tempdir");
+            let (src_root, dst_root, outside) =
+                (root.join("src"), root.join("dst"), root.join("outside"));
+            std::fs::create_dir_all(src_root.join("a")).unwrap();
+            std::fs::create_dir_all(dst_root.join("a")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(src_root.join("good.txt"), b"good").unwrap();
+            let mut body = vec![b'b'; 3 << 20];
+            body[(2 << 20) + 5] = b'c';
+            std::fs::write(src_root.join("a/big.bin"), &body).unwrap();
+            // A partial: its first two blocks the source's.
+            std::fs::write(dst_root.join("a/big.bin"), vec![b'b'; 2 << 20]).unwrap();
+            std::fs::write(outside.join("big.bin"), vec![b'S'; 3 << 20]).unwrap();
+            let _seam = crate::remote::transfer::sink::a_link_put_in_place_before_the_writer_checks(
+                &dst_root, "a", &outside,
+            );
+            let open = SessionOpen {
+                initiator_role: initiator_role as i32,
+                compare_mode: ComparisonMode::SizeMtime as i32,
+                in_stream_bytes: true,
+                resume: Some(crate::generated::ResumeSettings {
+                    enabled: true,
+                    block_size: 1 << 20,
+                }),
+                ..Default::default()
+            };
+            let (source_result, destination_result) = run_in_stream_session(
+                open,
+                Arc::new(FsTransferSource::new(src_root.clone())),
+                &dst_root,
+            )
+            .await;
+            source_result.unwrap_or_else(|e| panic!("{initiator_role:?}: source: {e:#}"));
+            let summary = destination_result
+                .unwrap_or_else(|e| panic!("{initiator_role:?}: destination: {e:#}"))
+                .summary;
+            assert!(
+                std::fs::symlink_metadata(dst_root.join("a")).is_ok_and(|a| a.is_symlink()),
+                "{initiator_role:?}: the seam ran"
+            );
+            assert_eq!(
+                std::fs::read(outside.join("big.bin")).unwrap(),
+                vec![b'S'; 3 << 20],
+                "{initiator_role:?}: nothing outside is touched"
+            );
+            assert_eq!(
+                std::fs::read(dst_root.join("good.txt")).unwrap(),
+                b"good",
+                "{initiator_role:?}"
+            );
+            assert_eq!(
+                summary.failed_paths,
+                ["a/big.bin"],
+                "{initiator_role:?}: {summary:?}"
+            );
+            assert_eq!(summary.files_failed, 1, "{initiator_role:?}: {summary:?}");
+        }
+    }
+
     /// cr-r50-5, on the wire in both layouts (the source end applies the
     /// filter the open carries): only an entry the run selects fails over
     /// a time that cannot be read — an unselected `.bin` failed a run of

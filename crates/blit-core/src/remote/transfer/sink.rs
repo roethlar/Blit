@@ -1246,6 +1246,92 @@ pub(super) fn failure_is_containable(
     destination_root_live(dst_root, relative_path) && !volume_unwritable(error)
 }
 
+/// TREE_FIDELITY slice 2 (dest-link-out-ends-run's known gap): a writer's
+/// own containment check refused an entry for what the destination HOLDS at
+/// its place — a link come there since the comparison, leading out, or a
+/// part that cannot be looked up ([`crate::path_safety::Uncontained`]). That
+/// is the entry's failure and no other's: the operator's words for it, as
+/// the comparison gives them. `None` for any other refusal — a path the
+/// peer sent that is itself hostile stays the session's. Told by its type,
+/// never by its words (D-2026-11-24-1).
+fn entry_refused(dst_root: &Path, relative_path: &str, error: &eyre::Report) -> Option<String> {
+    error
+        .downcast_ref::<crate::path_safety::Uncontained>()
+        .map(|uncontained| uncontained.for_the_operator(dst_root, relative_path))
+}
+
+#[cfg(test)]
+pub(crate) type BeforeAWriterChecks = Arc<dyn Fn(&Path) + Send + Sync>;
+
+/// Test seam (TREE_FIDELITY slice 2): hooks run just before a writer checks
+/// an entry's place at the destination — after the comparison granted it —
+/// each keyed by a path the entry's starts with, for a test to put a link
+/// there. Production never sets it.
+#[cfg(test)]
+pub(crate) static BEFORE_A_WRITER_CHECKS: std::sync::Mutex<Vec<(PathBuf, BeforeAWriterChecks)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn before_a_writer_checks(_dst_root: &Path, _relative_path: &str) {
+    #[cfg(test)]
+    {
+        let at = _dst_root.join(_relative_path);
+        let hooks: Vec<BeforeAWriterChecks> = BEFORE_A_WRITER_CHECKS
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(under, _)| at.starts_with(under))
+                    .map(|(_, hook)| Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(&at);
+        }
+    }
+}
+
+/// Test helper (TREE_FIDELITY slice 2): before the first writer's check of
+/// an entry beneath `dst_root/name` — after the comparison granted it — that
+/// directory is exchanged for a link to `to` (moved aside to
+/// `dst_root/name.saved`).
+#[cfg(all(test, unix))]
+pub(crate) fn a_link_put_in_place_before_the_writer_checks(
+    dst_root: &Path,
+    name: &str,
+    to: &Path,
+) -> impl Drop {
+    struct Cleared(PathBuf);
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            if let Ok(mut hooks) = BEFORE_A_WRITER_CHECKS.lock() {
+                hooks.retain(|(under, _)| under != &self.0);
+            }
+        }
+    }
+    let (at, saved, to) = (
+        dst_root.join(name),
+        dst_root.join(format!("{name}.saved")),
+        to.to_path_buf(),
+    );
+    let hook_at = at.clone();
+    // Once, however many writers meet it at once: each waits until the link
+    // stands.
+    let once = std::sync::Once::new();
+    BEFORE_A_WRITER_CHECKS.lock().unwrap().push((
+        at.clone(),
+        Arc::new(move |_: &Path| {
+            once.call_once(|| {
+                if std::fs::symlink_metadata(&hook_at).is_ok_and(|found| found.is_dir()) {
+                    std::fs::rename(&hook_at, &saved).expect("move the directory aside");
+                    std::os::unix::fs::symlink(&to, &hook_at).expect("a link in its place");
+                }
+            });
+        }),
+    ));
+    Cleared(at)
+}
+
 /// Classify one file's write error: a recorded [`FileFailure`] the
 /// caller reports while continuing with the next file, or the same error
 /// back when the destination root itself, or the volume under it, is the
@@ -2143,7 +2229,8 @@ impl TransferSink for FsTransferSink {
         {
             return Ok(());
         }
-        let dst = resolve_resume_destination(
+        before_a_writer_checks(&self.dst_root, relative_path);
+        let dst = match resolve_resume_destination(
             &self.containment,
             &self.dst_root,
             self.canonical_dst_root.as_deref(),
@@ -2151,7 +2238,20 @@ impl TransferSink for FsTransferSink {
             self.raw_name_for(relative_path).as_deref(),
             "block-hold",
         )
-        .await?;
+        .await
+        {
+            Ok(dst) => dst,
+            // TREE_FIDELITY slice 2: a link come to its place since the
+            // comparison — nothing is held there, and the file fails at its
+            // completion record.
+            Err(error) => match entry_refused(&self.dst_root, relative_path, &error) {
+                Some(words) => {
+                    self.hold_resume_block_failure(relative_path, &eyre::Report::msg(words));
+                    return Ok(());
+                }
+                None => return Err(error),
+            },
+        };
         let baseline = self
             .resume_baselines
             .lock()
@@ -2338,7 +2438,8 @@ impl TransferSink for FsTransferSink {
                 // The block's bytes arrive as a payload rather than an
                 // unread wire record, so a contained failure leaves
                 // nothing to drain.
-                let dst = resolve_resume_destination(
+                before_a_writer_checks(&self.dst_root, &relative_path);
+                let dst = match resolve_resume_destination(
                     &self.containment,
                     &self.dst_root,
                     self.canonical_dst_root.as_deref(),
@@ -2346,7 +2447,23 @@ impl TransferSink for FsTransferSink {
                     self.raw_name_for(&relative_path).as_deref(),
                     "block-write",
                 )
-                .await?;
+                .await
+                {
+                    Ok(dst) => dst,
+                    // TREE_FIDELITY slice 2: a link come to its place since
+                    // the comparison — the file fails once, at its
+                    // completion record, and no block is written.
+                    Err(error) => match entry_refused(&self.dst_root, &relative_path, &error) {
+                        Some(words) => {
+                            self.hold_resume_block_failure(
+                                &relative_path,
+                                &eyre::Report::msg(words),
+                            );
+                            return Ok(SinkOutcome::default());
+                        }
+                        None => return Err(error),
+                    },
+                };
                 // cr-ecm21-1: a block that carries nothing — a keep-alive —
                 // writes nothing and has nothing: the partial is had only
                 // for bytes to land in it.
@@ -2395,7 +2512,8 @@ impl TransferSink for FsTransferSink {
                 permissions,
                 windows_metadata,
             } => {
-                let dst = resolve_resume_destination(
+                before_a_writer_checks(&self.dst_root, &relative_path);
+                let dst = match resolve_resume_destination(
                     &self.containment,
                     &self.dst_root,
                     self.canonical_dst_root.as_deref(),
@@ -2403,7 +2521,26 @@ impl TransferSink for FsTransferSink {
                     self.raw_name_for(&relative_path).as_deref(),
                     "block-complete",
                 )
-                .await?;
+                .await
+                {
+                    Ok(dst) => dst,
+                    // TREE_FIDELITY slice 2: refused at its completion — the
+                    // file fails, this once, and what it held is let go
+                    // unstamped; nothing is written there or through it.
+                    Err(error) => match entry_refused(&self.dst_root, &relative_path, &error) {
+                        Some(words) => {
+                            self.resume_files
+                                .lock()
+                                .expect("resume-files lock poisoned")
+                                .remove(&relative_path);
+                            let _ = self.take_resume_block_failure(&relative_path);
+                            let _ = self.take_resume_clash(&relative_path);
+                            self.forget_record(&relative_path);
+                            return Ok(SinkOutcome::failed(&relative_path, words));
+                        }
+                        None => return Err(error),
+                    },
+                };
                 // cr-ecm21-1: a completion no block came before — every
                 // block matched — has its partial too, by the hashes' word,
                 // before it is cut and stamped: it went to the name, and a
@@ -2600,10 +2737,41 @@ impl TransferSink for FsTransferSink {
         // pointing outside (`dst_root/link → /outside`); a peer-
         // controlled relative path `link/file` would then write to
         // `/outside/file`.
-        let dst = self
-            .resolve_destination_named(&header.relative_path, header.raw_relative_path.as_deref())
+        before_a_writer_checks(&self.dst_root, &header.relative_path);
+        let raw = header.raw_relative_path.as_deref();
+        let dst = match self
+            .resolve_destination_named(&header.relative_path, raw)
             .await
-            .with_context(|| format!("validating receive path {:?}", header.relative_path))?;
+        {
+            Ok(dst) => dst,
+            Err(error) => match entry_refused(&self.dst_root, &header.relative_path, &error) {
+                // TREE_FIDELITY slice 2: a link come to its place since the
+                // comparison fails this entry alone — its record drained,
+                // nothing written there or through it (A16).
+                Some(words) => {
+                    let shown = crate::path_safety::safe_join_named(
+                        &self.dst_root,
+                        &header.relative_path,
+                        raw,
+                    )
+                    .with_context(|| {
+                        format!("validating receive path {:?}", header.relative_path)
+                    })?;
+                    return Ok(Box::new(FsRecordWriter::new(
+                        self,
+                        header.clone(),
+                        shown,
+                        FsRecordMode::Discard(eyre::Report::msg(words)),
+                    )));
+                }
+                None => {
+                    return Err(error.wrap_err(format!(
+                        "validating receive path {:?}",
+                        header.relative_path
+                    )))
+                }
+            },
+        };
 
         // R58-F4: dry-run must be side-effect-free. The record's bytes
         // are still consumed for protocol-stream alignment, but no
@@ -3118,14 +3286,27 @@ fn write_file_payload(
     // Route through the same canonical-containment chokepoint that
     // write_file_stream uses.
     let raw = header.raw_relative_path.as_deref();
+    before_a_writer_checks(dst_root, &header.relative_path);
     let dst = match within.map(crate::copy::Within::path) {
-        Some(canonical) => crate::path_safety::safe_join_contained_named(
+        Some(canonical) => match crate::path_safety::safe_join_contained_named(
             canonical,
             dst_root,
             &header.relative_path,
             raw,
-        )
-        .with_context(|| format!("validating file payload path {:?}", header.relative_path))?,
+        ) {
+            Ok(dst) => dst,
+            // TREE_FIDELITY slice 2: a link come to its place since the
+            // comparison fails this entry alone.
+            Err(error) => match entry_refused(dst_root, &header.relative_path, &error) {
+                Some(words) => return Ok(SinkOutcome::failed(&header.relative_path, words)),
+                None => {
+                    return Err(error.wrap_err(format!(
+                        "validating file payload path {:?}",
+                        header.relative_path
+                    )))
+                }
+            },
+        },
         None => {
             log::warn!(
                 "write_file_payload at '{}' has no canonical root; \
@@ -5087,12 +5268,27 @@ fn write_tar_shard_payload(
     // entry path like `link/victim` write through the symlink.
     // Verify each extracted entry's destination against the
     // canonical root before writing.
+    // TREE_FIDELITY slice 2: a member refused for what the destination holds
+    // at its place — a link come there since the comparison — fails alone.
+    let mut refused: Vec<(String, eyre::Report)> = Vec::new();
     if let Some(canonical) = within.map(crate::copy::Within::path) {
-        for f in &extracted {
-            crate::path_safety::verify_contained(canonical, &f.dest_path).with_context(|| {
-                format!("tar shard entry {:?} escapes destination root", f.dest_path)
-            })?;
+        let mut kept = Vec::with_capacity(extracted.len());
+        for f in extracted {
+            before_a_writer_checks(dst_root, &f.rel);
+            match crate::path_safety::verify_contained(canonical, &f.dest_path) {
+                Ok(()) => kept.push(f),
+                Err(error) => match entry_refused(dst_root, &f.rel, &error) {
+                    Some(words) => refused.push((f.rel, eyre::Report::msg(words))),
+                    None => {
+                        return Err(error.wrap_err(format!(
+                            "tar shard entry {:?} escapes destination root",
+                            f.dest_path
+                        )))
+                    }
+                },
+            }
         }
+        extracted = kept;
     } else {
         log::warn!(
             "write_tar_shard_payload at '{}' has no canonical root; \
@@ -5132,7 +5328,7 @@ fn write_tar_shard_payload(
     // member on (cr-pfc3-2) — inside the closure is the only place the
     // destination is still in the state that write saw.
     if probe.is_none() {
-        let results: Vec<(String, ClassifiedMember<()>)> = extracted
+        let mut results: Vec<(String, ClassifiedMember<()>)> = extracted
             .into_par_iter()
             .map(|f: ExtractedFile| {
                 let claim = crate::claims::Claimer::new(claims, &f.rel, f.raw.as_deref());
@@ -5142,6 +5338,7 @@ fn write_tar_shard_payload(
                 (f.rel, member)
             })
             .collect();
+        results.extend(refused_members(refused));
         return fold_shard_member_results(results, |()| {});
     }
 
@@ -5154,7 +5351,7 @@ fn write_tar_shard_payload(
         std::time::Duration,
     );
     let members_started = probe.map(|_| std::time::Instant::now());
-    let results: Vec<(String, ClassifiedMember<MemberSample>)> = extracted
+    let mut results: Vec<(String, ClassifiedMember<MemberSample>)> = extracted
         .into_par_iter()
         .map(|f: ExtractedFile| {
             let written = (|| -> std::result::Result<(u64, MemberSample), FailedWrite> {
@@ -5217,6 +5414,7 @@ fn write_tar_shard_payload(
             (f.rel, member)
         })
         .collect();
+    results.extend(refused_members(refused));
     let member_parallel_wall = members_started.map(|started| started.elapsed());
 
     let mut member_timings = MemberTimingReport::default();
@@ -5361,6 +5559,22 @@ fn stamp_shard_member_metadata(
 /// `record_sample` receives each landed member's observation payload
 /// (`()` where nothing is observed), so the probed writer folds its
 /// timings through the same pass.
+/// TREE_FIDELITY slice 2: the members a writer's check refused
+/// ([`entry_refused`]), each its own failure — nothing of it written.
+fn refused_members<S>(
+    refused: Vec<(String, eyre::Report)>,
+) -> impl Iterator<Item = (String, ClassifiedMember<S>)> {
+    refused.into_iter().map(|(rel, error)| {
+        (
+            rel,
+            ClassifiedMember::Contained {
+                error,
+                removed: false,
+            },
+        )
+    })
+}
+
 pub(super) fn fold_shard_member_results<S>(
     results: Vec<(String, ClassifiedMember<S>)>,
     mut record_sample: impl FnMut(S),
@@ -6723,6 +6937,23 @@ mod tests {
         assert_eq!(std::fs::read(dst.join("shared/second.txt")).unwrap(), b"b");
     }
 
+    /// TREE_FIDELITY slice 2: `outcome` is one entry, `relative_path`,
+    /// refused for a link at the destination that leads outside — failed
+    /// by itself, nothing written, as the comparison refuses it.
+    #[cfg(unix)]
+    fn assert_refused_alone(outcome: &SinkOutcome, relative_path: &str) {
+        assert_eq!(outcome.files_written, 0, "{outcome:?}");
+        assert_eq!(outcome.failures.len(), 1, "{outcome:?}");
+        assert_eq!(outcome.failures[0].relative_path, relative_path);
+        assert!(
+            outcome.failures[0]
+                .reason
+                .contains("at the destination is a link that leads outside the destination"),
+            "{}",
+            outcome.failures[0].reason
+        );
+    }
+
     /// sf-3d adversarial guard: the escape a cache could plausibly admit.
     /// A parent proved contained early in the session is swapped for a
     /// symlink pointing outside the destination root, then a sibling file
@@ -6753,14 +6984,12 @@ mod tests {
 
         let escaped = make_file_header("shared/escaped.txt", 1);
         let mut escaped_reader: &[u8] = b"b";
-        let error = sink
+        // TREE_FIDELITY slice 2: refused as that entry, alone.
+        let outcome = sink
             .write_file_stream(&escaped, &mut escaped_reader)
             .await
-            .expect_err("a parent swapped for an escape symlink must still be refused");
-        assert!(
-            format!("{error:#}").contains("escapes module root"),
-            "expected a containment refusal, got: {error:#}"
-        );
+            .expect("a parent swapped for an escape symlink fails its entry, not the session");
+        assert_refused_alone(&outcome, "shared/escaped.txt");
         assert!(
             !outside.join("escaped.txt").exists(),
             "the refusal must happen before any write leaves the destination root"
@@ -6795,14 +7024,12 @@ mod tests {
 
         let escaped = make_file_header("shared/victim.txt", 9);
         let mut escaped_reader: &[u8] = b"overwrite";
-        let error = sink
+        // TREE_FIDELITY slice 2: refused as that entry, alone.
+        let outcome = sink
             .write_file_stream(&escaped, &mut escaped_reader)
             .await
-            .expect_err("an escaping symlink leaf must still be refused");
-        assert!(
-            format!("{error:#}").contains("escapes module root"),
-            "expected a containment refusal, got: {error:#}"
-        );
+            .expect("an escaping symlink leaf fails its entry, not the session");
+        assert_refused_alone(&outcome, "shared/victim.txt");
         assert_eq!(
             std::fs::read(outside.join("victim.txt")).unwrap(),
             b"sensitive"
@@ -7295,15 +7522,12 @@ mod tests {
         let content = b"would-be exfiltration";
         let header = make_file_header("link/victim.txt", content.len() as u64);
         let mut reader: &[u8] = content;
-        let err = sink
+        // TREE_FIDELITY slice 2: rejected as that entry, alone.
+        let outcome = sink
             .write_file_stream(&header, &mut reader)
             .await
-            .expect_err("R46-F3: write through escape symlink must be rejected");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("escape") || msg.contains("escapes"),
-            "expected canonical-escape rejection, got: {msg}"
-        );
+            .expect("R46-F3: a write through an escape symlink fails its entry");
+        assert_refused_alone(&outcome, "link/victim.txt");
         assert!(
             !outside.join("victim.txt").exists(),
             "victim file should NOT have been written outside dst"
@@ -7355,15 +7579,12 @@ mod tests {
 
         let header = make_file_header("link/victim.txt", 7);
         let payload = PreparedPayload::File(header);
-        let err = sink
+        // TREE_FIDELITY slice 2: rejected as that entry, alone.
+        let outcome = sink
             .write_payload(payload)
             .await
-            .expect_err("R47-F1: PreparedPayload::File through escape symlink must reject");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("escape") || msg.contains("escapes"),
-            "expected canonical-escape rejection, got: {msg}"
-        );
+            .expect("R47-F1: PreparedPayload::File through an escape symlink fails its entry");
+        assert_refused_alone(&outcome, "link/victim.txt");
         assert!(
             !outside.join("victim.txt").exists(),
             "file payload must not write outside dst"
@@ -7431,15 +7652,12 @@ mod tests {
             data: tar_buf,
             skipped: Vec::new(),
         };
-        let err = sink
+        // TREE_FIDELITY slice 2: rejected as that member, alone.
+        let outcome = sink
             .write_payload(payload)
             .await
-            .expect_err("R47-F1: tar shard entry through escape symlink must reject");
-        let msg = format!("{err:#}");
-        assert!(
-            msg.contains("escape") || msg.contains("escapes"),
-            "expected canonical-escape rejection, got: {msg}"
-        );
+            .expect("R47-F1: a tar shard entry through an escape symlink fails as that member");
+        assert_refused_alone(&outcome, "link/victim.txt");
         assert!(
             !outside.join("victim.txt").exists(),
             "tar shard must not write outside dst"

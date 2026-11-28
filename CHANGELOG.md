@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- A symbolic link pointing out of the destination that came to a file's
+  place while a run was writing ended the whole run. That file fails alone
+  now, and the rest is copied.
 - A source file, or a directory on the way to it, exchanged for a symbolic
   link while a run was reading was read through the link: what the link
   pointed to was copied under the file's name. It is not read through now;
