@@ -195,7 +195,7 @@ pub fn compare_trees(
             vec![EnumeratedEntry {
                 absolute_path: dst_root.to_path_buf(),
                 relative_path: PathBuf::new(),
-                metadata: found,
+                metadata: crate::enumeration::EntryMetadata::from(&found),
                 kind: EntryKind::Directory,
             }],
             EnumerationOutcome::default(),
@@ -290,8 +290,8 @@ pub fn compare_trees(
                 // TRANSFER_RULINGS T1: the verdict is the one comparison's
                 // — `check` agrees with what `copy` would do, a file of the
                 // source's size one second apart differing.
-                let source = FileFacts::of_file(&src_entry.absolute_path, &src_entry.metadata);
-                let target = FileFacts::of_file(&dst_entry.absolute_path, &dst_entry.metadata);
+                let source = FileFacts::of_entry_at(&src_entry.absolute_path, &src_entry.metadata);
+                let target = FileFacts::of_entry_at(&dst_entry.absolute_path, &dst_entry.metadata);
                 let (mode, reason) = if use_checksum {
                     (CompareMode::Checksum, "hash mismatch")
                 } else {

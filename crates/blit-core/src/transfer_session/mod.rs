@@ -13764,6 +13764,247 @@ mod tests {
         }
     }
 
+    /// A source `src` holding `good.txt`, `d/f.txt` and `d/in/g.txt`; and
+    /// outside it a tree holding names only it has (`secret.txt`,
+    /// `in/secret-in.txt`) and `aside/`, where a directory moved aside goes.
+    #[cfg(unix)]
+    fn a_walked_tree() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (src_root, dst_root, outside, aside) = (
+            root.join("src"),
+            root.join("dst"),
+            root.join("outside"),
+            root.join("aside"),
+        );
+        std::fs::create_dir_all(src_root.join("d/in")).unwrap();
+        std::fs::create_dir_all(&dst_root).unwrap();
+        std::fs::create_dir_all(outside.join("in")).unwrap();
+        std::fs::create_dir_all(&aside).unwrap();
+        std::fs::write(src_root.join("good.txt"), b"good").unwrap();
+        std::fs::write(src_root.join("d/f.txt"), b"inside").unwrap();
+        std::fs::write(src_root.join("d/in/g.txt"), b"in").unwrap();
+        std::fs::write(outside.join("f.txt"), b"OUTSIDE!!").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"SECRET").unwrap();
+        std::fs::write(outside.join("in/g.txt"), b"OUTSIDE").unwrap();
+        std::fs::write(outside.join("in/secret-in.txt"), b"SECRET").unwrap();
+        (tmp, src_root, dst_root, outside, aside)
+    }
+
+    /// No name only the tree outside has was listed: none was sent, none
+    /// was tried and failed.
+    #[cfg(unix)]
+    fn nothing_outside_was_listed(summary: &TransferSummary, dst_root: &Path, case: &str) {
+        for path in &summary.failed_paths {
+            assert!(
+                !path.contains("secret"),
+                "{case}: {path} was listed: {summary:?}"
+            );
+        }
+        for name in ["d/secret.txt", "d/in/secret-in.txt"] {
+            assert!(
+                std::fs::symlink_metadata(dst_root.join(name)).is_err(),
+                "{case}: {name}, of the tree outside, arrived"
+            );
+        }
+    }
+
+    /// TREE_FIDELITY D2 (slice 2), on the wire in both layouts (a push's and
+    /// a pull's): a source directory exchanged for a link out of the source
+    /// WHILE THE TREE IS WALKED — after its parent was listed, before it is
+    /// entered — is a link when the walk reaches it: nothing beneath what it
+    /// points to is listed, so nothing of it is sent or even tried; the rest
+    /// lands, exit 0. The control, nothing exchanged, sends every file.
+    /// Walked by path, the outside tree's names entered the manifest and
+    /// each failed at its read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_source_directory_exchanged_for_a_link_while_it_is_walked_is_not_walked_through() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            for exchanged in [false, true] {
+                let (_tmp, src_root, dst_root, outside, aside) = a_walked_tree();
+                let _seam = exchanged.then(|| {
+                    crate::enumeration::walk_by_descriptor_tests::exchange_for_a_link_before_it_is_entered(
+                        &src_root,
+                        "d",
+                        &aside.join("d"),
+                        &outside,
+                    )
+                });
+                let open = SessionOpen {
+                    initiator_role: initiator_role as i32,
+                    compare_mode: ComparisonMode::SizeMtime as i32,
+                    in_stream_bytes: true,
+                    ..Default::default()
+                };
+                let (source_result, destination_result) = run_in_stream_session(
+                    open,
+                    Arc::new(FsTransferSource::new(src_root.clone())),
+                    &dst_root,
+                )
+                .await;
+                let case = format!("{initiator_role:?}, exchanged {exchanged}");
+                source_result.unwrap_or_else(|e| panic!("{case}: source: {e:#}"));
+                let summary = destination_result
+                    .unwrap_or_else(|e| panic!("{case}: destination: {e:#}"))
+                    .summary;
+                assert_eq!(
+                    std::fs::symlink_metadata(src_root.join("d")).is_ok_and(|d| d.is_symlink()),
+                    exchanged,
+                    "{case}: the seam ran"
+                );
+                nothing_outside_was_listed(&summary, &dst_root, &case);
+                assert_eq!(summary.files_failed, 0, "{case}: {summary:?}");
+                assert_eq!(
+                    summary.files_transferred,
+                    if exchanged { 1 } else { 3 },
+                    "{case}: {summary:?}"
+                );
+                assert_eq!(std::fs::read(dst_root.join("good.txt")).unwrap(), b"good");
+                if !exchanged {
+                    assert_eq!(std::fs::read(dst_root.join("d/in/g.txt")).unwrap(), b"in");
+                }
+            }
+        }
+    }
+
+    /// The same at an inner component, in both layouts: the walk is in `d`
+    /// when `d` is exchanged for a link out, before it enters `d/in`. The
+    /// walk lists what it holds — `d/in/g.txt` as it is inside — and
+    /// nothing of what the link leads to; the files it listed beneath `d`
+    /// are then refused at their read (`tf-2a`), each alone. Walked by
+    /// path, `d/in` was entered through the link and the outside tree's
+    /// `secret-in.txt` was listed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_source_directory_above_exchanged_for_a_link_while_it_is_walked_is_not_walked_through(
+    ) {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let (_tmp, src_root, dst_root, outside, aside) = a_walked_tree();
+            let _seam = crate::enumeration::walk_by_descriptor_tests::exchange_above_for_a_link(
+                &src_root,
+                "d/in",
+                "d",
+                &aside.join("d"),
+                &outside,
+            );
+            let open = SessionOpen {
+                initiator_role: initiator_role as i32,
+                compare_mode: ComparisonMode::SizeMtime as i32,
+                in_stream_bytes: true,
+                ..Default::default()
+            };
+            let (source_result, destination_result) = run_in_stream_session(
+                open,
+                Arc::new(FsTransferSource::new(src_root.clone())),
+                &dst_root,
+            )
+            .await;
+            let case = format!("{initiator_role:?}");
+            source_result.unwrap_or_else(|e| panic!("{case}: source: {e:#}"));
+            let summary = destination_result
+                .unwrap_or_else(|e| panic!("{case}: destination: {e:#}"))
+                .summary;
+            assert!(
+                std::fs::symlink_metadata(src_root.join("d")).is_ok_and(|d| d.is_symlink()),
+                "{case}: the seam ran"
+            );
+            nothing_outside_was_listed(&summary, &dst_root, &case);
+            let mut failed = summary.failed_paths.clone();
+            failed.sort();
+            assert_eq!(failed, ["d/f.txt", "d/in/g.txt"], "{case}: {summary:?}");
+            assert_eq!(summary.files_transferred, 1, "{case}: {summary:?}");
+        }
+    }
+
+    /// TREE_FIDELITY D2 and D12 (slice 2): a SERVED source — its root held
+    /// by its resolver, as a daemon's is ([`ResolvedEndpoint::source_root`])
+    /// — is walked beneath that root by descriptor: a directory exchanged
+    /// for a link out of it while it is walked is not walked through, and
+    /// nothing of what the link leads to is listed or sent. The control,
+    /// nothing exchanged, sends every file.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_served_source_exchanged_while_it_is_walked_is_not_walked_through() {
+        for exchanged in [false, true] {
+            let (_tmp, src_root, dst_root, outside, aside) = a_walked_tree();
+            let base = src_root.parent().unwrap().to_path_buf();
+            let resolver: Box<OpenResolver> = {
+                let (src_root, base) = (src_root.clone(), base.clone());
+                Box::new(move |_open: &SessionOpen| {
+                    let (src_root, base) = (src_root.clone(), base.clone());
+                    Box::pin(async move {
+                        let held = crate::rooted::SourceRoot::reach_within(&src_root, &base)
+                            .expect("held")
+                            .expect("there");
+                        Ok(ResolvedEndpoint {
+                            root: src_root,
+                            read_only: false,
+                            source_root: Some(Arc::new(held)),
+                            destination_root: None,
+                        })
+                    })
+                })
+            };
+            let _seam = exchanged.then(|| {
+                crate::enumeration::walk_by_descriptor_tests::exchange_for_a_link_before_it_is_entered(
+                    &src_root,
+                    "d",
+                    &aside.join("d"),
+                    &outside,
+                )
+            });
+            let open = SessionOpen {
+                initiator_role: TransferRole::Destination as i32,
+                compare_mode: ComparisonMode::SizeMtime as i32,
+                in_stream_bytes: true,
+                ..Default::default()
+            };
+            let (initiator_transport, responder_transport) = transport::in_process_pair();
+            let responder = run_responder(
+                HelloConfig::default(),
+                responder_transport,
+                SourceResponderTarget::Resolve(resolver),
+                DestinationTarget::Fixed(dst_root.clone()),
+                ResponderInstruments::default(),
+                ResponderPolicy::default(),
+            );
+            let cfg = DestinationSessionConfig {
+                hello: HelloConfig::default(),
+                endpoint: SessionEndpoint::initiator(open),
+                data_plane_host: None,
+                receiver_capacity: None,
+                instruments: Default::default(),
+                local_apply: None,
+            };
+            let (initiator, responder) = tokio::join!(
+                run_destination(
+                    cfg,
+                    initiator_transport,
+                    DestinationTarget::Fixed(dst_root.clone())
+                ),
+                responder
+            );
+            let case = format!("exchanged {exchanged}");
+            let summary = initiator
+                .unwrap_or_else(|e| panic!("{case}: destination: {e:#}"))
+                .summary;
+            responder.unwrap_or_else(|e| panic!("{case}: source: {e:#}"));
+            assert_eq!(
+                std::fs::symlink_metadata(src_root.join("d")).is_ok_and(|d| d.is_symlink()),
+                exchanged,
+                "{case}: the seam ran"
+            );
+            nothing_outside_was_listed(&summary, &dst_root, &case);
+            assert_eq!(summary.files_failed, 0, "{case}: {summary:?}");
+            assert_eq!(
+                summary.files_transferred,
+                if exchanged { 1 } else { 3 },
+                "{case}: {summary:?}"
+            );
+        }
+    }
+
     /// TREE_FIDELITY slice 2 (dest-link-out-ends-run's known gap), on the
     /// wire in both layouts: a destination directory the comparison found
     /// and granted, exchanged for a link out of the destination before the

@@ -206,6 +206,19 @@ impl SourceRoot {
         }
     }
 
+    /// TREE_FIDELITY D2 (slice 2): the directory the root is, held — for
+    /// the walk of what lies beneath it ([`crate::enumeration`]). An error
+    /// where the root is no directory to be held: one file (held by its
+    /// directory, [`Self::reach_within`], or by nothing), nothing at all,
+    /// or a directory that cannot be opened to be searched.
+    #[cfg(unix)]
+    pub(crate) fn held_directory(&self) -> io::Result<std::os::unix::io::RawFd> {
+        if self.leaf.is_some() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        self.directory()
+    }
+
     /// The held directory, held now if it was not yet: the root as typed,
     /// a link at it followed.
     #[cfg(unix)]

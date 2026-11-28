@@ -3131,6 +3131,70 @@ mod tests {
         assert_eq!(summary.files_failed, 2, "{summary:?}");
     }
 
+    /// TREE_FIDELITY D2 (slice 2), locally: a source directory exchanged
+    /// for a link out of the source while the tree is walked — after its
+    /// parent was listed, before it is entered — is a link when the walk
+    /// reaches it: nothing beneath what it points to is listed, copied or
+    /// tried; the rest is copied, no file failed. The control, nothing
+    /// exchanged, copies every file. Walked by path, the outside tree's
+    /// names entered the list and each failed at its read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_source_directory_exchanged_for_a_link_while_it_is_walked_is_not_walked_through() {
+        for exchanged in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let (src_root, dst_root, outside, aside) = (
+                root.join("src"),
+                root.join("dst"),
+                root.join("outside"),
+                root.join("aside"),
+            );
+            std::fs::create_dir_all(src_root.join("d")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::create_dir_all(&aside).unwrap();
+            std::fs::create_dir_all(&dst_root).unwrap();
+            std::fs::write(src_root.join("good.txt"), b"good").unwrap();
+            std::fs::write(src_root.join("d/f.txt"), b"inside").unwrap();
+            std::fs::write(outside.join("f.txt"), b"OUTSIDE!!").unwrap();
+            std::fs::write(outside.join("secret.txt"), b"SECRET").unwrap();
+            let _seam = exchanged.then(|| {
+                crate::enumeration::walk_by_descriptor_tests::exchange_for_a_link_before_it_is_entered(
+                    &src_root,
+                    "d",
+                    &aside.join("d"),
+                    &outside,
+                )
+            });
+            let summary = run_local_session(&src_root, &dst_root, LocalMirrorOptions::default())
+                .await
+                .expect("the run completes");
+            assert_eq!(
+                std::fs::symlink_metadata(src_root.join("d")).is_ok_and(|d| d.is_symlink()),
+                exchanged,
+                "exchanged {exchanged}: the seam ran"
+            );
+            assert!(
+                std::fs::symlink_metadata(dst_root.join("d/secret.txt")).is_err(),
+                "exchanged {exchanged}: the outside tree's file was copied"
+            );
+            assert!(
+                summary.failed_paths.is_empty(),
+                "exchanged {exchanged}: {summary:?}"
+            );
+            assert_eq!(
+                summary.files_failed, 0,
+                "exchanged {exchanged}: {summary:?}"
+            );
+            assert_eq!(std::fs::read(dst_root.join("good.txt")).unwrap(), b"good");
+            assert_eq!(
+                std::fs::read(dst_root.join("d/f.txt")).ok(),
+                (!exchanged).then(|| b"inside".to_vec()),
+                "exchanged {exchanged}"
+            );
+        }
+    }
+
     /// TREE_FIDELITY slice 2 (dest-link-out-ends-run's known gap), locally:
     /// a destination directory the comparison found and granted, exchanged
     /// for a link out of the destination before the copy reaches its files —

@@ -777,6 +777,14 @@ Between two local paths, to a daemon and from one:
   the run is reading is not read through: that file fails, by its name,
   every other file is copied, and the exit status is 2. (On Windows a
   file is still read by its path.)
+- The source is walked the same way: each directory below it is entered by
+  its name in the directory that holds it, never through a symbolic link.
+  A directory replaced by a symbolic link before the walk comes to it is
+  the link it has become: it is not entered, nothing below what it points
+  to is listed or copied, and, as of any link, nothing is said. One
+  replaced and put back before the walk could read it is a directory that
+  could not be read. `check` walks its two trees so. (On Windows the
+  source is still walked by its path.)
 - `move` leaves at its source what it did not carry — symbolic links,
   special files, and directories that held no file it carried, an empty
   directory among them — names each, and exits 1.

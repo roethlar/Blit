@@ -895,6 +895,7 @@ Owner goal 2026-11-20: "continue all work until 100% complete. review with codex
 | tf-2h | `TREE_FIDELITY.md` slice 2, a daemon pulling from another daemon (D12): its destination is held where it was judged, and written beneath that hold | `[~]` HIGH; fixed (held where it was judged, and written beneath that hold); awaiting review | `.review/findings/tf-2h.md` |
 | tf-2i | `TREE_FIDELITY.md` slice 2, `mirror`'s delete pass (D10): from the root the run holds, and nothing where that root's path has been given to something else | `[~]` HIGH; fixed (from the root the run holds; nothing where its path names something else); awaiting review | `.review/findings/tf-2i.md` |
 | tf-2j | `TREE_FIDELITY.md` slice 2, a listing's start (D12): reached by one walk beneath the module's held root, and what was reached is what is read. **Slice 2 stays open** for the walk at the source | `[~]` MEDIUM; fixed (one walk beneath the held root; what was reached is what is read); awaiting review | `.review/findings/tf-2j.md` |
+| tf-2k | `TREE_FIDELITY.md` slice 2, the walk at the source (D2): by descriptor from the root the transfer holds, never through a link; `check`'s walks and the walk of `mirror`'s plan with it | `[~]` HIGH; fixed (by descriptor from the held root on Unix; nothing carried changes; no slower); awaiting review | `.review/findings/tf-2k.md` |
 
 ## Found outside a review
 

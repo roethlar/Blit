@@ -489,7 +489,7 @@ impl MirrorPlanner {
                 };
                 let source = FileFacts {
                     size: *size,
-                    ..FileFacts::of_metadata(&entry.metadata)
+                    ..FileFacts::of_entry(&entry.metadata)
                 };
                 let mode = self.compare_mode();
                 let local_hash = if needs_checksums(source.size, remote.size, mode) {
@@ -1520,5 +1520,63 @@ mod casefold_tests {
             CasefoldKey::new(Path::new("Foo.txt")),
             CasefoldKey::new(Path::new("foo.txt"))
         );
+    }
+}
+
+/// TREE_FIDELITY D2 and D10 (slice 2): `mirror`'s walk of its DESTINATION
+/// goes by descriptor, as the source's does: a destination directory
+/// exchanged for a link out of the destination while the walk reads it is
+/// not walked through, and nothing of what the link leads to is planned for
+/// deletion. The control, nothing exchanged, plans the directory's file.
+/// Walked by path, the files outside were planned as the destination's.
+#[cfg(all(test, unix))]
+mod destination_walk_tests {
+    use super::*;
+
+    #[test]
+    fn the_destination_is_walked_never_through_a_link_put_on_its_way() {
+        for exchanged in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let (dst, outside, aside) =
+                (base.join("dst"), base.join("outside"), base.join("aside"));
+            std::fs::create_dir_all(dst.join("d")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::create_dir_all(&aside).unwrap();
+            std::fs::write(dst.join("keep.txt"), b"kept").unwrap();
+            std::fs::write(dst.join("d/stale.txt"), b"stale").unwrap();
+            std::fs::write(outside.join("precious.txt"), b"precious").unwrap();
+            let _seam = exchanged.then(|| {
+                crate::enumeration::walk_by_descriptor_tests::exchange_for_a_link_before_it_is_entered(
+                    &dst,
+                    "d",
+                    &aside.join("d"),
+                    &outside,
+                )
+            });
+            let source_files: HashSet<String> = HashSet::from(["keep.txt".to_string()]);
+            let plan = MirrorPlanner::new(false)
+                .plan_session_deletions(
+                    &dst,
+                    &source_files,
+                    &[],
+                    &HashSet::new(),
+                    true,
+                    &FileFilter::default(),
+                )
+                .unwrap();
+            assert_eq!(
+                std::fs::symlink_metadata(dst.join("d")).is_ok_and(|d| d.is_symlink()),
+                exchanged,
+                "the seam ran"
+            );
+            assert!(
+                !plan.files.iter().any(|file| file.ends_with("precious.txt")),
+                "exchanged {exchanged}: what lies outside was planned: {plan:?}"
+            );
+            if !exchanged {
+                assert_eq!(plan.files, vec![dst.join("d/stale.txt")], "{plan:?}");
+            }
+        }
     }
 }

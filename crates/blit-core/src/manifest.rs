@@ -120,6 +120,32 @@ impl<'a> FileFacts<'a> {
         }
     }
 
+    /// TREE_FIDELITY D2 (slice 2): [`Self::of_metadata`] of a walk's look
+    /// ([`crate::enumeration::EntryMetadata`]).
+    pub fn of_entry(metadata: &crate::enumeration::EntryMetadata) -> FileFacts<'static> {
+        FileFacts {
+            size: metadata.len(),
+            mtime_seconds: metadata.mtime_seconds(),
+            checksum: &[],
+        }
+    }
+
+    /// [`Self::of_file`] of a walk's look at the file at `path`.
+    pub(crate) fn of_entry_at(
+        path: &std::path::Path,
+        metadata: &crate::enumeration::EntryMetadata,
+    ) -> FileFacts<'static> {
+        #[cfg(test)]
+        if crate::wire_metadata::time_unread_in_tests(path) {
+            return FileFacts {
+                mtime_seconds: None,
+                ..Self::of_entry(metadata)
+            };
+        }
+        let _ = path;
+        Self::of_entry(metadata)
+    }
+
     /// The same facts, with `checksum` as the file's hash.
     pub fn with_checksum(self, checksum: &[u8]) -> FileFacts<'_> {
         FileFacts {

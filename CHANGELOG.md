@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- A directory of the source replaced by a symbolic link while the source
+  was being read was walked through: what the link pointed to, anywhere on
+  the machine, was listed as the source's, and each such file failed. The
+  source is walked by name from the directory the run holds, never
+  through a link (Linux and macOS).
 - Under `--resume`, a new file whose transfer to or from a daemon was cut
   off or cancelled was removed, so the next `--resume` sent it whole. It
   is kept, marked unfinished, and resumed. A cut's message no longer says

@@ -110,6 +110,34 @@ pub struct Version {
 }
 
 impl Version {
+    /// TREE_FIDELITY D2 (slice 2): the version a walk's look found
+    /// ([`crate::enumeration::EntryMetadata`]) — the same, fact for fact,
+    /// as [`Self::of`] the `Metadata` of the same look.
+    pub fn of_entry(metadata: &crate::enumeration::EntryMetadata) -> Self {
+        let mtime_nanos = metadata.modified().map_or(0, crate::find::nanos_of);
+        #[cfg(unix)]
+        {
+            Self {
+                size: metadata.len(),
+                mtime_nanos,
+                ctime_nanos: i128::from(metadata.ctime()) * 1_000_000_000
+                    + i128::from(metadata.ctime_nsec()),
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                size: metadata.len(),
+                mtime_nanos,
+                ctime_nanos: 0,
+                device: 0,
+                inode: 0,
+            }
+        }
+    }
+
     /// The version `metadata` describes — the entry itself, never what a
     /// link points to.
     pub fn of(metadata: &std::fs::Metadata) -> Self {
@@ -421,6 +449,36 @@ pub struct Sightings {
 }
 
 impl Sightings {
+    /// Everything recorded, in an order of its own (for the guards).
+    #[cfg(all(test, unix))]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn recorded(
+        &self,
+    ) -> (
+        Vec<(u128, (u128, Option<u128>))>,
+        Vec<(u128, u128)>,
+        Vec<DirectorySighting>,
+    ) {
+        let mut seen: Vec<_> = self
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, seen)| (*name, *seen))
+            .collect();
+        seen.sort();
+        let mut contents: Vec<_> = self
+            .contents
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, content)| (*name, *content))
+            .collect();
+        contents.sort();
+        let directories = self.directories.lock().unwrap().clone();
+        (seen, contents, directories)
+    }
+
     /// local-move-loses-uncarried: the directories a walk read.
     pub fn publish_directories(&self, directories: Vec<DirectorySighting>) {
         self.directories

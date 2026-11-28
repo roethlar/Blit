@@ -826,6 +826,69 @@ mod tests {
         assert!(resolver(&escaping).await.is_err());
     }
 
+    /// TREE_FIDELITY D2 (slice 2): a pull's source is WALKED beneath the
+    /// root the resolver checked and held, by descriptor — the module's
+    /// `d`, exchanged for a link out of the module after the open resolved,
+    /// is walked as the directory the module held: the manifest names its
+    /// file with its own size, and nothing of the tree the link leads to.
+    /// Walked by the resolved path, the walk went through the link and
+    /// listed the outside tree's names and sizes. The control, nothing
+    /// exchanged, lists the same.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_served_source_is_walked_beneath_the_root_the_resolver_held() {
+        use blit_core::remote::transfer::source::{FsTransferSource, TransferSource as _};
+        for exchanged in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let (module, outside) = (base.join("module"), base.join("outside"));
+            std::fs::create_dir_all(module.join("d/in")).unwrap();
+            std::fs::create_dir_all(outside.join("in")).unwrap();
+            std::fs::write(module.join("d/f.txt"), b"inside").unwrap();
+            std::fs::write(module.join("d/in/g.txt"), b"in").unwrap();
+            std::fs::write(outside.join("f.txt"), b"OUTSIDE!!").unwrap();
+            std::fs::write(outside.join("secret.txt"), b"SECRET").unwrap();
+            std::fs::write(outside.join("in/g.txt"), b"OUTSIDE").unwrap();
+            let modules = Arc::new(Mutex::new(HashMap::from([(
+                "m".to_string(),
+                ModuleConfig {
+                    name: "m".into(),
+                    path: module.clone(),
+                    canonical_root: module.clone(),
+                    read_only: false,
+                    _comment: None,
+                    delegation_allowed: true,
+                },
+            )])));
+            let resolver = make_open_resolver(modules, None);
+            let open = SessionOpen {
+                module: "m".into(),
+                path: "d/".into(),
+                initiator_role: TransferRole::Destination as i32,
+                ..Default::default()
+            };
+            let resolved = resolver(&open).await.expect("the open resolves");
+            if exchanged {
+                std::fs::rename(module.join("d"), base.join("d.saved")).unwrap();
+                std::os::unix::fs::symlink(&outside, module.join("d")).unwrap();
+            }
+            let held = resolved.source_root.expect("a served source is held");
+            let source = FsTransferSource::rooted(resolved.root.clone(), held);
+            let (mut headers, mut scan) = source.scan(None, Arc::default());
+            let mut listed = Vec::new();
+            while let Some(header) = headers.recv().await {
+                listed.push((header.relative_path, header.size));
+            }
+            scan.finish().await.expect("the scan completes");
+            listed.sort();
+            assert_eq!(
+                listed,
+                [("f.txt".to_string(), 6), ("in/g.txt".to_string(), 2)],
+                "exchanged {exchanged}: what the module held, and nothing outside it"
+            );
+        }
+    }
+
     /// TREE_FIDELITY D12 (slice 2): a served DESTINATION is held where the
     /// daemon's resolver judged it, and written beneath that: its directory
     /// exchanged for a link out of the module after the open resolved, what

@@ -1,10 +1,42 @@
+//! The walk of a tree: what a transfer's source sends, what `mirror` keeps
+//! at its destination, what `check` compares.
+//!
+//! TREE_FIDELITY D2 (slice 2): on Unix the walk goes BY DESCRIPTOR. Its
+//! root is held — the source a transfer holds (`crate::rooted::SourceRoot`,
+//! a daemon's reached within its module), or the root opened when the walk
+//! begins — and every directory below it is opened by its NAME in the
+//! directory that holds it, never following a link (`O_NOFOLLOW`), each
+//! entry looked at by its name there (`crate::held`, the walk `ls`, `find`
+//! and `du` read through). What is listed is what lies beneath the held
+//! root: a directory exchanged for a link while the tree is walked — the
+//! one about to be entered, one above it, twice over — is what it then is,
+//! a link, and nothing beneath what it points to is listed. Where it walked
+//! by path, the walk went through such a link and listed another tree's
+//! names, sizes and times as the source's.
+//!
+//! A walk holds one descriptor for each level it is in, at most
+//! [`WALK_HOLDS`] of them: deeper, the highest level it holds is read to its
+//! end into memory and let go (as the path walk lets go of its own), and
+//! reached again from the root — a name at a time, never through a link,
+//! and only while it is still the directory that was being read — when the
+//! walk comes back to it with entries left.
+//!
+//! Elsewhere (Windows), and wherever links are to be followed
+//! ([`FileEnumerator::follow_symlinks`], which nothing in this workspace
+//! asks for), the walk goes by path, as it always has. Both walks share
+//! every decision below — what is pruned, what is failed and how, what is
+//! said — and differ only in how they reach an entry and look at it.
+
 use eyre::{bail, Context, Result};
-use std::fs::{self, Metadata};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use walkdir::WalkDir;
 
 use crate::fs_enum::{FileEntry, FileFilter};
+use crate::rooted::SourceRoot;
 
 /// Describes the kind of entry returned by the enumerator.
 #[derive(Debug, Clone)]
@@ -114,17 +146,235 @@ impl PrunedPaths {
     }
 }
 
+/// What a look at an entry found — the entry itself, a link being a link,
+/// never what one points to: what a walk tells of each entry it gives.
+///
+/// TREE_FIDELITY D2 (slice 2): made from the look the walk took — on Unix
+/// by the entry's name in the directory the walk holds (`fstatat`), which
+/// the standard library's `Metadata` cannot be made from; elsewhere, and
+/// from any `Metadata`, by [`EntryMetadata::from`]. It holds what the
+/// walk's readers take of a look — its length, when it was written, its
+/// mode, and on Unix which file it is, how many names it has and when it
+/// last changed — each as the standard library reads it from the same
+/// look, so a fact is the same whichever way it was looked at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryMetadata {
+    kind: LookedKind,
+    len: u64,
+    /// `None` where the look's time is no time the system can hold — as
+    /// `Metadata::modified` is an error then.
+    modified: Option<SystemTime>,
+    /// The mode, whole (type and permission bits), as
+    /// `PermissionsExt::mode` gives it; 0 off Unix
+    /// ([`crate::wire_metadata::permissions_mode`]).
+    mode: u32,
+    #[cfg(unix)]
+    unix: UnixLook,
+}
+
+/// What a look says an entry is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LookedKind {
+    File,
+    Directory,
+    Symlink,
+    /// A FIFO, a socket, a device: nothing a walk gives.
+    Other,
+}
+
+/// Which file a Unix look found, how many names it has, and when it last
+/// changed — `MetadataExt`'s `dev`, `ino`, `nlink`, `ctime`, `ctime_nsec`.
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct UnixLook {
+    dev: u64,
+    ino: u64,
+    nlink: u64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl From<&std::fs::Metadata> for EntryMetadata {
+    fn from(metadata: &std::fs::Metadata) -> Self {
+        let kind = metadata.file_type();
+        Self {
+            kind: if kind.is_symlink() {
+                LookedKind::Symlink
+            } else if kind.is_dir() {
+                LookedKind::Directory
+            } else if kind.is_file() {
+                LookedKind::File
+            } else {
+                LookedKind::Other
+            },
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+            mode: crate::wire_metadata::permissions_mode(metadata),
+            #[cfg(unix)]
+            unix: {
+                use std::os::unix::fs::MetadataExt as _;
+                UnixLook {
+                    dev: metadata.dev(),
+                    ino: metadata.ino(),
+                    nlink: metadata.nlink(),
+                    ctime: metadata.ctime(),
+                    ctime_nsec: metadata.ctime_nsec(),
+                }
+            },
+        }
+    }
+}
+
+impl EntryMetadata {
+    /// The look the system filled in (Unix), read as the standard library
+    /// reads its own: the same casts, and a time made only from a second
+    /// and a nanosecond the system can hold.
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+    pub(crate) fn of_stat(found: &crate::held::Stat) -> Self {
+        let mode = found.st_mode as u32;
+        Self {
+            kind: match mode & (libc::S_IFMT as u32) {
+                kind if kind == libc::S_IFREG as u32 => LookedKind::File,
+                kind if kind == libc::S_IFDIR as u32 => LookedKind::Directory,
+                kind if kind == libc::S_IFLNK as u32 => LookedKind::Symlink,
+                _ => LookedKind::Other,
+            },
+            len: found.st_size as u64,
+            modified: system_time(found.st_mtime as i64, found.st_mtime_nsec as i64),
+            mode,
+            unix: UnixLook {
+                dev: found.st_dev as u64,
+                ino: found.st_ino as u64,
+                nlink: found.st_nlink as u64,
+                ctime: found.st_ctime as i64,
+                ctime_nsec: found.st_ctime_nsec as i64,
+            },
+        }
+    }
+
+    /// Its length in bytes.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// When it was last written — an error, as `Metadata::modified` is,
+    /// where the look holds no time the system can hold.
+    pub fn modified(&self) -> io::Result<SystemTime> {
+        self.modified.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the entry's time is no time this system can hold",
+            )
+        })
+    }
+
+    /// That time in whole seconds, as a manifest header carries it
+    /// ([`crate::wire_metadata::mtime_seconds`]).
+    pub fn mtime_seconds(&self) -> Option<i64> {
+        self.modified.map(crate::wire_metadata::unix_seconds)
+    }
+
+    /// Its mode as a manifest header carries it
+    /// ([`crate::wire_metadata::permissions_mode`]): the whole mode on
+    /// Unix, 0 elsewhere.
+    pub fn permissions_mode(&self) -> u32 {
+        self.mode
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.kind == LookedKind::Directory
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.kind == LookedKind::File
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        self.kind == LookedKind::Symlink
+    }
+
+    /// The mode, whole (`MetadataExt::mode`).
+    #[cfg(unix)]
+    pub fn mode(&self) -> u32 {
+        self.mode
+    }
+
+    /// The device it is on (`MetadataExt::dev`).
+    #[cfg(unix)]
+    pub fn dev(&self) -> u64 {
+        self.unix.dev
+    }
+
+    /// Its number there (`MetadataExt::ino`).
+    #[cfg(unix)]
+    pub fn ino(&self) -> u64 {
+        self.unix.ino
+    }
+
+    /// How many names it has (`MetadataExt::nlink`).
+    #[cfg(unix)]
+    pub fn nlink(&self) -> u64 {
+        self.unix.nlink
+    }
+
+    /// When it last changed in any way, in whole seconds
+    /// (`MetadataExt::ctime`).
+    #[cfg(unix)]
+    pub fn ctime(&self) -> i64 {
+        self.unix.ctime
+    }
+
+    /// The nanoseconds of that second (`MetadataExt::ctime_nsec`).
+    #[cfg(unix)]
+    pub fn ctime_nsec(&self) -> i64 {
+        self.unix.ctime_nsec
+    }
+
+    #[cfg(unix)]
+    fn looked_kind(&self) -> LookedKind {
+        self.kind
+    }
+}
+
+/// The moment `seconds` and `nanos` after 1970 name, as the standard
+/// library makes one of a look's time (`SystemTime::new`): `None` where the
+/// nanoseconds are no fraction of a second, or the moment is none the
+/// system can hold.
+#[cfg(unix)]
+fn system_time(seconds: i64, nanos: i64) -> Option<SystemTime> {
+    use std::time::{Duration, UNIX_EPOCH};
+    if !(0..1_000_000_000).contains(&nanos) {
+        return None;
+    }
+    let whole = if seconds >= 0 {
+        UNIX_EPOCH.checked_add(Duration::from_secs(seconds.unsigned_abs()))?
+    } else {
+        UNIX_EPOCH.checked_sub(Duration::from_secs(seconds.unsigned_abs()))?
+    };
+    whole.checked_add(Duration::from_nanos(nanos as u64))
+}
+
 /// Result of filesystem enumeration. `absolute_path` is the full path on disk,
 /// `relative_path` is the path relative to the enumeration root, and
-/// `metadata` always refers to the filesystem object (captured via
-/// `metadata()` for files/dirs and `symlink_metadata()` for symlinks).
+/// `metadata` is what the walk's look at the entry itself found — never
+/// what a link points to ([`EntryMetadata`]).
 #[derive(Debug, Clone)]
 pub struct EnumeratedEntry {
     pub absolute_path: PathBuf,
     pub relative_path: PathBuf,
-    pub metadata: Metadata,
+    pub metadata: EntryMetadata,
     pub kind: EntryKind,
 }
+
+/// At most this many directories one walk holds open at once, beside its
+/// root: the path walk's own bound (`walkdir`'s `max_open`), so a walk takes
+/// no more of the process's descriptors than it did. Past it, the highest
+/// level held is read to its end and let go, and reached again from the
+/// root when the walk comes back to it with entries left
+/// ([`FileEnumerator`]'s walk by descriptor).
+pub const WALK_HOLDS: usize = 10;
 
 /// Unified filesystem enumerator used by both local and remote paths. The
 /// enumerator honours the same filtering logic as the CLI and can be configured
@@ -138,6 +388,10 @@ pub struct FileEnumerator {
     /// The name a root that is ONE FILE is filtered under, when it is not
     /// that file's own ([`Self::answering_to`]).
     root_file_name: Option<std::ffi::OsString>,
+    /// How many directories the walk by descriptor holds at most: the
+    /// guards' own bound.
+    #[cfg(all(test, unix))]
+    holds: Option<usize>,
 }
 
 impl FileEnumerator {
@@ -148,6 +402,8 @@ impl FileEnumerator {
             include_symlinks: false,
             excluded_subtree: None,
             root_file_name: None,
+            #[cfg(all(test, unix))]
+            holds: None,
         }
     }
 
@@ -172,6 +428,10 @@ impl FileEnumerator {
     }
 
     /// Configure whether symlinks should be followed during traversal.
+    ///
+    /// TREE_FIDELITY D2: a walk that follows links goes by PATH, on every
+    /// system — the walk by descriptor never follows one. Nothing in this
+    /// workspace asks for it.
     pub fn follow_symlinks(mut self, follow: bool) -> Self {
         self.follow_symlinks = follow;
         self
@@ -182,6 +442,22 @@ impl FileEnumerator {
     pub fn include_symlinks(mut self, include: bool) -> Self {
         self.include_symlinks = include;
         self
+    }
+
+    /// The guards' bound on the directories a walk by descriptor holds.
+    #[cfg(all(test, unix))]
+    pub(crate) fn holding_at_most(mut self, holds: usize) -> Self {
+        self.holds = Some(holds.max(2));
+        self
+    }
+
+    #[cfg(unix)]
+    fn holds(&self) -> usize {
+        #[cfg(all(test, unix))]
+        if let Some(holds) = self.holds {
+            return holds;
+        }
+        WALK_HOLDS
     }
 
     /// Enumerate local filesystem entries beneath `root`, applying the
@@ -252,6 +528,9 @@ impl FileEnumerator {
     /// fail the operation — otherwise an unreadable source
     /// subtree would silently translate into the destination
     /// subtree being deleted.
+    ///
+    /// TREE_FIDELITY D2: on Unix the root is held when the walk begins
+    /// (a link at it followed, once) and walked by descriptor beneath it.
     pub fn enumerate_local_streaming_capturing<F>(
         &self,
         root: &Path,
@@ -260,12 +539,47 @@ impl FileEnumerator {
     where
         F: FnMut(EnumeratedEntry) -> Result<()>,
     {
+        self.walk(root, None, |entry, _| visit(entry))
+    }
+
+    /// TREE_FIDELITY D2 (slice 2): the walk of `root` — on Unix beneath
+    /// `held`, the root the caller holds (a transfer's source, a daemon's
+    /// reached within its module), or the root held now — each entry given
+    /// with the way to open it where the walk found it
+    /// ([`EntryOpener`]).
+    pub(crate) fn walk<F>(
+        &self,
+        root: &Path,
+        held: Option<&SourceRoot>,
+        visit: F,
+    ) -> Result<EnumerationOutcome>
+    where
+        F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+    {
+        #[cfg(unix)]
+        if !self.follow_symlinks && !walked_by_path_in_tests(root) {
+            return self.walk_held(root, held, visit);
+        }
+        self.walk_by_path(root, held, visit)
+    }
+
+    /// The walk by path: Windows' walk, and every system's where links are
+    /// followed (TREE_FIDELITY D2: on Unix, otherwise, the walk is by
+    /// descriptor — [`Self::walk_held`]).
+    fn walk_by_path<F>(
+        &self,
+        root: &Path,
+        held: Option<&SourceRoot>,
+        visit: F,
+    ) -> Result<EnumerationOutcome>
+    where
+        F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+    {
         if !root.exists() {
             bail!("enumeration root does not exist: {}", root.display());
         }
 
-        let filter = self.filter.clone_without_cache();
-        let mut outcome = EnumerationOutcome::default();
+        let mut walk = Walk::new(self, root, visit);
 
         let mut walker = WalkDir::new(root)
             .follow_links(self.follow_symlinks)
@@ -286,35 +600,22 @@ impl FileEnumerator {
                     // mirror-deletion would treat the unscanned
                     // subtree as "absent at source" and delete the
                     // corresponding destination subtree.
-                    let path_display = err
+                    let shown = err
                         .path()
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "<unknown>".to_string());
-                    let io_kind = err.io_error().map(|e| e.kind());
                     let relative_path = err
                         .path()
                         .and_then(|at| at.strip_prefix(root).ok())
                         .filter(|below| !below.as_os_str().is_empty())
                         .map(Path::to_path_buf);
-                    // unselected-vanished-blocks: a directory the run selects
-                    // nothing at or below is no failure of it, read or not.
-                    if let Some(below) = &relative_path {
-                        if !filter.selects_below(below) {
-                            filter.note_pruned(below);
-                            continue;
-                        }
-                    }
-                    let cause = err
-                        .io_error()
-                        .map_or_else(|| err.to_string(), ToString::to_string);
-                    outcome.suppressed_errors.push(SuppressedScanError {
-                        path: path_display,
-                        kind: io_kind,
-                        message: err.to_string(),
-                        relative_path,
-                        cause,
-                        of_entry: false,
-                    });
+                    let cause = Unlooked {
+                        kind: err.io_error().map(io::Error::kind),
+                        cause: err
+                            .io_error()
+                            .map_or_else(|| err.to_string(), ToString::to_string),
+                    };
+                    walk.unread(relative_path, shown, err.to_string(), cause);
                     continue;
                 }
             };
@@ -330,192 +631,852 @@ impl FileEnumerator {
                     let metadata = entry
                         .metadata()
                         .with_context(|| format!("stat file root {}", path.display()))?;
-                    let size = metadata.len();
-                    let mtime = metadata.modified().ok();
-                    let rel = PathBuf::new();
-                    // cr-ecm9-3: filtered under the file's OWN NAME, as a
-                    // transfer of the same source filters it
-                    // (`filter_manifest`). Asked about the empty path, a
-                    // `--files-from` list never held it and a rule that
-                    // names it never matched: `check` compared nothing —
-                    // or everything — where `copy` did the opposite. The
-                    // empty relative path is still what is emitted.
-                    //
-                    // cr-ecm10-4: or under the name it is told to answer
-                    // to — a destination file compared with a source file
-                    // of another name is the same one entry.
-                    // By that name for a list AND for a pattern, which
-                    // reads an entry's name off the path it is given.
-                    let renamed = self
-                        .root_file_name
-                        .as_deref()
-                        .map(|name| path.with_file_name(name));
-                    let asked = renamed.as_deref().unwrap_or(path);
-                    let named = asked.file_name().map(Path::new).unwrap_or(&rel);
-                    // cr-ecm11-1: or because a retry's list holds the
-                    // source itself — which only a root that IS a file
-                    // answers to, here and nowhere below.
-                    if filter.allows_root_file(Some(named), asked, size, mtime) {
-                        visit(EnumeratedEntry {
-                            absolute_path: path.to_path_buf(),
-                            // Empty relative path so src_root.join(rel) === src_root
-                            // and dest_root.join(rel) === dest_root.
-                            relative_path: rel,
-                            metadata,
-                            kind: EntryKind::File { size },
-                        })?;
-                    }
+                    let opener = match held {
+                        Some(held) => EntryOpener::root(held),
+                        None => EntryOpener::by_path(),
+                    };
+                    walk.root_file(path, EntryMetadata::from(&metadata), &opener)?;
                 }
                 continue;
             }
 
             let rel = relative_path(root, path);
-            if let Some(excluded) = &self.excluded_subtree {
-                if rel_starts_with_excluded(&rel, excluded) {
-                    if entry.file_type().is_dir() {
-                        walker.skip_current_dir();
-                    }
-                    continue;
+            if walk.in_excluded_subtree(&rel) {
+                if entry.file_type().is_dir() {
+                    walker.skip_current_dir();
                 }
+                continue;
             }
 
-            // cr-r49-4: an entry the list reads again, come to — said by the
-            // walk, whatever it holds or the rules then make of it.
-            let reread = filter.rereads() && filter.files_from_unread.contains(&rel);
+            let opener = EntryOpener::by_path();
+            let look = || {
+                entry
+                    .metadata()
+                    .map(|metadata| EntryMetadata::from(&metadata))
+                    .map_err(Unlooked::of_walk)
+            };
             if entry.file_type().is_dir() {
-                if reread {
-                    outcome.reread_seen.push(rel.clone());
-                }
-                // audit-19: a pruned directory is skipped before walkdir
-                // reads it, so nothing beneath it is ever opened.
-                if !filter.allows_dir(&rel, path) {
-                    filter.note_pruned(&rel);
+                if !walk.directory(rel, path.to_path_buf(), look, &opener)? {
                     walker.skip_current_dir();
-                    continue;
                 }
-
-                // scan-entry-look-ends-run: a directory the walk listed and
-                // could not look at is that directory's failure — nothing
-                // below it is read — and the walk goes on. It ended the
-                // whole scan, and the run with it.
-                let metadata = match entry.metadata() {
-                    Ok(metadata) => metadata,
-                    Err(err) => {
-                        // unselected-vanished-blocks: when the run selects
-                        // something at or below it.
-                        if filter.selects_below(&rel) {
-                            outcome
-                                .suppressed_errors
-                                .push(SuppressedScanError::look_failed(
-                                    &rel,
-                                    path,
-                                    err.io_error().map(std::io::Error::kind),
-                                    err.io_error()
-                                        .map_or_else(|| err.to_string(), ToString::to_string),
-                                ));
-                        } else {
-                            filter.note_pruned(&rel);
-                        }
-                        walker.skip_current_dir();
-                        continue;
-                    }
-                };
-
-                visit(EnumeratedEntry {
-                    absolute_path: path.to_path_buf(),
-                    relative_path: rel,
-                    metadata,
-                    kind: EntryKind::Directory,
-                })?;
             } else if entry.file_type().is_file() {
-                // scan-entry-look-ends-run: a file the walk listed and could
-                // not look at is that file's failure, when the rules that
-                // read a name take it (its size and time are not known); the
-                // walk goes on. It ended the whole scan. unselected-vanished-
-                // blocks: the run's rules, not the walk's excludes alone.
-                let metadata = match entry.metadata() {
-                    Ok(metadata) => metadata,
-                    Err(err) => {
-                        if filter.allows_name(&rel, path)
-                            && filter.selects_file(&rel, root, None, None)
-                        {
-                            outcome
-                                .suppressed_errors
-                                .push(SuppressedScanError::look_failed(
-                                    &rel,
-                                    path,
-                                    err.io_error().map(std::io::Error::kind),
-                                    err.io_error()
-                                        .map_or_else(|| err.to_string(), ToString::to_string),
-                                ));
-                        } else {
-                            filter.note_pruned(&rel);
-                        }
-                        continue;
-                    }
-                };
-                if reread {
-                    outcome.reread_seen.push(rel.clone());
-                }
-                let size = metadata.len();
-                let mtime = metadata.modified().ok();
-
-                if !filter.allows_entry(Some(&rel), path, size, mtime) {
-                    filter.note_pruned(&rel);
-                    continue;
-                }
-
-                visit(EnumeratedEntry {
-                    absolute_path: path.to_path_buf(),
-                    relative_path: rel,
-                    metadata,
-                    kind: EntryKind::File { size },
-                })?;
+                walk.file(rel, path.to_path_buf(), look, &opener)?;
             } else if entry.file_type().is_symlink() && self.include_symlinks {
                 if self.follow_symlinks {
                     continue;
                 }
-
-                // scan-entry-look-ends-run: as a file's.
-                let metadata = match fs::symlink_metadata(path) {
-                    Ok(metadata) => metadata,
-                    Err(err) => {
-                        if filter.allows_name(&rel, path)
-                            && filter.selects_file(&rel, root, None, None)
-                        {
-                            outcome
-                                .suppressed_errors
-                                .push(SuppressedScanError::look_failed(
-                                    &rel,
-                                    path,
-                                    Some(err.kind()),
-                                    err.to_string(),
-                                ));
-                        } else {
-                            filter.note_pruned(&rel);
-                        }
-                        continue;
-                    }
-                };
-                let mtime = metadata.modified().ok();
-
-                if !filter.allows_entry(Some(&rel), path, 0, mtime) {
-                    filter.note_pruned(&rel);
-                    continue;
-                }
-
-                let target = fs::read_link(path).ok();
-
-                visit(EnumeratedEntry {
-                    absolute_path: path.to_path_buf(),
-                    relative_path: rel,
-                    metadata,
-                    kind: EntryKind::Symlink { target },
-                })?;
+                walk.symlink(
+                    rel,
+                    path.to_path_buf(),
+                    || {
+                        fs::symlink_metadata(path)
+                            .map(|metadata| EntryMetadata::from(&metadata))
+                            .map_err(Unlooked::from)
+                    },
+                    || fs::read_link(path).ok(),
+                    &opener,
+                )?;
             }
         }
 
-        Ok(outcome)
+        Ok(walk.outcome)
+    }
+
+    /// TREE_FIDELITY D2 (slice 2): the walk by descriptor (Unix) — see the
+    /// module. Gives what the walk by path gives, in the same order — a
+    /// directory before what is in it, each directory's entries as its
+    /// listing gives them, the root never — wherever nothing is exchanged
+    /// while it walks.
+    #[cfg(unix)]
+    fn walk_held<F>(
+        &self,
+        root: &Path,
+        held: Option<&SourceRoot>,
+        visit: F,
+    ) -> Result<EnumerationOutcome>
+    where
+        F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+    {
+        use crate::held::Directory;
+        use crate::listing::Kind;
+        use std::collections::VecDeque;
+
+        let owned;
+        let rooted = match held {
+            Some(held) => held,
+            None => {
+                owned = SourceRoot::hold(root);
+                &owned
+            }
+        };
+        let mut walk = Walk::new(self, root, visit);
+
+        // The root, as typed: a directory — or a link to one, followed once
+        // — is held, and walked beneath. Anything else is looked at by its
+        // path, as the walk by path looks at it.
+        let root_fd = match rooted.held_directory() {
+            Ok(fd) => fd,
+            Err(not_held) => {
+                if !root.exists() {
+                    bail!("enumeration root does not exist: {}", root.display());
+                }
+                let found =
+                    fs::symlink_metadata(root).map_err(|error| RootUnread::at(root, error))?;
+                let kind = found.file_type();
+                if kind.is_file() {
+                    walk.root_file(
+                        root,
+                        EntryMetadata::from(&found),
+                        &EntryOpener::root(rooted),
+                    )?;
+                    return Ok(walk.outcome);
+                }
+                let a_directory = kind.is_dir()
+                    || (kind.is_symlink()
+                        && fs::metadata(root)
+                            .map_err(|error| RootUnread::at(root, error))?
+                            .is_dir());
+                if a_directory {
+                    return Err(RootUnread::at(root, not_held).into());
+                }
+                // A link to what is no directory, or what is no file: the
+                // walk gives nothing, as ever.
+                return Ok(walk.outcome);
+            }
+        };
+
+        let holds = self.holds();
+        let listing = Directory::of_held_root(root_fd, root.to_path_buf())
+            .map_err(|error| RootUnread::at(root, error))?;
+        let mut frames = vec![Frame {
+            rel: PathBuf::new(),
+            path: root.to_path_buf(),
+            open: Some(listing),
+            reading: true,
+            rest: VecDeque::new(),
+            identity: None,
+        }];
+        let mut open = 1usize;
+
+        // Room for one more: the highest level held let go, where the walk
+        // holds its bound already. Never `below` itself, which is in use.
+        let make_room = |frames: &mut Vec<Frame>, open: &mut usize, below: usize| {
+            if *open < holds {
+                return;
+            }
+            if let Some(oldest) = frames[..below]
+                .iter_mut()
+                .find(|frame| frame.open.is_some())
+            {
+                oldest.let_go();
+                *open -= 1;
+            }
+        };
+
+        while let Some(at) = frames.len().checked_sub(1) {
+            let frame = &mut frames[at];
+            let next = if frame.reading {
+                frame.open.as_mut().and_then(Directory::next_entry)
+            } else {
+                frame.rest.pop_front()
+            };
+            let Some(next) = next else {
+                if frames.pop().is_some_and(|done| done.open.is_some()) {
+                    open -= 1;
+                }
+                continue;
+            };
+            let listed = match next {
+                Ok(listed) => listed,
+                Err(error) => {
+                    // A listing that failed partway: said without the
+                    // directory it was reading, as the walk by path says it.
+                    let message = error.to_string();
+                    walk.unread(None, "<unknown>".to_string(), message, error.into());
+                    continue;
+                }
+            };
+
+            // The directory the entry is in, held — reached again from the
+            // root if it was let go, and only while it is still the one that
+            // was being read.
+            if frames[at].open.is_none() {
+                let reached = reach_again(root_fd, &mut frames, at, holds);
+                open = frames.iter().filter(|frame| frame.open.is_some()).count();
+                if let Err(error) = reached {
+                    let frame = &frames[at];
+                    let rel = (!frame.rel.as_os_str().is_empty()).then(|| frame.rel.clone());
+                    let shown = frame.path.display().to_string();
+                    let message = format!("IO error for operation on {shown}: {}", error.cause);
+                    walk.unread(rel, shown, message, error);
+                    if frames.pop().is_some_and(|done| done.open.is_some()) {
+                        open -= 1;
+                    }
+                    continue;
+                }
+            }
+
+            let frame = &frames[at];
+            let directory = frame.open.as_ref().expect("held just above");
+            let name = listed.name();
+            let rel = frame.rel.join(name);
+            let path = frame.path.join(name);
+            if walk.in_excluded_subtree(&rel) {
+                continue;
+            }
+
+            // A file, a directory, one the listing does not name — and a
+            // link where links are given — is looked at by its name here;
+            // what it is now is what the look says.
+            let listed_kind = listed.kind();
+            let needs_look = match listed_kind {
+                None | Some(Kind::File | Kind::Directory) => true,
+                Some(Kind::Link) => self.include_symlinks,
+                Some(_) => false,
+            };
+            let mut looked = needs_look.then(|| {
+                directory
+                    .stat(&listed)
+                    .map(|found| EntryMetadata::of_stat(&found))
+                    .map_err(Unlooked::from)
+            });
+            // Which directory the look found, for when it is reached again.
+            let identity = looked
+                .as_ref()
+                .and_then(|looked| looked.as_ref().ok())
+                .map(|metadata| (metadata.dev(), metadata.ino()));
+            let kind = match (&looked, listed_kind) {
+                (Some(Ok(metadata)), _) => match metadata.looked_kind() {
+                    LookedKind::File => Kind::File,
+                    LookedKind::Directory => Kind::Directory,
+                    LookedKind::Symlink => Kind::Link,
+                    LookedKind::Other => Kind::Other,
+                },
+                (_, Some(kind)) => kind,
+                (Some(Err(_)), None) => {
+                    // What the entry is could not be said: as the walk by
+                    // path says an entry whose type it could not read.
+                    let Some(Err(error)) = looked.take() else {
+                        unreachable!("matched just above")
+                    };
+                    let shown = path.display().to_string();
+                    let message = format!("IO error for operation on {shown}: {}", error.cause);
+                    walk.unread(Some(rel), shown, message, error);
+                    continue;
+                }
+                (None, None) => unreachable!("an entry of no listed kind is looked at"),
+            };
+            let opener = EntryOpener::held(directory, &listed);
+            let look = || {
+                looked.take().unwrap_or_else(|| {
+                    directory
+                        .stat(&listed)
+                        .map(|found| EntryMetadata::of_stat(&found))
+                        .map_err(Unlooked::from)
+                })
+            };
+            match kind {
+                Kind::Directory => {
+                    let enter = walk.directory(rel.clone(), path.clone(), look, &opener)?;
+                    if !enter {
+                        continue;
+                    }
+                    make_room(&mut frames, &mut open, at);
+                    let directory = frames[at].open.as_ref().expect("held above");
+                    match directory.enter_as(&listed, path.clone()) {
+                        Ok(entered) => {
+                            frames.push(Frame {
+                                rel,
+                                path,
+                                open: Some(entered),
+                                reading: true,
+                                rest: VecDeque::new(),
+                                identity,
+                            });
+                            open += 1;
+                        }
+                        Err(error) => {
+                            // TREE_FIDELITY D2: a directory become a link by
+                            // the time the walk reaches it is a link — not
+                            // entered, and said nothing of, as any link the
+                            // walk meets. Anything else is the directory's
+                            // failure, and the rest is walked.
+                            let a_link = matches!(
+                                error.raw_os_error(),
+                                Some(libc::ELOOP | libc::ENOTDIR | libc::EMLINK)
+                            ) && directory
+                                .stat(&listed)
+                                .is_ok_and(|found| EntryMetadata::of_stat(&found).is_symlink());
+                            if !a_link {
+                                let shown = path.display().to_string();
+                                let message = format!("IO error for operation on {shown}: {error}");
+                                walk.unread(Some(rel), shown, message, error.into());
+                            }
+                        }
+                    }
+                }
+                Kind::File => walk.file(rel, path, look, &opener)?,
+                Kind::Link if self.include_symlinks => {
+                    walk.symlink(
+                        rel,
+                        path,
+                        look,
+                        || directory.link_target(&listed).ok(),
+                        &opener,
+                    )?;
+                }
+                _ => {}
+            }
+        }
+
+        Ok(walk.outcome)
+    }
+}
+
+/// One directory the walk by descriptor is in.
+#[cfg(unix)]
+struct Frame {
+    rel: PathBuf,
+    path: PathBuf,
+    /// Held — or let go, at the bound, its listing read to its end
+    /// into `rest`.
+    open: Option<crate::held::Directory>,
+    /// Its entries come from `open`'s listing, not from `rest`.
+    reading: bool,
+    rest: std::collections::VecDeque<io::Result<crate::held::Listed>>,
+    /// Which directory the walk's look found it to be, for when it
+    /// is reached again; none for the root, which is held.
+    identity: Option<(u64, u64)>,
+}
+
+#[cfg(unix)]
+impl Frame {
+    /// Let go of its descriptor, keeping what is left of its
+    /// listing.
+    fn let_go(&mut self) {
+        if let Some(mut open) = self.open.take() {
+            if self.reading {
+                while let Some(entry) = open.next_entry() {
+                    self.rest.push_back(entry);
+                }
+                self.reading = false;
+            }
+        }
+    }
+}
+
+/// Test seam: the roots a walk goes BY PATH beneath, though it would go by
+/// descriptor — for a guard to compare what a whole scan carries walked each
+/// way. Production never sets it.
+#[cfg(all(test, unix))]
+static WALKED_BY_PATH_BENEATH: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(unix, not(test)))]
+fn walked_by_path_in_tests(_root: &Path) -> bool {
+    false
+}
+
+#[cfg(all(unix, test))]
+fn walked_by_path_in_tests(root: &Path) -> bool {
+    WALKED_BY_PATH_BENEATH
+        .lock()
+        .is_ok_and(|roots| roots.iter().any(|under| root.starts_with(under)))
+}
+
+/// Walk every root beneath `under` by path while the guard lives.
+#[cfg(all(test, unix))]
+pub(crate) fn walk_by_path_beneath(under: &Path) -> impl Drop {
+    struct Cleared(PathBuf);
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            if let Ok(mut roots) = WALKED_BY_PATH_BENEATH.lock() {
+                roots.retain(|under| under != &self.0);
+            }
+        }
+    }
+    WALKED_BY_PATH_BENEATH
+        .lock()
+        .expect("walk seams")
+        .push(under.to_path_buf());
+    Cleared(under.to_path_buf())
+}
+
+/// TREE_FIDELITY D2 (slice 2): the walk come back to `frames[at]`, let go
+/// at the bound with entries of it still to be walked — and so every frame
+/// with it, the highest being let go first — reaches it again: a name at a
+/// time down from the root `root` holds, none of them followed. The last
+/// `holds` directories on that way (`at` among them) are held again, for
+/// the walk goes back up through them next; each only while it is the
+/// directory the walk read there. An error where `at` cannot be reached so,
+/// or is no longer the directory the walk was reading.
+#[cfg(unix)]
+fn reach_again(
+    root: std::os::unix::io::RawFd,
+    frames: &mut [Frame],
+    at: usize,
+    holds: usize,
+) -> std::result::Result<(), Unlooked> {
+    use std::os::unix::io::{AsRawFd as _, OwnedFd};
+    /// Where the way down stands: the root, a passage on the way to the
+    /// directories held, or one of them.
+    enum Step {
+        Root,
+        Passage(OwnedFd),
+        Held(usize),
+    }
+    let no_longer = || Unlooked {
+        kind: None,
+        cause: "it is no longer the directory the walk was reading".to_string(),
+    };
+    let first_held = (at + 1).saturating_sub(holds);
+    let mut step = Step::Root;
+    for index in 0..=at {
+        if index == 0 {
+            if first_held == 0 {
+                frames[0].open = Some(crate::held::Directory::of_held_root(
+                    root,
+                    frames[0].path.clone(),
+                )?);
+            }
+            continue;
+        }
+        let from = match &step {
+            Step::Root => root,
+            Step::Passage(fd) => fd.as_raw_fd(),
+            Step::Held(held) => frames[*held]
+                .open
+                .as_ref()
+                .expect("held on the way down")
+                .raw_fd(),
+        };
+        let name = frames[index]
+            .rel
+            .file_name()
+            .expect("a directory below the root has a name")
+            .to_os_string();
+        if index < first_held {
+            step = Step::Passage(crate::held::search_in(from, &name)?);
+            continue;
+        }
+        let reached = crate::held::Directory::named_in(from, &name, frames[index].path.clone())?;
+        if let Some(identity) = frames[index].identity {
+            if reached.itself()?.identity != Some(identity) {
+                return Err(no_longer());
+            }
+        }
+        frames[index].open = Some(reached);
+        step = Step::Held(index);
+    }
+    Ok(())
+}
+
+/// The root of a walk could not be read: the walk ends, as it always has,
+/// with the system's error beneath it, of its own kind.
+#[cfg(unix)]
+#[derive(Debug)]
+struct RootUnread {
+    path: PathBuf,
+    error: io::Error,
+}
+
+#[cfg(unix)]
+impl RootUnread {
+    fn at(path: &Path, error: io::Error) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            error,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl std::fmt::Display for RootUnread {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "IO error for operation on {}: {}",
+            self.path.display(),
+            self.error
+        )
+    }
+}
+
+#[cfg(unix)]
+impl std::error::Error for RootUnread {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+/// A look that failed, as a walk records it: the system's kind, where the
+/// error is the system's, and its words.
+#[derive(Debug)]
+struct Unlooked {
+    kind: Option<io::ErrorKind>,
+    cause: String,
+}
+
+impl From<io::Error> for Unlooked {
+    fn from(error: io::Error) -> Self {
+        Self {
+            kind: Some(error.kind()),
+            cause: error.to_string(),
+        }
+    }
+}
+
+impl Unlooked {
+    fn of_walk(error: walkdir::Error) -> Self {
+        Self {
+            kind: error.io_error().map(io::Error::kind),
+            cause: error
+                .io_error()
+                .map_or_else(|| error.to_string(), ToString::to_string),
+        }
+    }
+}
+
+/// How a walk opens an entry it gave, to read it — where the walk found
+/// it: on Unix by its name in the directory the walk holds, never through
+/// a link at that name; where the walk goes by path, by its path, as it
+/// was always opened. Each way is asked with the entry's path
+/// (`EnumeratedEntry::absolute_path`), for what it says and for the walk by
+/// path to open.
+pub(crate) struct EntryOpener<'a> {
+    at: OpenAt<'a>,
+}
+
+enum OpenAt<'a> {
+    #[cfg(unix)]
+    Held(&'a crate::held::Directory, &'a crate::held::Listed),
+    /// The root, which is one file: as the source holds it.
+    Root(&'a SourceRoot),
+    Path,
+}
+
+impl<'a> EntryOpener<'a> {
+    #[cfg(unix)]
+    fn held(directory: &'a crate::held::Directory, listed: &'a crate::held::Listed) -> Self {
+        Self {
+            at: OpenAt::Held(directory, listed),
+        }
+    }
+
+    fn root(root: &'a SourceRoot) -> Self {
+        Self {
+            at: OpenAt::Root(root),
+        }
+    }
+
+    /// The entry at a path, opened by it.
+    pub(crate) fn by_path() -> Self {
+        Self { at: OpenAt::Path }
+    }
+
+    /// The entry at `path` opened to be read without waiting, kept only if
+    /// what was opened is a regular file ([`crate::copy::open_regular`]'s
+    /// rule).
+    pub(crate) fn open_regular(&self, path: &Path) -> io::Result<fs::File> {
+        match self.at {
+            #[cfg(unix)]
+            OpenAt::Held(directory, listed) => {
+                let file = fs::File::from(
+                    directory.open_entry(listed, libc::O_RDONLY | libc::O_NONBLOCK)?,
+                );
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::other(format!(
+                        "{} is not a regular file",
+                        path.display()
+                    )));
+                }
+                Ok(file)
+            }
+            OpenAt::Root(root) => root.open_regular(Path::new("")),
+            OpenAt::Path => crate::copy::open_regular(path),
+        }
+    }
+
+    /// The entry at `path` itself opened to be read, without waiting and
+    /// never through a link at its name, whatever it is.
+    #[cfg(unix)]
+    pub(crate) fn open_unfollowed(&self, path: &Path) -> io::Result<fs::File> {
+        match self.at {
+            OpenAt::Held(directory, listed) => Ok(fs::File::from(
+                directory.open_entry(listed, libc::O_RDONLY | libc::O_NONBLOCK)?,
+            )),
+            OpenAt::Root(_) | OpenAt::Path => {
+                use std::os::unix::fs::OpenOptionsExt as _;
+                fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(path)
+            }
+        }
+    }
+}
+
+/// One walk's decisions, shared by the walk by path and the walk by
+/// descriptor: which entries are given, which pruned, which failed and how.
+struct Walk<'w, F> {
+    enumerator: &'w FileEnumerator,
+    filter: FileFilter,
+    root: &'w Path,
+    outcome: EnumerationOutcome,
+    visit: F,
+}
+
+impl<'w, F> Walk<'w, F>
+where
+    F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+{
+    fn new(enumerator: &'w FileEnumerator, root: &'w Path, visit: F) -> Self {
+        Self {
+            enumerator,
+            filter: enumerator.filter.clone_without_cache(),
+            root,
+            outcome: EnumerationOutcome::default(),
+            visit,
+        }
+    }
+
+    /// A directory below the root that could not be read — or, with no
+    /// `rel`, a listing that failed partway, said without the directory it
+    /// was reading. unselected-vanished-blocks: a directory the run selects
+    /// nothing at or below is no failure of it, read or not.
+    fn unread(&mut self, rel: Option<PathBuf>, shown: String, message: String, error: Unlooked) {
+        if let Some(below) = &rel {
+            if !self.filter.selects_below(below) {
+                self.filter.note_pruned(below);
+                return;
+            }
+        }
+        self.outcome.suppressed_errors.push(SuppressedScanError {
+            path: shown,
+            kind: error.kind,
+            message,
+            relative_path: rel,
+            cause: error.cause,
+            of_entry: false,
+        });
+    }
+
+    /// Whether `rel` lies in the subtree the walk leaves out (a
+    /// destination nested in its source).
+    fn in_excluded_subtree(&self, rel: &Path) -> bool {
+        self.enumerator
+            .excluded_subtree
+            .as_deref()
+            .is_some_and(|excluded| rel_starts_with_excluded(rel, excluded))
+    }
+
+    /// cr-r49-4: an entry the list reads again, come to — said by the walk,
+    /// whatever it holds or the rules then make of it.
+    fn rereads(&self, rel: &Path) -> bool {
+        self.filter.rereads() && self.filter.files_from_unread.contains(rel)
+    }
+
+    /// The root, which is one file, looked at as `metadata`.
+    fn root_file(
+        &mut self,
+        path: &Path,
+        metadata: EntryMetadata,
+        opener: &EntryOpener<'_>,
+    ) -> Result<()> {
+        let size = metadata.len();
+        let mtime = metadata.modified().ok();
+        let rel = PathBuf::new();
+        // cr-ecm9-3: filtered under the file's OWN NAME, as a
+        // transfer of the same source filters it
+        // (`filter_manifest`). Asked about the empty path, a
+        // `--files-from` list never held it and a rule that
+        // names it never matched: `check` compared nothing —
+        // or everything — where `copy` did the opposite. The
+        // empty relative path is still what is emitted.
+        //
+        // cr-ecm10-4: or under the name it is told to answer
+        // to — a destination file compared with a source file
+        // of another name is the same one entry.
+        // By that name for a list AND for a pattern, which
+        // reads an entry's name off the path it is given.
+        let renamed = self
+            .enumerator
+            .root_file_name
+            .as_deref()
+            .map(|name| path.with_file_name(name));
+        let asked = renamed.as_deref().unwrap_or(path);
+        let named = asked.file_name().map(Path::new).unwrap_or(&rel);
+        // cr-ecm11-1: or because a retry's list holds the
+        // source itself — which only a root that IS a file
+        // answers to, here and nowhere below.
+        if self
+            .filter
+            .allows_root_file(Some(named), asked, size, mtime)
+        {
+            (self.visit)(
+                EnumeratedEntry {
+                    absolute_path: path.to_path_buf(),
+                    // Empty relative path so src_root.join(rel) === src_root
+                    // and dest_root.join(rel) === dest_root.
+                    relative_path: PathBuf::new(),
+                    metadata,
+                    kind: EntryKind::File { size },
+                },
+                opener,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// A directory below the root: given, or pruned, or failed — and
+    /// whether the walk is to enter it.
+    fn directory(
+        &mut self,
+        rel: PathBuf,
+        path: PathBuf,
+        look: impl FnOnce() -> std::result::Result<EntryMetadata, Unlooked>,
+        opener: &EntryOpener<'_>,
+    ) -> Result<bool> {
+        if self.rereads(&rel) {
+            self.outcome.reread_seen.push(rel.clone());
+        }
+        // audit-19: a pruned directory is skipped before it is read, so
+        // nothing beneath it is ever opened.
+        if !self.filter.allows_dir(&rel, &path) {
+            self.filter.note_pruned(&rel);
+            return Ok(false);
+        }
+
+        // scan-entry-look-ends-run: a directory the walk listed and
+        // could not look at is that directory's failure — nothing
+        // below it is read — and the walk goes on. It ended the
+        // whole scan, and the run with it.
+        let metadata = match look() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                // unselected-vanished-blocks: when the run selects
+                // something at or below it.
+                if self.filter.selects_below(&rel) {
+                    self.outcome
+                        .suppressed_errors
+                        .push(SuppressedScanError::look_failed(
+                            &rel,
+                            &path,
+                            error.kind,
+                            error.cause,
+                        ));
+                } else {
+                    self.filter.note_pruned(&rel);
+                }
+                return Ok(false);
+            }
+        };
+
+        (self.visit)(
+            EnumeratedEntry {
+                absolute_path: path,
+                relative_path: rel,
+                metadata,
+                kind: EntryKind::Directory,
+            },
+            opener,
+        )?;
+        Ok(true)
+    }
+
+    /// A regular file below the root.
+    fn file(
+        &mut self,
+        rel: PathBuf,
+        path: PathBuf,
+        look: impl FnOnce() -> std::result::Result<EntryMetadata, Unlooked>,
+        opener: &EntryOpener<'_>,
+    ) -> Result<()> {
+        // scan-entry-look-ends-run: a file the walk listed and could
+        // not look at is that file's failure, when the rules that
+        // read a name take it (its size and time are not known); the
+        // walk goes on. It ended the whole scan. unselected-vanished-
+        // blocks: the run's rules, not the walk's excludes alone.
+        let metadata = match look() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.look_failed(&rel, &path, error);
+                return Ok(());
+            }
+        };
+        if self.rereads(&rel) {
+            self.outcome.reread_seen.push(rel.clone());
+        }
+        let size = metadata.len();
+        let mtime = metadata.modified().ok();
+
+        if !self.filter.allows_entry(Some(&rel), &path, size, mtime) {
+            self.filter.note_pruned(&rel);
+            return Ok(());
+        }
+
+        (self.visit)(
+            EnumeratedEntry {
+                absolute_path: path,
+                relative_path: rel,
+                metadata,
+                kind: EntryKind::File { size },
+            },
+            opener,
+        )
+    }
+
+    /// A link below the root, where links are given — never followed.
+    fn symlink(
+        &mut self,
+        rel: PathBuf,
+        path: PathBuf,
+        look: impl FnOnce() -> std::result::Result<EntryMetadata, Unlooked>,
+        target: impl FnOnce() -> Option<PathBuf>,
+        opener: &EntryOpener<'_>,
+    ) -> Result<()> {
+        // scan-entry-look-ends-run: as a file's.
+        let metadata = match look() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.look_failed(&rel, &path, error);
+                return Ok(());
+            }
+        };
+        let mtime = metadata.modified().ok();
+
+        if !self.filter.allows_entry(Some(&rel), &path, 0, mtime) {
+            self.filter.note_pruned(&rel);
+            return Ok(());
+        }
+
+        (self.visit)(
+            EnumeratedEntry {
+                absolute_path: path,
+                relative_path: rel,
+                metadata,
+                kind: EntryKind::Symlink { target: target() },
+            },
+            opener,
+        )
+    }
+
+    /// A file's or a link's own look failed: its failure where the rules
+    /// that read a name take it, else left out.
+    fn look_failed(&mut self, rel: &Path, path: &Path, error: Unlooked) {
+        if self.filter.allows_name(rel, path)
+            && self.filter.selects_file(rel, self.root, None, None)
+        {
+            self.outcome
+                .suppressed_errors
+                .push(SuppressedScanError::look_failed(
+                    rel,
+                    path,
+                    error.kind,
+                    error.cause,
+                ));
+        } else {
+            self.filter.note_pruned(rel);
+        }
     }
 }
 
@@ -812,5 +1773,909 @@ mod tests {
         };
         assert_eq!(visited(including("Report.txt")), emitted);
         assert_eq!(visited(including("*.md")), Vec::<PathBuf>::new());
+    }
+}
+
+/// TREE_FIDELITY D2 (slice 2): the walk by descriptor — the race it closes,
+/// what it gives against the walk by path, and the descriptors it holds.
+#[cfg(all(test, unix))]
+pub(crate) mod walk_by_descriptor_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    use std::sync::{Arc, Mutex};
+
+    /// Test helper: before the walk enters `root/name`, it is moved to
+    /// `aside` — outside the source — and a link to `to` put in its place:
+    /// the race the walk by descriptor closes, made certain. Once, however
+    /// many walks meet it.
+    pub(crate) fn exchange_for_a_link_before_it_is_entered(
+        root: &Path,
+        name: &str,
+        aside: &Path,
+        to: &Path,
+    ) -> impl Drop {
+        let (at, aside, to) = (root.join(name), aside.to_path_buf(), to.to_path_buf());
+        let once = std::sync::Once::new();
+        crate::held::before_entering_under(root, move |entering| {
+            if entering != at {
+                return;
+            }
+            once.call_once(|| {
+                if std::fs::symlink_metadata(&at).is_ok_and(|found| found.is_dir()) {
+                    std::fs::rename(&at, &aside).expect("move the directory aside");
+                    symlink(&to, &at).expect("a link in its place");
+                }
+            });
+        })
+    }
+
+    /// Test helper: before the walk enters `root/entering`, the directory
+    /// `root/name` — on the way to it, entered already — is moved to `aside`
+    /// and a link to `to` put in its place.
+    pub(crate) fn exchange_above_for_a_link(
+        root: &Path,
+        entering: &str,
+        name: &str,
+        aside: &Path,
+        to: &Path,
+    ) -> impl Drop {
+        let (entering, at, aside, to) = (
+            root.join(entering),
+            root.join(name),
+            aside.to_path_buf(),
+            to.to_path_buf(),
+        );
+        let once = std::sync::Once::new();
+        crate::held::before_entering_under(root, move |now| {
+            if now != entering {
+                return;
+            }
+            once.call_once(|| {
+                std::fs::rename(&at, &aside).expect("move the directory aside");
+                symlink(&to, &at).expect("a link in its place");
+            });
+        })
+    }
+
+    /// Every entry a walk gave, with every fact, in order — and what it
+    /// said and pruned.
+    #[derive(Debug, PartialEq)]
+    pub(crate) struct Walked {
+        pub(crate) entries: Vec<(PathBuf, PathBuf, String, EntryMetadata)>,
+        pub(crate) errors: Vec<(
+            String,
+            Option<io::ErrorKind>,
+            String,
+            Option<PathBuf>,
+            String,
+            bool,
+        )>,
+        pub(crate) reread: Vec<PathBuf>,
+        pub(crate) pruned: Vec<String>,
+    }
+
+    impl Walked {
+        pub(crate) fn names(&self) -> Vec<PathBuf> {
+            self.entries.iter().map(|entry| entry.1.clone()).collect()
+        }
+    }
+
+    fn kind_of(kind: &EntryKind) -> String {
+        match kind {
+            EntryKind::File { size } => format!("file {size}"),
+            EntryKind::Directory => "directory".to_string(),
+            EntryKind::Symlink { target } => format!("link {target:?}"),
+        }
+    }
+
+    /// A walk's ending error, as it can be compared: its words and the
+    /// system's kind beneath them.
+    type Ended = (String, Option<io::ErrorKind>);
+
+    /// `enumerator`'s walk of `root` — by path, or by descriptor — and its
+    /// whole record. `filter` is made again for each walk, with a recorder
+    /// of what it prunes of its own.
+    pub(crate) fn walked(
+        enumerator: &FileEnumerator,
+        root: &Path,
+        by_path: bool,
+    ) -> std::result::Result<Walked, Ended> {
+        let pruned = Arc::new(PrunedPaths::default());
+        let mut enumerator = enumerator.clone();
+        enumerator.filter = enumerator.filter.clone_without_cache();
+        enumerator.filter.pruned = Some(Arc::clone(&pruned));
+        let mut entries = Vec::new();
+        let visit = |entry: EnumeratedEntry, _: &EntryOpener<'_>| {
+            entries.push((
+                entry.absolute_path,
+                entry.relative_path,
+                kind_of(&entry.kind),
+                entry.metadata,
+            ));
+            Ok(())
+        };
+        let outcome = if by_path {
+            enumerator.walk_by_path(root, None, visit)
+        } else {
+            enumerator.walk_held(root, None, visit)
+        };
+        let outcome = outcome.map_err(|ended| {
+            let kind = ended
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<io::Error>())
+                .map(io::Error::kind);
+            (format!("{ended:#}"), kind)
+        })?;
+        Ok(Walked {
+            entries,
+            errors: outcome
+                .suppressed_errors
+                .into_iter()
+                .map(|error| {
+                    (
+                        error.path,
+                        error.kind,
+                        error.message,
+                        error.relative_path,
+                        error.cause,
+                        error.of_entry,
+                    )
+                })
+                .collect(),
+            reread: outcome.reread_seen,
+            pruned: pruned.take(),
+        })
+    }
+
+    /// Whether this process can be refused a look (a privileged one is
+    /// not).
+    fn refusals_hold(at: &Path) -> bool {
+        std::fs::create_dir_all(at.join("probe")).unwrap();
+        std::fs::write(at.join("probe/f"), b"").unwrap();
+        std::fs::set_permissions(at.join("probe"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let held = std::fs::symlink_metadata(at.join("probe/f")).is_err();
+        std::fs::set_permissions(at.join("probe"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::remove_dir_all(at.join("probe")).unwrap();
+        held
+    }
+
+    /// Modes put back when a test ends, so its tree can be removed.
+    pub(crate) struct Restore(Vec<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for path in &self.0 {
+                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+
+    fn write(path: &Path, size: usize) {
+        std::fs::write(path, vec![b'x'; size]).unwrap();
+    }
+
+    fn written(path: &Path, seconds: i64, nanos: u32) {
+        filetime::set_symlink_file_times(
+            path,
+            filetime::FileTime::from_unix_time(seconds, nanos),
+            filetime::FileTime::from_unix_time(seconds, nanos),
+        )
+        .unwrap();
+    }
+
+    /// A tree of every kind of thing the walk meets: wide, deep past the
+    /// bound, empty directories, links of each sort, a FIFO, a socket,
+    /// names that are not text, times before 1970 and with nanoseconds, a
+    /// directory that cannot be read and one whose entries cannot be looked
+    /// at. Returns the modes to put back.
+    pub(crate) fn every_kind_of_tree(root: &Path, outside: &Path) -> Restore {
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::create_dir_all(outside).unwrap();
+        write(&outside.join("secret.txt"), 7);
+        // Wide: more than one read of the listing.
+        std::fs::create_dir_all(root.join("wide")).unwrap();
+        for index in 0..3000 {
+            write(&root.join(format!("wide/f{index:04}.dat")), index % 97);
+        }
+        // Deep, past the bound, with entries left at each level.
+        let mut here = root.join("deep");
+        for level in 0..24 {
+            std::fs::create_dir_all(here.join("side")).unwrap();
+            write(&here.join(format!("a{level}.txt")), level * 3);
+            write(&here.join("side/g.log"), level);
+            write(&here.join(format!("z{level}.bin")), level * 5 + 1);
+            std::fs::create_dir_all(here.join(format!("e{level}"))).unwrap();
+            here = here.join(format!("l{level}"));
+        }
+        std::fs::create_dir_all(&here).unwrap();
+        write(&here.join("bottom.txt"), 11);
+        // Empty directories, one inside another.
+        std::fs::create_dir_all(root.join("empty/inner")).unwrap();
+        // Links.
+        write(&root.join("target.txt"), 20);
+        symlink("target.txt", root.join("to-file")).unwrap();
+        symlink("wide", root.join("to-dir")).unwrap();
+        symlink("nothing-here", root.join("dangling")).unwrap();
+        symlink(outside, root.join("out")).unwrap();
+        // A FIFO and a socket.
+        let fifo = std::ffi::CString::new(root.join("pipe").into_os_string().into_vec()).unwrap();
+        // SAFETY: a NUL-terminated path that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o644) }, 0);
+        let _socket = std::os::unix::net::UnixListener::bind(root.join("sock"));
+        // Names that are not text (a filesystem that holds only text
+        // refuses them: then there are none).
+        let raw = root.join(OsStr::from_bytes(b"caf\xe9.txt"));
+        let _ = std::fs::write(&raw, b"raw bytes");
+        let raw_dir = root.join(OsStr::from_bytes(b"d\xff"));
+        if std::fs::create_dir(&raw_dir).is_ok() {
+            write(&raw_dir.join("in.txt"), 4);
+        }
+        // Times: long ago, before 1970, with nanoseconds, in the future.
+        std::fs::create_dir_all(root.join("times")).unwrap();
+        for (name, seconds, nanos) in [
+            ("old.txt", 1_000_000_000, 0),
+            ("before-1970.txt", -86_400 * 3, 500_000_000),
+            ("nanos.txt", 1_700_000_000, 123_456_789),
+            ("future.txt", 4_000_000_000, 1),
+        ] {
+            let at = root.join("times").join(name);
+            write(&at, 30);
+            written(&at, seconds, nanos);
+        }
+        for (name, days) in [("day.log", 1), ("week.log", 7), ("year.log", 365)] {
+            let at = root.join("times").join(name);
+            write(&at, 40);
+            let then = SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
+            filetime::set_file_mtime(&at, filetime::FileTime::from_system_time(then)).unwrap();
+        }
+        // A file of several names.
+        std::fs::hard_link(root.join("target.txt"), root.join("times/second-name.txt")).unwrap();
+        // A directory that cannot be read, and one whose entries cannot be
+        // looked at.
+        std::fs::create_dir_all(root.join("locked/below")).unwrap();
+        write(&root.join("locked/f.txt"), 3);
+        std::fs::create_dir_all(root.join("half/sub")).unwrap();
+        write(&root.join("half/f.txt"), 3);
+        write(&root.join("half/x.log"), 3);
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        std::fs::set_permissions(root.join("half"), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        Restore(vec![root.join("locked"), root.join("half")])
+    }
+
+    /// The filters a run can walk with — each walked both ways.
+    pub(crate) fn every_filter() -> Vec<(&'static str, FileFilter)> {
+        let mut filters = vec![("none", FileFilter::default())];
+        let mut including = FileFilter::default();
+        including.include_files = vec!["*.txt".into()];
+        filters.push(("include *.txt", including));
+        let mut excluding = FileFilter::default();
+        excluding.exclude_files = vec!["*.log".into(), "deep/l0/l1".into(), "./wide".into()];
+        excluding.exclude_dirs = vec!["e*".into()];
+        filters.push(("excludes", excluding));
+        let mut sized = FileFilter::default();
+        sized.min_size = Some(10);
+        sized.max_size = Some(50);
+        filters.push(("sizes", sized));
+        let mut aged = FileFilter::default();
+        aged.min_age = Some(std::time::Duration::from_secs(3 * 86_400));
+        aged.max_age = Some(std::time::Duration::from_secs(30 * 86_400));
+        aged.reference_time = Some(SystemTime::now());
+        filters.push(("ages", aged));
+        let mut listed = FileFilter::default();
+        listed.files_from = Some(
+            [
+                "target.txt",
+                "deep/l0/a1.txt",
+                "times/old.txt",
+                "half/f.txt",
+                "locked/f.txt",
+                "missing.txt",
+            ]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
+        );
+        filters.push(("a list", listed));
+        let mut rereading = FileFilter::default();
+        rereading.files_from = Some(
+            ["deep/l0", "times/nanos.txt"]
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+        );
+        rereading.files_from_exact = true;
+        rereading.files_from_unread = ["deep/l0"].into_iter().map(PathBuf::from).collect();
+        rereading.exclude_files = vec!["side".into()];
+        filters.push(("a retry's list", rereading));
+        let mut selected = FileFilter::default();
+        selected.exclude_files = vec!["*.bin".into()];
+        let mut selection = FileFilter::default();
+        selection.files_from = Some(
+            ["half/f.txt", "deep/l0/z1.bin"]
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
+        );
+        selected.selection = Some(Arc::new(selection));
+        filters.push(("a selection", selected));
+        let mut folded = FileFilter::default();
+        folded.exclude_files = vec!["WIDE".into(), "*.LOG".into()];
+        folded.ignore_case = true;
+        filters.push(("ignoring case", folded));
+        filters
+    }
+
+    /// The differential guard: wherever nothing is exchanged while it
+    /// walks, the walk by descriptor gives exactly what the walk by path
+    /// gives — the same entries in the same order, each with its path, its
+    /// relative path, its kind (a file's size, a link's target) and every
+    /// fact of its look (length, time to the nanosecond, mode, device,
+    /// number, names, change time); the same errors, each with its path,
+    /// kind, words, entry and whether it was the entry's own look; the same
+    /// entries a retry's list reads again; the same pruned paths — under
+    /// every filter, with links given and not, with a subtree left out,
+    /// with the bound at its least and at its own, and for every kind of
+    /// root.
+    #[test]
+    fn the_walk_by_descriptor_gives_what_the_walk_by_path_gives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        let (root, outside) = (base.join("tree"), base.join("outside"));
+        let _restore = every_kind_of_tree(&root, &outside);
+        let refused = refusals_hold(base);
+        let mut compared = 0usize;
+        for (name, filter) in every_filter() {
+            for include_symlinks in [false, true] {
+                for excluded in [None, Some(PathBuf::from("deep/l0/l1/l2"))] {
+                    for holds in [2, 3, WALK_HOLDS] {
+                        let enumerator = FileEnumerator::new(filter.clone_without_cache())
+                            .include_symlinks(include_symlinks)
+                            .with_excluded_subtree(excluded.clone())
+                            .holding_at_most(holds);
+                        let by_path = walked(&enumerator, &root, true);
+                        let held = walked(&enumerator, &root, false);
+                        let case = format!(
+                            "{name}, links {include_symlinks}, left out {excluded:?}, holding {holds}"
+                        );
+                        assert_eq!(held, by_path, "{case}");
+                        let walked = by_path.unwrap_or_else(|ended| panic!("{case}: {ended:?}"));
+                        if name == "none" {
+                            assert!(walked.entries.len() > 3000, "{case}: the tree was walked");
+                            assert_eq!(
+                                walked
+                                    .errors
+                                    .iter()
+                                    .any(|error| error.3 == Some(PathBuf::from("locked"))
+                                        && !error.5),
+                                refused,
+                                "{case}: the unreadable directory is said"
+                            );
+                            assert_eq!(
+                                walked
+                                    .errors
+                                    .iter()
+                                    .any(|error| error.3 == Some(PathBuf::from("half/f.txt"))
+                                        && error.5),
+                                refused,
+                                "{case}: the entry that cannot be looked at is said"
+                            );
+                        }
+                        compared += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(compared, every_filter().len() * 2 * 2 * 3);
+
+        // A filesystem whose listings say no entry's kind: every entry is
+        // looked at to know it, and the walk gives the same — save where
+        // that look fails, which the walk by path, told the kind here, does
+        // not meet (`half` left out of these walks; below).
+        crate::held::NO_KIND_LISTED.with(|none| none.set(true));
+        for (name, filter) in every_filter().into_iter().take(3) {
+            for include_symlinks in [false, true] {
+                let mut filter = filter.clone_without_cache();
+                filter.exclude_dirs.push("half".into());
+                let enumerator = FileEnumerator::new(filter)
+                    .include_symlinks(include_symlinks)
+                    .holding_at_most(3);
+                let by_path = walked(&enumerator, &root, true);
+                let held = walked(&enumerator, &root, false);
+                assert_eq!(
+                    held, by_path,
+                    "no kind listed: {name}, links {include_symlinks}"
+                );
+            }
+        }
+        // An entry whose kind is not listed and whose look fails is said as
+        // the walk by path says one on such a filesystem: an error of the
+        // entry's place in its directory's listing (walkdir's), not of its
+        // own look.
+        if refused {
+            let unknown =
+                walked(&FileEnumerator::new(FileFilter::default()), &root, false).unwrap();
+            let half: Vec<(Option<PathBuf>, bool)> = unknown
+                .errors
+                .iter()
+                .filter(|error| error.3.as_ref().is_some_and(|rel| rel.starts_with("half")))
+                .map(|error| (error.3.clone(), error.5))
+                .collect();
+            let mut half = half;
+            half.sort();
+            assert_eq!(
+                half,
+                ["half/f.txt", "half/sub", "half/x.log"]
+                    .map(|rel| (Some(PathBuf::from(rel)), false)),
+                "no kind listed"
+            );
+        }
+        crate::held::NO_KIND_LISTED.with(|none| none.set(false));
+
+        // Every kind of root.
+        let file = root.join("target.txt");
+        let to_dir = base.join("to-tree");
+        symlink(&root, &to_dir).unwrap();
+        let to_file = base.join("to-file");
+        symlink(&file, &to_file).unwrap();
+        let dangling = base.join("dangling");
+        symlink(base.join("nothing"), &dangling).unwrap();
+        let shut = base.join("shut");
+        std::fs::create_dir_all(&shut).unwrap();
+        write(&shut.join("f.txt"), 1);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let _shut = Restore(vec![shut.clone()]);
+        for (case, at) in [
+            ("a root that is one file", file.clone()),
+            ("a root typed as a link to a directory", to_dir.clone()),
+            ("a root typed as a link to a file", to_file.clone()),
+            ("a root that is a dangling link", dangling.clone()),
+            ("a root that is not there", base.join("missing")),
+            ("a root that cannot be read", shut.clone()),
+            ("a root that is a FIFO", root.join("pipe")),
+            (
+                "a root typed with a slash after it",
+                PathBuf::from(format!("{}/", root.join("wide").display())),
+            ),
+        ] {
+            for answering in [None, Some(std::ffi::OsString::from("Other.txt"))] {
+                let mut listed = FileFilter::default();
+                listed.files_from = Some(["Other.txt"].into_iter().map(PathBuf::from).collect());
+                for filter in [FileFilter::default(), listed] {
+                    let enumerator = FileEnumerator::new(filter).answering_to(answering.clone());
+                    let by_path = walked(&enumerator, &at, true);
+                    let held = walked(&enumerator, &at, false);
+                    assert_eq!(held, by_path, "{case}, answering to {answering:?}");
+                }
+            }
+        }
+        // And the two that end a walk end both, with the system's kind.
+        assert!(walked(
+            &FileEnumerator::new(FileFilter::default()),
+            &base.join("missing"),
+            false
+        )
+        .is_err());
+        if refused {
+            let ended = walked(&FileEnumerator::new(FileFilter::default()), &shut, false)
+                .expect_err("a root that cannot be read ends the walk");
+            assert_eq!(ended.1, Some(io::ErrorKind::PermissionDenied), "{ended:?}");
+        }
+        // A root that is one file gives itself, both ways.
+        assert_eq!(
+            walked(&FileEnumerator::new(FileFilter::default()), &file, false)
+                .unwrap()
+                .names(),
+            [PathBuf::new()]
+        );
+    }
+
+    /// The tree of a source `src` holding `good.txt`, `d/f.txt` (six
+    /// bytes) and `d/in/g.txt`; and outside it `outside/` holding a
+    /// `f.txt` of nine bytes, `in/g.txt` and `secret.txt` — the same names,
+    /// other sizes, and one more.
+    fn raced_tree() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (src, outside, aside) = (base.join("src"), base.join("outside"), base.join("aside"));
+        std::fs::create_dir_all(src.join("d/in")).unwrap();
+        std::fs::create_dir_all(outside.join("in")).unwrap();
+        std::fs::create_dir_all(&aside).unwrap();
+        std::fs::write(src.join("good.txt"), b"good").unwrap();
+        std::fs::write(src.join("d/f.txt"), b"inside").unwrap();
+        std::fs::write(src.join("d/in/g.txt"), b"in").unwrap();
+        std::fs::write(outside.join("f.txt"), b"OUTSIDE!!").unwrap();
+        std::fs::write(outside.join("in/g.txt"), b"OUTSIDE").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"SECRET").unwrap();
+        (tmp, src, outside, aside)
+    }
+
+    /// Nothing listed is of what lies outside: no name only it has, no
+    /// size only its files have.
+    fn nothing_from_outside(walked: &Walked, case: &str) {
+        for (_, rel, kind, metadata) in &walked.entries {
+            assert!(
+                rel.file_name() != Some(OsStr::new("secret.txt")),
+                "{case}: {rel:?}, a name only the tree outside has, was listed"
+            );
+            assert!(
+                !matches!(metadata.len(), 9 | 7) || !kind.starts_with("file"),
+                "{case}: {rel:?} has the size of a file outside"
+            );
+        }
+    }
+
+    /// The race: a directory the walk listed, exchanged for a link out of
+    /// the source after its parent was read and before it is entered, is a
+    /// link when the walk reaches it — not entered, and nothing beneath
+    /// what it points to is listed. The control, nothing exchanged, lists
+    /// every entry. Walked by path, the tree outside was listed as `d`'s.
+    #[test]
+    fn a_directory_exchanged_for_a_link_before_it_is_entered_is_not_walked_through() {
+        let enumerator = FileEnumerator::new(FileFilter::default());
+        let (_tmp, src, _, _) = raced_tree();
+        let control = walked(&enumerator, &src, false).unwrap();
+        let mut names = control.names();
+        names.sort();
+        assert_eq!(
+            names,
+            ["d", "d/f.txt", "d/in", "d/in/g.txt", "good.txt"].map(PathBuf::from),
+            "nothing exchanged: every entry"
+        );
+
+        let (_tmp, src, outside, aside) = raced_tree();
+        let _seam = exchange_for_a_link_before_it_is_entered(&src, "d", &aside.join("d"), &outside);
+        let raced = walked(&enumerator, &src, false).unwrap();
+        assert!(
+            std::fs::symlink_metadata(src.join("d")).is_ok_and(|d| d.is_symlink()),
+            "the seam ran"
+        );
+        nothing_from_outside(&raced, "exchanged before it is entered");
+        let mut names = raced.names();
+        names.sort();
+        assert_eq!(names, ["d", "good.txt"].map(PathBuf::from));
+        assert!(
+            raced.errors.is_empty(),
+            "a link is said nothing of: {:?}",
+            raced.errors
+        );
+    }
+
+    /// The same at an inner component: the walk is in `d/in`'s parent when
+    /// `d` — entered already — is exchanged for a link out. What the walk
+    /// holds is what it read; nothing of what the link leads to is listed,
+    /// and every fact is the one inside. Walked by path, `d/in` was entered
+    /// through the link.
+    #[test]
+    fn a_directory_above_exchanged_for_a_link_is_not_walked_through() {
+        let enumerator = FileEnumerator::new(FileFilter::default());
+        let (_tmp, src, outside, aside) = raced_tree();
+        let _seam = exchange_above_for_a_link(&src, "d/in", "d", &aside.join("d"), &outside);
+        let raced = walked(&enumerator, &src, false).unwrap();
+        assert!(
+            std::fs::symlink_metadata(src.join("d")).is_ok_and(|d| d.is_symlink()),
+            "the seam ran"
+        );
+        nothing_from_outside(&raced, "exchanged above");
+        let sizes: Vec<(PathBuf, u64)> = raced
+            .entries
+            .iter()
+            .filter(|entry| entry.2.starts_with("file"))
+            .map(|entry| (entry.1.clone(), entry.3.len()))
+            .collect();
+        for (rel, size) in sizes {
+            let expected = match rel.to_str() {
+                Some("good.txt") => 4,
+                Some("d/f.txt") => 6,
+                Some("d/in/g.txt") => 2,
+                other => panic!("{other:?} was listed"),
+            };
+            assert_eq!(size, expected, "{rel:?}: a fact of what lies outside");
+        }
+    }
+
+    /// Exchanged twice — for a link just before the walk opens it, and
+    /// back just after — the directory is never walked through: the open
+    /// met the link and refused it, and what stands there after is a
+    /// directory the walk could not read, said as such. Looked at by its
+    /// path before and after the open, the link passes both looks.
+    #[test]
+    fn a_directory_exchanged_for_a_link_and_back_is_not_walked_through() {
+        let enumerator = FileEnumerator::new(FileFilter::default());
+        let (_tmp, src, outside, aside) = raced_tree();
+        let (at, saved) = (src.join("d"), aside.join("d"));
+        let exchanged = Arc::new(Mutex::new(false));
+        let _there = {
+            let (at, saved, outside, exchanged) = (
+                at.clone(),
+                saved.clone(),
+                outside.clone(),
+                Arc::clone(&exchanged),
+            );
+            crate::held::before_entering_under(&src, move |entering| {
+                let mut exchanged = exchanged.lock().unwrap();
+                if entering == at && !*exchanged {
+                    std::fs::rename(&at, &saved).unwrap();
+                    symlink(&outside, &at).unwrap();
+                    *exchanged = true;
+                }
+            })
+        };
+        let restored = Arc::new(Mutex::new(false));
+        let _back = {
+            let (at, saved, exchanged, restored) = (
+                at.clone(),
+                saved.clone(),
+                Arc::clone(&exchanged),
+                Arc::clone(&restored),
+            );
+            crate::held::after_entering_under(&src, move |entered| {
+                let mut restored = restored.lock().unwrap();
+                if entered == at && *exchanged.lock().unwrap() && !*restored {
+                    std::fs::remove_file(&at).unwrap();
+                    std::fs::rename(&saved, &at).unwrap();
+                    *restored = true;
+                }
+            })
+        };
+        let raced = walked(&enumerator, &src, false).unwrap();
+        assert!(*restored.lock().unwrap(), "the seam ran, both ways");
+        assert!(
+            std::fs::symlink_metadata(&at).is_ok_and(|d| d.is_dir()),
+            "a directory stands there again"
+        );
+        nothing_from_outside(&raced, "exchanged and back");
+        let mut names = raced.names();
+        names.sort();
+        assert_eq!(names, ["d", "good.txt"].map(PathBuf::from));
+        assert_eq!(
+            raced
+                .errors
+                .iter()
+                .map(|error| (error.3.clone(), error.5))
+                .collect::<Vec<_>>(),
+            [(Some(PathBuf::from("d")), false)],
+            "the directory it could not read is said"
+        );
+    }
+
+    /// A directory gone between its parent's listing and the walk's entering
+    /// it is that directory's failure — said as one the walk could not
+    /// read, of the kind the system gave — and the rest is walked; where
+    /// the run selects nothing at or below it, it is no failure and is
+    /// left out (unselected-vanished-blocks). The control, nothing gone,
+    /// walks it.
+    #[test]
+    fn a_directory_gone_before_it_is_entered_is_its_own_failure() {
+        for (gone, selecting) in [(false, true), (true, true), (true, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            std::fs::create_dir_all(root.join("d")).unwrap();
+            write(&root.join("d/f.txt"), 1);
+            write(&root.join("keep.txt"), 1);
+            let _seam = gone.then(|| {
+                let at = root.join("d");
+                crate::held::before_entering_under(&root, move |entering| {
+                    if entering == at {
+                        let _ = std::fs::remove_dir_all(&at);
+                    }
+                })
+            });
+            let mut filter = FileFilter::default();
+            let mut selection = FileFilter::default();
+            selection.files_from = Some(
+                [if selecting { "d/f.txt" } else { "keep.txt" }]
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .collect(),
+            );
+            filter.selection = Some(Arc::new(selection));
+            let walked = walked(&FileEnumerator::new(filter), &root, false).unwrap();
+            let case = format!("gone {gone}, selecting below it {selecting}");
+            let mut names = walked.names();
+            names.sort();
+            if !gone {
+                assert_eq!(
+                    names,
+                    ["d", "d/f.txt", "keep.txt"].map(PathBuf::from),
+                    "{case}"
+                );
+                assert!(walked.errors.is_empty(), "{case}");
+                continue;
+            }
+            assert_eq!(names, ["d", "keep.txt"].map(PathBuf::from), "{case}");
+            let failed: Vec<(Option<PathBuf>, Option<io::ErrorKind>, bool)> = walked
+                .errors
+                .iter()
+                .map(|error| (error.3.clone(), error.1, error.5))
+                .collect();
+            if selecting {
+                assert_eq!(
+                    failed,
+                    [(
+                        Some(PathBuf::from("d")),
+                        Some(io::ErrorKind::NotFound),
+                        false
+                    )],
+                    "{case}"
+                );
+            } else {
+                assert!(failed.is_empty(), "{case}: {failed:?}");
+                assert_eq!(walked.pruned, ["d"], "{case}");
+            }
+        }
+    }
+
+    /// A listing the system refuses partway is said as the walk by path
+    /// says it — without the directory it was reading, so nothing on that
+    /// side is taken to have been seen whole — and the rest is walked.
+    #[test]
+    fn a_listing_refused_partway_is_said_without_a_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("bad")).unwrap();
+        std::fs::create_dir_all(root.join("good")).unwrap();
+        write(&root.join("bad/f.txt"), 1);
+        write(&root.join("good/g.txt"), 1);
+        crate::held::LISTING_FAILS_IN
+            .with(|failing| *failing.borrow_mut() = Some(root.join("bad")));
+        let walked = walked(&FileEnumerator::new(FileFilter::default()), &root, false);
+        crate::held::LISTING_FAILS_IN.with(|failing| *failing.borrow_mut() = None);
+        let walked = walked.unwrap();
+        let mut names = walked.names();
+        names.sort();
+        assert_eq!(names, ["bad", "good", "good/g.txt"].map(PathBuf::from));
+        assert_eq!(
+            walked.errors,
+            [(
+                "<unknown>".to_string(),
+                Some(io::Error::from_raw_os_error(libc::EIO).kind()),
+                io::Error::from_raw_os_error(libc::EIO).to_string(),
+                None,
+                io::Error::from_raw_os_error(libc::EIO).to_string(),
+                false
+            )]
+        );
+    }
+
+    /// The bound, past it: a directory the walk let go at the bound, with
+    /// entries of it still to be walked, is reached again from the root —
+    /// never through a link, and only while it is the directory the walk
+    /// was reading. Exchanged meanwhile for a link out, or for another
+    /// directory, it is said to be a directory the walk could not read
+    /// whole, and nothing of what took its place is listed. The control,
+    /// nothing exchanged, walks it whole.
+    #[test]
+    fn a_directory_let_go_at_the_bound_is_reached_again_only_as_itself() {
+        for exchange in ["nothing", "a link", "another directory"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = tmp.path().canonicalize().unwrap();
+            let (src, outside, aside) =
+                (base.join("src"), base.join("outside"), base.join("aside"));
+            for deep in ["deep1", "deep2"] {
+                std::fs::create_dir_all(src.join(format!("a/{deep}/b/c"))).unwrap();
+                write(&src.join(format!("a/{deep}/b/c/f.txt")), 3);
+            }
+            for index in 0..20 {
+                write(&src.join(format!("a/x{index}.txt")), 4);
+            }
+            std::fs::create_dir_all(outside.join("deep1")).unwrap();
+            std::fs::create_dir_all(outside.join("deep2")).unwrap();
+            write(&outside.join("secret.txt"), 9);
+            write(&outside.join("deep2/secret.txt"), 9);
+            write(&outside.join("deep1/secret.txt"), 9);
+            std::fs::create_dir_all(&aside).unwrap();
+            // Whichever of `a`'s directories the walk enters first, it is in
+            // its `b/c` with `a` let go and entries of `a` left.
+            let once = std::sync::Once::new();
+            let _seam = {
+                let (src, outside, aside) = (src.clone(), outside.clone(), aside.clone());
+                crate::held::before_entering_under(&src.clone(), move |entering| {
+                    if !entering.ends_with("b/c") || exchange == "nothing" {
+                        return;
+                    }
+                    once.call_once(|| {
+                        std::fs::rename(src.join("a"), aside.join("a")).unwrap();
+                        match exchange {
+                            "a link" => symlink(&outside, src.join("a")).unwrap(),
+                            _ => {
+                                std::fs::create_dir_all(src.join("a/deep1")).unwrap();
+                                std::fs::create_dir_all(src.join("a/deep2")).unwrap();
+                                write(&src.join("a/secret.txt"), 9);
+                                write(&src.join("a/deep2/secret.txt"), 9);
+                                write(&src.join("a/deep1/secret.txt"), 9);
+                                for index in 0..20 {
+                                    write(&src.join(format!("a/x{index}.txt")), 9);
+                                }
+                            }
+                        }
+                    });
+                })
+            };
+            let enumerator = FileEnumerator::new(FileFilter::default()).holding_at_most(2);
+            let raced = walked(&enumerator, &src, false).unwrap();
+            nothing_from_outside(&raced, exchange);
+            if exchange == "nothing" {
+                assert_eq!(raced.entries.len(), 1 + 20 + 2 * 4, "{exchange}");
+                assert!(raced.errors.is_empty(), "{exchange}: {:?}", raced.errors);
+            } else {
+                assert_eq!(
+                    raced
+                        .errors
+                        .iter()
+                        .map(|error| (error.3.clone(), error.5))
+                        .collect::<Vec<_>>(),
+                    [(Some(PathBuf::from("a")), false)],
+                    "{exchange}: the directory it could not read whole is said"
+                );
+            }
+        }
+    }
+
+    /// The bound: a tree deeper than it is walked whole — as the walk by
+    /// path walks it — and no more than the bound's directories are ever
+    /// held beneath the root, beside the root itself (counted from
+    /// `/proc/self/fd` at each entry given and before each directory is
+    /// opened); none is held once the walk is done.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_tree_deeper_than_the_bound_is_walked_whole_holding_no_more() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("tree");
+        let mut here = root.clone();
+        for level in 0..40 {
+            for sibling in ["a", "m", "z"] {
+                std::fs::create_dir_all(here.join(format!("{sibling}{level}"))).unwrap();
+                write(&here.join(format!("{sibling}{level}/f.txt")), level);
+            }
+            write(&here.join(format!("file{level}.txt")), level);
+            here = here.join(format!("m{level}"));
+        }
+        let held_beneath = {
+            let root = root.clone();
+            move || {
+                std::fs::read_dir("/proc/self/fd")
+                    .unwrap()
+                    .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+                    .filter(|target| target.starts_with(&root))
+                    .count()
+            }
+        };
+        for holds in [2, 4, WALK_HOLDS] {
+            let enumerator = FileEnumerator::new(FileFilter::default()).holding_at_most(holds);
+            let most = Arc::new(Mutex::new(0usize));
+            let _counted = {
+                let (most, held_beneath) = (Arc::clone(&most), held_beneath.clone());
+                crate::held::before_entering_under(&root, move |_| {
+                    let mut most = most.lock().unwrap();
+                    *most = (*most).max(held_beneath());
+                })
+            };
+            let mut given = Vec::new();
+            enumerator
+                .walk_held(&root, None, |entry, _| {
+                    let mut most = most.lock().unwrap();
+                    *most = (*most).max(held_beneath());
+                    given.push(entry.relative_path);
+                    Ok(())
+                })
+                .unwrap();
+            let by_path = walked(&enumerator, &root, true).unwrap();
+            assert_eq!(given, by_path.names(), "holding {holds}: walked whole");
+            assert_eq!(given.len(), 40 * 7, "holding {holds}: every entry");
+            let most = *most.lock().unwrap();
+            assert!(
+                most <= holds + 1,
+                "holding {holds}: {most} descriptors beneath the root at once"
+            );
+            assert!(most >= holds.min(3), "holding {holds}: counted {most}");
+            assert_eq!(
+                held_beneath(),
+                0,
+                "holding {holds}: none held after the walk"
+            );
+        }
     }
 }

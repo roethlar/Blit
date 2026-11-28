@@ -567,6 +567,7 @@ impl TransferSource for FsTransferSource {
         let seen = RereadSeen::default();
         let (headers, task) = spawn_manifest_task_with(
             self.root.clone(),
+            Some(Arc::clone(&self.rooted)),
             filter.unwrap_or_default(),
             unreadable_paths,
             true,
@@ -588,6 +589,7 @@ impl TransferSource for FsTransferSource {
         let seen = RereadSeen::default();
         let (headers, task) = spawn_manifest_task_with(
             self.root.clone(),
+            Some(Arc::clone(&self.rooted)),
             filter.unwrap_or_default(),
             unreadable_paths,
             false,
@@ -650,6 +652,7 @@ impl TransferSource for FsTransferSource {
         let seen = RereadSeen::default();
         let (headers, task) = spawn_manifest_task_with(
             self.root.clone(),
+            Some(Arc::clone(&self.rooted)),
             filter.unwrap_or_default(),
             unreadable_paths,
             preserve_windows_metadata,
@@ -814,6 +817,7 @@ fn spawn_manifest_task(
 ) {
     spawn_manifest_task_with(
         root,
+        None,
         filter,
         unreadable,
         preserve_windows_metadata,
@@ -828,8 +832,10 @@ fn spawn_manifest_task(
 
 /// The scan's per-file readability probe: can the file be opened at all?
 /// cr-ecm32-3: without waiting, and only a regular file — a FIFO put in a
-/// file's place held the scan, waiting for a writer.
-fn open_for_scan(path: &Path) -> std::io::Result<()> {
+/// file's place held the scan, waiting for a writer. TREE_FIDELITY D2
+/// (slice 2): opened where the walk found it (`opener`) — on Unix by its
+/// name in the directory the walk holds, never through a link.
+fn open_for_scan(path: &Path, opener: &crate::enumeration::EntryOpener<'_>) -> std::io::Result<()> {
     #[cfg(test)]
     if GONE_AT_SCAN_OPEN_IN_TESTS
         .lock()
@@ -837,8 +843,34 @@ fn open_for_scan(path: &Path) -> std::io::Result<()> {
     {
         let _ = std::fs::remove_file(path);
     }
-    crate::copy::open_regular(path).map(drop)
+    #[cfg(all(test, unix))]
+    {
+        let hooks: Vec<ContentOpenHook> = BEFORE_THE_SCAN_OPENS_HOOKS
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(at, _)| at == path)
+                    .map(|(_, hook)| Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(path);
+        }
+    }
+    opener.open_regular(path).map(drop)
 }
+
+/// Tests' hooks on the moment the scan's probe opens a file the walk looked
+/// at, by its path — after the look, before the open.
+#[cfg(all(test, unix))]
+pub(crate) static BEFORE_THE_SCAN_OPENS_HOOKS: std::sync::Mutex<Vec<(PathBuf, ContentOpenHook)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// The scan's probe: how [`spawn_manifest_task_with`] asks whether a file it
+/// walked opens (a test puts its own).
+type ScanOpen = fn(&Path, &crate::enumeration::EntryOpener<'_>) -> std::io::Result<()>;
 
 #[cfg(test)]
 static GONE_AT_SCAN_OPEN_IN_TESTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
@@ -898,14 +930,19 @@ pub(crate) static BEFORE_A_CONTENT_IS_OPENED_HOOKS: std::sync::Mutex<
 /// [`spawn_manifest_task`] with the per-file open probe injected, so a
 /// unit test can make an enumerated file fail to open with any error.
 #[allow(clippy::too_many_arguments)]
+///
+/// TREE_FIDELITY D2 (slice 2): `rooted` is the root the source holds; the
+/// walk goes beneath it (on Unix by descriptor, never through a link). With
+/// none, the walk holds the root itself as it begins.
 fn spawn_manifest_task_with(
     root: PathBuf,
+    rooted: Option<Arc<crate::rooted::SourceRoot>>,
     filter: FileFilter,
     unreadable: Arc<Mutex<Vec<crate::remote::transfer::source::Unreadable>>>,
     preserve_windows_metadata: bool,
     mut heartbeat: EnumerationHeartbeat,
     phase_probe: LocalPhaseProbe,
-    scan_open: fn(&Path) -> std::io::Result<()>,
+    scan_open: ScanOpen,
     excluded_subtree: Option<PathBuf>,
     sightings: Option<Arc<crate::moved::Sightings>>,
     reread_seen: Option<RereadSeen>,
@@ -952,7 +989,7 @@ fn spawn_manifest_task_with(
         // separately and subtracted, so this reads as enumeration work rather
         // than as whatever the destination is doing downstream.
         let walk_started = phase_probe.is_enabled().then(std::time::Instant::now);
-        let scan_outcome = enumerator.enumerate_local_streaming_capturing(&root, |entry| {
+        let scan_outcome = enumerator.walk(&root, rooted.as_deref(), |entry, opener| {
             if matches!(entry.kind, EntryKind::Directory) && sightings.is_some() {
                 let rel = crate::path_posix::relative_path_to_posix(&entry.relative_path);
                 let raw = crate::raw_name::raw_relative_bytes(&entry.relative_path);
@@ -962,7 +999,7 @@ fn spawn_manifest_task_with(
                 };
                 seen_directories.push(crate::moved::directory_sighting(
                     name,
-                    &crate::moved::Version::of(&entry.metadata),
+                    &crate::moved::Version::of_entry(&entry.metadata),
                 ));
             }
             if let EntryKind::File { size } = entry.kind {
@@ -985,7 +1022,7 @@ fn spawn_manifest_task_with(
                         mtime.map(crate::wire_metadata::system_time_of),
                     )
                 };
-                if let Err(err) = scan_open(&absolute) {
+                if let Err(err) = scan_open(&absolute, opener) {
                     match err.kind() {
                         // unselected-vanished-blocks: a file gone since the
                         // walk looked at it fails the run only when the run
@@ -1062,7 +1099,7 @@ fn spawn_manifest_task_with(
                         Some(raw) if !raw.is_empty() => raw,
                         _ => rel.as_bytes(),
                     };
-                    let version = crate::moved::Version::of(&entry.metadata);
+                    let version = crate::moved::Version::of_entry(&entry.metadata);
                     seen.push(crate::moved::sighting(name, &version));
                     // cr-uv7-1: a file with several names is read too —
                     // its later names are taken by what it holds. One that
@@ -1075,20 +1112,17 @@ fn spawn_manifest_task_with(
                     // the name by then, or this one changed, is not it,
                     // and is recorded without what it holds.
                     #[cfg(unix)]
-                    if std::os::unix::fs::MetadataExt::nlink(&entry.metadata) > 1 {
-                        use std::os::unix::fs::OpenOptionsExt as _;
+                    if entry.metadata.nlink() > 1 {
                         before_a_content_is_opened(&absolute);
-                        if let Ok(content) = std::fs::OpenOptions::new()
-                            .read(true)
-                            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                            .open(&absolute)
+                        if let Ok(content) = opener
+                            .open_unfollowed(&absolute)
                             .and_then(|file| crate::moved::content_of(&file, &version))
                         {
                             seen_contents.push(crate::moved::content_sighting(name, &content));
                         }
                     }
                 }
-                let permissions = crate::wire_metadata::permissions_mode(&entry.metadata);
+                let permissions = entry.metadata.permissions_mode();
                 let Some(mut header) = file_header_with_windows_metadata_policy(
                     rel,
                     size,
@@ -1279,7 +1313,7 @@ static TIME_UNREADABLE_IN_TESTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// In this crate's tests a path can be made one whose time cannot be read
 /// ([`time_unreadable_at`]) — no filesystem this suite runs on has such a
 /// file.
-fn scanned_mtime_seconds(path: &Path, metadata: &std::fs::Metadata) -> Option<i64> {
+fn scanned_mtime_seconds(path: &Path, metadata: &crate::enumeration::EntryMetadata) -> Option<i64> {
     #[cfg(test)]
     if TIME_UNREADABLE_IN_TESTS
         .lock()
@@ -1288,7 +1322,7 @@ fn scanned_mtime_seconds(path: &Path, metadata: &std::fs::Metadata) -> Option<i6
         return None;
     }
     let _ = path;
-    crate::wire_metadata::mtime_seconds(metadata)
+    metadata.mtime_seconds()
 }
 
 /// Test seam: while the guard lives, a scan reads no time for `path`.
@@ -2003,17 +2037,21 @@ mod scan_open_tests {
 
     /// The injected probe fails `locked.bin` with `error`'s shape and opens
     /// everything else for real.
-    fn probe(path: &Path, error: fn() -> std::io::Error) -> std::io::Result<()> {
+    fn probe(
+        path: &Path,
+        opener: &crate::enumeration::EntryOpener<'_>,
+        error: fn() -> std::io::Error,
+    ) -> std::io::Result<()> {
         if path.file_name() == Some(std::ffi::OsStr::new("locked.bin")) {
             return Err(error());
         }
-        open_for_scan(path)
+        open_for_scan(path, opener)
     }
 
     /// What Windows returns for a file held open with no sharing
     /// (ERROR_SHARING_VIOLATION): std maps it to no specific kind.
-    fn busy(path: &Path) -> std::io::Result<()> {
-        probe(path, || {
+    fn busy(path: &Path, opener: &crate::enumeration::EntryOpener<'_>) -> std::io::Result<()> {
+        probe(path, opener, || {
             std::io::Error::other(
                 "The process cannot access the file because it is being used by \
                  another process. (os error 32)",
@@ -2021,17 +2059,15 @@ mod scan_open_tests {
         })
     }
 
-    fn denied(path: &Path) -> std::io::Result<()> {
-        probe(path, || {
+    fn denied(path: &Path, opener: &crate::enumeration::EntryOpener<'_>) -> std::io::Result<()> {
+        probe(path, opener, || {
             std::io::Error::from(std::io::ErrorKind::PermissionDenied)
         })
     }
 
     /// Scan `ok.txt` + `locked.bin` with `scan_open`; return the listed
     /// names, the unreadable entries, and the scan's own result.
-    async fn scan_with(
-        scan_open: fn(&Path) -> std::io::Result<()>,
-    ) -> (Vec<String>, Vec<String>, Result<u64>) {
+    async fn scan_with(scan_open: ScanOpen) -> (Vec<String>, Vec<String>, Result<u64>) {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("ok.txt"), b"fine").expect("fixture");
         std::fs::write(dir.path().join("locked.bin"), b"held").expect("fixture");
@@ -2039,6 +2075,7 @@ mod scan_open_tests {
             Arc::default();
         let (mut headers, task) = spawn_manifest_task_with(
             dir.path().to_path_buf(),
+            None,
             FileFilter::default(),
             Arc::clone(&unreadable),
             true,
@@ -2806,6 +2843,301 @@ mod raw_name_filter_tests {
     }
 }
 
+/// TREE_FIDELITY D2 (slice 2): what a scan CARRIES is the same walked by
+/// descriptor as walked by path — wherever nothing is exchanged while it
+/// walks: every manifest header in its order (its path, raw name bytes,
+/// size, time, mode, Windows metadata), every entry it reports it could not
+/// read (its path, bytes, reason and kind), the count, and the move's
+/// account of each file, each directory and what a file of several names
+/// holds — under the filters a run walks with, keeping Windows metadata and
+/// not.
+#[cfg(all(test, unix))]
+mod walked_either_way_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn what_a_scan_carries_is_the_same_walked_by_descriptor_or_by_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (root, outside) = (base.join("tree"), base.join("outside"));
+        let _restore =
+            crate::enumeration::walk_by_descriptor_tests::every_kind_of_tree(&root, &outside);
+        type Carried = (Vec<FileHeader>, Vec<Unreadable>, u64, String);
+        async fn scanned(root: &Path, filter: FileFilter, preserve: bool) -> Carried {
+            let unreadable: Arc<Mutex<Vec<Unreadable>>> = Arc::default();
+            let source = FsTransferSource::new(root.to_path_buf());
+            let (mut headers, mut scan) =
+                source.scan_seeing(Some(filter), Arc::clone(&unreadable), preserve);
+            let mut carried = Vec::new();
+            while let Some(header) = headers.recv().await {
+                carried.push(header);
+            }
+            let count = scan.finish().await.expect("the scan completes");
+            let sightings = scan.sightings().expect("a scan that sees").recorded();
+            let unreadable = unreadable.lock().unwrap().clone();
+            (carried, unreadable, count, format!("{sightings:?}"))
+        }
+        let mut compared = 0;
+        for (name, filter) in crate::enumeration::walk_by_descriptor_tests::every_filter() {
+            for preserve in [true, false] {
+                let held = scanned(&root, filter.clone_without_cache(), preserve).await;
+                let by_path = {
+                    let _by_path = crate::enumeration::walk_by_path_beneath(&root);
+                    scanned(&root, filter.clone_without_cache(), preserve).await
+                };
+                assert_eq!(held, by_path, "{name}, Windows metadata kept {preserve}");
+                if name == "none" {
+                    assert!(held.0.len() > 3000, "{name}: the tree was carried");
+                    assert!(!held.1.is_empty(), "{name}: what could not be read is said");
+                }
+                compared += 1;
+            }
+        }
+        assert_eq!(
+            compared,
+            crate::enumeration::walk_by_descriptor_tests::every_filter().len() * 2
+        );
+    }
+}
+
+/// TREE_FIDELITY D2 (slice 2): the scan's own opens of a file the walk
+/// looked at — its probe, and its read of a file of several names for a
+/// move's account — open the entry the walk saw, by its name in the
+/// directory that holds it, NEVER THROUGH A LINK put at that name since.
+#[cfg(all(test, unix))]
+mod scan_opens_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// Where the scan's probe of `at` opens, or where it reads a file of
+    /// several names (`content`): `at` exchanged for a link to `to` first.
+    fn exchange_before(at: &Path, to: &Path, content: bool) -> impl Drop {
+        struct Cleared(PathBuf, bool);
+        impl Drop for Cleared {
+            fn drop(&mut self) {
+                let hooks = if self.1 {
+                    &BEFORE_A_CONTENT_IS_OPENED_HOOKS
+                } else {
+                    &BEFORE_THE_SCAN_OPENS_HOOKS
+                };
+                if let Ok(mut hooks) = hooks.lock() {
+                    hooks.retain(|(at, _)| at != &self.0);
+                }
+            }
+        }
+        let (target, to) = (at.to_path_buf(), to.to_path_buf());
+        let once = std::sync::Once::new();
+        let hook: ContentOpenHook = Arc::new(move |_: &Path| {
+            once.call_once(|| {
+                std::fs::remove_file(&target).unwrap();
+                symlink(&to, &target).unwrap();
+            })
+        });
+        let hooks = if content {
+            &BEFORE_A_CONTENT_IS_OPENED_HOOKS
+        } else {
+            &BEFORE_THE_SCAN_OPENS_HOOKS
+        };
+        hooks.lock().unwrap().push((at.to_path_buf(), hook));
+        Cleared(at.to_path_buf(), content)
+    }
+
+    /// Opens of `path` the system tells of, from now on — counted by the
+    /// kernel as each open is made (inotify's `IN_OPEN`), not by a moment
+    /// guessed after it.
+    #[cfg(target_os = "linux")]
+    struct Opens(std::os::unix::io::OwnedFd);
+
+    #[cfg(target_os = "linux")]
+    impl Opens {
+        fn of(path: &Path) -> Self {
+            use std::os::unix::io::FromRawFd as _;
+            // SAFETY: plain calls; the descriptor is owned at once.
+            let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+            assert!(fd >= 0, "inotify: {}", std::io::Error::last_os_error());
+            // SAFETY: `fd` is open and nothing else owns it.
+            let owned = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) };
+            let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a path");
+            // SAFETY: `fd` is open; `name` is NUL-terminated and outlives it.
+            let watch = unsafe { libc::inotify_add_watch(fd, name.as_ptr(), libc::IN_OPEN) };
+            assert!(
+                watch >= 0,
+                "inotify watch: {}",
+                std::io::Error::last_os_error()
+            );
+            Self(owned)
+        }
+
+        /// Whether anything opened it since.
+        fn any(&self) -> bool {
+            use std::os::unix::io::AsRawFd as _;
+            let mut events = [0u8; 4096];
+            // SAFETY: the buffer is writable for its length.
+            let read =
+                unsafe { libc::read(self.0.as_raw_fd(), events.as_mut_ptr().cast(), events.len()) };
+            read > 0
+        }
+    }
+
+    /// A source `src` with `good.txt`, `d/victim.txt` (and, for a read of
+    /// a file of several names, its second name `d/second.txt`), and
+    /// outside it `outside/secret.txt`.
+    fn tree(several_names: bool) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (src, outside) = (base.join("src"), base.join("outside"));
+        std::fs::create_dir_all(src.join("d")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(src.join("good.txt"), b"good").unwrap();
+        std::fs::write(src.join("d/victim.txt"), b"inside").unwrap();
+        if several_names {
+            std::fs::hard_link(src.join("d/victim.txt"), src.join("d/second.txt")).unwrap();
+        }
+        std::fs::write(outside.join("secret.txt"), b"SECRET").unwrap();
+        (tmp, src, outside)
+    }
+
+    /// The scan of `src` as a move's (it reads files of several names):
+    /// the paths it lists, and what it reports it could not read.
+    async fn scanned(src: &Path) -> (Vec<String>, Vec<(String, UnreadableKind)>) {
+        let unreadable: Arc<Mutex<Vec<Unreadable>>> = Arc::default();
+        let source = FsTransferSource::new(src.to_path_buf());
+        let (mut headers, mut scan) = source.scan_seeing(None, Arc::clone(&unreadable), true);
+        let mut listed = Vec::new();
+        while let Some(header) = headers.recv().await {
+            listed.push(header.relative_path);
+        }
+        scan.finish().await.expect("the scan completes");
+        listed.sort();
+        let unreadable = unreadable
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.kind))
+            .collect();
+        (listed, unreadable)
+    }
+
+    /// The probe: a file the walk looked at as a regular file, exchanged
+    /// for a link before the probe opens it — to a file outside the source,
+    /// to one inside it, to nothing — is not opened through: nothing
+    /// outside is opened (the kernel says no open was made of it), and the
+    /// entry is what the walk saw — listed, a file whose read then fails as
+    /// that file's (`tf-2a`: a link stands at its name), NOT one that
+    /// vanished; every other file is listed. The control, nothing
+    /// exchanged, lists them all. Opened through the link, the probe opened
+    /// the file outside — and found a link to nothing gone, a file that
+    /// vanished.
+    #[tokio::test]
+    async fn the_scans_probe_never_opens_through_a_link_put_at_a_name_it_looked_at() {
+        for to in ["nothing", "outside", "inside", "dangling"] {
+            let (_tmp, src, outside) = tree(false);
+            let victim = src.join("d/victim.txt");
+            #[cfg(target_os = "linux")]
+            let opens = Opens::of(&outside.join("secret.txt"));
+            let _seam = (to != "nothing").then(|| {
+                let target = match to {
+                    "outside" => outside.join("secret.txt"),
+                    "inside" => src.join("good.txt"),
+                    _ => outside.join("missing.txt"),
+                };
+                exchange_before(&victim, &target, false)
+            });
+            let (listed, unreadable) = scanned(&src).await;
+            assert_eq!(
+                std::fs::symlink_metadata(&victim).is_ok_and(|v| v.is_symlink()),
+                to != "nothing",
+                "{to}: the seam ran"
+            );
+            #[cfg(target_os = "linux")]
+            assert!(!opens.any(), "{to}: the file outside was opened");
+            assert_eq!(
+                listed,
+                ["d/victim.txt", "good.txt"],
+                "{to}: every file listed"
+            );
+            assert!(
+                unreadable.is_empty(),
+                "{to}: nothing said to have vanished: {unreadable:?}"
+            );
+            // The watch sees an open when one is made.
+            #[cfg(target_os = "linux")]
+            {
+                drop(std::fs::File::open(outside.join("secret.txt")).unwrap());
+                assert!(opens.any(), "{to}: the kernel tells of an open");
+            }
+        }
+    }
+
+    /// The same through a local copy, end to end: the file exchanged for a
+    /// link to a file outside before the probe opens it is listed and then
+    /// fails, by its name, as a link at its name — the outside file's bytes
+    /// are nowhere — and every other file is copied.
+    #[tokio::test]
+    async fn a_file_exchanged_for_a_link_before_the_probe_fails_as_that_file() {
+        let (_tmp, src, outside) = tree(false);
+        let dst = src.parent().unwrap().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let _seam = exchange_before(
+            &src.join("d/victim.txt"),
+            &outside.join("secret.txt"),
+            false,
+        );
+        let summary = crate::transfer_session::local::run_local_session(
+            &src,
+            &dst,
+            crate::transfer_session::local::LocalMirrorOptions::default(),
+        )
+        .await
+        .expect("the run completes");
+        assert_eq!(summary.failed_paths, ["d/victim.txt"], "{summary:?}");
+        assert_eq!(std::fs::read(dst.join("good.txt")).unwrap(), b"good");
+        assert!(std::fs::symlink_metadata(dst.join("d/victim.txt")).is_err());
+    }
+
+    /// The read of a file of several names for a move's account: the file
+    /// exchanged for a link to a file outside the source before it is read
+    /// is not read through — nothing outside is opened — and the scan goes
+    /// on: the file is listed (its look stands), its second name too, and
+    /// nothing is said of it. The control, nothing exchanged, reads it.
+    /// Read through the link, the scan opened the file outside.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_file_of_several_names_is_never_read_through_a_link_put_at_its_name() {
+        for exchanged in [false, true] {
+            let (_tmp, src, outside) = tree(true);
+            let victim = src.join("d/victim.txt");
+            let opens = Opens::of(&outside.join("secret.txt"));
+            let _seam =
+                exchanged.then(|| exchange_before(&victim, &outside.join("secret.txt"), true));
+            let (listed, unreadable) = scanned(&src).await;
+            assert_eq!(
+                std::fs::symlink_metadata(&victim).is_ok_and(|v| v.is_symlink()),
+                exchanged,
+                "exchanged {exchanged}: the seam ran"
+            );
+            assert!(
+                !opens.any(),
+                "exchanged {exchanged}: the file outside was opened"
+            );
+            assert_eq!(
+                listed,
+                ["d/second.txt", "d/victim.txt", "good.txt"],
+                "exchanged {exchanged}: every file listed"
+            );
+            assert!(
+                unreadable.is_empty(),
+                "exchanged {exchanged}: {unreadable:?}"
+            );
+            drop(std::fs::File::open(outside.join("secret.txt")).unwrap());
+            assert!(
+                opens.any(),
+                "exchanged {exchanged}: the kernel tells of an open"
+            );
+        }
+    }
+}
+
 /// cr-ecm32-3: the scan's probe does not wait on a FIFO put in a file's
 /// place: it is refused at once. Opened as any file is, it waited for a
 /// writer, and the scan with it.
@@ -2827,7 +3159,8 @@ mod fifo_scan_tests {
         {
             let at = at.clone();
             std::thread::spawn(move || {
-                let _ = done.send(open_for_scan(&at).is_err());
+                let opener = crate::enumeration::EntryOpener::by_path();
+                let _ = done.send(open_for_scan(&at, &opener).is_err());
             });
         }
         let Ok(refused) = waited.recv_timeout(std::time::Duration::from_secs(20)) else {

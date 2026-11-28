@@ -60,14 +60,16 @@ impl Looked {
 }
 
 #[cfg(unix)]
-pub(crate) use imp::{directory_unlinked, TO_SEARCH};
+pub(crate) use imp::{directory_unlinked, search_in, Stat, TO_SEARCH};
 pub(crate) use imp::{Directory, Listed, Start};
+#[cfg(all(test, unix))]
+pub(crate) use imp::{LISTING_FAILS_IN, NO_KIND_LISTED};
 
 /// An entry a directory lists: its name, and its kind where the listing
 /// says (no look-up).
 impl Listed {
     pub(crate) fn name(&self) -> &OsStr {
-        &self.name
+        self.name_of()
     }
 
     pub(crate) fn kind(&self) -> Option<Kind> {
@@ -81,16 +83,111 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(test)]
+type BeforeEnteringUnder = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
+/// Test seam: hooks run before a walk enters a directory beneath a path,
+/// on whatever thread the walk runs (a transfer's scan runs on the
+/// blocking pool), each keyed by a path the directory's starts with.
+#[cfg(test)]
+static BEFORE_ENTERING_UNDER: std::sync::Mutex<Vec<(std::path::PathBuf, BeforeEnteringUnder)>> =
+    std::sync::Mutex::new(Vec::new());
+
 /// Test seam: the moment before a walk enters a directory, by the path it
 /// would have by name — for a test to replace it. Production never sets
 /// it.
 fn before_entering(_path: &Path) {
     #[cfg(test)]
-    BEFORE_ENTERING.with(|hook| {
-        if let Some(hook) = hook.borrow_mut().as_mut() {
+    {
+        BEFORE_ENTERING.with(|hook| {
+            if let Some(hook) = hook.borrow_mut().as_mut() {
+                hook(_path);
+            }
+        });
+        let hooks: Vec<BeforeEnteringUnder> = BEFORE_ENTERING_UNDER
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(under, _)| _path.starts_with(under))
+                    .map(|(_, hook)| std::sync::Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
             hook(_path);
         }
-    });
+    }
+}
+
+#[cfg(all(test, unix))]
+static AFTER_ENTERING_UNDER: std::sync::Mutex<Vec<(std::path::PathBuf, BeforeEnteringUnder)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Test seam: the moment just after a walk's open of a directory to enter
+/// it, whether it opened or not — for a test to exchange it back.
+#[cfg(unix)]
+fn after_entering(_path: &Path) {
+    #[cfg(test)]
+    {
+        let hooks: Vec<BeforeEnteringUnder> = AFTER_ENTERING_UNDER
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(under, _)| _path.starts_with(under))
+                    .map(|(_, hook)| std::sync::Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(_path);
+        }
+    }
+}
+
+/// Run `hook` just after each open of a directory beneath `under` to enter
+/// it, on any thread, while the guard lives.
+#[cfg(all(test, unix))]
+pub(crate) fn after_entering_under(
+    under: &Path,
+    hook: impl Fn(&Path) + Send + Sync + 'static,
+) -> impl Drop {
+    struct Cleared(std::path::PathBuf);
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            if let Ok(mut hooks) = AFTER_ENTERING_UNDER.lock() {
+                hooks.retain(|(under, _)| under != &self.0);
+            }
+        }
+    }
+    AFTER_ENTERING_UNDER
+        .lock()
+        .expect("entering seams")
+        .push((under.to_path_buf(), std::sync::Arc::new(hook)));
+    Cleared(under.to_path_buf())
+}
+
+/// Run `hook` before each directory beneath `under` is entered, on any
+/// thread, while the guard lives.
+#[cfg(all(test, unix))]
+pub(crate) fn before_entering_under(
+    under: &Path,
+    hook: impl Fn(&Path) + Send + Sync + 'static,
+) -> impl Drop {
+    struct Cleared(std::path::PathBuf);
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            if let Ok(mut hooks) = BEFORE_ENTERING_UNDER.lock() {
+                hooks.retain(|(under, _)| under != &self.0);
+            }
+        }
+    }
+    BEFORE_ENTERING_UNDER
+        .lock()
+        .expect("entering seams")
+        .push((under.to_path_buf(), std::sync::Arc::new(hook)));
+    Cleared(under.to_path_buf())
 }
 
 /// Run `hook` at each [`before_entering`] on this thread while the guard
@@ -117,18 +214,22 @@ fn typed_through(start: &Path) -> bool {
 
 #[cfg(unix)]
 mod imp {
-    use super::{before_entering, typed_through, Kind, Looked};
+    use super::{after_entering, before_entering, typed_through, Kind, Looked};
     use std::ffi::{CStr, CString, OsStr, OsString};
     use std::io;
     use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
     use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
     use std::path::{Component, Path, PathBuf};
+    #[cfg(not(target_os = "linux"))]
     use std::ptr::NonNull;
 
     #[cfg(not(target_os = "linux"))]
     use libc::{fstat, fstatat, readdir, stat};
     #[cfg(target_os = "linux")]
-    use libc::{fstat64 as fstat, fstatat64 as fstatat, readdir64 as readdir, stat64 as stat};
+    use libc::{fstat64 as fstat, fstatat64 as fstatat, stat64 as stat};
+
+    /// What a look at an entry fills in, as the system gives it.
+    pub(crate) type Stat = stat;
 
     /// How a directory on the way to a start is opened: to be searched and
     /// no more, where the system has such a way (as `rm`'s passages are).
@@ -203,6 +304,11 @@ mod imp {
     /// The entry called `name` in the directory `fd` holds — itself, or
     /// with `follow`, what a link there points to.
     fn look_at(fd: RawFd, name: &CStr, follow: bool) -> io::Result<Looked> {
+        stat_at(fd, name, follow).map(|found| looked(&found))
+    }
+
+    /// [`look_at`], as the system fills it in.
+    fn stat_at(fd: RawFd, name: &CStr, follow: bool) -> io::Result<stat> {
         let mut found = std::mem::MaybeUninit::<stat>::uninit();
         let flags = if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
         // SAFETY: `fd` is open for the length of the call, `name` is a
@@ -212,7 +318,7 @@ mod imp {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: the call succeeded, so the record is filled in.
-        Ok(looked(&unsafe { found.assume_init() }))
+        Ok(unsafe { found.assume_init() })
     }
 
     /// The entry at `path` itself, by its path: a root a walk is given, or
@@ -269,6 +375,17 @@ mod imp {
             }
             buffer.resize(buffer.len() * 2, 0);
         }
+    }
+
+    /// TREE_FIDELITY D2 (slice 2): the directory called `name` in the
+    /// directory `at` holds — never through a link standing at that name —
+    /// opened to be searched and no more: a step on a walk's way back down.
+    pub(crate) fn search_in(at: RawFd, name: &OsStr) -> io::Result<OwnedFd> {
+        open_at(
+            at,
+            &c_name(name)?,
+            TO_SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
     }
 
     /// The directory a CANONICAL path names — one with no link in it,
@@ -377,7 +494,7 @@ mod imp {
     /// through what holds it.
     pub(crate) struct Directory {
         /// The listing stream; it owns the descriptor.
-        stream: NonNull<libc::DIR>,
+        stream: Stream,
         ended: bool,
         /// Its path, by its names — said of it, and never opened.
         path: PathBuf,
@@ -385,18 +502,105 @@ mod imp {
         is_root: bool,
     }
 
-    impl Directory {
-        fn listing(fd: OwnedFd, path: PathBuf, is_root: bool) -> io::Result<Self> {
+    /// A directory's listing as the system gives it: on Linux read straight
+    /// from the descriptor (`getdents64`, as the C library's own listing
+    /// reads it, with a buffer of the same size) — so a directory costs its
+    /// open, its reads and its close, as one opened by its path does; the
+    /// C library's way from a descriptor (`fdopendir`) asks two questions
+    /// more of each. Elsewhere, that way (`fdopendir`, `readdir`).
+    #[cfg(target_os = "linux")]
+    struct Stream {
+        fd: OwnedFd,
+        buffer: Box<[u8]>,
+        at: usize,
+        filled: usize,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Stream {
+        /// The C library's listing buffer (`__alloc_dir`): 32 KiB.
+        const BUFFER: usize = 32 * 1024;
+
+        /// The buffer is made at the first read: a directory held only to
+        /// be looked into and entered (reached again by a walk) has none.
+        fn of(fd: OwnedFd) -> io::Result<Self> {
+            Ok(Self {
+                fd,
+                buffer: Box::default(),
+                at: 0,
+                filled: 0,
+            })
+        }
+
+        fn fd(&self) -> RawFd {
+            self.fd.as_raw_fd()
+        }
+
+        /// The next name and its listed type; `None` at the end.
+        fn next(&mut self) -> Option<io::Result<(CString, u8)>> {
+            const RECLEN: usize = std::mem::offset_of!(libc::dirent64, d_reclen);
+            const TYPE: usize = std::mem::offset_of!(libc::dirent64, d_type);
+            const NAME: usize = std::mem::offset_of!(libc::dirent64, d_name);
+            if self.at >= self.filled {
+                if self.buffer.is_empty() {
+                    self.buffer = vec![0u8; Self::BUFFER].into_boxed_slice();
+                }
+                // SAFETY: the descriptor is open; the buffer is writable
+                // for its whole length, and the call writes no more.
+                let read = unsafe {
+                    libc::syscall(
+                        libc::SYS_getdents64,
+                        self.fd.as_raw_fd(),
+                        self.buffer.as_mut_ptr(),
+                        self.buffer.len(),
+                    )
+                };
+                if read < 0 {
+                    return Some(Err(io::Error::last_os_error()));
+                }
+                if read == 0 {
+                    return None;
+                }
+                self.at = 0;
+                self.filled = read as usize;
+            }
+            let record = &self.buffer[self.at..self.filled];
+            let length = record
+                .get(RECLEN..RECLEN + 2)
+                .map(|bytes| usize::from(u16::from_ne_bytes([bytes[0], bytes[1]])))
+                .filter(|length| *length > NAME && *length <= record.len());
+            let Some(length) = length else {
+                self.at = self.filled;
+                return Some(Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "a directory listing record that does not fit",
+                )));
+            };
+            let kind = record[TYPE];
+            let name = &record[NAME..length];
+            let name = &name[..name
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(name.len())];
+            self.at += length;
+            Some(Ok((
+                CString::new(name).expect("a listed name ends at its first NUL"),
+                kind,
+            )))
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    struct Stream(NonNull<libc::DIR>);
+
+    #[cfg(not(target_os = "linux"))]
+    impl Stream {
+        fn of(fd: OwnedFd) -> io::Result<Self> {
             let raw = std::os::unix::io::IntoRawFd::into_raw_fd(fd);
             // SAFETY: `raw` is an open directory descriptor this function
             // owns; on success the stream owns it, on failure it is closed.
             match NonNull::new(unsafe { libc::fdopendir(raw) }) {
-                Some(stream) => Ok(Self {
-                    stream,
-                    ended: false,
-                    path,
-                    is_root,
-                }),
+                Some(stream) => Ok(Self(stream)),
                 None => {
                     let error = io::Error::last_os_error();
                     // SAFETY: still this function's descriptor.
@@ -408,7 +612,78 @@ mod imp {
 
         fn fd(&self) -> RawFd {
             // SAFETY: the stream is open until this value is dropped.
-            unsafe { libc::dirfd(self.stream.as_ptr()) }
+            unsafe { libc::dirfd(self.0.as_ptr()) }
+        }
+
+        /// The next name and its listed type; `None` at the end.
+        fn next(&mut self) -> Option<io::Result<(CString, u8)>> {
+            // SAFETY: setting this thread's errno, read just below to
+            // tell the end of the listing from a failure.
+            unsafe { *errno_location() = 0 };
+            // SAFETY: the stream is open and only this call reads it.
+            let entry = unsafe { readdir(self.0.as_ptr()) };
+            if entry.is_null() {
+                let error = io::Error::last_os_error();
+                return match error.raw_os_error() {
+                    Some(code) if code != 0 => Some(Err(error)),
+                    _ => None,
+                };
+            }
+            // SAFETY: a non-null entry is valid until the next read of
+            // this stream; its name is NUL-terminated within it, and
+            // is copied before that read.
+            Some(Ok(unsafe {
+                (
+                    CStr::from_ptr(std::ptr::addr_of!((*entry).d_name).cast()).to_owned(),
+                    (*entry).d_type,
+                )
+            }))
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    impl Drop for Stream {
+        fn drop(&mut self) {
+            // SAFETY: the stream is open and is not used after this.
+            unsafe { libc::closedir(self.0.as_ptr()) };
+        }
+    }
+
+    impl Directory {
+        fn listing(fd: OwnedFd, path: PathBuf, is_root: bool) -> io::Result<Self> {
+            Ok(Self {
+                stream: Stream::of(fd)?,
+                ended: false,
+                path,
+                is_root,
+            })
+        }
+
+        /// TREE_FIDELITY D2 (slice 2): the directory a walk's root holds
+        /// — `held`, open to be searched — opened to be listed, for the
+        /// walk below it; `path` is how it is named.
+        pub(crate) fn of_held_root(held: RawFd, path: PathBuf) -> io::Result<Self> {
+            let fd = open_at(held, c".", TO_LIST)?;
+            Directory::listing(fd, path, false)
+        }
+
+        /// TREE_FIDELITY D2 (slice 2): the directory called `name` in the
+        /// directory `at` holds — never through a link standing at that
+        /// name — opened to be listed. `path` is how it is named.
+        pub(crate) fn named_in(at: RawFd, name: &OsStr, path: PathBuf) -> io::Result<Self> {
+            before_entering(&path);
+            let fd = open_at(at, &c_name(name)?, TO_LIST | libc::O_NOFOLLOW);
+            after_entering(&path);
+            Directory::listing(fd?, path, false)
+        }
+
+        /// The descriptor that holds it, to open what is in it.
+        pub(crate) fn raw_fd(&self) -> RawFd {
+            self.fd()
+        }
+
+        fn fd(&self) -> RawFd {
+            self.stream.fd()
         }
 
         /// Its next entry, `.` and `..` passed over. After the end, or an
@@ -418,31 +693,32 @@ mod imp {
                 if self.ended {
                     return None;
                 }
-                // SAFETY: setting this thread's errno, read just below to
-                // tell the end of the listing from a failure.
-                unsafe { *errno_location() = 0 };
-                // SAFETY: the stream is open and only this call reads it.
-                let entry = unsafe { readdir(self.stream.as_ptr()) };
-                if entry.is_null() {
+                #[cfg(test)]
+                if LISTING_FAILS_IN.with(|failing| failing.borrow().as_deref() == Some(&self.path))
+                {
                     self.ended = true;
-                    let error = io::Error::last_os_error();
-                    return match error.raw_os_error() {
-                        Some(code) if code != 0 => Some(Err(error)),
-                        _ => None,
-                    };
+                    return Some(Err(io::Error::from_raw_os_error(libc::EIO)));
                 }
-                // SAFETY: a non-null entry is valid until the next read of
-                // this stream; its name is NUL-terminated within it, and
-                // is copied before that read.
-                let (name, kind) = unsafe {
-                    (
-                        CStr::from_ptr(std::ptr::addr_of!((*entry).d_name).cast()).to_owned(),
-                        (*entry).d_type,
-                    )
+                let (name, kind) = match self.stream.next() {
+                    Some(Ok(listed)) => listed,
+                    Some(Err(error)) => {
+                        self.ended = true;
+                        return Some(Err(error));
+                    }
+                    None => {
+                        self.ended = true;
+                        return None;
+                    }
                 };
                 if matches!(name.to_bytes(), b"." | b"..") {
                     continue;
                 }
+                #[cfg(test)]
+                let kind = if NO_KIND_LISTED.with(std::cell::Cell::get) {
+                    libc::DT_UNKNOWN
+                } else {
+                    kind
+                };
                 let kind = match kind {
                     libc::DT_REG => Some(Kind::File),
                     libc::DT_DIR => Some(Kind::Directory),
@@ -454,11 +730,7 @@ mod imp {
                     libc::DT_UNKNOWN => None,
                     _ => Some(Kind::Other),
                 };
-                return Some(Ok(Listed {
-                    name: OsString::from_vec(name.as_bytes().to_vec()),
-                    kind,
-                    c_name: name,
-                }));
+                return Some(Ok(Listed { kind, c_name: name }));
             }
         }
 
@@ -467,13 +739,37 @@ mod imp {
             look_at(self.fd(), &listed.c_name, false)
         }
 
+        /// [`Self::look`], as the system fills it in.
+        pub(crate) fn stat(&self, listed: &Listed) -> io::Result<Stat> {
+            stat_at(self.fd(), &listed.c_name, false)
+        }
+
+        /// The entry `listed` opened HERE with `flags`, never through a link
+        /// standing at its name (`O_NOFOLLOW`).
+        pub(crate) fn open_entry(
+            &self,
+            listed: &Listed,
+            flags: libc::c_int,
+        ) -> io::Result<OwnedFd> {
+            open_at(
+                self.fd(),
+                &listed.c_name,
+                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        }
+
         /// The directory `listed` is, entered HERE, never through a link
         /// standing in its place.
         pub(crate) fn enter(&self, listed: &Listed) -> io::Result<Directory> {
-            let path = self.path.join(&listed.name);
+            self.enter_as(listed, self.path.join(listed.name_of()))
+        }
+
+        /// [`Self::enter`], the directory entered named `path`.
+        pub(crate) fn enter_as(&self, listed: &Listed, path: PathBuf) -> io::Result<Directory> {
             before_entering(&path);
-            let fd = open_at(self.fd(), &listed.c_name, TO_LIST | libc::O_NOFOLLOW)?;
-            Directory::listing(fd, path, false)
+            let fd = open_at(self.fd(), &listed.c_name, TO_LIST | libc::O_NOFOLLOW);
+            after_entering(&path);
+            Directory::listing(fd?, path, false)
         }
 
         /// Where the link `listed` points, as it holds it.
@@ -505,20 +801,13 @@ mod imp {
         }
     }
 
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            // SAFETY: the stream is open and is not used after this.
-            unsafe { libc::closedir(self.stream.as_ptr()) };
-        }
-    }
-
     fn several(looked: &Looked) -> Option<(u64, u64)> {
         (!looked.is_dir() && looked.names > 1)
             .then_some(looked.identity)
             .flatten()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "android")]
     unsafe fn errno_location() -> *mut libc::c_int {
         libc::__errno_location()
     }
@@ -536,11 +825,28 @@ mod imp {
         libc::__errno()
     }
 
-    /// An entry a directory listed.
+    #[cfg(test)]
+    thread_local! {
+        /// Test seam: this thread's listings say no entry's kind, as a
+        /// filesystem that keeps none does (`DT_UNKNOWN`).
+        pub(crate) static NO_KIND_LISTED: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Test seam: on this thread, the listing of the directory named
+        /// this fails, as a read the system refuses partway.
+        pub(crate) static LISTING_FAILS_IN: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// An entry a directory listed: its name, as the system holds it.
     pub(crate) struct Listed {
-        pub(super) name: OsString,
         pub(super) kind: Option<Kind>,
         c_name: CString,
+    }
+
+    impl Listed {
+        pub(super) fn name_of(&self) -> &OsStr {
+            OsStr::from_bytes(self.c_name.to_bytes())
+        }
     }
 
     /// Where a start's own entry is.
@@ -810,6 +1116,12 @@ mod imp {
         pub(super) name: OsString,
         pub(super) kind: Option<Kind>,
         entry: fs::DirEntry,
+    }
+
+    impl Listed {
+        pub(super) fn name_of(&self) -> &std::ffi::OsStr {
+            &self.name
+        }
     }
 
     impl Directory {
@@ -1197,5 +1509,76 @@ mod start_tests {
             );
             assert!(Path::new(&root.join("real/inside")).exists());
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod open_entry_tests {
+    //! TREE_FIDELITY D2 (slice 2): an entry a walk looked at is opened by its
+    //! name in the directory that holds it and never through a link standing
+    //! at that name (`Directory::open_entry`) — the scan's probe and its read
+    //! of a file of several names open what the walk saw so.
+    use super::Directory;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::io::AsRawFd as _;
+
+    /// A directory reached by its name from a held one (`search_in`: a
+    /// walk's way back down past its bound, a root taken from a hold, a look
+    /// beneath one) is never reached through a link standing at that name,
+    /// whatever the link points to. Opened without the refusal, every guard
+    /// of the walk and of `mirror`'s plan stayed green.
+    #[test]
+    fn a_directory_is_not_reached_by_name_through_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, outside) = (tmp.path().join("dir"), tmp.path().join("outside"));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        symlink(&outside, dir.join("out")).unwrap();
+        symlink("real", dir.join("in")).unwrap();
+        let held = std::fs::File::open(&dir).unwrap();
+        let reach =
+            |name: &str| crate::held::search_in(held.as_raw_fd(), std::ffi::OsStr::new(name));
+        assert!(reach("real").is_ok(), "a directory at the name is reached");
+        for link in ["out", "in"] {
+            let refused = reach(link).expect_err(link).raw_os_error();
+            assert!(
+                matches!(refused, Some(libc::ELOOP | libc::ENOTDIR | libc::EMLINK)),
+                "{link}: the system's own refusal of a link, {refused:?}"
+            );
+        }
+    }
+
+    /// A link at the name — to a file outside the directory, to one inside
+    /// it, to nothing — is refused with the system's own refusal (`ELOOP`),
+    /// whatever it points to; a file at the name opens.
+    #[test]
+    fn a_name_that_is_a_link_is_not_opened_through() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, outside) = (tmp.path().join("dir"), tmp.path().join("outside.txt"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&outside, b"outside").unwrap();
+        std::fs::write(dir.join("file.txt"), b"inside").unwrap();
+        symlink(&outside, dir.join("out")).unwrap();
+        symlink("file.txt", dir.join("in")).unwrap();
+        symlink("nothing", dir.join("dangling")).unwrap();
+        let held = std::fs::File::open(&dir).unwrap();
+        let mut listing = Directory::of_held_root(held.as_raw_fd(), dir.clone()).unwrap();
+        let mut seen = Vec::new();
+        while let Some(entry) = listing.next_entry() {
+            let entry = entry.unwrap();
+            let name = entry.name().to_string_lossy().into_owned();
+            let opened = listing.open_entry(&entry, libc::O_RDONLY | libc::O_NONBLOCK);
+            match name.as_str() {
+                "file.txt" => assert!(opened.is_ok(), "{name}: {opened:?}"),
+                _ => assert_eq!(
+                    opened.err().and_then(|error| error.raw_os_error()),
+                    Some(libc::ELOOP),
+                    "{name}: a link at the name is not opened through"
+                ),
+            }
+            seen.push(name);
+        }
+        seen.sort();
+        assert_eq!(seen, ["dangling", "file.txt", "in", "out"]);
     }
 }
