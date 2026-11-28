@@ -905,7 +905,7 @@ fn the_question_before_a_deletion_is_asked_once_for_every_attempt() {
             said(&output)
         );
         assert!(
-            !stderr.contains("no answer could be read"),
+            !stderr.contains("the question got no answer"),
             "{verb}\n{}",
             said(&output)
         );

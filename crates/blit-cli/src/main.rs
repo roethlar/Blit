@@ -69,6 +69,14 @@ async fn main() -> Result<ExitCode> {
             eprintln!("Error: {error:?}");
             Ok(ExitCode::from(2))
         }
+        // question-eof-words: the question got no answer — said in its own
+        // words, with no source location; the status stays 1.
+        Err(error) if confirm::no_answer(&error).is_some() => {
+            if let Some(no_answer) = confirm::no_answer(&error) {
+                eprintln!("blit: {no_answer}");
+            }
+            Ok(ExitCode::from(1))
+        }
         other => other,
     }
 }

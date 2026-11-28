@@ -17,8 +17,40 @@
 //! the question was the first thing in a `--json` document, which could
 //! then not be read, and it went with the answer into a file or a pipe.
 
-use eyre::{bail, Result};
+use eyre::Result;
+use std::fmt;
 use std::io;
+
+/// question-eof-words: the question got no answer — its input ended: Ctrl-D
+/// at a terminal, or a standard input that is closed (a scheduler, a script
+/// without the option). Nothing was done. Known by its type, it is said in
+/// these words alone, with no source location: the person who pressed the
+/// key has no use for one. The status is 1.
+#[derive(Debug)]
+pub(crate) struct NoAnswer {
+    /// The option that skips the question.
+    how_to_skip: String,
+}
+
+impl fmt::Display for NoAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "nothing was done: the question got no answer (its input ended); pass {} to go \
+             ahead without being asked",
+            self.how_to_skip
+        )
+    }
+}
+
+impl std::error::Error for NoAnswer {}
+
+/// The question's own words for a chain that ended at it, if `error` is one.
+pub(crate) fn no_answer(error: &eyre::Report) -> Option<&NoAnswer> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<NoAnswer>())
+}
 
 /// Ask `message` and read the answer. `Ok(true)` to go ahead, `Ok(false)`
 /// when the answer is no — `Aborted.` said; an error when there is nobody
@@ -47,10 +79,9 @@ pub(crate) fn confirm(
     if io::stdin().read_line(&mut input)? == 0 {
         // The question is left without its line end; give it one.
         eprintln!();
-        bail!(
-            "no answer could be read (standard input is closed), so nothing was done; \
-             pass {how_to_skip} to go ahead without being asked"
-        );
+        return Err(eyre::Report::new(NoAnswer {
+            how_to_skip: how_to_skip.to_string(),
+        }));
     }
     let decision = input.trim().to_ascii_lowercase();
     let go_ahead = decision == "y" || decision == "yes";

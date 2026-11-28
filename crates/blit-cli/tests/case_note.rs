@@ -197,7 +197,7 @@ fn mirror_shows_the_line_in_its_question_before_any_delete() {
         } else {
             assert!(!ran.stderr.contains("Aborted."), "{}", ran.all());
             assert!(
-                ran.stderr.contains("no answer could be read") && ran.stderr.contains("-y"),
+                ran.stderr.contains("the question got no answer") && ran.stderr.contains("-y"),
                 "{}",
                 ran.all()
             );

@@ -999,7 +999,8 @@ fn rm_asks_once_before_anything_is_sent() {
     assert!(nobody.stderr.starts_with(&question), "{}", nobody.all());
     assert!(!nobody.all().contains("Aborted."), "{}", nobody.all());
     assert!(
-        nobody.stderr.contains("no answer could be read") && nobody.stderr.contains("-y (or -f)"),
+        nobody.stderr.contains("the question got no answer")
+            && nobody.stderr.contains("-y (or -f)"),
         "{}",
         nobody.all()
     );
@@ -1064,7 +1065,7 @@ fn mirror_and_move_fail_when_nobody_can_answer() {
                     assert_eq!(ran.code, Some(1), "{verb}\n{}", ran.all());
                     assert!(!ran.all().contains("Aborted."), "{verb}\n{}", ran.all());
                     assert!(
-                        ran.stderr.contains("no answer could be read")
+                        ran.stderr.contains("the question got no answer")
                             && ran.stderr.contains("pass -y"),
                         "{verb}\n{}",
                         ran.all()

@@ -983,9 +983,10 @@ answer serves every attempt. The question asked by `mirror`, `move`, `rm` and `f
 on standard error, as is `Aborted.`; standard output carries only the
 command's answer — with `--json`, its one document. To the question, `y` or
 `yes`, in any case, goes ahead. Anything else typed is no: the command
-prints `Aborted.`, does nothing and exits 0. When no answer can be read
-(standard input is closed, as under a scheduler or in a script without the
-option), the command does nothing, names the option that skips the
+prints `Aborted.`, does nothing and exits 0. When the question gets no
+answer — its input ends: Ctrl-D at a terminal, or a standard input that
+is closed, as under a scheduler or in a script without the option — the
+command does nothing, says so and names the option that skips the
 question, and exits 1.
 
 `copy`, `mirror` (and `jobs run`, `jobs retry`, which end as the command
