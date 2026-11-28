@@ -434,6 +434,17 @@ The third pass is made (Intake 4). Owed before the sweep is called made: Windows
 | F85 | small files that travel batched together are removed when their batch ends early, with `--resume` too | said in the manual; not scheduled |
 | F86 | a push whose connection is lost records that what landed is not known, and does not ask the daemon afterwards; the SOURCE daemon of a cancelled daemon-to-daemon copy records a peer's close, not a cancel | noted |
 
+### Met while the source's walk was built (2026-11-29)
+
+| # | What | Becomes |
+|---|---|---|
+| C80 | a source directory that became a symbolic link while the source was being walked is now the link it has become: not entered, nothing said, exit 0 (it was walked through, its files failed one by one, exit 2) | said in the manual; what is not carried is said from `TREE_FIDELITY` slice 4 on |
+| C81 | the walk by descriptor is not measured on macOS: by reading Apple's library, two more calls for each directory, the same for each file | for the owner once a Mac can be reached, which needs the push |
+| C82 | two refusals to follow a link had no guard — the scan's own opens of an entry it had looked at, and a directory reached by name beneath a hold: with either taken out every guard stayed green | found by the working agent's mutations and guarded before landing; a mutation that takes out each no-follow is run on every slice that adds one |
+| C83 | `check --checksum`'s hashing, a move's sighting of its root, and Windows' metadata are still read by path | noted |
+| F87 | `tf-2m`: as `mirror`'s pass begins, the destination's own spellings of excluded and pruned names are read by path; on a disk that folds case, a path exchanged at that moment hides the spelling an excluded entry is stored under, and the entry is deleted beneath the held root where the filter decides what may be deleted | admitted; the slice's next piece |
+| F88 | with a filter, the look that keeps a directory holding left-out entries is by path: an exchanged path can leave an empty directory behind, never delete wrongly | with `tf-2m` |
+
 ## For the owner — the batch (drafted; not yet asked; none blocks work in hand)
 
 In plain words, each with what the program does today and a recommendation. What is a fault is not here: it is fixed.
