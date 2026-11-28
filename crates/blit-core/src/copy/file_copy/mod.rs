@@ -1290,6 +1290,124 @@ pub fn create_dirs_within(directory: &Path, within: Option<&Within>) -> std::io:
     }
 }
 
+/// TREE_FIDELITY D5 (slice 5): the link `dst` made, holding `target`'s bytes,
+/// in the directory that is to hold it — that directory had beneath the root
+/// the transfer holds (on Linux by the kernel's own walk refusing any way out;
+/// else from the root held a name at a time, links within it walked and a
+/// way out refused: [`resume::resolve_beneath`]), and the link made in it by
+/// its name (`symlinkat`), which follows no link at the name and never looks
+/// at where the new one leads. Without a root held, that directory is had by
+/// its path, checked within the destination, and held
+/// ([`resume::resolve_by_path`]). By a path looked up again, a directory on
+/// the way exchanged for a link out since had the link made outside. Something
+/// standing at the name is the system's `EEXIST`: nothing is replaced here.
+#[cfg(unix)]
+pub fn make_link_within(dst: &Path, target: &[u8], within: Option<&Within>) -> std::io::Result<()> {
+    let target = std::ffi::CString::new(target)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    before_a_write_opens(dst);
+    let resolved = match within.and_then(|within| resume::resolve_beneath(within, dst, false)) {
+        Some(resolved) => resolved?,
+        None => resume::resolve_by_path(dst, within.map(Within::path), false)
+            .map_err(resume::system_error)?,
+    };
+    before_a_link_is_made(dst);
+    resolved.make_link(&target)
+}
+
+/// Test seam (TREE_FIDELITY slice 5): hooks run once a link's directory is
+/// held and before the link is made in it, keyed by a path the link's starts
+/// with — for a guard to exchange that directory. Production never sets it.
+#[cfg(all(test, unix))]
+pub(crate) static BEFORE_A_LINK_IS_MADE: std::sync::Mutex<
+    Vec<(std::path::PathBuf, BeforeAWriteOpens)>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn before_a_link_is_made(_dst: &Path) {
+    #[cfg(test)]
+    {
+        let hooks: Vec<BeforeAWriteOpens> = BEFORE_A_LINK_IS_MADE
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(under, _)| _dst.starts_with(under))
+                    .map(|(_, hook)| std::sync::Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(_dst);
+        }
+    }
+}
+
+/// Test seam (TREE_FIDELITY slice 5): a link whose name begins with one of
+/// these is refused its making with that `errno` — a filesystem that makes no
+/// links (`EPERM`, as FAT's), say — and each refusal counted, for a guard to
+/// see how often a run asked. Production never sets it.
+#[cfg(all(test, unix))]
+pub(crate) static LINK_MAKING_FAULTS: std::sync::Mutex<Vec<(Vec<u8>, i32, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(all(test, unix))]
+pub(crate) fn link_making_fault(name: &std::ffi::CStr) -> Option<std::io::Error> {
+    let mut faults = LINK_MAKING_FAULTS.lock().ok()?;
+    let fault = faults
+        .iter_mut()
+        .find(|(prefix, _, _)| name.to_bytes().starts_with(prefix))?;
+    fault.2 += 1;
+    Some(std::io::Error::from_raw_os_error(fault.1))
+}
+
+/// While the value lives, every link whose name begins with `prefix` is
+/// refused its making with `errno` ([`LINK_MAKING_FAULTS`]); `asked` says how
+/// many times a making was asked so far.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) struct LinkMakingRefused(Vec<u8>);
+
+#[cfg(all(test, target_os = "linux"))]
+impl LinkMakingRefused {
+    pub(crate) fn new(prefix: &str, errno: i32) -> Self {
+        LINK_MAKING_FAULTS.lock().expect("link-making seams").push((
+            prefix.as_bytes().to_vec(),
+            errno,
+            0,
+        ));
+        Self(prefix.as_bytes().to_vec())
+    }
+
+    pub(crate) fn asked(&self) -> usize {
+        LINK_MAKING_FAULTS
+            .lock()
+            .expect("link-making seams")
+            .iter()
+            .find(|(prefix, _, _)| prefix == &self.0)
+            .map_or(0, |(_, _, asked)| *asked)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+impl Drop for LinkMakingRefused {
+    fn drop(&mut self) {
+        if let Ok(mut faults) = LINK_MAKING_FAULTS.lock() {
+            faults.retain(|(prefix, _, _)| prefix != &self.0);
+        }
+    }
+}
+
+/// Off Unix no link is made (TREE_FIDELITY D12: a session refuses a link's
+/// entry there before it is compared); asked, the answer says so.
+#[cfg(not(unix))]
+pub fn make_link_within(
+    _dst: &Path,
+    _target: &[u8],
+    _within: Option<&Within>,
+) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+}
+
 /// `directory` and every missing directory above it made by their names —
 /// the standard library's `create_dir_all`, step for step — each made
 /// counted on `within` (TREE_FIDELITY D9).

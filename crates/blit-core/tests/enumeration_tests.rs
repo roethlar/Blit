@@ -26,7 +26,7 @@ fn enumerator_returns_directories_and_files() -> Result<()> {
                 saw_file = true;
                 assert_eq!(entry.relative_path, std::path::Path::new("dir/file.txt"));
             }
-            EntryKind::Symlink { .. } => {}
+            EntryKind::Symlink { .. } | EntryKind::Link { .. } => {}
         }
     }
 
@@ -54,7 +54,7 @@ fn enumerator_respects_excludes() -> Result<()> {
         .filter_map(|e| match e.kind {
             EntryKind::File { .. } => Some(e.relative_path),
             EntryKind::Directory => Some(e.relative_path),
-            EntryKind::Symlink { .. } => None,
+            EntryKind::Symlink { .. } | EntryKind::Link { .. } => None,
         })
         .collect::<Vec<_>>();
     rels.sort();

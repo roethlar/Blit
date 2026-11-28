@@ -35,9 +35,13 @@ WHICH FILES ARE SENT:
   destination, is written through: the other name shows the new contents.
   With --resume, on Linux and macOS, a file that has a second name is
   replaced by a fresh file instead.
-  A symbolic link, a FIFO, a socket or a device is not carried: it is
-  counted by kind and said (-v names each), and the exit status is 2.
-  mirror keeps what stands at its name at the destination. See blit(1).";
+  A symbolic link is carried as a link: it is made again at the
+  destination holding the same target, and is never followed. Links are
+  made on Linux only for now: a Windows or macOS destination says each it
+  does not make (exit 2), and a Windows source does not send them yet.
+  A FIFO, a socket or a device is not carried: it is counted by kind and
+  said (-v names each), and the exit status is 2. mirror keeps what stands
+  at its name at the destination. See blit(1).";
 
 /// EXCLUDE_CASE_MATCHING slice 4 (AC-7, AC-10): how a pattern is read, in
 /// the `--help` of the verbs that take patterns — `copy`, `mirror` and
@@ -1252,7 +1256,8 @@ mod tests {
     /// destination name which is a link is written through, and `--resume`'s
     /// difference; and `--ignore-existing` says both ends of a failed write.
     /// And (TREE_FIDELITY slice 4) what is not carried: counted, said, exit
-    /// 2, and what stands at its name kept by `mirror`. `move` takes no
+    /// 2, and what stands at its name kept by `mirror` — slice 5: a link is
+    /// carried as a link, on Linux, never followed. `move` takes no
     /// comparison option and is not shown the section.
     #[test]
     fn the_help_says_which_files_are_sent() {
@@ -1267,9 +1272,12 @@ mod tests {
                 "With --resume, on Linux and macOS, a file that has a second name",
                 "removes the partial file it",
                 "is kept, and the file is reported as not copied",
-                "A symbolic link, a FIFO, a socket or a device is not carried",
-                "counted by kind and said (-v names each), and the exit status is 2",
-                "mirror keeps what stands at its name at the destination",
+                "A symbolic link is carried as a link",
+                "holding the same target, and is never followed",
+                "Links are\n  made on Linux only for now",
+                "A FIFO, a socket or a device is not carried",
+                "counted by kind and\n  said (-v names each), and the exit status is 2",
+                "mirror keeps what stands\n  at its name at the destination",
             ] {
                 assert!(help.contains(said), "{verb} --help lacks {said:?}:\n{help}");
             }

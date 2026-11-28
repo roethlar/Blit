@@ -1017,9 +1017,13 @@ fn spawn_manifest_task_with(
         let kept_directories = passed_over
             .clone()
             .filter(|_| !selection_rules.selection_lists());
+        // TREE_FIDELITY D2 (slice 5): every link the walk meets below the
+        // source is an entry — on Unix; a Windows walk passes its links over
+        // as not carried, as before.
         let enumerator = FileEnumerator::new(filter)
             .with_excluded_subtree(excluded_subtree)
-            .passing_over(passed_over);
+            .passing_over(passed_over)
+            .carrying_links(true);
         heartbeat.begin();
         let mut enumerated: u64 = 0;
         // cr-uv5-2: each file as this walk's own look finds it, for a
@@ -1097,6 +1101,22 @@ fn spawn_manifest_task_with(
                         name,
                         &crate::moved::Version::of_entry(&entry.metadata),
                     ));
+                }
+                // TREE_FIDELITY D1, D2 (slice 5): a link the walk gave is an
+                // entry that holds its target as the walk read it — nothing
+                // of it is opened, nothing it points to looked at. The walk
+                // took or left it by its name; it is carried, and so is every
+                // directory it lies in (D4: a directory holding only a link
+                // has something carried beneath it).
+                if let EntryKind::Link { target, points_to } = &entry.kind {
+                    send(crate::link::header(
+                        crate::path_posix::relative_path_to_posix(&entry.relative_path),
+                        crate::raw_name::raw_relative_bytes(&entry.relative_path),
+                        target.clone(),
+                        *points_to,
+                    ))?;
+                    open.borrow_mut().carried_here();
+                    return Ok(());
                 }
                 if let EntryKind::File { size } = entry.kind {
                     let rel = crate::path_posix::relative_path_to_posix(&entry.relative_path);
@@ -1324,6 +1344,7 @@ fn file_header_with_windows_metadata_policy(
             windows_metadata: None,
             raw_relative_path: None,
             kind: crate::generated::ManifestEntryKind::File as i32,
+            link: None,
         });
     }
     file_header_with_windows_metadata(
@@ -1376,6 +1397,7 @@ fn file_header_with_windows_metadata(
         windows_metadata,
         raw_relative_path: None,
         kind: crate::generated::ManifestEntryKind::File as i32,
+        link: None,
     })
 }
 
@@ -1907,8 +1929,8 @@ impl ChecksummingSource {
             let stop = move || stop_probe.is_closed();
             while let Some(mut header) = header_rx.recv().await {
                 // TREE_FIDELITY D1 (slice 3): a directory has no content to
-                // hash.
-                if crate::entry_kind::is_directory(&header) {
+                // hash — (slice 5) nor has a link.
+                if !crate::entry_kind::has_payload(&header) {
                     if tx.send(header).await.is_err() {
                         break;
                     }
@@ -1990,8 +2012,10 @@ async fn filter_headers(
     while let Some(header) = rx.recv().await {
         // TREE_FIDELITY D4 (slice 3): a directory's entry was decided by the
         // walk as it left it, by this same filter (the scan's selection);
-        // size and age are about files and take no directory.
-        if crate::entry_kind::is_directory(&header) {
+        // size and age are about files and take no directory. (Slice 5: a
+        // link's entry was taken by the walk by its name, by the same
+        // selection; size and age take no link either.)
+        if !crate::entry_kind::has_payload(&header) {
             if tx.send(header).await.is_err() {
                 break;
             }
@@ -2507,6 +2531,7 @@ mod filtered_source_tests {
             windows_metadata: None,
             raw_relative_path: None,
             kind: Default::default(),
+            link: None,
         }
     }
 
@@ -2917,6 +2942,7 @@ mod checksumming_source_tests {
             windows_metadata: None,
             raw_relative_path: None,
             kind: Default::default(),
+            link: None,
         }
     }
 
@@ -2955,6 +2981,38 @@ mod checksumming_source_tests {
         assert!(
             got["unhashable.txt"].is_empty(),
             "unhashable files carry the empty checksum (conservative transfer)"
+        );
+    }
+
+    /// TREE_FIDELITY D1 (slice 5): a link has no content — a checksum
+    /// session never opens one to hash it, and its entry goes on as it came,
+    /// holding no checksum (one would be the peer's breach).
+    #[tokio::test]
+    async fn a_checksum_session_never_opens_a_link_to_hash_it() {
+        let link = crate::link::header(
+            "l".into(),
+            None,
+            b"ok.txt".to_vec(),
+            crate::generated::LinkPointsTo::NotKnown,
+        );
+        let stub = Arc::new(HashStub {
+            headers: StdMutex::new(Some(vec![header("ok.txt"), link])),
+            root: PathBuf::from("/stub"),
+            opened: StdMutex::new(Vec::new()),
+        });
+        let source = ChecksummingSource::new(Arc::clone(&stub) as Arc<dyn TransferSource>);
+        let (mut rx, mut scan) = source.scan(None, Arc::default());
+        let mut got = std::collections::BTreeMap::new();
+        while let Some(h) = rx.recv().await {
+            got.insert(h.relative_path.clone(), h);
+        }
+        scan.finish().await.unwrap();
+        assert!(got["l"].checksum.is_empty() && got["l"].link.is_some());
+        assert!(!got["ok.txt"].checksum.is_empty());
+        let opened = stub.opened.lock().unwrap().clone();
+        assert!(
+            !opened.iter().any(|name| name.as_str() == "l"),
+            "the link is never opened: {opened:?}"
         );
     }
 }
@@ -3655,5 +3713,65 @@ mod directory_entries_tests {
             }
         }
         Guard(Some(on_drop))
+    }
+}
+
+/// TREE_FIDELITY D1, D2, D4 (slice 5): what a source's scan puts on its
+/// manifest of a link.
+#[cfg(all(test, unix))]
+mod link_entry_tests {
+    use super::*;
+
+    /// A link is an entry of its own kind, holding its target's bytes and
+    /// nothing of a file's, and is never counted among the files the scan
+    /// found; a directory that holds only a link has something carried
+    /// beneath it, and is carried; no link is not carried.
+    #[tokio::test]
+    async fn a_link_is_an_entry_and_carries_the_directory_it_is_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("src");
+        std::fs::create_dir_all(root.join("only")).unwrap();
+        std::os::unix::fs::symlink("../x", root.join("only/l")).unwrap();
+        let unreadable = Arc::new(Mutex::new(Vec::new()));
+        let source = FsTransferSource::new(root.clone());
+        let (mut rx, mut scan) = source.scan(None, unreadable);
+        let mut headers = Vec::new();
+        while let Some(header) = rx.recv().await {
+            headers.push(header);
+        }
+        let files = scan.finish().await.unwrap();
+        assert_eq!(files, 0, "a link is no file found");
+        let names: Vec<(String, i32)> = headers
+            .iter()
+            .map(|header| (header.relative_path.clone(), header.kind))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (
+                    "only/l".to_string(),
+                    crate::generated::ManifestEntryKind::Link as i32
+                ),
+                (
+                    "only".to_string(),
+                    crate::generated::ManifestEntryKind::Directory as i32
+                ),
+                (
+                    String::new(),
+                    crate::generated::ManifestEntryKind::Directory as i32
+                ),
+            ],
+            "the link, the directory it is in, and the root"
+        );
+        let link = &headers[0];
+        assert_eq!(
+            crate::link::target_of(link).map(|link| link.target.clone()),
+            Some(b"../x".to_vec())
+        );
+        assert_eq!(crate::link::breach(link), None, "nothing of a file's");
+        assert!(
+            scan.take_passed_over().0.is_empty(),
+            "no link is not carried"
+        );
     }
 }

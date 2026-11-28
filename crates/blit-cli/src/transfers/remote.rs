@@ -513,7 +513,7 @@ pub fn print_deferred_push_result(
             super::failures::Failed::of(
                 state.summary.files_failed,
                 state.summary.failed_paths.len(),
-                &state.summary.failed_paths_directory,
+                &state.summary.failed_paths_kind,
                 state.summary.failed_paths_truncated,
             ),
             &super::failures::failures_of(&state.summary),
@@ -773,7 +773,7 @@ pub fn print_deferred_pull_result(
             super::failures::Failed::of(
                 state.summary.files_failed,
                 state.summary.failed_paths.len(),
-                &state.summary.failed_paths_directory,
+                &state.summary.failed_paths_kind,
                 state.summary.failed_paths_truncated,
             ),
             &super::failures::failures_of(&state.summary),
@@ -937,6 +937,7 @@ fn print_pull_json(
         "bytes_transferred": summary.bytes_transferred,
         "files_resumed": summary.files_resumed,
         "directories_made": summary.directories_made,
+        "links_made": summary.links_made,
         "source_empty": summary.source_empty && summary.files_failed == 0,
         "entries_deleted": summary.entries_deleted,
         "tcp_fallback": summary.in_stream_carrier_used,
@@ -973,6 +974,7 @@ fn print_push_json(
         "bytes_transferred": summary.bytes_transferred,
         "files_resumed": summary.files_resumed,
         "directories_made": summary.directories_made,
+        "links_made": summary.links_made,
         "source_empty": summary.source_empty && summary.files_failed == 0,
         "entries_deleted": summary.entries_deleted,
         "tcp_fallback": summary.in_stream_carrier_used,
@@ -1019,6 +1021,10 @@ pub fn describe_pull_result(summary: &blit_core::generated::TransferSummary, des
     if summary.directories_made > 0 {
         outln!("Directories made: {}.", summary.directories_made);
     }
+    // TREE_FIDELITY D9 (slice 5): and the links made.
+    if summary.links_made > 0 {
+        outln!("Links made: {}.", summary.links_made);
+    }
     if summary.entries_deleted > 0 {
         let plural = if summary.entries_deleted == 1 {
             "y"
@@ -1048,6 +1054,7 @@ pub fn describe_push_result(summary: &blit_core::generated::TransferSummary, des
         && summary.files_resumed == 0
         && summary.files_failed == 0
         && summary.directories_made == 0
+        && summary.links_made == 0
     {
         outln!(
             "Remote already up to date; nothing to upload ({}).",
@@ -1073,6 +1080,10 @@ pub fn describe_push_result(summary: &blit_core::generated::TransferSummary, des
     // TREE_FIDELITY D9 (slice 3): the directories made, beside the files.
     if summary.directories_made > 0 {
         outln!("Directories made: {}.", summary.directories_made);
+    }
+    // TREE_FIDELITY D9 (slice 5): and the links made.
+    if summary.links_made > 0 {
+        outln!("Links made: {}.", summary.links_made);
     }
     if summary.entries_deleted > 0 {
         // otp-10b-2: "entr"/"entrs" typo fixed; matches the pull

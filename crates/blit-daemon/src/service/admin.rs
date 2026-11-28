@@ -1713,7 +1713,7 @@ mod rm_tests {
             ("late/new.txt".to_string(), unsent.to_string()),
             (
                 "link".to_string(),
-                "it is a symbolic link, which a move does not carry".to_string(),
+                blit_core::moved::A_LINK_STAYS.to_string(),
             ),
         ];
         if piped {

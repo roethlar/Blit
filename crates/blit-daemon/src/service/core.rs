@@ -423,6 +423,8 @@ pub(crate) fn build_transfer_finished_event(
                 // TREE_FIDELITY D9 (slice 4): and what its source did not
                 // carry, which a watcher reads as it reads the failures.
                 not_carried: progress.not_carried.to_wire(),
+                // TREE_FIDELITY D9 (slice 5): and the links it made.
+                links_made: progress.links_made,
             })),
         }
     } else {
@@ -608,6 +610,7 @@ impl Blit for BlitService {
                     job.progress().note_files_failed(summary.files_failed);
                     job.progress()
                         .note_directories_made(summary.directories_made);
+                    job.progress().note_links_made(summary.links_made);
                     job.progress().note_not_carried(&summary.not_carried);
                 }
             }
@@ -1185,6 +1188,7 @@ impl Blit for BlitService {
                 cancelled: r.cancelled,
                 directories_made: r.directories_made,
                 not_carried: r.not_carried.to_wire(),
+                links_made: r.links_made,
             })
             .collect();
 

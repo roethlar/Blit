@@ -213,8 +213,12 @@ pub struct FileFailure {
     pub same_file_as: Option<crate::claims::EntryName>,
     /// TREE_FIDELITY D1, D7 (slice 3): what the failed entry is — a
     /// directory that could not be made, or at whose name something else
-    /// stands — carried, never read from `reason`.
+    /// stands — carried, never read from `reason`. Slice 5: or a link.
     pub entry_kind: crate::generated::ManifestEntryKind,
+    /// TREE_FIDELITY D5, D12 (slice 5): a link's entry not made for a reason
+    /// of the link's own — the system, the filesystem, its target's family —
+    /// carried, never read from `reason`; `None` for every other failure.
+    pub link_failure: crate::generated::LinkFailure,
 }
 
 impl FileFailure {
@@ -265,6 +269,7 @@ impl FileFailure {
                 .and_then(|other| other.raw.clone())
                 .unwrap_or_default(),
             entry_kind: self.entry_kind as i32,
+            link_failure: self.link_failure as i32,
         }
     }
 
@@ -291,6 +296,10 @@ impl FileFailure {
             // TREE_FIDELITY D1: as the wire carries it (contract 39); a kind
             // this build does not know reads as a file's.
             entry_kind: crate::generated::ManifestEntryKind::try_from(wire.entry_kind)
+                .unwrap_or_default(),
+            // TREE_FIDELITY D5 (slice 5): as the wire carries it (contract
+            // 41); a kind this build does not know reads as none of its own.
+            link_failure: crate::generated::LinkFailure::try_from(wire.link_failure)
                 .unwrap_or_default(),
         }
     }
@@ -574,14 +583,15 @@ pub struct SinkOutcome {
     /// `failed`, so the retry set says it of each.
     unread: std::collections::HashSet<EntryName>,
     /// TREE_FIDELITY D7 (slice 3): the failed entries that are a
-    /// DIRECTORY's ([`FileFailure::entry_kind`]) — exact, uncapped, merged
-    /// like `failed`, so the retry set says it of each, past the report's
-    /// sample. Boxed, and none until one fails: an outcome is made for every
-    /// write, and is held in the session's futures (tests/stack_budget.rs).
-    // Boxed for its size, not its contents: 8 bytes beside a set's 48, in
+    /// DIRECTORY's ([`FileFailure::entry_kind`]) — slice 5: or a LINK's — by
+    /// their kind, exact, uncapped, merged like `failed`, so the retry set
+    /// says it of each, past the report's sample; a file's is none of them.
+    /// Boxed, and none until one fails: an outcome is made for every write,
+    /// and is held in the session's futures (tests/stack_budget.rs).
+    // Boxed for its size, not its contents: 8 bytes beside a map's 48, in
     // every outcome — the 48 cost the session ~3 KiB of stack (measured).
     #[allow(clippy::box_collection)]
-    directories: Option<Box<std::collections::HashSet<EntryName>>>,
+    kinds: Option<Box<std::collections::HashMap<EntryName, crate::generated::ManifestEntryKind>>>,
     /// TRANSFER_RULINGS T2: every clash recorded, uncapped — the summary
     /// carries them all, past the 64 failures it samples.
     clashes: Vec<crate::claims::SameFile>,
@@ -774,11 +784,8 @@ impl SinkOutcome {
             crate::shown::name(&name.text, name.raw.as_deref())
         };
         // tf-4d: by what the entry is, from its kind — never a directory
-        // said as a file.
-        let what = match kind {
-            crate::generated::ManifestEntryKind::Directory => "directory",
-            crate::generated::ManifestEntryKind::File => "file",
-        };
+        // (slice 5: nor a link) said as a file.
+        let what = crate::entry_kind::said(kind);
         log::warn!(
             "{what} failed, session continues: {named} ({})",
             crate::shown::text(&reason)
@@ -798,7 +805,15 @@ impl SinkOutcome {
                 unread,
                 same_file_as: None,
                 entry_kind: kind,
+                link_failure: crate::generated::LinkFailure::None,
             });
+        }
+        // TREE_FIDELITY D7 (slice 3), slice 5: what it is, exactly, where it
+        // is no file.
+        if kind != crate::generated::ManifestEntryKind::File {
+            self.kinds
+                .get_or_insert_with(Default::default)
+                .insert(name.clone(), kind);
         }
         self.failed.insert(name);
     }
@@ -812,17 +827,39 @@ impl SinkOutcome {
         name: impl Into<EntryName>,
         reason: impl Into<String>,
     ) {
-        let name = name.into();
-        self.directories
-            .get_or_insert_with(Default::default)
-            .insert(name.clone());
         self.record_failure_as(
-            name,
+            name.into(),
             reason.into(),
             Some(false),
             false,
             crate::generated::ManifestEntryKind::Directory,
         );
+    }
+
+    /// TREE_FIDELITY D5, D7 (slice 5): record the failure of a LINK's entry
+    /// — one not made, or at whose name something stands in its way — by its
+    /// exact name, said as a link's ([`FileFailure::entry_kind`]), and, where
+    /// the reason is the link's own, of what kind it is
+    /// ([`FileFailure::link_failure`]). It left nothing of this run's behind.
+    pub fn record_link_failure(
+        &mut self,
+        name: impl Into<EntryName>,
+        failure: crate::generated::LinkFailure,
+        reason: impl Into<String>,
+    ) {
+        let sampled = self.failures.len();
+        self.record_failure_as(
+            name.into(),
+            reason.into(),
+            Some(false),
+            false,
+            crate::generated::ManifestEntryKind::Link,
+        );
+        if self.failures.len() > sampled {
+            if let Some(entry) = self.failures.last_mut() {
+                entry.link_failure = failure;
+            }
+        }
     }
 
     /// TRANSFER_RULINGS T2: record one clash — a name not copied because
@@ -928,10 +965,10 @@ impl SinkOutcome {
             .left_unknown_total
             .saturating_add(other.left_unknown_total);
         self.unread.extend(other.unread.iter().cloned());
-        if let Some(theirs) = other.directories.as_deref() {
-            self.directories
+        if let Some(theirs) = other.kinds.as_deref() {
+            self.kinds
                 .get_or_insert_with(Default::default)
-                .extend(theirs.iter().cloned());
+                .extend(theirs.iter().map(|(name, kind)| (name.clone(), *kind)));
         }
         self.clashes.extend(other.clashes.iter().cloned());
     }
@@ -1109,23 +1146,31 @@ impl SinkOutcome {
         }
     }
 
-    /// TREE_FIDELITY D7 (slice 3): whether each of `paths` (with `raw` at
-    /// their places, or none) — the list
-    /// [`wire_failed_identities`](Self::wire_failed_identities) gave — is a
-    /// directory's entry, at its place; no list at all when none is.
-    pub fn wire_failed_directories(&self, paths: &[String], raw: &[Vec<u8>]) -> Vec<bool> {
-        let Some(directories) = self.directories.as_deref() else {
+    /// TREE_FIDELITY D7 (slice 3), slice 5: what each of `paths` (with `raw`
+    /// at their places, or none) — the list
+    /// [`wire_failed_identities`](Self::wire_failed_identities) gave — is the
+    /// entry of, at its place (`TransferSummary.failed_paths_kind`); no list
+    /// at all when every one is a file's.
+    pub fn wire_failed_kinds(&self, paths: &[String], raw: &[Vec<u8>]) -> Vec<i32> {
+        let Some(kinds) = self.kinds.as_deref() else {
             return Vec::new();
         };
-        let marks: Vec<bool> = paths
+        let marks: Vec<i32> = paths
             .iter()
             .enumerate()
             .map(|(at, path)| {
                 let bytes = raw.get(at).map(Vec::as_slice).unwrap_or_default();
-                directories.contains(EntryName::from_wire(path, bytes).exact())
+                kinds
+                    .get(EntryName::from_wire(path, bytes).exact())
+                    .map_or(crate::generated::ManifestEntryKind::File as i32, |kind| {
+                        *kind as i32
+                    })
             })
             .collect();
-        if marks.iter().any(|directory| *directory) {
+        if marks
+            .iter()
+            .any(|kind| *kind != crate::generated::ManifestEntryKind::File as i32)
+        {
             marks
         } else {
             Vec::new()
@@ -1669,6 +1714,25 @@ pub trait TransferSink: Send + Sync {
         0
     }
 
+    /// TREE_FIDELITY D5 (slice 5): make the links the source carries that
+    /// the destination's diff found nothing at — each in the directory that
+    /// is to hold it, held beneath the root this sink holds (`symlinkat`),
+    /// never by a path resolved again, and without what it points to being
+    /// looked at. One that cannot be made fails as itself, said as a link's,
+    /// and the rest are made; a filesystem that makes none is found once, by
+    /// the first, and every other fails in that kind unasked. Sinks that hold
+    /// no filesystem, and one that writes nothing, make none.
+    async fn make_links(&self, links: Vec<FileHeader>) -> Result<SinkOutcome> {
+        let _ = links;
+        Ok(SinkOutcome::default())
+    }
+
+    /// TREE_FIDELITY D9 (slice 5): how many links this sink has made so far.
+    /// Zero for a sink that holds no filesystem.
+    fn links_made(&self) -> u64 {
+        0
+    }
+
     /// diff-resolve-uncached: the containment cache this sink's writers
     /// resolve through, for the session's comparison to resolve through
     /// the same — one belief about the destination, proven once. `None`
@@ -1711,6 +1775,30 @@ fn directory_not_made(error: &std::io::Error) -> String {
         );
     }
     format!("the directory is not made: {error}")
+}
+
+/// TREE_FIDELITY D5 (slice 5): what is said of a link the destination could
+/// not make — for people; told by the error's kind and type, never by its
+/// words, and the failure's kind is carried ([`FileFailure::entry_kind`]).
+fn link_not_made(error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::AlreadyExists {
+        return "the link is not made: something came to its name after the destination was \
+                compared, and is not replaced"
+            .to_string();
+    }
+    if crate::path_safety::leads_out_of_the_root(error) {
+        return format!(
+            "the link is not made: the directory that is to hold it leads out of the \
+             destination, and nothing is made there ({error})"
+        );
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::EXDEV) {
+        return "the link is not made: the directory that is to hold it leads out of the \
+                destination, and nothing is made there"
+            .to_string();
+    }
+    format!("the link is not made: {error}")
 }
 
 /// Configuration for filesystem sink writes.
@@ -1849,6 +1937,11 @@ pub struct FsTransferSink {
     /// are refused exactly as before. diff-resolve-uncached: shared with
     /// the session's comparison ([`TransferSink::containment`]).
     containment: Arc<crate::path_safety::ContainedPathCache>,
+    /// TREE_FIDELITY D9 (slice 5): the links this sink has made.
+    links_made: std::sync::atomic::AtomicU64,
+    /// TREE_FIDELITY D5 (slice 5): this sink found its destination makes no
+    /// links — where it holds no run's claims to note it on.
+    links_refused: std::sync::atomic::AtomicBool,
     /// Test-only proxy for the parent-directory syscall cost. Incremented
     /// immediately before each `create_dir_all` attempt so the sf-3b guard
     /// can pin one readiness check per shared parent without depending on
@@ -1913,6 +2006,8 @@ impl FsTransferSink {
             resume_written: std::sync::Mutex::new(std::collections::HashSet::new()),
             ready_parents: std::sync::Mutex::new(std::collections::HashMap::new()),
             containment,
+            links_made: std::sync::atomic::AtomicU64::new(0),
+            links_refused: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             parent_create_attempts: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -2421,6 +2516,127 @@ impl TransferSink for FsTransferSink {
             }
         }
         Ok(outcome)
+    }
+
+    async fn make_links(&self, links: Vec<FileHeader>) -> Result<SinkOutcome> {
+        let mut outcome = SinkOutcome::default();
+        if self.config.dry_run || links.is_empty() {
+            return Ok(outcome);
+        }
+        // Each link's place: the directory that is to hold it resolved by the
+        // one containment chokepoint every write site uses — that directory
+        // only: what stands at the link's own name is never followed — and
+        // the link's own name in it. That directory and those above it are
+        // made as a file's parents are, beneath the root held, and counted.
+        let mut places = Vec::with_capacity(links.len());
+        for header in links {
+            let name = EntryName::of_header(&header);
+            let Some(target) = crate::link::target_of(&header)
+                .and_then(|link| crate::link::made_here(link).ok())
+                .map(<[u8]>::to_vec)
+            else {
+                // Refused at intake; nothing of it reaches a sink.
+                outcome.record_link_failure(
+                    name,
+                    crate::generated::LinkFailure::None,
+                    "the link is not made: it holds no target this destination makes",
+                );
+                continue;
+            };
+            before_a_writer_checks(&self.dst_root, &header.relative_path);
+            let (parent_text, parent_raw, own) =
+                crate::link::split_name(&header.relative_path, header.raw_relative_path.as_deref());
+            let parent = match self
+                .resolve_destination_named(&parent_text, parent_raw.as_deref())
+                .await
+            {
+                Ok(parent) => parent,
+                Err(error) => {
+                    let words = entry_refused(&self.dst_root, &header.relative_path, &error)
+                        .unwrap_or_else(|| format!("the link is not made: {error:#}"));
+                    outcome.record_link_failure(name, crate::generated::LinkFailure::None, words);
+                    continue;
+                }
+            };
+            if let Err(error) = self.ensure_parent_ready(&parent).await {
+                outcome.record_link_failure(
+                    name,
+                    crate::generated::LinkFailure::None,
+                    format!("the link is not made: {error:#}"),
+                );
+                continue;
+            }
+            #[cfg(unix)]
+            let dst = {
+                use std::os::unix::ffi::OsStrExt as _;
+                if own.is_empty() {
+                    parent.clone()
+                } else {
+                    parent.join(std::ffi::OsStr::from_bytes(&own))
+                }
+            };
+            #[cfg(not(unix))]
+            let dst = parent.join(String::from_utf8_lossy(&own).as_ref());
+            places.push((name, dst, target));
+        }
+        // TREE_FIDELITY D5: each made in its held parent, never by a path
+        // looked up again. A filesystem that makes no links is asked once a
+        // run — by the first link the run would make — and every later one
+        // fails in that kind unasked.
+        let within = self.within.clone();
+        let claims = self.config.claims.clone();
+        let refused_before = self
+            .links_refused
+            .load(std::sync::atomic::Ordering::Acquire)
+            || claims.as_ref().is_some_and(|claims| claims.refuses_links());
+        let made = tokio::task::spawn_blocking(move || {
+            let mut refused = refused_before;
+            places
+                .into_iter()
+                .map(|(name, dst, target)| {
+                    if refused {
+                        return (name, Err(None));
+                    }
+                    match crate::copy::make_link_within(&dst, &target, within.as_deref()) {
+                        Ok(()) => (name, Ok(())),
+                        Err(error) if crate::link::filesystem_makes_none(&error) => {
+                            refused = true;
+                            (name, Err(None))
+                        }
+                        Err(error) => (name, Err(Some(error))),
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .map_err(|joined| eyre::eyre!("making links: {joined}"))?;
+        for (name, made) in made {
+            match made {
+                Ok(()) => {
+                    self.links_made
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(None) => {
+                    self.links_refused
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    if let Some(claims) = &self.config.claims {
+                        claims.note_links_refused();
+                    }
+                    let failure = crate::generated::LinkFailure::NotOnThisFilesystem;
+                    outcome.record_link_failure(name, failure, crate::link::reason(failure));
+                }
+                Err(Some(error)) => outcome.record_link_failure(
+                    name,
+                    crate::generated::LinkFailure::None,
+                    link_not_made(&error),
+                ),
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn links_made(&self) -> u64 {
+        self.links_made.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     fn containment(&self) -> Option<Arc<crate::path_safety::ContainedPathCache>> {
@@ -6904,6 +7120,7 @@ mod tests {
             windows_metadata: None,
             raw_relative_path: None,
             kind: Default::default(),
+            link: None,
         }
     }
 
@@ -9563,6 +9780,7 @@ mod tests {
                 unread: false,
                 same_file_as: None,
                 entry_kind: Default::default(),
+                link_failure: crate::generated::LinkFailure::None,
             })
             .collect();
         unbounded.files_failed_total = unbounded.failures.len() as u64;
@@ -9617,10 +9835,11 @@ mod tests {
             removed_incomplete_raw: Vec::new(),
             directories_made: 0,
             source_empty: false,
-            failed_paths_directory: Vec::new(),
+            failed_paths_kind: Vec::new(),
             not_carried: Vec::new(),
             not_carried_named: Vec::new(),
             not_carried_named_truncated: false,
+            links_made: 0,
         }
     }
 
@@ -9831,6 +10050,7 @@ mod tests {
             unread: false,
             same_file_as: None,
             entry_kind: Default::default(),
+            link_failure: crate::generated::LinkFailure::None,
         };
         assert_eq!(FileFailure::from_wire(&failure.to_wire()), failure);
     }
@@ -10539,6 +10759,7 @@ mod ssc3_tests {
             windows_metadata: None,
             raw_relative_path: None,
             kind: Default::default(),
+            link: None,
         }
     }
 
@@ -15452,5 +15673,275 @@ mod resume_cut_tests {
                 "x{byte:02x}: kept, marked"
             );
         }
+    }
+}
+
+/// TREE_FIDELITY D5 (slice 5): a link is made in the directory that holds
+/// it, held beneath the destination's root — never by a path resolved again,
+/// never looking at where it leads; a filesystem that makes no links is
+/// asked once a run.
+#[cfg(all(test, target_os = "linux"))]
+mod link_making_tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    fn a_link(name: &[u8], target: &[u8]) -> FileHeader {
+        let (text, raw) = match std::str::from_utf8(name) {
+            Ok(text) => (text.to_string(), None),
+            Err(_) => (
+                String::from_utf8_lossy(name).into_owned(),
+                Some(name.to_vec()),
+            ),
+        };
+        crate::link::header(
+            text,
+            raw,
+            target.to_vec(),
+            crate::generated::LinkPointsTo::NotKnown,
+        )
+    }
+
+    fn held(path: &Path) -> Vec<u8> {
+        std::fs::read_link(path)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+            .as_os_str()
+            .as_bytes()
+            .to_vec()
+    }
+
+    fn failure_of(outcome: &SinkOutcome, name: &str) -> FileFailure {
+        outcome
+            .failures
+            .iter()
+            .find(|failure| failure.relative_path == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} failed: {outcome:?}"))
+    }
+
+    /// Each link made where its entry names it, holding its target's bytes —
+    /// a target that leads out of the destination made as it is, its name and
+    /// its target that are no text by their bytes — the directories on the
+    /// way made as a file's parents are and counted; each link counted. A
+    /// name taken since the comparison is that link's failure, said as a
+    /// link's, and nothing is made over it. Each way a destination reaches a
+    /// place.
+    #[tokio::test]
+    async fn each_link_is_made_holding_its_target_in_its_held_parent_and_counted() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let _switched = crate::copy::kernel_walk_switched(&base, off);
+            let dst = base.join("dst");
+            std::fs::create_dir_all(&dst).unwrap();
+            std::fs::write(dst.join("taken"), b"was here").unwrap();
+            let sink = FsTransferSink::new(base.join("src"), dst.clone(), FsSinkConfig::default());
+            let outcome = sink
+                .make_links(vec![
+                    a_link(b"top", b"a.txt"),
+                    a_link(b"sub/deeper/l", b"../../x"),
+                    a_link(b"r\xff", b"t\xfe/\x01"),
+                    a_link(b"out", b"/etc/hostname"),
+                    a_link(b"taken", b"other"),
+                ])
+                .await
+                .unwrap();
+            assert_eq!(held(&dst.join("top")), b"a.txt", "{way}");
+            assert_eq!(held(&dst.join("sub/deeper/l")), b"../../x", "{way}");
+            assert_eq!(
+                held(&dst.join(OsStr::from_bytes(b"r\xff"))),
+                b"t\xfe/\x01",
+                "{way}"
+            );
+            assert_eq!(held(&dst.join("out")), b"/etc/hostname", "{way}");
+            assert_eq!(sink.links_made(), 4, "{way}: {outcome:?}");
+            assert_eq!(sink.directories_made(), 2, "{way}: sub and sub/deeper");
+            let taken = failure_of(&outcome, "taken");
+            assert_eq!(
+                taken.entry_kind,
+                crate::generated::ManifestEntryKind::Link,
+                "{way}"
+            );
+            assert_eq!(taken.link_failure, crate::generated::LinkFailure::None);
+            assert_eq!(std::fs::read(dst.join("taken")).unwrap(), b"was here");
+            assert_eq!(outcome.files_failed_total, 1, "{way}: {outcome:?}");
+            // A dry run makes none.
+            let dry = FsTransferSink::new(
+                base.join("src"),
+                base.join("dry"),
+                FsSinkConfig {
+                    dry_run: true,
+                    ..FsSinkConfig::default()
+                },
+            );
+            dry.make_links(vec![a_link(b"l", b"x")]).await.unwrap();
+            assert!(!base.join("dry").exists(), "{way}: a dry run makes nothing");
+            assert_eq!(dry.links_made(), 0);
+        }
+    }
+
+    /// TREE_FIDELITY D5, D12: the directory that is to hold a link exchanged
+    /// for a link out of the destination after the link's place was resolved
+    /// and before it is made (the seam slice 2's writers use): nothing is made
+    /// outside, and the link fails alone. By a path looked up again, the link
+    /// was made in the directory the new link leads to.
+    #[tokio::test]
+    async fn a_link_is_never_made_through_its_directory_exchanged_for_a_link_out() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let _switched = crate::copy::kernel_walk_switched(&base, off);
+            let (dst, outside) = (base.join("dst"), base.join("outside"));
+            std::fs::create_dir_all(dst.join("sub")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let sink = FsTransferSink::new(base.join("src"), dst.clone(), FsSinkConfig::default());
+            // The sink holds its parents as it makes them: the first link
+            // makes `sub` known, the exchange comes before the second.
+            sink.make_links(vec![a_link(b"sub/first", b"x")])
+                .await
+                .unwrap();
+            let _exchanged =
+                crate::copy::exchange_for_a_link_before_the_write_opens(&dst, "sub", &outside);
+            let outcome = sink
+                .make_links(vec![a_link(b"sub/second", b"y")])
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read_dir(&outside).unwrap().count(),
+                0,
+                "{way}: nothing made outside"
+            );
+            assert_eq!(outcome.files_failed_total, 1, "{way}: {outcome:?}");
+            assert_eq!(
+                failure_of(&outcome, "sub/second").entry_kind,
+                crate::generated::ManifestEntryKind::Link
+            );
+            assert_eq!(sink.links_made(), 1, "{way}: the first alone");
+        }
+    }
+
+    /// TREE_FIDELITY D5, D12: the directory that is to hold a link exchanged
+    /// for a link out of the destination after it was HELD and before the
+    /// link is made in it: the link is made in the directory held — moved
+    /// aside, still the destination's — and nothing is made outside. By its
+    /// path the link was made where the new link leads.
+    #[tokio::test]
+    async fn a_link_is_made_in_the_directory_held_whatever_takes_its_name_meanwhile() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let _switched = crate::copy::kernel_walk_switched(&base, off);
+            let (dst, outside) = (base.join("dst"), base.join("outside"));
+            std::fs::create_dir_all(dst.join("sub")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let (at, aside, to) = (dst.join("sub"), dst.join("sub.saved"), outside.clone());
+            let hooked = dst.join("sub");
+            let once = std::sync::Once::new();
+            crate::copy::BEFORE_A_LINK_IS_MADE.lock().unwrap().push((
+                hooked.clone(),
+                Arc::new(move |_: &Path| {
+                    once.call_once(|| {
+                        std::fs::rename(&at, &aside).expect("move the directory aside");
+                        std::os::unix::fs::symlink(&to, &at).expect("a link in its place");
+                    });
+                }),
+            ));
+            let sink = FsTransferSink::new(base.join("src"), dst.clone(), FsSinkConfig::default());
+            let outcome = sink.make_links(vec![a_link(b"sub/l", b"x")]).await;
+            crate::copy::BEFORE_A_LINK_IS_MADE
+                .lock()
+                .unwrap()
+                .retain(|(under, _)| under != &hooked);
+            let outcome = outcome.unwrap();
+            assert_eq!(
+                std::fs::read_dir(&outside).unwrap().count(),
+                0,
+                "{way}: nothing made outside: {outcome:?}"
+            );
+            assert_eq!(
+                held(&dst.join("sub.saved/l")),
+                b"x",
+                "{way}: made in the directory held"
+            );
+        }
+    }
+
+    /// TREE_FIDELITY D5: a link whose directory is a link out of the
+    /// destination is refused where its place is resolved — by the one
+    /// containment chokepoint every write site uses, said as every such
+    /// refusal is — and nothing is made outside.
+    #[tokio::test]
+    async fn a_link_beneath_a_link_out_of_the_destination_is_refused_where_it_is_resolved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (dst, outside) = (base.join("dst"), base.join("outside"));
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, dst.join("away")).unwrap();
+        let sink = FsTransferSink::new(base.join("src"), dst.clone(), FsSinkConfig::default());
+        let outcome = sink
+            .make_links(vec![a_link(b"away/l", b"x")])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        let refused = failure_of(&outcome, "away/l");
+        assert!(
+            refused
+                .reason
+                .contains("is a link that leads outside the destination"),
+            "refused where its place is resolved: {refused:?}"
+        );
+        assert_eq!(sink.links_made(), 0);
+    }
+
+    /// TREE_FIDELITY D5: a destination whose filesystem makes no links — the
+    /// system's `EPERM`, as FAT's — is found once a run: the first link is
+    /// asked and refused; every other fails in the same kind, unasked; and a
+    /// later session of the same run asks none at all.
+    #[tokio::test]
+    async fn a_filesystem_that_makes_no_links_is_asked_once_a_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let refused = crate::copy::LinkMakingRefused::new("fat-", libc::EPERM);
+        let claims = Arc::new(crate::claims::DestinationClaims::new());
+        let config = FsSinkConfig {
+            claims: Some(Arc::clone(&claims)),
+            ..FsSinkConfig::default()
+        };
+        let sink = FsTransferSink::new(tmp.path().join("src"), dst.clone(), config.clone());
+        let outcome = sink
+            .make_links(
+                (0..5)
+                    .map(|at| a_link(format!("fat-{at}").as_bytes(), b"x"))
+                    .collect(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(refused.asked(), 1, "asked once");
+        assert_eq!(outcome.files_failed_total, 5, "{outcome:?}");
+        for failure in &outcome.failures {
+            assert_eq!(
+                failure.entry_kind,
+                crate::generated::ManifestEntryKind::Link
+            );
+            assert_eq!(
+                failure.link_failure,
+                crate::generated::LinkFailure::NotOnThisFilesystem,
+                "{failure:?}"
+            );
+        }
+        assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 0);
+        assert!(claims.refuses_links(), "the run knows it");
+        let again = FsTransferSink::new(tmp.path().join("src"), dst.clone(), config);
+        let later = again
+            .make_links(vec![a_link(b"fat-later", b"x")])
+            .await
+            .unwrap();
+        assert_eq!(refused.asked(), 1, "a later session of the run asks none");
+        assert_eq!(
+            later.failures[0].link_failure,
+            crate::generated::LinkFailure::NotOnThisFilesystem
+        );
     }
 }

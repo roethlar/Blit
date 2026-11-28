@@ -134,7 +134,7 @@ pub fn print_deferred_delegated_result(
             super::failures::Failed::of(
                 state.files_failed(),
                 state.summary.failed_paths.len(),
-                &state.summary.failed_paths_directory,
+                &state.summary.failed_paths_kind,
                 state.summary.failed_paths_truncated,
             ),
             &state.contained_failures(),
@@ -267,10 +267,11 @@ async fn run_remote_to_remote_direct_inner(
             clashes: Vec::new(),
             clashes_truncated: false,
             failed_paths_place: Vec::new(),
-            failed_paths_directory: Vec::new(),
+            failed_paths_kind: Vec::new(),
             not_carried: Vec::new(),
             not_carried_named: Vec::new(),
             not_carried_named_truncated: false,
+            links_made: 0,
         };
         let state = DeferredDelegatedState {
             summary,
@@ -360,6 +361,7 @@ fn print_delegated_json(
         "bytes_transferred": summary.bytes_transferred,
         "bytes_zero_copy": summary.bytes_zero_copy,
         "directories_made": summary.directories_made,
+        "links_made": summary.links_made,
         "source_empty": summary.source_empty && summary.files_failed == 0,
         "entries_deleted": summary.entries_deleted,
         "tcp_fallback": summary.tcp_fallback_used,
@@ -401,6 +403,10 @@ fn describe_delegated_result(
     // TREE_FIDELITY D9 (slice 3): the directories made, beside the files.
     if summary.directories_made > 0 {
         outln!("Directories made: {}.", summary.directories_made);
+    }
+    // TREE_FIDELITY D9 (slice 5): and the links made.
+    if summary.links_made > 0 {
+        outln!("Links made: {}.", summary.links_made);
     }
     if summary.entries_deleted > 0 {
         outln!(

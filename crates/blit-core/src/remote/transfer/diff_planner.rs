@@ -91,6 +91,7 @@ mod tests {
             windows_metadata: None,
             raw_relative_path: None,
             kind: Default::default(),
+            link: None,
         }
     }
 

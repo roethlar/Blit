@@ -263,13 +263,68 @@ message FileHeader {
   // hashed. The source's own root, when it is a directory, is the
   // directory entry of the empty path, sent after everything beneath it.
   ManifestEntryKind kind = 8;
+  // Contract 41 (TREE_FIDELITY D1, slice 5): a link's entry — `kind` LINK —
+  // carries what it holds, and nothing else: no size, no time, no mode, no
+  // checksum, no Windows metadata. Present on a link's entry and on no
+  // other; either way round is the peer's breach of the contract.
+  LinkTarget link = 9;
 }
 
-// Contract 39 (TREE_FIDELITY D1): what a manifest entry is. Room is kept
-// for a link (2), which a later contract carries.
+// Contract 39 (TREE_FIDELITY D1): what a manifest entry is. Contract 41: a
+// link (2), carried as the link it is — never followed, never entered, no
+// payload.
 enum ManifestEntryKind {
   MANIFEST_ENTRY_KIND_FILE = 0;
   MANIFEST_ENTRY_KIND_DIRECTORY = 1;
+  MANIFEST_ENTRY_KIND_LINK = 2;
+}
+
+// Contract 41 (TREE_FIDELITY D1): what a link holds, as the source stores
+// it. `target` is its BYTES — exactly what the system gave when the link
+// was read, never a text made for showing (D-2026-11-24-1); never empty.
+message LinkTarget {
+  bytes target = 1;
+  // The family of system that stored it; a peer sends no other value, and
+  // 0 is never sent.
+  LinkFamily family = 2;
+  // Whether it is a link to a directory, where the source knows it — a
+  // Windows link records it even when it leads nowhere; a Unix source knows
+  // it only where the target resolves (beneath the root it walks) — and
+  // NOT_KNOWN otherwise, never a guess.
+  LinkPointsTo points_to = 3;
+}
+
+// Contract 41: the family of system a link's target was stored by — the
+// rules its bytes are read by (`/` and the bytes of a name on Unix; `\`
+// and UTF-16 names on Windows).
+enum LinkFamily {
+  LINK_FAMILY_UNSPECIFIED = 0;
+  LINK_FAMILY_UNIX = 1;
+  LINK_FAMILY_WINDOWS = 2;
+}
+
+// Contract 41: what a link leads to, where the source knows it.
+enum LinkPointsTo {
+  LINK_POINTS_TO_NOT_KNOWN = 0;
+  LINK_POINTS_TO_DIRECTORY = 1;
+  LINK_POINTS_TO_NOT_A_DIRECTORY = 2;
+}
+
+// Contract 41 (TREE_FIDELITY D5, D12): why a link's entry was not made
+// where the reason is the link's own — a kind carried with the failure
+// (`FileFailure.link_failure`), never read from its words.
+enum LinkFailure {
+  LINK_FAILURE_NONE = 0;
+  // The destination is a system links are not carried to yet (Windows,
+  // macOS): what stands at its name is left.
+  LINK_FAILURE_NOT_ON_THIS_SYSTEM = 1;
+  // The destination's filesystem makes no links (FAT, exFAT and their
+  // like) — found once a run, by the first link it would make.
+  LINK_FAILURE_NOT_ON_THIS_FILESYSTEM = 2;
+  // A target stored by the other family of system (a Windows target at a
+  // Unix destination, or the reverse), which this contract does not put
+  // together for the destination yet.
+  LINK_FAILURE_OTHER_FAMILY = 3;
 }
 
 message WindowsFileMetadata {
@@ -357,8 +412,10 @@ message ManifestPruned {
 
 // Contract 40 (TREE_FIDELITY D9, slice 4): what an entry the SOURCE's walk
 // met below its root, and did not carry, is — a field, never read from
-// words. Until links are carried (a later contract) a symbolic link is one.
-// A peer sends no other value; 0 is never sent.
+// words. Contract 41: a Unix source carries its links as links (a LINK
+// manifest entry); a Windows source does not carry them yet, and a link or
+// a junction it meets is one of these. A peer sends no other value; 0 is
+// never sent.
 enum NotCarriedKind {
   NOT_CARRIED_KIND_UNSPECIFIED = 0;
   NOT_CARRIED_KIND_LINK = 1;
@@ -1351,15 +1408,18 @@ message DelegatedPullSummary {
   // `directories_made` and `source_empty`, carried as they are.
   uint64 directories_made = 23;
   bool source_empty = 24;
-  // Contract 39 (TREE_FIDELITY D7): see
-  // TransferSummary.failed_paths_directory, re-encoded verbatim.
-  repeated bool failed_paths_directory = 25;
+  // Contract 39 (TREE_FIDELITY D7), widened by contract 41: see
+  // TransferSummary.failed_paths_kind, re-encoded verbatim.
+  repeated ManifestEntryKind failed_paths_kind = 25;
   // Contract 40 (TREE_FIDELITY D9): `TransferSummary`'s `not_carried`,
   // `not_carried_named` and `not_carried_named_truncated`, carried as they
   // are.
   repeated NotCarriedCount not_carried = 26;
   repeated NotCarriedEntry not_carried_named = 27;
   bool not_carried_named_truncated = 28;
+  // Contract 41 (TREE_FIDELITY D9): `TransferSummary`'s `links_made`,
+  // carried as it is.
+  uint64 links_made = 29;
 }
 
 message DelegatedPullError {
@@ -1546,6 +1606,9 @@ message TransferRecord {
   // kind, from the session's summary. None from a daemon of a build before
   // it.
   repeated NotCarriedCount not_carried = 21;
+  // Contract 41 (TREE_FIDELITY D9): the links the job's destination made,
+  // from the session's summary. Zero from a daemon of a build before it.
+  uint64 links_made = 22;
 }
 
 message Counters {
@@ -1716,6 +1779,8 @@ message TransferComplete {
   // that ran to its end and left what its source did not carry did not
   // succeed, as one whose files failed did not.
   repeated NotCarriedCount not_carried = 7;
+  // Contract 41 (TREE_FIDELITY D9): as `TransferRecord.links_made`.
+  uint64 links_made = 8;
 }
 
 // Fired when a transfer drains in a failure state
@@ -1912,7 +1977,13 @@ message FileFailure {
   // Contract 39 (TREE_FIDELITY D1, D7): what the failed entry is — a
   // directory that could not be made, or at whose name something else
   // stands, is said as one. Absent: a file. Never read from `reason`.
+  // Contract 41: a link's entry is said as one too.
   ManifestEntryKind entry_kind = 12;
+  // Contract 41 (TREE_FIDELITY D5, D12): a link's entry that was not made
+  // for a reason of the link's own — the system, the filesystem, the family
+  // its target was stored by. NONE for every other failure. Never read from
+  // `reason`.
+  LinkFailure link_failure = 13;
 }
 
 // Contract 36 (TRANSFER_RULINGS T2): one name not copied because the
@@ -2023,14 +2094,15 @@ message TransferSummary {
   // source's own root — a source that is an empty directory, or one of
   // which the run selected nothing.
   bool source_empty = 23;
-  // Contract 39 (TREE_FIDELITY D7): whether each path of `failed_paths` is
-  // a DIRECTORY's entry — one the destination could not make, or at whose
-  // name something else stands (`FileFailure.entry_kind`) — at its place in
-  // that list, from the exact set and not the sampled `failures`. Either no
-  // entry at all (none is), or one for every path. The retry asks for such
-  // a path as a directory to make (`FilterSpec.files_from_directories`),
-  // and for every other as itself.
-  repeated bool failed_paths_directory = 24;
+  // Contract 39 (TREE_FIDELITY D7): what each path of `failed_paths` is the
+  // entry of — at its place in that list, from the exact set and not the
+  // sampled `failures` (`FileFailure.entry_kind`). Either no entry at all
+  // (every one is a file's), or one for every path. The retry asks for a
+  // DIRECTORY's as a directory to make (`FilterSpec.files_from_directories`),
+  // and for every other as itself. Contract 41 widened it from whether each
+  // is a directory's (`repeated bool failed_paths_directory`, the same
+  // encoding: 1 is a directory's) to its kind: 2 is a LINK's.
+  repeated ManifestEntryKind failed_paths_kind = 24;
   // Contract 40 (TREE_FIDELITY D9): how many entries the source's walk met
   // and did not carry, by kind (`ManifestNotCarried`) — each kind at most
   // once, none of a count of 0; the counts are exact.
@@ -2041,6 +2113,9 @@ message TransferSummary {
   // The destination's log of the run names every one.
   repeated NotCarriedEntry not_carried_named = 26;
   bool not_carried_named_truncated = 27;
+  // Contract 41 (TREE_FIDELITY D9, slice 5): the links this session made at
+  // the destination — or, in a run that writes nothing, would make.
+  uint64 links_made = 28;
 }
 
 // Structured refusal/abort — an end says why before closing.

@@ -514,7 +514,7 @@ impl MirrorPlanner {
     ) -> Result<bool, Uncomparable> {
         match &entry.kind {
             EntryKind::Directory => Ok(false),
-            EntryKind::Symlink { .. } => Ok(remote_state.is_none()),
+            EntryKind::Symlink { .. } | EntryKind::Link { .. } => Ok(remote_state.is_none()),
             EntryKind::File { size } => {
                 let Some(remote) = remote_state else {
                     return Ok(true);

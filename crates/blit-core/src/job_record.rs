@@ -204,6 +204,10 @@ pub struct RunRecord {
     /// made. A record from before this field reads as zero.
     #[serde(default)]
     pub directories_made: u64,
+    /// TREE_FIDELITY D9 (slice 5): the links the run's destination made. A
+    /// record from before this field reads as zero.
+    #[serde(default, skip_serializing_if = "crate::job_log::is_zero")]
+    pub links_made: u64,
     /// TREE_FIDELITY D9 (slice 4): what the run's source did not carry, by
     /// kind. A record from before this field reads as none.
     #[serde(
@@ -369,6 +373,7 @@ impl RunRecord {
             detail: None,
             files_copied: 0,
             directories_made: 0,
+            links_made: 0,
             not_carried: Default::default(),
             files_deleted: 0,
             files_failed: 0,
@@ -1374,6 +1379,7 @@ impl LogRead {
         if let Some(summary) = &self.summary {
             ended.files_copied = summary.files_copied;
             ended.directories_made = summary.directories_made;
+            ended.links_made = summary.links_made;
             ended.not_carried = summary.not_carried;
             ended.files_deleted = summary.files_deleted;
             ended.files_failed = summary.files_failed;
@@ -1480,6 +1486,7 @@ pub fn settle(
             ended.reached_end = Some(job.ok);
             ended.files_copied = job.files;
             ended.directories_made = job.directories_made;
+            ended.links_made = job.links_made;
             ended.not_carried = crate::not_carried::NotCarriedCounts::from_wire(&job.not_carried);
             ended.files_deleted = job.entries_deleted;
             ended.bytes_copied = job.bytes;

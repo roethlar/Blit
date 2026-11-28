@@ -353,7 +353,7 @@ use transport::{FrameRx, FrameTransport, FrameTx};
 /// resumed, never hashed. The destination makes each beneath the root it
 /// holds, fails one where something else stands (`FileFailure.entry_kind`)
 /// and replaces nothing, says which failed paths are a directory's
-/// (`TransferSummary.failed_paths_directory`, for the retry), and counts
+/// (`TransferSummary.failed_paths_kind`, for the retry), and counts
 /// what it made (`TransferSummary.directories_made`; `source_empty` says
 /// the manifest named nothing but the root). A mirror keeps every directory
 /// the source carries; a destination directory the source has but does not
@@ -383,7 +383,27 @@ use transport::{FrameRx, FrameTransport, FrameTx};
 /// `TransferComplete` says what its job did not carry (`not_carried`, 7),
 /// and a directory the destination cannot make ends the session as
 /// `DESTINATION_NOT_MADE` (11), said as which and why — it was INTERNAL.
-pub const CONTRACT_VERSION: u32 = 40;
+/// v41: links are carried as links (TREE_FIDELITY slice 5, D1, D2, D5, D9,
+/// D12; D-2026-11-27-4) — a Unix source's walk makes every link it meets
+/// below its root an entry (`ManifestEntryKind::LINK`) that carries what it
+/// holds as its bytes, the family of system that stored them and, where the
+/// source knows it, whether it leads to a directory (`FileHeader.link`,
+/// `LinkTarget`) — never followed, never entered, no payload: never asked
+/// for, in no tar shard, never resumed, never hashed. The destination makes
+/// each — after every payload has landed, so nothing of the run is written
+/// through one — in the directory that holds it, held beneath its root
+/// (`symlinkat`), never looking at where it leads; it fails one it cannot
+/// make in a kind of its own (`FileFailure.link_failure`: not on this system
+/// yet — Windows, macOS; not on this filesystem, asked once a run; a target
+/// of the other family), and counts what it made
+/// (`TransferSummary.links_made`; `DelegatedPullSummary`, the daemon's
+/// record and `TransferComplete` carry it too). The failed paths' marks are
+/// widened from whether each is a directory's to the kind of each
+/// (`failed_paths_kind`, the same field and encoding: 2 is a link's). A
+/// peer of contract 40 would take a link's entry for an entry of no kind it
+/// carries and end the session, or, as a source, send a link as what is not
+/// carried, so the two are refused each other before anything is written.
+pub const CONTRACT_VERSION: u32 = 41;
 
 /// cr-g3fix6-2: ceiling on one `ManifestPruned` frame's encoded paths. The
 /// pruned set scales with the excluded entries, so it rides as many frames
@@ -2229,6 +2249,7 @@ impl ScanFailureReport {
             same_file_as: String::new(),
             same_file_as_raw: Vec::new(),
             entry_kind: crate::generated::ManifestEntryKind::File as i32,
+            link_failure: crate::generated::LinkFailure::None as i32,
         });
     }
 }
@@ -2990,9 +3011,10 @@ async fn source_send_half(
                 }
                 // TREE_FIDELITY D1 (slice 3): a directory has no payload, and
                 // a need for one is a need for no entry this end sent (a
-                // protocol violation, where needs are resolved).
-                let a_directory = crate::entry_kind::is_directory(&header);
-                if a_directory {
+                // protocol violation, where needs are resolved). Slice 5: nor
+                // has a link.
+                let no_payload = !crate::entry_kind::has_payload(&header);
+                if no_payload {
                     // Kept out of the map of what may be asked for.
                 } else if let Some(probe) = &small_file_probe {
                     let wait_started = probe.start();
@@ -3334,6 +3356,7 @@ async fn source_send_half(
                                             same_file_as: String::new(),
                                             same_file_as_raw: Vec::new(),
                                             entry_kind: crate::generated::ManifestEntryKind::File as i32,
+                                            link_failure: crate::generated::LinkFailure::None as i32,
                                         },
                                     )))
                                     .await?;
@@ -4504,6 +4527,7 @@ async fn send_payload_records(
                     same_file_as: String::new(),
                     same_file_as_raw: Vec::new(),
                     entry_kind: crate::generated::ManifestEntryKind::File as i32,
+                    link_failure: crate::generated::LinkFailure::None as i32,
                 })))
                 .await?;
             }
@@ -4531,6 +4555,7 @@ async fn send_payload_records(
                             same_file_as: String::new(),
                             same_file_as_raw: Vec::new(),
                             entry_kind: crate::generated::ManifestEntryKind::File as i32,
+                            link_failure: crate::generated::LinkFailure::None as i32,
                         })))
                         .await?;
                         continue;
@@ -4554,6 +4579,7 @@ async fn send_payload_records(
                             same_file_as: String::new(),
                             same_file_as_raw: Vec::new(),
                             entry_kind: crate::generated::ManifestEntryKind::File as i32,
+                            link_failure: crate::generated::LinkFailure::None as i32,
                         })))
                         .await?;
                         continue;
@@ -4576,6 +4602,7 @@ async fn send_payload_records(
                         same_file_as: String::new(),
                         same_file_as_raw: Vec::new(),
                         entry_kind: crate::generated::ManifestEntryKind::File as i32,
+                        link_failure: crate::generated::LinkFailure::None as i32,
                     })))
                     .await?;
                     continue;
@@ -4672,6 +4699,7 @@ async fn send_payload_records(
                         same_file_as: String::new(),
                         same_file_as_raw: Vec::new(),
                         entry_kind: crate::generated::ManifestEntryKind::File as i32,
+                        link_failure: crate::generated::LinkFailure::None as i32,
                     })))
                     .await?;
                 }
@@ -4954,6 +4982,7 @@ async fn send_resume_block_records(
                 same_file_as: String::new(),
                 same_file_as_raw: Vec::new(),
                 entry_kind: crate::generated::ManifestEntryKind::File as i32,
+                link_failure: crate::generated::LinkFailure::None as i32,
             })))
             .await?;
             return Ok(());
@@ -6573,8 +6602,11 @@ async fn destination_session_inner(
     // in a run that writes nothing, how many would be. D3: whether the
     // manifest named anything but the source's own root. Held here, in the
     // boxed driver, not on the session's own frame (tests/stack_budget.rs).
-    let mut directories_to_make: Vec<FileHeader> = Vec::new();
+    let mut directories_to_make = ToMake::default();
     let mut directories_would_make: u64 = 0;
+    // TREE_FIDELITY D5, D9 (slice 5): and the links, made once every payload
+    // has landed; in a run that writes nothing, how many would be.
+    let mut links_would_make: u64 = 0;
     let mut named_beyond_root = false;
     // TREE_FIDELITY D9, D10 (slice 4): what the source did not carry —
     // counted, a sample named, and on a mirror every name kept. Boxed, and
@@ -6618,6 +6650,12 @@ async fn destination_session_inner(
                         ),
                     ));
                 }
+                // TREE_FIDELITY D1 (slice 5): a link's entry holds its target
+                // and nothing of a file's — and no other entry holds a target.
+                if let Some(breach) = crate::link::breach(&header) {
+                    return Err(violation_for(&header.relative_path, breach));
+                }
+                let a_link = crate::entry_kind::is_link(&header);
                 if !(a_directory && header.relative_path.is_empty() && header.raw_relative_path.is_none()) {
                     named_beyond_root = true;
                 }
@@ -6659,8 +6697,8 @@ async fn destination_session_inner(
                     continue;
                 }
                 // json-progress-not-json: the entry's size, for a display —
-                // a file's (a directory has none).
-                if let Some(p) = progress.as_ref().filter(|_| !a_directory) {
+                // a file's (a directory has none, nor has a link).
+                if let Some(p) = progress.as_ref().filter(|_| !a_directory && !a_link) {
                     p.report_file_size(&header);
                 }
                 // Contract v7 (D-F, A13): a name this destination cannot
@@ -6674,6 +6712,26 @@ async fn destination_session_inner(
                         crate::raw_name::DESTINATION_CANNOT_STORE_REASON.to_string(),
                     );
                     continue;
+                }
+                // TREE_FIDELITY D6, D12 (slice 5): a link this destination
+                // cannot make — on a system links are not carried to yet, or
+                // of a target the other family stored — fails at intake, in a
+                // kind of its own, and is never compared or made; what stands
+                // at its name is left (the entry is in the mirror's kept set
+                // above, and its failure shields it).
+                if a_link {
+                    let refused = crate::link::refused_at(dst_root).or_else(|| {
+                        crate::link::target_of(&header)
+                            .and_then(|link| crate::link::made_here(link).err())
+                    });
+                    if let Some(failure) = refused {
+                        contained_failures.record_link_failure(
+                            EntryName::of_header(&header),
+                            failure,
+                            crate::link::reason(failure),
+                        );
+                        continue;
+                    }
                 }
                 pending.push(header);
                 if pending.len() >= DEST_DIFF_CHUNK {
@@ -6877,7 +6935,7 @@ async fn destination_session_inner(
                 // source carries that the destination has nothing at are
                 // made now, as parents are made, beneath the root held. A run
                 // that writes nothing counts what it would make.
-                let to_make = std::mem::take(&mut directories_to_make);
+                let to_make = std::mem::take(&mut directories_to_make.directories);
                 if local_apply
                     .as_ref()
                     .is_none_or(local::LocalApply::applies_changes)
@@ -7491,6 +7549,28 @@ async fn destination_session_inner(
                         "SourceDone with {unresumed} resume grant(s) never completed by a block record"
                     )));
                 }
+                // TREE_FIDELITY D5 (slice 5): every payload has landed, so the
+                // links the source carries that the destination has nothing at
+                // are made now, each in its held parent — nothing of this run
+                // is written through one, and a name another entry took since
+                // the comparison (two names that are one where the destination
+                // folds case) is that link's failure: nothing is made over it.
+                // Before the mirror's deletions, which keep them. A run that
+                // writes nothing counts what it would make.
+                let links = std::mem::take(&mut directories_to_make.links);
+                if local_apply
+                    .as_ref()
+                    .is_none_or(local::LocalApply::applies_changes)
+                {
+                    Box::pin(make_carried_links(
+                        sink.as_ref(),
+                        links,
+                        &mut contained_failures,
+                    ))
+                    .await?;
+                } else {
+                    links_would_make += links.len() as u64;
+                }
                 // D-2026-07-30-1 Q1(b) is enforced at the CALLER's
                 // source-delete step (pfc-5), never here: the contained
                 // report rides the summary's `files_failed`, and every
@@ -7773,8 +7853,8 @@ async fn destination_session_inner(
                     // directory's entry, from the exact set — made here,
                     // after the last await, so it is no part of what the
                     // session holds across one (tests/stack_budget.rs).
-                    failed_paths_directory: contained_failures
-                        .wire_failed_directories(&retry_paths, &failed_paths_raw),
+                    failed_paths_kind: contained_failures
+                        .wire_failed_kinds(&retry_paths, &failed_paths_raw),
                     failed_paths: retry_paths,
                     failed_paths_truncated: retry_paths_truncated,
                     failed_paths_raw,
@@ -7804,6 +7884,9 @@ async fn destination_session_inner(
                     not_carried: not_carried.counts.to_wire(),
                     not_carried_named: not_carried.named().0,
                     not_carried_named_truncated: not_carried.named().1,
+                    // TREE_FIDELITY D9 (slice 5): every link this session made
+                    // — or would make, in a run that writes nothing.
+                    links_made: sink.links_made().saturating_add(links_would_make),
                 };
                 // ph-1c: this end is the scorer and its score is now
                 // final — signal terminal state before the send, whose
@@ -7926,7 +8009,7 @@ async fn diff_chunk_and_apply_local(
     // failures, and the directories to make (`settle_chunk_rest`) — settled
     // here, off the session's own frame (tests/stack_budget.rs).
     failures: &mut crate::remote::transfer::SinkOutcome,
-    directories_to_make: &mut Vec<FileHeader>,
+    directories_to_make: &mut ToMake,
 ) -> Result<()> {
     if chunk.is_empty() {
         return Ok(());
@@ -7934,10 +8017,11 @@ async fn diff_chunk_and_apply_local(
     // Scanned workload (post-filter, pre-diff) — the summary's
     // scanned_files/scanned_bytes, folded where every manifest entry
     // passes through. TREE_FIDELITY D9 (slice 3): a directory's entry is
-    // no file; one below the source's root is counted as what it is.
+    // no file; one below the source's root is counted as what it is. Slice
+    // 5: nor is a link's.
     let directories = chunk
         .iter()
-        .filter(|header| crate::entry_kind::is_directory(header))
+        .filter(|header| !crate::entry_kind::has_payload(header))
         .count();
     let below_root = chunk
         .iter()
@@ -8102,7 +8186,7 @@ async fn diff_chunk_and_send_needs(
     resume_windows: &mut HashMap<EntryName, ResumeHasher>,
     // TREE_FIDELITY slice 3: as `diff_chunk_and_apply_local`'s.
     failures: &mut crate::remote::transfer::SinkOutcome,
-    directories_to_make: &mut Vec<FileHeader>,
+    directories_to_make: &mut ToMake,
 ) -> Result<()> {
     if chunk.is_empty() {
         return Ok(());
@@ -8392,7 +8476,10 @@ async fn diff_chunk_verdicts(
             Refused(Box<(FileHeader, EntryRefused)>),
             /// TREE_FIDELITY D2: a directory to make.
             Make(FileHeader),
-            /// TREE_FIDELITY D7: a directory where something else stands.
+            /// TREE_FIDELITY D5 (slice 5): a link to make.
+            MakeLink(FileHeader),
+            /// TREE_FIDELITY D7: a directory (slice 5: or a link) where
+            /// something else stands.
             InTheWay(FileHeader, InTheWay),
         }
 
@@ -8416,6 +8503,7 @@ async fn diff_chunk_verdicts(
                     Ok(Checked::Need(header.clone(), resume_eligible))
                 }
                 Ok(NeedVerdict::MakeDirectory) => Ok(Checked::Make(header.clone())),
+                Ok(NeedVerdict::MakeLink) => Ok(Checked::MakeLink(header.clone())),
                 Ok(NeedVerdict::InTheWay(stands)) => Ok(Checked::InTheWay(header.clone(), stands)),
                 // cr-r50-4: not asked for; the session records it a failure.
                 Ok(NeedVerdict::Uncomparable(kind)) => {
@@ -8483,6 +8571,7 @@ async fn diff_chunk_verdicts(
                 Ok(Checked::Skip) => {}
                 Ok(Checked::Refused(refused)) => diffed.refused.push(*refused),
                 Ok(Checked::Make(header)) => diffed.directories.push(header),
+                Ok(Checked::MakeLink(header)) => diffed.links.push(header),
                 Ok(Checked::InTheWay(header, stands)) => diffed.in_the_way.push((header, stands)),
                 Err(error) => return Err(error),
             }
@@ -8514,36 +8603,78 @@ enum NeedVerdict {
     /// the destination makes it (never asked of the source — a directory
     /// has no payload).
     MakeDirectory,
+    /// TREE_FIDELITY D5 (slice 5): a link's entry, nothing at its name: the
+    /// destination makes it once every payload has landed (never asked of
+    /// the source — a link has no payload).
+    MakeLink,
     /// TREE_FIDELITY D7 (slice 3): a directory's entry where something that
-    /// is no directory stands: that entry fails, said, and what stands
-    /// there is not replaced.
+    /// is no directory stands — slice 5: or a link's where something stands
+    /// that is not that link: that entry fails, said, and what stands there
+    /// is not replaced.
     InTheWay(InTheWay),
 }
 
 /// TREE_FIDELITY D7 (slice 3): what stands where the source has a
-/// directory, when it is no directory.
+/// directory, when it is no directory — slice 5: or where it has a link.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InTheWay {
-    /// A regular file (or a link to one).
+    /// A regular file (or, for a directory's entry, a link to one).
     File,
+    /// A directory (where the source has a link).
+    Directory,
+    /// A link that holds another target (where the source has a link).
+    OtherLink,
     /// Something that is neither a file nor a directory.
     Other,
 }
 
 impl InTheWay {
-    /// What is said of the entry — for people; the kind is the failure's.
+    /// What is said of a directory's entry — for people; the kind is the
+    /// failure's.
     fn reason(self) -> &'static str {
         match self {
             Self::File => {
                 "the directory is not made: a file stands where the source has a directory, \
                  and is not replaced"
             }
-            Self::Other => {
+            Self::Directory | Self::OtherLink | Self::Other => {
                 "the directory is not made: something that is not a directory stands where the \
                  source has one, and is not replaced"
             }
         }
     }
+
+    /// TREE_FIDELITY D7 (slice 5): what is said of a link's entry — for
+    /// people; the kind is the failure's.
+    fn reason_for_a_link(self) -> &'static str {
+        match self {
+            Self::File => {
+                "the link is not made: a file stands where the source has a link, and is not \
+                 replaced"
+            }
+            Self::Directory => {
+                "the link is not made: a directory stands where the source has a link, and is \
+                 not replaced"
+            }
+            Self::OtherLink => {
+                "the link is not made: a link that holds another target stands at its name, \
+                 and is not replaced"
+            }
+            Self::Other => {
+                "the link is not made: something that is neither a file nor a directory stands \
+                 at its name, and is not replaced"
+            }
+        }
+    }
+}
+
+/// TREE_FIDELITY D2, D5 (slices 3, 5): what the diff found to make — the
+/// directories, made once the source's whole manifest is in, and the links,
+/// made once every payload has landed.
+#[derive(Debug, Default)]
+struct ToMake {
+    directories: Vec<FileHeader>,
+    links: Vec<FileHeader>,
 }
 
 /// dest-link-out-ends-run: a manifest entry the destination refuses at its
@@ -8579,16 +8710,19 @@ struct DiffedChunk {
     needed: Vec<(FileHeader, bool)>,
     refused: Vec<(FileHeader, EntryRefused)>,
     directories: Vec<FileHeader>,
+    /// TREE_FIDELITY D5 (slice 5): the links to make.
+    links: Vec<FileHeader>,
     in_the_way: Vec<(FileHeader, InTheWay)>,
 }
 
 /// What a chunk's diff leaves to the session once its needs are handed on:
 /// the refused entries, and (TREE_FIDELITY D2, D7) the directories to make
-/// and those where something else stands.
+/// and those where something else stands — (slice 5) and the links to make.
 #[derive(Debug, Default)]
 struct ChunkRest {
     refused: Vec<(FileHeader, EntryRefused)>,
     directories: Vec<FileHeader>,
+    links: Vec<FileHeader>,
     in_the_way: Vec<(FileHeader, InTheWay)>,
 }
 
@@ -8597,6 +8731,7 @@ impl DiffedChunk {
         ChunkRest {
             refused: self.refused,
             directories: self.directories,
+            links: self.links,
             in_the_way: self.in_the_way,
         }
     }
@@ -8619,23 +8754,49 @@ async fn make_carried_directories(
     Ok(())
 }
 
+/// TREE_FIDELITY D5 (slice 5): make the links the diff found nothing at,
+/// through the session's sink — each failure the session's, recorded with
+/// the rest. Boxed where it is awaited (tests/stack_budget.rs).
+async fn make_carried_links(
+    sink: &dyn TransferSink,
+    links: Vec<FileHeader>,
+    failures: &mut crate::remote::transfer::SinkOutcome,
+) -> Result<()> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let made = sink.make_links(links).await?;
+    failures.merge_failures(&made);
+    Ok(())
+}
+
 /// What a chunk's diff left to the session: each refused entry failed as
 /// itself ([`record_refused_entries`]); TREE_FIDELITY D7 (slice 3) each
 /// directory where something else stands failed, said as a directory, and
-/// what stands there left; and each directory to be made kept for the
-/// making, which waits for the source's whole manifest — as a payload of a
-/// mirror or a move does — so that a session refused there has made
-/// nothing.
+/// what stands there left — slice 5: each link so, said as a link; and each
+/// directory to be made kept for the making, which waits for the source's
+/// whole manifest — as a payload of a mirror or a move does — so that a
+/// session refused there has made nothing; and each link to be made, which
+/// waits for every payload.
 fn settle_chunk_rest(
     failures: &mut crate::remote::transfer::SinkOutcome,
-    directories: &mut Vec<FileHeader>,
+    to_make: &mut ToMake,
     rest: ChunkRest,
 ) {
     record_refused_entries(failures, rest.refused);
     for (header, stands) in rest.in_the_way {
-        failures.record_directory_failure(EntryName::of_header(&header), stands.reason());
+        if crate::entry_kind::is_link(&header) {
+            failures.record_link_failure(
+                EntryName::of_header(&header),
+                crate::generated::LinkFailure::None,
+                stands.reason_for_a_link(),
+            );
+        } else {
+            failures.record_directory_failure(EntryName::of_header(&header), stands.reason());
+        }
     }
-    directories.extend(rest.directories);
+    to_make.directories.extend(rest.directories);
+    to_make.links.extend(rest.links);
 }
 
 /// dest-link-out-ends-run: each entry the diff refused, failed as itself —
@@ -8657,6 +8818,15 @@ fn record_refused_entries(
         );
         if crate::entry_kind::is_directory(&header) {
             failures.record_directory_failure(EntryName::of_header(&header), refusal.reason);
+            continue;
+        }
+        // TREE_FIDELITY D5 (slice 5): and a link's as a link's.
+        if crate::entry_kind::is_link(&header) {
+            failures.record_link_failure(
+                EntryName::of_header(&header),
+                crate::generated::LinkFailure::None,
+                refusal.reason,
+            );
             continue;
         }
         failures.record_known_failure(
@@ -8829,46 +8999,22 @@ fn destination_needs(
     repair: &AttributeRepair,
     dir_stats: &dir_stat::DirStatCache,
 ) -> Result<NeedVerdict> {
+    // TREE_FIDELITY D5, D6 (slice 5): a link's entry is compared by what
+    // stands at its own name, never followed — only the directory that holds
+    // it is resolved within the destination.
+    if crate::entry_kind::is_link(header) {
+        return link_needs(header, dst_root, canonical_dst_root, repair, dir_stats);
+    }
     // Contract v7 (D-F): a non-UTF-8 name is compared at its raw-byte
     // path, the only place its destination copy can exist.
     let raw = header.raw_relative_path.as_deref();
-    // diff-resolve-uncached: through the session's containment cache — the
-    // writers' — whose verdicts are the uncached walk's, error for error,
-    // and cost a walk only where an anchor is not proven yet.
-    let dst = match (canonical_dst_root, repair.containment.as_deref()) {
-        (Some(canonical), Some(cache)) => cache.safe_join_contained_named_blocking(
-            canonical,
-            dst_root,
-            &header.relative_path,
-            raw,
-        ),
-        (Some(canonical), None) => crate::path_safety::safe_join_contained_named(
-            canonical,
-            dst_root,
-            &header.relative_path,
-            raw,
-        ),
-        (None, _) => crate::path_safety::safe_join_named(dst_root, &header.relative_path, raw),
-    }
-    .map_err(
-        |err| match err.downcast::<crate::path_safety::Uncontained>() {
-            // dest-link-out-ends-run: what the destination holds at this
-            // entry's place — a link there that leads out, a part that cannot
-            // be looked up — refuses this entry and no other. Its caller fails
-            // it as itself (`EntryRefused`, by this type): nothing is written
-            // there, or through it, and the run goes on.
-            Ok(uncontained) => eyre::Report::new(EntryRefused {
-                reason: uncontained.for_the_operator(dst_root, &header.relative_path),
-                uncontained,
-            }),
-            // The path the peer sent is itself malformed or hostile (`..`, an
-            // absolute path): the peer's doing, a protocol violation.
-            Err(err) => SessionFault::protocol_violation(format!(
-                "manifest path '{}' escapes the destination root: {err:#}",
-                header.relative_path
-            ))
-            .into(),
-        },
+    let dst = resolve_entry_place(
+        &header.relative_path,
+        &header.relative_path,
+        raw,
+        dst_root,
+        canonical_dst_root,
+        repair,
     )?;
 
     // TREE_FIDELITY D2, D7 (slice 3): a directory's entry is compared by
@@ -9085,7 +9231,9 @@ fn destination_needs(
             // A file's comparison gives neither: those are a directory's
             // (`directory_needs`, returned before this).
             DiffVerdict::Settled(
-                verdict @ (NeedVerdict::MakeDirectory | NeedVerdict::InTheWay(_)),
+                verdict @ (NeedVerdict::MakeDirectory
+                | NeedVerdict::MakeLink
+                | NeedVerdict::InTheWay(_)),
             ) => return Ok(verdict),
         };
         let claimed = if vouched_unwritten {
@@ -9191,6 +9339,148 @@ fn directory_needs(
     // every entry has been diffed (`make_carried_directories`), when the
     // cache answers nothing more.
     verdict
+}
+
+/// The place `text` (with its bytes `raw` where it has them) names beneath
+/// the destination — the entry `entry`'s, or the directory that holds it —
+/// resolved within the destination by the one containment chokepoint the
+/// writers use. diff-resolve-uncached: through the session's containment
+/// cache — the writers' — whose verdicts are the uncached walk's, error for
+/// error, and cost a walk only where an anchor is not proven yet.
+fn resolve_entry_place(
+    entry: &str,
+    text: &str,
+    raw: Option<&[u8]>,
+    dst_root: &Path,
+    canonical_dst_root: Option<&Path>,
+    repair: &AttributeRepair,
+) -> Result<PathBuf> {
+    match (canonical_dst_root, repair.containment.as_deref()) {
+        (Some(canonical), Some(cache)) => {
+            cache.safe_join_contained_named_blocking(canonical, dst_root, text, raw)
+        }
+        (Some(canonical), None) => {
+            crate::path_safety::safe_join_contained_named(canonical, dst_root, text, raw)
+        }
+        (None, _) => crate::path_safety::safe_join_named(dst_root, text, raw),
+    }
+    .map_err(
+        |err| match err.downcast::<crate::path_safety::Uncontained>() {
+            // dest-link-out-ends-run: what the destination holds at this
+            // entry's place — a link there that leads out, a part that cannot
+            // be looked up — refuses this entry and no other. Its caller fails
+            // it as itself (`EntryRefused`, by this type): nothing is written
+            // there, or through it, and the run goes on.
+            Ok(uncontained) => eyre::Report::new(EntryRefused {
+                reason: uncontained.for_the_operator(dst_root, entry),
+                uncontained,
+            }),
+            // The path the peer sent is itself malformed or hostile (`..`, an
+            // absolute path): the peer's doing, a protocol violation.
+            Err(err) => SessionFault::protocol_violation(format!(
+                "manifest path '{entry}' escapes the destination root: {err:#}"
+            ))
+            .into(),
+        },
+    )
+}
+
+/// TREE_FIDELITY D5, D6, D7 (slice 5): what the destination does with a
+/// link's entry, by what stands at its name — the name ITSELF, never
+/// followed: a link is data, and one that points out of the destination is
+/// as much a link as any. Only the directory that holds it is resolved within
+/// the destination (a link out of it, there or above, refuses the entry as
+/// every entry is refused); the name in it is looked at as it stands.
+/// Nothing there: it is to be made. A link holding what a link made here of
+/// this entry must hold ([`crate::link::made_here`], the one function a
+/// mirror's comparison and `check` ask too): up to date. Anything else stands
+/// in the way, and the entry fails as a link's — nothing is replaced.
+fn link_needs(
+    header: &FileHeader,
+    dst_root: &Path,
+    canonical_dst_root: Option<&Path>,
+    repair: &AttributeRepair,
+    dir_stats: &dir_stat::DirStatCache,
+) -> Result<NeedVerdict> {
+    use dir_stat::{DirStatLookup, SweptEntry};
+    let raw = header.raw_relative_path.as_deref();
+    // The whole name held to the rules every manifest name is: a hostile one
+    // is the peer's doing.
+    crate::path_safety::validate_wire_name(&header.relative_path, raw).map_err(|err| {
+        eyre::Report::new(SessionFault::protocol_violation(format!(
+            "manifest path '{}' escapes the destination root: {err:#}",
+            header.relative_path
+        )))
+    })?;
+    let (parent_text, parent_raw, own) = crate::link::split_name(&header.relative_path, raw);
+    let wanted = crate::link::target_of(header).and_then(|link| crate::link::made_here(link).ok());
+    let Some(wanted) = wanted else {
+        // Refused at intake; never compared.
+        return Ok(NeedVerdict::InTheWay(InTheWay::Other));
+    };
+    let parent = resolve_entry_place(
+        &header.relative_path,
+        &parent_text,
+        parent_raw.as_deref(),
+        dst_root,
+        canonical_dst_root,
+        repair,
+    )?;
+    #[cfg(unix)]
+    let own = {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::ffi::OsStr::from_bytes(&own).to_os_string()
+    };
+    #[cfg(not(unix))]
+    let own = std::ffi::OsString::from(String::from_utf8_lossy(&own).into_owned());
+    // The empty name: the destination's root is the link (a source that is
+    // one link), looked at by its own path.
+    let dst = if own.is_empty() {
+        parent.clone()
+    } else {
+        parent.join(&own)
+    };
+    let looked = if own.is_empty() {
+        DirStatLookup::Fallback
+    } else {
+        dir_stats.lookup(&parent, &own, &repair.phase_probe)
+    };
+    let verdict = match looked {
+        DirStatLookup::Absent => NeedVerdict::MakeLink,
+        DirStatLookup::Entry(SweptEntry::File { .. }) => NeedVerdict::InTheWay(InTheWay::File),
+        DirStatLookup::Entry(SweptEntry::Directory) => NeedVerdict::InTheWay(InTheWay::Directory),
+        DirStatLookup::Entry(SweptEntry::NonFile) => NeedVerdict::InTheWay(InTheWay::Other),
+        DirStatLookup::Entry(SweptEntry::NeedsStat) | DirStatLookup::Fallback => {
+            // Looked at itself: a link there is a link, wherever it leads.
+            match std::fs::symlink_metadata(&dst) {
+                Ok(found) if found.file_type().is_symlink() => match link_bytes(&dst) {
+                    Ok(held) if held == wanted => NeedVerdict::Skip,
+                    Ok(_) => NeedVerdict::InTheWay(InTheWay::OtherLink),
+                    Err(_) => NeedVerdict::InTheWay(InTheWay::Other),
+                },
+                Ok(found) if found.is_dir() => NeedVerdict::InTheWay(InTheWay::Directory),
+                Ok(found) if found.is_file() => NeedVerdict::InTheWay(InTheWay::File),
+                Ok(_) => NeedVerdict::InTheWay(InTheWay::Other),
+                // Nothing there — or a part on the way that is no directory:
+                // made as a file's parents are, whose making says what it
+                // meets.
+                Err(_) => NeedVerdict::MakeLink,
+            }
+        }
+    };
+    Ok(verdict)
+}
+
+/// What the link at `path` holds, as bytes.
+fn link_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    let held = std::fs::read_link(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        Ok(held.into_os_string().into_vec())
+    }
+    #[cfg(not(unix))]
+    Ok(held.to_string_lossy().into_owned().into_bytes())
 }
 
 fn finalize_need_verdict(
@@ -11247,8 +11537,9 @@ mod tests {
             let task = tokio::spawn(async move {
                 while let Some(mut header) = inner_rx.recv().await {
                     // As a Windows source does, for every regular file
-                    // (TREE_FIDELITY slice 3: a directory carries none).
-                    if !crate::entry_kind::is_directory(&header) {
+                    // (TREE_FIDELITY slice 3: a directory carries none; slice
+                    // 5: nor does a link).
+                    if crate::entry_kind::has_payload(&header) {
                         header.windows_metadata = Some(crate::generated::WindowsFileMetadata {
                             file_attributes: 0x20,
                             named_streams: Vec::new(),
@@ -11465,6 +11756,7 @@ mod tests {
             windows_metadata: None,
             raw_relative_path: None,
             kind: Default::default(),
+            link: None,
         };
         let repair = || AttributeRepair {
             enabled: true,
@@ -11853,6 +12145,7 @@ mod tests {
             windows_metadata: None,
             raw_relative_path: None,
             kind: Default::default(),
+            link: None,
         };
         for ignore_existing in [false, true] {
             let repair = AttributeRepair {
@@ -11947,6 +12240,7 @@ mod tests {
             }),
             raw_relative_path: None,
             kind: Default::default(),
+            link: None,
         };
 
         let error = destination_needs(
@@ -14228,6 +14522,225 @@ mod tests {
         )
     }
 
+    /// TREE_FIDELITY slice 5: a source whose links' targets read as stored
+    /// by the other family of system — what a Windows source's would be to a
+    /// Unix destination, and the reverse. No source here stores one: the
+    /// family of each link entry is told otherwise.
+    #[cfg(target_os = "linux")]
+    struct OtherFamilySource {
+        inner: FsTransferSource,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_trait::async_trait]
+    impl TransferSource for OtherFamilySource {
+        fn scan(
+            &self,
+            filter: Option<crate::fs_enum::FileFilter>,
+            unreadable_paths: Arc<StdMutex<Vec<crate::remote::transfer::source::Unreadable>>>,
+        ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
+            let (mut inner_rx, mut scan) = self.inner.scan(filter, unreadable_paths);
+            let (tx, rx) = mpsc::channel(64);
+            let task = tokio::spawn(async move {
+                while let Some(mut header) = inner_rx.recv().await {
+                    if let Some(link) = header.link.as_mut() {
+                        link.family = crate::generated::LinkFamily::Windows as i32;
+                    }
+                    if tx.send(header).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            scan.add_auxiliary(task);
+            (rx, scan)
+        }
+
+        async fn prepare_payload(&self, payload: TransferPayload) -> Result<PreparedPayload> {
+            self.inner.prepare_payload(payload).await
+        }
+
+        async fn open_file(&self, header: &FileHeader) -> Result<OpenedSourceFile> {
+            self.inner.open_file(header).await
+        }
+
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+    }
+
+    /// A source that says the directory `x` is a link to `real` — its own
+    /// entry dropped, a link's put in its place before what is beneath it —
+    /// and still sends the file beneath: the manifest a peer could send of a
+    /// name that is a link and a directory at once (two names that are one
+    /// where the destination folds case come to the same).
+    #[cfg(target_os = "linux")]
+    struct LinkOverDirectorySource {
+        inner: FsTransferSource,
+    }
+
+    #[cfg(target_os = "linux")]
+    #[async_trait::async_trait]
+    impl TransferSource for LinkOverDirectorySource {
+        fn scan(
+            &self,
+            filter: Option<crate::fs_enum::FileFilter>,
+            unreadable_paths: Arc<StdMutex<Vec<crate::remote::transfer::source::Unreadable>>>,
+        ) -> (mpsc::Receiver<FileHeader>, SourceScan) {
+            let (mut inner_rx, mut scan) = self.inner.scan(filter, unreadable_paths);
+            let (tx, rx) = mpsc::channel(64);
+            let task = tokio::spawn(async move {
+                let mut said = false;
+                while let Some(header) = inner_rx.recv().await {
+                    if header.relative_path == "x" {
+                        continue;
+                    }
+                    if !said && header.relative_path.starts_with("x/") {
+                        said = true;
+                        let link = crate::link::header(
+                            "x".into(),
+                            None,
+                            b"real".to_vec(),
+                            crate::generated::LinkPointsTo::Directory,
+                        );
+                        if tx.send(link).await.is_err() {
+                            break;
+                        }
+                    }
+                    if tx.send(header).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            scan.add_auxiliary(task);
+            (rx, scan)
+        }
+
+        async fn prepare_payload(&self, payload: TransferPayload) -> Result<PreparedPayload> {
+            self.inner.prepare_payload(payload).await
+        }
+
+        async fn open_file(&self, header: &FileHeader) -> Result<OpenedSourceFile> {
+            self.inner.open_file(header).await
+        }
+
+        fn root(&self) -> &Path {
+            self.inner.root()
+        }
+    }
+
+    /// TREE_FIDELITY D5 (slice 5): nothing in the same run is written through
+    /// a link it carries — a link is made only once every payload has landed.
+    /// A manifest that names `x` a link to `real` and sends `x/f` too: `x/f`
+    /// lands in a directory `x` of its own, `real` is left as it was, and
+    /// the link, whose name the file's directory took meanwhile, fails as a
+    /// link's — nothing is made over it. Made before the payloads, the link
+    /// stood first and the file was written through it into `real`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_link_is_made_only_once_every_payload_has_landed() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = tmp.path().canonicalize().expect("canonical tempdir");
+            let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+            std::fs::create_dir_all(src_root.join("x")).unwrap();
+            std::fs::write(src_root.join("x/f"), b"file").unwrap();
+            std::fs::create_dir_all(dst_root.join("real")).unwrap();
+            let open = SessionOpen {
+                initiator_role: initiator_role as i32,
+                compare_mode: ComparisonMode::SizeMtime as i32,
+                in_stream_bytes: true,
+                ..Default::default()
+            };
+            let (source_result, destination_result) = run_in_stream_session(
+                open,
+                Arc::new(LinkOverDirectorySource {
+                    inner: FsTransferSource::new(src_root.clone()),
+                }),
+                &dst_root,
+            )
+            .await;
+            source_result.unwrap_or_else(|e| panic!("{initiator_role:?}: source: {e:#}"));
+            let summary = destination_result
+                .unwrap_or_else(|e| panic!("{initiator_role:?}: destination: {e:#}"))
+                .summary;
+            let x = std::fs::symlink_metadata(dst_root.join("x")).unwrap();
+            assert!(
+                x.is_dir(),
+                "{initiator_role:?}: x is a directory of its own"
+            );
+            assert_eq!(std::fs::read(dst_root.join("x/f")).unwrap(), b"file");
+            assert_eq!(
+                std::fs::read_dir(dst_root.join("real")).unwrap().count(),
+                0,
+                "{initiator_role:?}: nothing written through the link"
+            );
+            assert_eq!(summary.links_made, 0, "{initiator_role:?}: {summary:?}");
+            assert_eq!(summary.files_failed, 1, "{initiator_role:?}: {summary:?}");
+            assert_eq!(summary.failures[0].relative_path, "x");
+            assert_eq!(
+                summary.failures[0].entry_kind,
+                crate::generated::ManifestEntryKind::Link as i32
+            );
+        }
+    }
+
+    /// TREE_FIDELITY D6 (slice 5): a link's target stored by the other family
+    /// of system is not put together for this destination yet — that entry
+    /// fails in a kind of its own (`LinkFailure::OtherFamily`), said as a
+    /// link's, what stands at its name left as it is, the rest copied — on
+    /// the wire, in both layouts.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_link_of_the_other_family_fails_in_a_kind_of_its_own() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = tmp.path().canonicalize().expect("canonical tempdir");
+            let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+            std::fs::create_dir_all(&src_root).unwrap();
+            std::fs::create_dir_all(&dst_root).unwrap();
+            std::fs::write(src_root.join("good.txt"), b"good").unwrap();
+            std::os::unix::fs::symlink("good.txt", src_root.join("win")).unwrap();
+            std::fs::write(dst_root.join("win"), b"stands").unwrap();
+            let open = SessionOpen {
+                initiator_role: initiator_role as i32,
+                compare_mode: ComparisonMode::SizeMtime as i32,
+                in_stream_bytes: true,
+                ..Default::default()
+            };
+            let (source_result, destination_result) = run_in_stream_session(
+                open,
+                Arc::new(OtherFamilySource {
+                    inner: FsTransferSource::new(src_root.clone()),
+                }),
+                &dst_root,
+            )
+            .await;
+            source_result.unwrap_or_else(|e| panic!("{initiator_role:?}: source: {e:#}"));
+            let summary = destination_result
+                .unwrap_or_else(|e| panic!("{initiator_role:?}: destination: {e:#}"))
+                .summary;
+            assert_eq!(summary.files_failed, 1, "{initiator_role:?}: {summary:?}");
+            let failed = &summary.failures[0];
+            assert_eq!(failed.relative_path, "win");
+            assert_eq!(
+                failed.link_failure,
+                crate::generated::LinkFailure::OtherFamily as i32,
+                "{initiator_role:?}"
+            );
+            assert_eq!(
+                failed.entry_kind,
+                crate::generated::ManifestEntryKind::Link as i32
+            );
+            assert_eq!(
+                summary.failed_paths_kind,
+                vec![crate::generated::ManifestEntryKind::Link as i32]
+            );
+            assert_eq!(summary.links_made, 0);
+            assert_eq!(std::fs::read(dst_root.join("win")).unwrap(), b"stands");
+            assert_eq!(std::fs::read(dst_root.join("good.txt")).unwrap(), b"good");
+        }
+    }
+
     /// TREE_FIDELITY D9, D10 (slice 4): what the source does not carry rides
     /// to the destination by every exact name, in frames bounded each, as
     /// many as it takes — none dropped. Ten thousand FIFOs whose names cannot
@@ -14744,6 +15257,14 @@ mod tests {
                 !path.contains("secret"),
                 "{case}: {path} was listed: {summary:?}"
             );
+        }
+        // TREE_FIDELITY D2 (slice 5): a directory that is a link when the walk
+        // reaches it is carried as the link it then is — its target, never
+        // what lies beneath it. The destination holds that link (what is read
+        // through it is the outside tree itself, nothing of it copied).
+        if std::fs::symlink_metadata(dst_root.join("d")).is_ok_and(|d| d.is_symlink()) {
+            assert_eq!(summary.links_made, 1, "{case}: {summary:?}");
+            return;
         }
         for name in ["d/secret.txt", "d/in/secret-in.txt"] {
             assert!(
@@ -16288,6 +16809,7 @@ mod tests {
             windows_metadata: None,
             raw_relative_path: None,
             kind: Default::default(),
+            link: None,
         }
     }
 
@@ -19002,6 +19524,7 @@ mod own_incomplete_copy_tests {
             windows_metadata: None,
             raw_relative_path: None,
             kind: Default::default(),
+            link: None,
         }
     }
 

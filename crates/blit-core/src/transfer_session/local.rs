@@ -386,6 +386,10 @@ pub struct LocalMirrorSummary {
     /// destination — those the source carries, and the parents of files —
     /// or, in a dry run, would make (`TransferSummary.directories_made`).
     pub directories_made: u64,
+    /// TREE_FIDELITY D9 (slice 5): the links this run made at the
+    /// destination, or, in a dry run, would make
+    /// (`TransferSummary.links_made`).
+    pub links_made: u64,
     pub dry_run: bool,
     pub duration: std::time::Duration,
     pub tar_shard_tasks: usize,
@@ -426,10 +430,10 @@ pub struct LocalMirrorSummary {
     /// scan could not read, at its place, or none when none is
     /// (`TransferSummary.failed_paths_unread`).
     pub failed_paths_unread: Vec<bool>,
-    /// TREE_FIDELITY D7 (slice 3): whether each of `failed_paths` is a
-    /// directory's entry, at its place, or none when none is
-    /// (`TransferSummary.failed_paths_directory`).
-    pub failed_paths_directory: Vec<bool>,
+    /// TREE_FIDELITY D7 (slice 3): what each of `failed_paths` is the entry
+    /// of — slice 5: a file's, a directory's or a link's — at its place, or
+    /// none when each is a file's (`TransferSummary.failed_paths_kind`).
+    pub failed_paths_kind: Vec<i32>,
     /// cr-rework-1: the subset of `failed_paths` whose failure left this
     /// run's own incomplete copy at the destination (see
     /// `TransferSummary.left_in_place`).
@@ -1145,11 +1149,13 @@ pub async fn run_local_session(
     // TREE_FIDELITY D3, D9 (slice 3): and "empty" is of a source with no
     // directory below it either; "up to date" of a run that made none.
     // TREE_FIDELITY D9 (slice 4): and "empty" never of a source that holds
-    // what is not carried.
+    // what is not carried — (slice 5) nor of one that holds a link: the
+    // session says whether its manifest named anything beyond the root.
     let not_carried = crate::not_carried::NotCarriedCounts::from_wire(&outcome.summary.not_carried);
     let outcome_class = if classified
         && scanned_files == 0
         && scanned_dirs == 0
+        && outcome.summary.source_empty
         && outcome.summary.files_failed == 0
         && not_carried.is_empty()
     {
@@ -1157,6 +1163,7 @@ pub async fn run_local_session(
     } else if classified
         && copied_files == 0
         && outcome.summary.directories_made == 0
+        && outcome.summary.links_made == 0
         && outcome.summary.files_failed == 0
     {
         TransferOutcome::UpToDate
@@ -1174,6 +1181,7 @@ pub async fn run_local_session(
         deleted_dirs: stats.deleted_dirs.load(Ordering::Relaxed) as usize,
         scanned_dirs,
         directories_made: outcome.summary.directories_made,
+        links_made: outcome.summary.links_made,
         dry_run: options.dry_run,
         duration: started.elapsed(),
         tar_shard_tasks: stats.tar_shard_tasks.load(Ordering::Relaxed) as usize,
@@ -1195,7 +1203,7 @@ pub async fn run_local_session(
         failed_paths_truncated: outcome.summary.failed_paths_truncated,
         failed_paths_raw: outcome.summary.failed_paths_raw.clone(),
         failed_paths_unread: outcome.summary.failed_paths_unread.clone(),
-        failed_paths_directory: outcome.summary.failed_paths_directory.clone(),
+        failed_paths_kind: outcome.summary.failed_paths_kind.clone(),
         left_in_place: outcome.summary.left_in_place.clone(),
         left_in_place_truncated: outcome.summary.left_in_place_truncated,
         left_in_place_raw: outcome.summary.left_in_place_raw.clone(),
@@ -3314,10 +3322,30 @@ mod tests {
                 exchanged,
                 "exchanged {exchanged}: the seam ran"
             );
-            assert!(
-                std::fs::symlink_metadata(dst_root.join("d/secret.txt")).is_err(),
-                "exchanged {exchanged}: the outside tree's file was copied"
-            );
+            // TREE_FIDELITY D2 (slice 5): what the walk reached is a link,
+            // and is carried as the link it then is — holding its target,
+            // never what lies beneath it: the destination has that link, and
+            // nothing was copied through it.
+            if exchanged {
+                assert_eq!(
+                    std::fs::read_link(dst_root.join("d")).ok(),
+                    Some(outside.clone()),
+                    "exchanged: the link carried as itself"
+                );
+                assert_eq!(summary.links_made, 1, "{summary:?}");
+                assert_eq!(
+                    std::fs::read(outside.join("f.txt")).unwrap(),
+                    b"OUTSIDE!!",
+                    "nothing written through it"
+                );
+                assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 2);
+            } else {
+                assert!(
+                    std::fs::symlink_metadata(dst_root.join("d/secret.txt")).is_err(),
+                    "the outside tree's file was copied"
+                );
+                assert_eq!(std::fs::read(dst_root.join("d/f.txt")).unwrap(), b"inside");
+            }
             assert!(
                 summary.failed_paths.is_empty(),
                 "exchanged {exchanged}: {summary:?}"
@@ -3326,12 +3354,8 @@ mod tests {
                 summary.files_failed, 0,
                 "exchanged {exchanged}: {summary:?}"
             );
+            assert_eq!(summary.copied_files, if exchanged { 1 } else { 2 });
             assert_eq!(std::fs::read(dst_root.join("good.txt")).unwrap(), b"good");
-            assert_eq!(
-                std::fs::read(dst_root.join("d/f.txt")).ok(),
-                (!exchanged).then(|| b"inside".to_vec()),
-                "exchanged {exchanged}"
-            );
         }
     }
 
@@ -4380,6 +4404,211 @@ mod tests {
                 ),
                 "{case}: a run with a failure is neither up to date nor empty"
             );
+        }
+    }
+}
+
+/// TREE_FIDELITY slice 5 (D1, D2, D5, D6, D9, D12): links carried as links,
+/// through the whole local session.
+#[cfg(all(test, target_os = "linux"))]
+mod link_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn tree() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (src, dst, outside) = (root.join("src"), root.join("dst"), root.join("outside"));
+        for dir in [&src, &dst, &outside] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        std::fs::write(src.join("a.txt"), b"a").expect("write");
+        std::fs::write(outside.join("target.txt"), b"outside").expect("write");
+        (tmp, src, dst, outside)
+    }
+
+    fn failure_at<'a>(summary: &'a LocalMirrorSummary, name: &str) -> &'a FileFailure {
+        summary
+            .failures
+            .iter()
+            .find(|failure| failure.relative_path == name)
+            .unwrap_or_else(|| panic!("{name} failed: {summary:?}"))
+    }
+
+    /// A link made, counted, and found already there the second time — the
+    /// one that points out of the destination as much as any, for what
+    /// stands at a link's own name is looked at as itself, never followed:
+    /// up to date, not refused for where it leads. A dry run counts what it
+    /// would make, and makes nothing.
+    #[tokio::test]
+    async fn a_link_is_made_counted_and_up_to_date_the_second_time() {
+        let (_tmp, src, dst, outside) = tree();
+        symlink(outside.join("target.txt"), src.join("out")).unwrap();
+        symlink("a.txt", src.join("in")).unwrap();
+        let dry = run_local_session(
+            &src,
+            &dst,
+            LocalMirrorOptions {
+                dry_run: true,
+                perf_history: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("a dry run");
+        assert_eq!(dry.links_made, 2, "would make: {dry:?}");
+        assert!(std::fs::symlink_metadata(dst.join("out")).is_err());
+        for pass in ["first", "second"] {
+            let summary = run_local_session(
+                &src,
+                &dst,
+                LocalMirrorOptions {
+                    perf_history: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{pass}: {e:#}"));
+            assert_eq!(summary.files_failed, 0, "{pass}: {summary:?}");
+            assert_eq!(
+                summary.links_made,
+                if pass == "first" { 2 } else { 0 },
+                "{pass}: {summary:?}"
+            );
+            assert_eq!(
+                std::fs::read_link(dst.join("out")).unwrap(),
+                outside.join("target.txt")
+            );
+            assert_eq!(
+                std::fs::read_link(dst.join("in")).unwrap(),
+                Path::new("a.txt")
+            );
+        }
+        assert_eq!(
+            std::fs::read(outside.join("target.txt")).unwrap(),
+            b"outside",
+            "nothing written through it"
+        );
+    }
+
+    /// TREE_FIDELITY D4 (slice 5): a link is taken or left by its name as a
+    /// file is — an exclude leaves one out — and no size or age takes it: the
+    /// filter after the walk passes a link's entry over as it passes a
+    /// directory's, for a link has neither. And `--checksum` hashes no link
+    /// (it has no content): the run carries it as any run does.
+    #[tokio::test]
+    async fn a_link_is_taken_by_its_name_and_no_size_or_age_or_hash_takes_it() {
+        let (_tmp, src, dst, _outside) = tree();
+        std::fs::write(src.join("big.bin"), vec![b'b'; 4096]).unwrap();
+        symlink("a.txt", src.join("keep")).unwrap();
+        symlink("a.txt", src.join("skip-me")).unwrap();
+        let mut filter = FileFilter::default();
+        filter.exclude_files = vec!["skip-*".into()];
+        filter.min_size = Some(1024);
+        filter.max_age = Some(std::time::Duration::from_secs(1));
+        filter.reference_time =
+            Some(std::time::SystemTime::now() + std::time::Duration::from_secs(86_400));
+        for checksum in [false, true] {
+            let _ = std::fs::remove_dir_all(&dst);
+            let summary = run_local_session(
+                &src,
+                &dst,
+                LocalMirrorOptions {
+                    filter: filter.clone_without_cache(),
+                    checksum,
+                    perf_history: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("checksum {checksum}: {e:#}"));
+            assert_eq!(summary.files_failed, 0, "checksum {checksum}: {summary:?}");
+            assert_eq!(summary.links_made, 1, "checksum {checksum}: {summary:?}");
+            assert_eq!(
+                std::fs::read_link(dst.join("keep")).unwrap(),
+                Path::new("a.txt")
+            );
+            assert!(std::fs::symlink_metadata(dst.join("skip-me")).is_err());
+            assert!(!dst.join("a.txt").exists(), "a file the size takes is left");
+            assert!(
+                !dst.join("big.bin").exists(),
+                "a file the age takes is left"
+            );
+        }
+    }
+
+    /// TREE_FIDELITY D12: a destination links are not carried to yet — a
+    /// Windows or a macOS one, answered here through the seam that makes this
+    /// destination answer as one — fails each link's entry in a kind of its
+    /// own, said as a link's, the rest copied; what stands at its name is
+    /// left, by a mirror too; and the failed paths say each is a link's.
+    #[tokio::test]
+    async fn a_destination_links_are_not_carried_to_fails_each_in_a_kind_of_its_own() {
+        let (_tmp, src, dst, _outside) = tree();
+        symlink("a.txt", src.join("latest")).unwrap();
+        std::fs::create_dir_all(dst.join("latest")).unwrap();
+        std::fs::write(dst.join("latest/kept"), b"kept").unwrap();
+        let _refused = crate::link::links_refused_beneath(&dst);
+        let summary = run_local_session(
+            &src,
+            &dst,
+            LocalMirrorOptions {
+                mirror: true,
+                delete_scope: LocalMirrorDeleteScope::All,
+                perf_history: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the mirror runs");
+        assert_eq!(summary.files_failed, 1, "{summary:?}");
+        assert_eq!(summary.links_made, 0, "{summary:?}");
+        let failed = failure_at(&summary, "latest");
+        assert_eq!(failed.entry_kind, crate::generated::ManifestEntryKind::Link);
+        assert_eq!(
+            failed.link_failure,
+            crate::generated::LinkFailure::NotOnThisSystem
+        );
+        assert_eq!(
+            summary.failed_paths_kind,
+            vec![crate::generated::ManifestEntryKind::Link as i32],
+            "{summary:?}"
+        );
+        assert_eq!(std::fs::read(dst.join("latest/kept")).unwrap(), b"kept");
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"a");
+    }
+
+    /// TREE_FIDELITY D5, D12: a link entry beneath a destination directory
+    /// that is a link out of the destination is refused at the comparison —
+    /// a dry run, which makes no link and so meets no writer's refusal,
+    /// says so: the entry failed, nothing would be made, nothing outside is
+    /// touched. A run fails it alike, and makes nothing outside.
+    #[tokio::test]
+    async fn a_link_beneath_a_link_out_is_refused_at_the_comparison() {
+        let (_tmp, src, dst, outside) = tree();
+        std::fs::create_dir_all(src.join("away")).unwrap();
+        symlink("x", src.join("away/l")).unwrap();
+        symlink(&outside, dst.join("away")).unwrap();
+        for dry_run in [true, false] {
+            let summary = run_local_session(
+                &src,
+                &dst,
+                LocalMirrorOptions {
+                    dry_run,
+                    perf_history: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the run completes");
+            assert_eq!(summary.links_made, 0, "dry run {dry_run}: {summary:?}");
+            let refused = failure_at(&summary, "away/l");
+            assert_eq!(
+                refused.entry_kind,
+                crate::generated::ManifestEntryKind::Link,
+                "dry run {dry_run}"
+            );
+            assert!(std::fs::symlink_metadata(outside.join("l")).is_err());
         }
     }
 }

@@ -70,6 +70,14 @@ fn said(output: &Output) -> String {
 ///
 /// Ungated: where no link can be made (Windows without the privilege)
 /// the tree is a file and directories alone.
+///
+/// TREE_FIDELITY slice 5: the move carries the links — each is at the
+/// destination, holding what the source's holds — and leaves them at the
+/// source, said so, until its account holds them. A Windows source carries
+/// none yet (each is what it was: not carried). A macOS destination makes no
+/// link yet, and each is a failed delivery — so nothing at all is removed
+/// ([`a_local_move_to_macos_whose_links_are_not_made_removes_nothing`]).
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn a_local_move_removes_what_it_carried_and_leaves_what_it_did_not() {
     let tmp = tempdir().expect("tempdir");
@@ -111,15 +119,26 @@ fn a_local_move_removes_what_it_carried_and_leaves_what_it_did_not() {
         let entry = entry_below(&typed, name);
         assert!(
             stderr.contains(&format!(
-                "cannot remove '{}': it is a symbolic link, which a move does not carry",
-                entry.display()
+                "cannot remove '{}': {}",
+                entry.display(),
+                blit_core::moved::A_LINK_STAYS
             )),
             "{name} is named, and why it stays\n{what}"
         );
-        assert!(
-            fs::symlink_metadata(dst.join(name)).is_err(),
-            "no transfer carried {name}\n{what}"
-        );
+        // TREE_FIDELITY slice 5: the move carries it, as the link it is —
+        // from a Unix source; a Windows one carries none yet.
+        if cfg!(unix) {
+            assert_eq!(
+                fs::read_link(dst.join(name)).expect("carried"),
+                Path::new(target),
+                "{name} is carried as a link\n{what}"
+            );
+        } else {
+            assert!(
+                fs::symlink_metadata(dst.join(name)).is_err(),
+                "no transfer carried {name}\n{what}"
+            );
+        }
     }
     assert!(
         src.join("onlylinks").is_dir(),
@@ -136,6 +155,31 @@ fn a_local_move_removes_what_it_carried_and_leaves_what_it_did_not() {
         String::from_utf8_lossy(&output.stdout).contains("Copied: 1 file(s)"),
         "{what}"
     );
+}
+
+/// TREE_FIDELITY D0, D12 (slice 5): a macOS destination makes no link yet —
+/// each link's delivery fails, in a kind of its own — and while any entry's
+/// delivery has failed the whole source is kept (D-2026-07-30-1): nothing is
+/// removed, the file it copied included.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_local_move_to_macos_whose_links_are_not_made_removes_nothing() {
+    let tmp = tempdir().expect("tempdir");
+    let (src, links) = finding_tree(tmp.path());
+    let dst = tmp.path().join("dst");
+    let typed = format!("{}/", src.display());
+    let output = run_move(&[], &typed, &format!("{}/", dst.display()));
+    let what = said(&output);
+    assert_ne!(output.status.code(), Some(0), "{what}");
+    assert!(src.join("a.txt").exists(), "nothing is removed\n{what}");
+    for (name, target) in &links {
+        assert_eq!(
+            fs::read_link(src.join(name)).expect("the link stays"),
+            Path::new(target),
+            "{what}"
+        );
+        assert!(fs::symlink_metadata(dst.join(name)).is_err(), "{what}");
+    }
 }
 
 /// A tree of files and directories alone still moves whole: everything

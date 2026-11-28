@@ -607,10 +607,10 @@ apply to them.
 - Only files are taken. A directory in the list takes nothing: list the
   files in it.
 - A line that begins with `./`, `../` or `/` names nothing.
-- A listed name the source has as a symbolic link, a FIFO, a socket or a
-  device is not carried: it is said once, with what it is, as WHAT A
-  TRANSFER CARRIES says (`Not carried: 2 (1 link, 1 FIFO)`), it is not
-  retried, and the exit status is 2.
+- A listed name the source has as a symbolic link is taken as the link it
+  is, as WHAT A TRANSFER CARRIES says. One it has as a FIFO, a socket or a
+  device is not carried: it is said once, with what it is (`Not carried: 2
+  (1 FIFO, 1 socket)`), it is not retried, and the exit status is 2.
 - Each other listed name the source does not have as a file — missing, a
   directory, or a line of the kind above — is reported as a file that did
   not land. The run then ends with exit status 2, after the retry passes
@@ -664,7 +664,8 @@ that holds a `mirror` and a list. Use `copy --files-from` to copy the
 listed files.
 
 What stands at the destination at the name of an entry the source does not
-carry (a link, a FIFO, a socket, a device) is never deleted by `mirror`,
+carry (a FIFO, a socket, a device; from a Windows source, a link) is never
+deleted by `mirror`,
 under either delete scope: whatever it is — a file, a link, a directory with
 everything in it — and every directory on the way to it. A disk that ignores
 case may hold the name in another spelling (`fifo` for the source's `Fifo`):
@@ -817,10 +818,31 @@ Between two local paths, to a daemon and from one:
   land at the destination:` — and says `(directory)` after a directory's
   name; where the run cannot tell which of them are directories (more
   failed than it can name) it says entries.
-- What is neither a file nor a directory is not carried: a symbolic link
-  (neither the link nor what it points to, for a link to a file or to a
-  directory), a FIFO, a socket, a device — on Windows a junction is read as
-  a link. Each one the filters take by its name is counted by what it is and
+- A symbolic link below the source is carried as the link it is: made again
+  at the destination holding the same target, byte for byte — a link to a
+  file, to a directory, out of the tree, or to nothing — and never followed:
+  nothing it points to is listed, copied or entered. It is taken or left by
+  its name as a file is (a size or age limit takes none of them, and
+  `--checksum` hashes none), a directory that holds only a link is carried,
+  and a listed name (`--files-from`) that is a link is taken as the link. A
+  link is made once every file of the run has landed, in the directory that
+  holds it, so nothing of the run is written through a link the run carries.
+  One already there holding the same target is up to date. Anything else
+  that stands at its name is in the way: that link fails, is named, and the
+  exit status is 2. Links made are counted: `Links made: 3` after the
+  summary, `links_made` with `--json`, in the run's record and `blit jobs`,
+  and in a daemon's record of its job; a dry run says how many it would
+  make. Links are made on Linux destinations only for now. A Windows or
+  macOS destination makes none and says each (`links are not carried to this
+  system yet`), as does a filesystem that makes no links: each is a link
+  that did not land — named, with `(link)` after its name — everything else
+  is copied, and the exit status is 2. A Windows source does not send its
+  links yet: there a link is not carried, as the next entry says. (A source
+  that is itself a link is read as before: what it points to is copied.)
+- What is neither a file, a directory nor a link that is carried is not
+  carried: a FIFO, a socket, a device — and, from a Windows source, a
+  symbolic link (neither the link nor what it points to) or a junction,
+  which is read as a link. Each one the filters take by its name is counted by what it is and
   said after the summary — `Not carried: 3 (1 link, 1 FIFO, 1 socket)` — and
   with `-v` each is named on a line of its own, with what it is; past 64
   names the list says how many more there are and the command that lists
@@ -847,8 +869,8 @@ Between two local paths, to a daemon and from one:
   its name in the directory that holds it, never through a symbolic link.
   A directory replaced by a symbolic link before the walk comes to it is
   the link it has become: it is not entered, nothing below what it points
-  to is listed or copied, and, as any link, it is counted and said as a
-  link not carried, and the exit status is 2. One
+  to is listed or copied, and it is carried as any link is (from a Windows
+  source: counted and said as a link not carried, exit status 2). One
   replaced and put back before the walk could read it is a directory that
   could not be read. `check` walks its two trees so. (On Windows the
   source is still walked by its path.)
@@ -969,8 +991,8 @@ job.json` looks for a saved job called `job.json`.
 
 Without HOST: the runs made here, newest first, each with how it ended,
 then the saved jobs. A run whose source held what it did not carry ended
-`failed`, as one whose files failed did — `failed: not carried: 4 (2 link,
-2 FIFO)`, and `1 file(s) failed; not carried: …` where both happened —
+`failed`, as one whose files failed did — `failed: not carried: 4 (2 FIFO,
+2 socket)`, and `1 file(s) failed; not carried: …` where both happened —
 with `, 4 not carried` beside its counts; `--json` gives it as the
 `outcome` and `detail`, and the counts (`not_carried`). With HOST, such a
 job says `FAILED: not carried: 4 (…)`; its record's `ok` stays true, as a
@@ -1124,9 +1146,9 @@ they run):
   location, a daemon that could not be reached or refused, a full
   destination, no answer to the question.
 - `2` — the transfer ran to its end, and the files it lists did not land
-  (under `--dry-run`: would not be copied), or the source held what is not
-  carried — a symbolic link, a FIFO, a socket, a device (WHAT A TRANSFER
-  CARRIES).
+  (under `--dry-run`: would not be copied) — a link the destination does
+  not make among them — or the source held what is not carried: a FIFO, a
+  socket, a device (WHAT A TRANSFER CARRIES).
 - `130` — Ctrl-C during the retry passes or their waits. The files listed
   did not land.
 

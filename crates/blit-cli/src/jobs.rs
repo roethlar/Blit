@@ -1669,11 +1669,15 @@ fn local_row(record: &RunRecord) -> String {
         } else {
             // TREE_FIDELITY D9 (slice 3): the directories made, beside the
             // files, where any were.
-            let made = if record.directories_made > 0 {
+            let mut made = if record.directories_made > 0 {
                 format!(", {} dir(s) made", record.directories_made)
             } else {
                 String::new()
             };
+            // TREE_FIDELITY D9 (slice 5): and the links made.
+            if record.links_made > 0 {
+                made.push_str(&format!(", {} link(s) made", record.links_made));
+            }
             // TREE_FIDELITY D9 (slice 4): and how many were not carried,
             // where any were — beside the failed files' count, as the run's
             // outcome says what they were (`Outcome::of_an_ended_run`).
@@ -2463,6 +2467,8 @@ fn watch_json(snap: &WatchSnapshot) -> serde_json::Value {
             "files_deleted": r.entries_deleted,
             // TREE_FIDELITY D9 (slice 3): beside the files.
             "directories_made": r.directories_made,
+            // TREE_FIDELITY D9 (slice 5): and the links made.
+            "links_made": r.links_made,
             // TREE_FIDELITY D9 (slice 4): and what was not carried.
             "not_carried": not_carried_json(r),
         }),
@@ -2618,6 +2624,8 @@ fn print_json(state: &DaemonState) -> Result<()> {
                 "files_deleted": r.entries_deleted,
                 // TREE_FIDELITY D9 (slice 3): beside the files.
                 "directories_made": r.directories_made,
+                // TREE_FIDELITY D9 (slice 5): and the links made.
+                "links_made": r.links_made,
                 // TREE_FIDELITY D9 (slice 4): and what was not carried.
                 "not_carried": not_carried_json(r),
             })
@@ -4607,6 +4615,7 @@ mod tests {
                 kind: blit_core::generated::NotCarriedKind::Fifo as i32,
                 count: 3,
             }],
+            links_made: 0,
         };
         let merged = snap.to_finished_complete(&complete);
         assert_eq!(merged.files_failed, 2);

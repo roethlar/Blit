@@ -41,9 +41,22 @@ use crate::rooted::SourceRoot;
 /// Describes the kind of entry returned by the enumerator.
 #[derive(Debug, Clone)]
 pub enum EntryKind {
-    File { size: u64 },
+    File {
+        size: u64,
+    },
     Directory,
-    Symlink { target: Option<PathBuf> },
+    Symlink {
+        target: Option<PathBuf>,
+    },
+    /// TREE_FIDELITY D2 (slice 5): a link a walk that carries links gave
+    /// ([`FileEnumerator::carrying_links`]) — never followed, never entered —
+    /// with what it holds as the system gave it, read in the directory the
+    /// walk holds (`readlinkat`): its target's BYTES. And whether it leads
+    /// to a directory, where that is known ([`crate::link::points_to_beneath`]).
+    Link {
+        target: Vec<u8>,
+        points_to: crate::generated::LinkPointsTo,
+    },
 }
 
 /// One non-root WalkDir error suppressed during enumeration.
@@ -464,6 +477,11 @@ pub struct FileEnumerator {
     /// ([`Self::passing_over`]). `None`: passed over in silence, as every
     /// walk but a transfer's source's.
     passed_over: Option<std::sync::Arc<crate::not_carried::PassedOver>>,
+    /// TREE_FIDELITY D2 (slice 5): the walk gives each link below its root
+    /// that the run selects by its name as a link's entry
+    /// ([`EntryKind::Link`]) — on Unix; a Windows walk records its links as
+    /// not carried, as before ([`Self::carrying_links`]).
+    carries_links: bool,
     /// How many directories the walk by descriptor holds at most: the
     /// guards' own bound.
     #[cfg(all(test, unix))]
@@ -479,9 +497,28 @@ impl FileEnumerator {
             excluded_subtree: None,
             root_file_name: None,
             passed_over: None,
+            carries_links: false,
             #[cfg(all(test, unix))]
             holds: None,
         }
+    }
+
+    /// TREE_FIDELITY D2 (slice 5): the walk gives every link below its root
+    /// that the run selects by its name (D4: as a file's name is read; sizes
+    /// and ages take none) as the link it is ([`EntryKind::Link`]): never
+    /// followed, never entered, its target read in the directory the walk
+    /// holds. On Unix only: a Windows walk records a link — a junction among
+    /// them — as not carried, as before (nothing Windows-specific is written
+    /// that cannot be run here). A link to a directory is never entered,
+    /// carried or not.
+    pub fn carrying_links(mut self, carry: bool) -> Self {
+        self.carries_links = carry;
+        self
+    }
+
+    /// Whether this walk gives links as links ([`Self::carrying_links`]).
+    fn gives_links(&self) -> bool {
+        cfg!(unix) && self.carries_links && !self.follow_symlinks
     }
 
     /// TREE_FIDELITY D9 (slice 4): the walk records, in `record`, each entry
@@ -604,7 +641,9 @@ impl FileEnumerator {
             |entry, _| {
                 match entry.kind {
                     EntryKind::Directory => decisions.borrow_mut().entered(&entry.relative_path),
-                    EntryKind::File { .. } => decisions.borrow_mut().carried_here(),
+                    EntryKind::File { .. } | EntryKind::Link { .. } => {
+                        decisions.borrow_mut().carried_here()
+                    }
                     EntryKind::Symlink { .. } => {}
                 }
                 entries.borrow_mut().push(entry);
@@ -725,6 +764,15 @@ impl FileEnumerator {
         }
 
         let mut walk = Walk::new(self, root, visit);
+        // TREE_FIDELITY D2 (slice 5): where links are given as links (Unix;
+        // this walk runs there only where a guard asks it to), the root held
+        // for what each one leads to, as the walk by descriptor holds it.
+        #[cfg(unix)]
+        let root_held = if self.gives_links() {
+            fs::File::open(root).ok()
+        } else {
+            None
+        };
 
         let mut walker = WalkDir::new(root)
             .follow_links(self.follow_symlinks)
@@ -857,6 +905,32 @@ impl FileEnumerator {
                 }
             } else if entry.file_type().is_file() {
                 walk.file(rel, path.to_path_buf(), look, &opener)?;
+            } else if entry.file_type().is_symlink() && self.gives_links() {
+                // TREE_FIDELITY D2 (slice 5): a link, as the link it is — its
+                // target read by its path here, as this walk reads every
+                // entry (the walk by descriptor reads it where it stands).
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStringExt as _;
+                    let held = root_held
+                        .as_ref()
+                        .map(std::os::unix::io::AsRawFd::as_raw_fd);
+                    walk.link(
+                        rel,
+                        path.to_path_buf(),
+                        || {
+                            fs::symlink_metadata(path)
+                                .map(|metadata| EntryMetadata::from(&metadata))
+                                .map_err(Unlooked::from)
+                        },
+                        || fs::read_link(path).map(|target| target.into_os_string().into_vec()),
+                        |parent, target| match held {
+                            Some(root) => crate::link::points_to_beneath(root, parent, target),
+                            None => crate::generated::LinkPointsTo::NotKnown,
+                        },
+                        &opener,
+                    )?;
+                }
             } else if entry.file_type().is_symlink() && self.include_symlinks {
                 if self.follow_symlinks {
                     continue;
@@ -1053,7 +1127,10 @@ impl FileEnumerator {
             let listed_kind = listed.kind();
             let needs_look = match listed_kind {
                 None | Some(Kind::File | Kind::Directory) => true,
-                Some(Kind::Link) => self.include_symlinks,
+                // TREE_FIDELITY D2 (slice 5): a link to be given is looked at
+                // where it stands, as a file is — what it is now is what the
+                // look says.
+                Some(Kind::Link) => self.include_symlinks || self.gives_links(),
                 Some(_) => false,
             };
             let mut looked = needs_look.then(|| {
@@ -1140,7 +1217,28 @@ impl FileEnumerator {
                             ) && directory
                                 .stat(&listed)
                                 .is_ok_and(|found| EntryMetadata::of_stat(&found).is_symlink());
-                            if a_link {
+                            if a_link && self.gives_links() {
+                                // TREE_FIDELITY D2 (slice 5): and where links
+                                // are carried, carried as the link it is.
+                                let directory = frames[at].open.as_ref().expect("held above");
+                                let parent = frames[at].rel.clone();
+                                let shown = path.clone();
+                                walk.link(
+                                    rel,
+                                    path,
+                                    || {
+                                        directory
+                                            .stat(&listed)
+                                            .map(|found| EntryMetadata::of_stat(&found))
+                                            .map_err(Unlooked::from)
+                                    },
+                                    || link_target_bytes(directory, &listed, &shown),
+                                    |_, target| {
+                                        crate::link::points_to_beneath(root_fd, &parent, target)
+                                    },
+                                    &EntryOpener::held(directory, &listed),
+                                )?;
+                            } else if a_link {
                                 walk.passed_over(
                                     rel,
                                     &path,
@@ -1155,6 +1253,23 @@ impl FileEnumerator {
                     }
                 }
                 Kind::File => walk.file(rel, path, look, &opener)?,
+                // TREE_FIDELITY D2 (slice 5): a link, given as the link it is:
+                // what it holds read HERE, in the directory the walk holds
+                // (`readlinkat`), never through a link on the way to it and
+                // never followed; and whether it leads to a directory, only
+                // beneath the root the walk holds.
+                Kind::Link if self.gives_links() => {
+                    let parent = frames[at].rel.clone();
+                    let shown = path.clone();
+                    walk.link(
+                        rel,
+                        path,
+                        look,
+                        || link_target_bytes(directory, &listed, &shown),
+                        |_, target| crate::link::points_to_beneath(root_fd, &parent, target),
+                        &opener,
+                    )?;
+                }
                 Kind::Link if self.include_symlinks => {
                     walk.symlink(
                         rel,
@@ -1177,6 +1292,51 @@ impl FileEnumerator {
         }
 
         Ok(walk.outcome)
+    }
+}
+
+/// TREE_FIDELITY D2 (slice 5): what the link `listed` holds, read in the
+/// directory the walk holds (`readlinkat`) — its bytes, as the system gave
+/// them — never by a path looked up again.
+#[cfg(unix)]
+fn link_target_bytes(
+    directory: &crate::held::Directory,
+    listed: &crate::held::Listed,
+    shown: &Path,
+) -> io::Result<Vec<u8>> {
+    use std::os::unix::ffi::OsStringExt as _;
+    before_a_link_is_read(shown);
+    directory
+        .link_target(listed)
+        .map(|target| target.into_os_string().into_vec())
+}
+
+/// Test seam (TREE_FIDELITY slice 5): hooks run after a walk has looked at a
+/// link and before it reads what the link holds, keyed by a path the link's
+/// starts with — for a guard to exchange the directory it is in. Production
+/// never sets it.
+#[cfg(all(test, unix))]
+pub(crate) static BEFORE_A_LINK_IS_READ: std::sync::Mutex<
+    Vec<(PathBuf, std::sync::Arc<dyn Fn(&Path) + Send + Sync>)>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn before_a_link_is_read(_path: &Path) {
+    #[cfg(test)]
+    {
+        let hooks: Vec<std::sync::Arc<dyn Fn(&Path) + Send + Sync>> = BEFORE_A_LINK_IS_READ
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(under, _)| _path.starts_with(under))
+                    .map(|(_, hook)| std::sync::Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(_path);
+        }
     }
 }
 
@@ -1758,6 +1918,58 @@ where
         )
     }
 
+    /// TREE_FIDELITY D2 (slice 5): a link below the root, where the walk
+    /// gives links as links — taken or left by its name as a file is (D4:
+    /// sizes and ages take none), looked at where it stands (`look`, never
+    /// followed), and what it holds read where it stands (`target`). A link
+    /// whose look or read fails — one that is no link by the time it is
+    /// read among them — is that entry's failure, where the run selects it;
+    /// never the file it points to. `points_to` is asked of the directory it
+    /// is in below the root, and of what it holds.
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn link(
+        &mut self,
+        rel: PathBuf,
+        path: PathBuf,
+        look: impl FnOnce() -> std::result::Result<EntryMetadata, Unlooked>,
+        target: impl FnOnce() -> io::Result<Vec<u8>>,
+        points_to: impl FnOnce(&Path, &[u8]) -> crate::generated::LinkPointsTo,
+        opener: &EntryOpener<'_>,
+    ) -> Result<()> {
+        if !(self.filter.allows_name(&rel, &path)
+            && self.filter.selects_file(&rel, self.root, None, None))
+        {
+            self.filter.note_pruned(&rel);
+            return Ok(());
+        }
+        let metadata = match look() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                self.look_failed(&rel, &path, error);
+                return Ok(());
+            }
+        };
+        let target = match target() {
+            Ok(target) => target,
+            Err(error) => {
+                self.look_failed(&rel, &path, Unlooked::from(error));
+                return Ok(());
+            }
+        };
+        let parent = rel.parent().unwrap_or(Path::new("")).to_path_buf();
+        let points_to = points_to(&parent, &target);
+        (self.visit)(
+            EnumeratedEntry {
+                absolute_path: path,
+                relative_path: rel,
+                metadata,
+                kind: EntryKind::Link { target, points_to },
+            },
+            opener,
+        )
+    }
+
     /// TREE_FIDELITY D9 (slice 4): an entry below the root the walk does not
     /// carry, of `kind` — recorded where the walk records such entries and
     /// the run selects it by its name (D4: as a file's name is read; sizes
@@ -1838,7 +2050,7 @@ impl EnumeratedEntry {
                 size: 0,
                 is_directory: true,
             }),
-            EntryKind::Symlink { .. } => None,
+            EntryKind::Symlink { .. } | EntryKind::Link { .. } => None,
         }
     }
 }
@@ -2189,6 +2401,9 @@ pub(crate) mod walk_by_descriptor_tests {
             EntryKind::File { size } => format!("file {size}"),
             EntryKind::Directory => "directory".to_string(),
             EntryKind::Symlink { target } => format!("link {target:?}"),
+            EntryKind::Link { target, points_to } => {
+                format!("carried link {target:?} {points_to:?}")
+            }
         }
     }
 
@@ -2465,18 +2680,22 @@ pub(crate) mod walk_by_descriptor_tests {
         let _restore = every_kind_of_tree(&root, &outside);
         let refused = refusals_hold(base);
         let mut compared = 0usize;
+        // TREE_FIDELITY D2 (slice 5): and with links carried as links.
+        let ways = [(false, false), (true, false), (false, true)];
         for (name, filter) in every_filter() {
-            for include_symlinks in [false, true] {
+            for (include_symlinks, carrying_links) in ways {
                 for excluded in [None, Some(PathBuf::from("deep/l0/l1/l2"))] {
                     for holds in [2, 3, WALK_HOLDS] {
                         let enumerator = FileEnumerator::new(filter.clone_without_cache())
                             .include_symlinks(include_symlinks)
+                            .carrying_links(carrying_links)
                             .with_excluded_subtree(excluded.clone())
                             .holding_at_most(holds);
                         let by_path = walked(&enumerator, &root, true);
                         let held = walked(&enumerator, &root, false);
                         let case = format!(
-                            "{name}, links {include_symlinks}, left out {excluded:?}, holding {holds}"
+                            "{name}, links {include_symlinks}, carried {carrying_links}, left out \
+                             {excluded:?}, holding {holds}"
                         );
                         assert_eq!(held, by_path, "{case}");
                         let walked = by_path.unwrap_or_else(|ended| panic!("{case}: {ended:?}"));
@@ -2506,7 +2725,7 @@ pub(crate) mod walk_by_descriptor_tests {
                 }
             }
         }
-        assert_eq!(compared, every_filter().len() * 2 * 2 * 3);
+        assert_eq!(compared, every_filter().len() * ways.len() * 2 * 3);
 
         // A filesystem whose listings say no entry's kind: every entry is
         // looked at to know it, and the walk gives the same — save where
@@ -2514,17 +2733,18 @@ pub(crate) mod walk_by_descriptor_tests {
         // not meet (`half` left out of these walks; below).
         crate::held::NO_KIND_LISTED.with(|none| none.set(true));
         for (name, filter) in every_filter().into_iter().take(3) {
-            for include_symlinks in [false, true] {
+            for (include_symlinks, carrying_links) in ways {
                 let mut filter = filter.clone_without_cache();
                 filter.exclude_dirs.push("half".into());
                 let enumerator = FileEnumerator::new(filter)
                     .include_symlinks(include_symlinks)
+                    .carrying_links(carrying_links)
                     .holding_at_most(3);
                 let by_path = walked(&enumerator, &root, true);
                 let held = walked(&enumerator, &root, false);
                 assert_eq!(
                     held, by_path,
-                    "no kind listed: {name}, links {include_symlinks}"
+                    "no kind listed: {name}, links {include_symlinks}, carried {carrying_links}"
                 );
             }
         }
@@ -3157,5 +3377,246 @@ pub(crate) mod walk_by_descriptor_tests {
                 "holding {holds}: none held after the walk"
             );
         }
+    }
+
+    /// A source `tree` beside `outside` (a directory holding a file), with
+    /// links of every sort: to a file, to a directory, nowhere, out by an
+    /// absolute target and by a relative one, out and back in by `..`, from a
+    /// directory below the root to a file at it, a target that is no text,
+    /// and a name that is no text.
+    fn links_tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (root, outside) = (base.join("tree"), base.join("outside"));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        write(&root.join("a.txt"), 5);
+        write(&outside.join("secret.txt"), 6);
+        symlink("a.txt", root.join("to-file")).unwrap();
+        symlink("sub", root.join("to-dir")).unwrap();
+        symlink("nothing-here", root.join("dangling")).unwrap();
+        symlink(&outside, root.join("out-absolute")).unwrap();
+        symlink("../outside", root.join("out-relative")).unwrap();
+        symlink("../tree/sub", root.join("out-and-in")).unwrap();
+        symlink("../a.txt", root.join("sub/up")).unwrap();
+        symlink(OsStr::from_bytes(b"t\xff\xfe"), root.join("raw-target")).unwrap();
+        symlink("a.txt", root.join(OsStr::from_bytes(b"raw-\xffname"))).unwrap();
+        (tmp, root, outside)
+    }
+
+    /// The links a walk gave, by name: what each holds and what it leads to.
+    fn links_of(walked: &Walked) -> Vec<(PathBuf, String)> {
+        walked
+            .entries
+            .iter()
+            .filter(|entry| entry.2.starts_with("carried link"))
+            .map(|entry| (entry.1.clone(), entry.2.clone()))
+            .collect()
+    }
+
+    /// TREE_FIDELITY D1, D2 (slice 5): a walk that carries links gives each
+    /// link below its root as the link it is — never followed, never
+    /// entered — holding its target's BYTES as the system gave them, a name
+    /// and a target that are no text among them; and says it leads to a
+    /// directory, or to what is no directory, only where it resolves beneath
+    /// the root: nowhere, out (absolutely or relatively), and out and back in,
+    /// it is not known. Both walks give the same.
+    #[test]
+    fn a_walk_that_carries_links_gives_each_holding_its_target_bytes() {
+        use crate::generated::LinkPointsTo as To;
+        let (_tmp, root, _outside) = links_tree();
+        let enumerator = FileEnumerator::new(FileFilter::default()).carrying_links(true);
+        let held = walked(&enumerator, &root, false).unwrap();
+        let by_path = walked(&enumerator, &root, true).unwrap();
+        assert_eq!(held, by_path, "both walks give the same");
+        let given = links_of(&held);
+        let expect = |name: &[u8], target: &[u8], to: To| {
+            (
+                PathBuf::from(OsStr::from_bytes(name)),
+                format!("carried link {:?} {to:?}", target.to_vec()),
+            )
+        };
+        let mut wanted = vec![
+            expect(b"to-file", b"a.txt", To::NotADirectory),
+            expect(b"to-dir", b"sub", To::Directory),
+            expect(b"dangling", b"nothing-here", To::NotKnown),
+            expect(
+                b"out-absolute",
+                root.parent()
+                    .unwrap()
+                    .join("outside")
+                    .as_os_str()
+                    .as_bytes(),
+                To::NotKnown,
+            ),
+            expect(b"out-relative", b"../outside", To::NotKnown),
+            expect(b"out-and-in", b"../tree/sub", To::NotKnown),
+            expect(b"sub/up", b"../a.txt", To::NotADirectory),
+            expect(b"raw-target", b"t\xff\xfe", To::NotKnown),
+            expect(b"raw-\xffname", b"a.txt", To::NotADirectory),
+        ];
+        let mut given_sorted = given.clone();
+        given_sorted.sort();
+        wanted.sort();
+        if cfg!(not(target_os = "linux")) {
+            // No walk beneath the root by the kernel: never known.
+            for (_, said) in &mut wanted {
+                *said = said
+                    .replace("NotADirectory", "NotKnown")
+                    .replace("Directory", "NotKnown");
+            }
+        }
+        assert_eq!(given_sorted, wanted, "every link, as it holds");
+        // Nothing beneath a link is walked: `to-dir/…` and `out-*/…` are not
+        // given.
+        for entry in &held.entries {
+            let rel = entry.1.to_string_lossy().into_owned();
+            let through = ["to-dir/", "out-absolute/", "out-relative/", "out-and-in/"]
+                .iter()
+                .any(|link| rel.starts_with(link));
+            assert!(!through, "nothing through a link: {rel}");
+        }
+        assert!(held.passed_over.is_empty(), "none is not carried");
+
+        // Taken or left by its name as a file is; sizes and ages take none.
+        let mut excluding = FileFilter::default();
+        excluding.exclude_files = vec!["to-*".into(), "*.txt".into()];
+        let left = walked(
+            &FileEnumerator::new(excluding).carrying_links(true),
+            &root,
+            false,
+        )
+        .unwrap();
+        let names: Vec<PathBuf> = links_of(&left).into_iter().map(|link| link.0).collect();
+        assert!(!names.contains(&PathBuf::from("to-file")), "{names:?}");
+        assert!(names.contains(&PathBuf::from("dangling")), "{names:?}");
+        let mut sized = FileFilter::default();
+        sized.min_size = Some(1 << 20);
+        sized.max_age = Some(std::time::Duration::from_secs(1));
+        sized.reference_time = Some(SystemTime::now() + std::time::Duration::from_secs(86_400));
+        let kept = walked(
+            &FileEnumerator::new(sized).carrying_links(true),
+            &root,
+            false,
+        )
+        .unwrap();
+        assert_eq!(links_of(&kept).len(), 9, "sizes and ages take no link");
+        let mut including = FileFilter::default();
+        including.include_files = vec!["dangl*".into()];
+        let only = walked(
+            &FileEnumerator::new(including).carrying_links(true),
+            &root,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            links_of(&only)
+                .into_iter()
+                .map(|link| link.0)
+                .collect::<Vec<_>>(),
+            vec![PathBuf::from("dangling")],
+            "an include takes a link by its name"
+        );
+        // A walk that does not carry links passes them over, as before.
+        let not = walked(&FileEnumerator::new(FileFilter::default()), &root, false).unwrap();
+        assert!(links_of(&not).is_empty());
+        assert_eq!(not.passed_over.len(), 9, "{:?}", not.passed_over);
+    }
+
+    /// TREE_FIDELITY D2 (slice 5): what a link holds is read in the directory
+    /// the walk holds — never by its path looked up again: that directory
+    /// exchanged for a link to another tree, holding a link of the same name
+    /// that holds another target, after the walk entered it and before the
+    /// link is read, the link's entry holds what the source's link holds.
+    #[test]
+    fn a_links_directory_exchanged_before_it_is_read_does_not_lead_the_read_away() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (root, other, aside) = (base.join("tree"), base.join("other"), base.join("aside"));
+        std::fs::create_dir_all(root.join("d")).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        symlink("inside", root.join("d/l")).unwrap();
+        symlink("OUTSIDE", other.join("l")).unwrap();
+        let (at, dir, to) = (root.join("d/l"), root.join("d"), other.clone());
+        let once = std::sync::Once::new();
+        BEFORE_A_LINK_IS_READ.lock().unwrap().push((
+            at.clone(),
+            Arc::new(move |_: &Path| {
+                once.call_once(|| {
+                    std::fs::rename(&dir, &aside).expect("move the directory aside");
+                    symlink(&to, &dir).expect("a link in its place");
+                });
+            }),
+        ));
+        let given = walked(
+            &FileEnumerator::new(FileFilter::default()).carrying_links(true),
+            &root,
+            false,
+        );
+        BEFORE_A_LINK_IS_READ
+            .lock()
+            .unwrap()
+            .retain(|(hooked, _)| hooked != &at);
+        let given = given.unwrap();
+        let links = links_of(&given);
+        assert_eq!(links.len(), 1, "{links:?}");
+        assert_eq!(links[0].0, PathBuf::from("d/l"));
+        assert!(
+            links[0]
+                .1
+                .starts_with(&format!("carried link {:?}", b"inside".to_vec())),
+            "the link read where the walk held its directory: {links:?}"
+        );
+    }
+
+    /// TREE_FIDELITY D2 (slice 5), the race at the source the other way: a
+    /// link the walk looked at, exchanged for a file before what it holds is
+    /// read, is that entry's failure — said as an entry the walk could not
+    /// read — never a link that holds nothing, and never the file now at its
+    /// name. (A file exchanged for a link after its look fails at its read:
+    /// `source::scan_opens_tests::a_file_exchanged_for_a_link_before_the_probe_fails_as_that_file`.)
+    #[test]
+    fn a_link_exchanged_for_a_file_before_it_is_read_is_its_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap().join("tree");
+        std::fs::create_dir_all(&root).unwrap();
+        symlink("somewhere", root.join("l")).unwrap();
+        write(&root.join("a.txt"), 1);
+        let at = root.join("l");
+        let hooked = at.clone();
+        let once = std::sync::Once::new();
+        BEFORE_A_LINK_IS_READ.lock().unwrap().push((
+            at.clone(),
+            Arc::new(move |_: &Path| {
+                once.call_once(|| {
+                    std::fs::remove_file(&hooked).expect("the link goes");
+                    std::fs::write(&hooked, b"SECRET").expect("a file in its place");
+                });
+            }),
+        ));
+        let given = walked(
+            &FileEnumerator::new(FileFilter::default()).carrying_links(true),
+            &root,
+            false,
+        );
+        BEFORE_A_LINK_IS_READ
+            .lock()
+            .unwrap()
+            .retain(|(hooked, _)| hooked != &at);
+        let given = given.unwrap();
+        assert!(
+            given.entries.iter().all(|entry| entry.1 != Path::new("l")),
+            "neither a link nor a file is given for it: {:?}",
+            given.entries
+        );
+        assert!(
+            given
+                .errors
+                .iter()
+                .any(|error| error.3.as_deref() == Some(Path::new("l")) && error.5),
+            "its failure, as an entry the walk could not read: {:?}",
+            given.errors
+        );
+        assert_eq!(given.names(), [PathBuf::from("a.txt")]);
     }
 }

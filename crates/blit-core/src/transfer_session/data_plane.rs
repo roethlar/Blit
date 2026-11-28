@@ -4379,7 +4379,7 @@ mod tests {
         let mut need_batch_seq = 0;
         let mut resume_windows = std::collections::HashMap::new();
         let mut failures = crate::remote::transfer::SinkOutcome::default();
-        let mut directories = Vec::new();
+        let mut directories = crate::transfer_session::ToMake::default();
         let ask = super::super::diff_chunk_and_send_needs(
             &mut transport,
             &sink,

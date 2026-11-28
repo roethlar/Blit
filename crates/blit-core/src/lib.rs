@@ -26,6 +26,7 @@ pub mod fs_enum;
 pub(crate) mod held;
 pub mod job_log;
 pub mod job_record;
+pub mod link;
 pub mod listing;
 pub mod manifest;
 pub mod mdns;

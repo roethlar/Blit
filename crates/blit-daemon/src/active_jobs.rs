@@ -274,6 +274,10 @@ pub struct TransferRecord {
     /// zero.
     #[serde(default)]
     pub directories_made: u64,
+    /// TREE_FIDELITY D9 (slice 5): the links the job's destination made,
+    /// from its summary. A record from before this field reads as zero.
+    #[serde(default)]
+    pub links_made: u64,
     /// TREE_FIDELITY D9 (slice 4): what the job's source did not carry, by
     /// kind, from its summary. A record from before this field reads as
     /// none.
@@ -321,6 +325,9 @@ struct JobProgressCounters {
     /// TREE_FIDELITY D9 (slice 3): directories the destination made, from
     /// the summary.
     directories_made: AtomicU64,
+    /// TREE_FIDELITY D9 (slice 5): links the destination made, from the
+    /// summary.
+    links_made: AtomicU64,
     /// TREE_FIDELITY D9 (slice 4): what the source did not carry, by kind,
     /// from the summary.
     not_carried: Mutex<NotCarriedCounts>,
@@ -342,6 +349,9 @@ pub struct JobProgressSnapshot {
     /// TREE_FIDELITY D9 (slice 3): directories the destination made, from
     /// the summary.
     pub directories_made: u64,
+    /// TREE_FIDELITY D9 (slice 5): links the destination made, from the
+    /// summary.
+    pub links_made: u64,
     /// TREE_FIDELITY D9 (slice 4): what the source did not carry, by kind,
     /// from the summary.
     pub not_carried: NotCarriedCounts,
@@ -486,6 +496,14 @@ impl ActiveJobProgress {
             .store(directories_made, Ordering::Relaxed);
     }
 
+    /// TREE_FIDELITY D9 (slice 5): the links the job's destination made,
+    /// from its summary.
+    pub fn note_links_made(&self, links_made: u64) {
+        self.counters
+            .links_made
+            .store(links_made, Ordering::Relaxed);
+    }
+
     /// TREE_FIDELITY D9 (slice 4): what the job's source did not carry, by
     /// kind, from its summary.
     pub fn note_not_carried(&self, not_carried: &[blit_core::generated::NotCarriedCount]) {
@@ -517,6 +535,7 @@ fn progress_snapshot(counters: &JobProgressCounters) -> JobProgressSnapshot {
         files_failed: counters.files_failed.load(Ordering::Relaxed),
         entries_deleted: counters.entries_deleted.load(Ordering::Relaxed),
         directories_made: counters.directories_made.load(Ordering::Relaxed),
+        links_made: counters.links_made.load(Ordering::Relaxed),
         not_carried: *counters
             .not_carried
             .lock()
@@ -1401,6 +1420,7 @@ fn build_record(
         entries_deleted: progress.entries_deleted,
         cancelled,
         directories_made: progress.directories_made,
+        links_made: progress.links_made,
         not_carried: progress.not_carried,
     }
 }
@@ -1823,6 +1843,7 @@ mod tests {
             entries_deleted: 0,
             cancelled: false,
             directories_made: 0,
+            links_made: 0,
             not_carried: Default::default(),
         }
     }

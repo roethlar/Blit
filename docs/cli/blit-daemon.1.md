@@ -172,8 +172,9 @@ on.
   transfer; `[jobs] keep` of them), `perf_local.jsonl` (the daemon's
   performance history), `perf_seeds.json` (what its planner learned, as
   `blit(1)` FILES says), `recents.jsonl` (the recent transfers that `blit
-  jobs list HOST` shows, kept across restarts, each with the directories its
-  destination made and how many entries its source did not carry, by kind)
+  jobs list HOST` shows, kept across restarts, each with the directories and
+  the links its destination made and how many entries its source did not
+  carry, by kind)
   and `machine-id`. A
   `recents.jsonl` an earlier blit kept in the configuration directory is
   not read.

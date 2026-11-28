@@ -471,6 +471,12 @@ impl RunTag {
     }
 }
 
+/// Whether a count is none — not written then, so a log of a run with none
+/// reads as it did before the count was kept.
+pub(crate) fn is_zero(count: &u64) -> bool {
+    *count == 0
+}
+
 /// `summary`'s fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -479,6 +485,10 @@ pub struct Summary {
     /// TREE_FIDELITY D9 (slice 3): the directories the destination made. A
     /// log from a blit before the field reads as zero.
     pub directories_made: u64,
+    /// TREE_FIDELITY D9 (slice 5): the links the destination made. A log
+    /// from a blit before the field reads as zero.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub links_made: u64,
     pub files_deleted: u64,
     pub files_failed: u64,
     pub bytes_copied: u64,
@@ -2711,6 +2721,7 @@ mod tests {
                 elapsed_ms: 10,
                 all_events_logged: true,
                 directories_made: 0,
+                links_made: 0,
                 not_carried: Default::default(),
             }),
             EventBody::Phase {
@@ -3627,6 +3638,7 @@ mod tests {
                 elapsed_ms: 1500,
                 all_events_logged: true,
                 directories_made: 0,
+                links_made: 0,
                 not_carried: Default::default(),
             })),
             "summary  2 copied (2.00 KiB), 1 deleted, 0 failed, in 1.5s"

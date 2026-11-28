@@ -78,26 +78,36 @@ pub(crate) fn failure_block(files_failed: u64, failures: &[FileFailure]) -> Opti
 pub(crate) struct Failed {
     pub total: u64,
     pub directories: Option<u64>,
+    /// TREE_FIDELITY D9 (slice 5): and how many are links — `None` where
+    /// the set cannot say it of every one, as `directories`.
+    pub links: Option<u64>,
 }
 
 impl Failed {
-    /// `total` failures, none of them a directory.
+    /// `total` failures, none of them a directory or a link.
     #[cfg(test)]
     pub(crate) fn files(total: u64) -> Self {
         Self {
             total,
             directories: Some(0),
+            links: Some(0),
         }
     }
 
     /// `total` failures, as a summary's exact failed-path set gives them:
-    /// `paths` of them named, `directory` marking which are a directory's
-    /// entry (none, or one mark for each), `truncated` where the set was cut.
-    pub(crate) fn of(total: u64, paths: usize, directory: &[bool], truncated: bool) -> Self {
+    /// `paths` of them named, `kinds` saying what each is the entry of
+    /// (`TransferSummary.failed_paths_kind`: none, or one for each),
+    /// `truncated` where the set was cut.
+    pub(crate) fn of(total: u64, paths: usize, kinds: &[i32], truncated: bool) -> Self {
+        use blit_core::generated::ManifestEntryKind;
         let whole = !truncated && paths as u64 == total;
+        let count = |kind: ManifestEntryKind| {
+            whole.then(|| kinds.iter().filter(|mark| **mark == kind as i32).count() as u64)
+        };
         Self {
             total,
-            directories: whole.then(|| directory.iter().filter(|mark| **mark).count() as u64),
+            directories: count(ManifestEntryKind::Directory),
+            links: count(ManifestEntryKind::Link),
         }
     }
 
@@ -110,11 +120,35 @@ impl Failed {
                 format!("{count} directories")
             }
         };
-        let what = match self.directories {
-            Some(0) => format!("{} file(s)", self.total),
-            Some(dirs) if dirs >= self.total => directories(dirs),
-            Some(dirs) => format!("{} file(s) and {}", self.total - dirs, directories(dirs)),
-            None => format!("{} entries", self.total),
+        let links = |count: u64| {
+            if count == 1 {
+                "1 link".to_string()
+            } else {
+                format!("{count} links")
+            }
+        };
+        let what = match (self.directories, self.links) {
+            (Some(dirs), Some(made)) => {
+                let files = self.total.saturating_sub(dirs).saturating_sub(made);
+                let mut parts = Vec::new();
+                if files > 0 || (dirs == 0 && made == 0) {
+                    parts.push(format!("{files} file(s)"));
+                }
+                if dirs > 0 {
+                    parts.push(directories(dirs));
+                }
+                if made > 0 {
+                    parts.push(links(made));
+                }
+                match parts.split_last() {
+                    Some((last, rest)) if !rest.is_empty() => {
+                        format!("{} and {last}", rest.join(", "))
+                    }
+                    Some((last, _)) => last.clone(),
+                    None => format!("{} entries", self.total),
+                }
+            }
+            _ => format!("{} entries", self.total),
         };
         if dry_run {
             format!("{what} would not be copied:")
@@ -207,11 +241,11 @@ fn failure_block_of(
     let header = failed.header(dry_run);
     let mut block = palette.paint(Role::Failure, &header);
     for failure in failures {
-        let directory = if failure.entry_kind == blit_core::generated::ManifestEntryKind::Directory
-        {
-            " (directory)"
-        } else {
-            ""
+        // slice 5: and a link said as a link, from its kind.
+        let directory = match failure.entry_kind {
+            blit_core::generated::ManifestEntryKind::Directory => " (directory)",
+            blit_core::generated::ManifestEntryKind::Link => " (link)",
+            blit_core::generated::ManifestEntryKind::File => "",
         };
         block.push_str(&format!(
             "\n  {}{directory}: {}",
@@ -342,6 +376,14 @@ pub(crate) fn failures_json(failures: &[FileFailure]) -> Value {
                 if failure.entry_kind == blit_core::generated::ManifestEntryKind::Directory {
                     entry["directory"] = json!(true);
                 }
+                // TREE_FIDELITY D5, D9 (slice 5): and a link's says it is one,
+                // and, where the reason is the link's own, what kind it is.
+                if failure.entry_kind == blit_core::generated::ManifestEntryKind::Link {
+                    entry["link"] = json!(true);
+                    if let Some(word) = blit_core::link::failure_word(failure.link_failure) {
+                        entry["link_failure"] = json!(word);
+                    }
+                }
                 entry
             })
             .collect(),
@@ -384,6 +426,7 @@ mod tests {
             unread: false,
             same_file_as: None,
             entry_kind: Default::default(),
+            link_failure: blit_core::generated::LinkFailure::None,
         }
     }
 
@@ -670,6 +713,9 @@ mod tests {
     /// alike.
     #[test]
     fn entries_are_said_as_what_they_are() {
+        const FILE: i32 = blit_core::generated::ManifestEntryKind::File as i32;
+        const DIR: i32 = blit_core::generated::ManifestEntryKind::Directory as i32;
+        const LINK: i32 = blit_core::generated::ManifestEntryKind::Link as i32;
         let directory = FileFailure {
             entry_kind: blit_core::generated::ManifestEntryKind::Directory,
             ..failure("photos", "a file stands in its place")
@@ -686,7 +732,7 @@ mod tests {
             )
             .expect("block")
         };
-        let both = block(Failed::of(2, 2, &[true, false], false), false);
+        let both = block(Failed::of(2, 2, &[DIR, FILE], false), false);
         assert!(
             both.starts_with("1 file(s) and 1 directory did not land at the destination:"),
             "{both}"
@@ -696,7 +742,7 @@ mod tests {
             "{both}"
         );
         assert!(both.contains("\n  a.txt: denied"), "{both}");
-        let dirs = block(Failed::of(2, 2, &[true, true], false), false);
+        let dirs = block(Failed::of(2, 2, &[DIR, DIR], false), false);
         assert!(
             dirs.starts_with("2 directories did not land at the destination:"),
             "{dirs}"
@@ -706,17 +752,45 @@ mod tests {
             files.starts_with("2 file(s) did not land at the destination:"),
             "{files}"
         );
-        let cut = block(Failed::of(70, 40, &[true], true), false);
+        let cut = block(Failed::of(70, 40, &[DIR], true), false);
         assert!(
             cut.starts_with("70 entries did not land at the destination:"),
             "{cut}"
         );
-        let unnamed = block(Failed::of(3, 2, &[true, false], false), false);
+        let unnamed = block(Failed::of(3, 2, &[DIR, FILE], false), false);
         assert!(unnamed.starts_with("3 entries did not land"), "{unnamed}");
-        let dry = block(Failed::of(2, 2, &[true, false], false), true);
+        let dry = block(Failed::of(2, 2, &[DIR, FILE], false), true);
         assert!(
             dry.starts_with("1 file(s) and 1 directory would not be copied:"),
             "{dry}"
+        );
+        // TREE_FIDELITY D9 (slice 5): a link is said as a link, by its kind.
+        let link = FileFailure {
+            entry_kind: blit_core::generated::ManifestEntryKind::Link,
+            ..failure("latest", "the link is not made")
+        };
+        let kinds = failure_block_of(
+            false,
+            Failed::of(3, 3, &[DIR, FILE, LINK], false),
+            &[directory.clone(), failure("a.txt", "denied"), link.clone()],
+            0,
+            Clashes::default(),
+            Palette::disabled(),
+            None,
+        )
+        .expect("block");
+        assert!(
+            kinds.starts_with("1 file(s), 1 directory and 1 link did not land at the destination:"),
+            "{kinds}"
+        );
+        assert!(
+            kinds.contains("\n  latest (link): the link is not made"),
+            "{kinds}"
+        );
+        let links = block(Failed::of(2, 2, &[LINK, LINK], false), false);
+        assert!(
+            links.starts_with("2 links did not land at the destination:"),
+            "{links}"
         );
     }
 

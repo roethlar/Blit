@@ -21,7 +21,7 @@ cr-ssc2-2): `PreparedPayload::TarShard` gained `skipped` and
 `files_from_unnamed`; `client::connect_with_timeout` and
 `connect_transfer_client` return a `BlitClient<client::BlitChannel>`
 (the channel behind `client::BoundedResponses`). The wire
-protocol is contract 40: a peer on any other contract version (every 0.1.x
+protocol is contract 41: a peer on any other contract version (every 0.1.x
 release) is refused at session open, by design; two 1.0.0 builds from any
 channel talk to each other.
 
@@ -717,8 +717,9 @@ it.
   every route, a dry run too; `move` keeps its own (1). The run's record,
   `blit jobs` and a daemon's record tell the run as its exit status does
   (`failed`, with what was not carried as its detail); the log of the run
-  names every one. Until links are carried a symbolic link is one of them;
-  on Windows a junction is read as a link.
+  names every one. A symbolic link was one of them until links were
+  carried (the next section); from a Windows source it still is, and a
+  junction is read as a link.
 - `mirror` never deletes what stands at such a name, under either delete
   scope — with everything in it and every directory on the way to it, in the
   spelling a disk that ignores case stores it under. Every name travels to
@@ -736,7 +737,8 @@ it.
 - `blit jobs retry` of a run that failed nothing and left what it did not
   carry says so, and that a retry cannot carry it (exit 0); `blit jobs
   watch` of such a job exits 1.
-- A `--files-from` line naming a link, a FIFO, a socket or a device is said
+- A `--files-from` line naming a FIFO, a socket or a device (and, until
+  links were carried, a link) is said
   once, as not carried — it was reported as a file "missing at retry", and
   retried; and a file that failed and became one before its retry is not
   carried, no longer "missing".
@@ -759,6 +761,40 @@ it.
   `job_log::Outcome::of_an_ended_run`, `RunLog::noted_not_carried`,
   `faulted_path::DestinationNotMade`, the session code
   `DESTINATION_NOT_MADE`, `TransferComplete.not_carried`.
+
+### Links are carried as links
+
+A symbolic link below the source was not carried: neither the link nor what
+it points to arrived, and since the section above the run said so and ended
+with exit status 2.
+
+- A link is now an entry of its own: made again at the destination holding
+  the target the source's holds, byte for byte, never followed and never
+  entered — a link out of the tree and one that points to nothing as they
+  are. It is taken or left by its name; a directory holding only a link is
+  carried; a `--files-from` line naming a link takes the link. Nothing of a
+  run is written through a link the run carries: links are made once every
+  file has landed.
+- Links made are counted everywhere — `Links made: N`, `links_made` with
+  `--json`, the run's log and record, `blit jobs`, a daemon's record; a dry
+  run says how many it would make.
+- Links are made on Linux destinations only for now. A Windows or macOS
+  destination, and a filesystem that makes no links, says each link it does
+  not make — `links are not carried to this system yet` — as a link that did
+  not land, exit status 2; a failed link is retried as the link it is. A
+  Windows source does not send its links yet (there they are still counted
+  as not carried).
+- **Both ends must be this build or later.** The wire contract is 41 and
+  the daemon-to-daemon request is version 21: an older or newer peer is
+  refused before anything changes.
+- For a program built on `blit-core`: the new module `link`;
+  `ManifestEntryKind::Link`, `FileHeader.link` (`LinkTarget`, `LinkFamily`,
+  `LinkPointsTo`), `FileFailure.link_failure` (`LinkFailure`) on the wire;
+  `failed_paths_kind` REPLACES `failed_paths_directory` on `TransferSummary`
+  and `DelegatedPullSummary` (the same field numbers and encoding: a
+  directory is 1 as `true` was, a link 2); `links_made` on the summaries,
+  `TransferRecord`, `TransferComplete`, `RunTotals`, `RunRecord` and
+  `job_log::Summary`; `EntryKind::Link`; `TransferSink::make_links`.
 
 ### Fixes
 

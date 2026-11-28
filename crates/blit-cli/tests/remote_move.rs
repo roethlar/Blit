@@ -542,9 +542,23 @@ fn a_move_removes_what_it_sent_and_leaves_what_it_did_not() {
 
         let (code, said) = blit(&ctx, &["move", "-y", &format!("{host}/{typed}"), &to]);
         let what = format!("move {typed} -> {to}\nexit {code:?}\n{said}");
+        // TREE_FIDELITY D0, D12 (slice 5): a macOS destination makes no link
+        // yet — the link's delivery fails — and nothing is removed while any
+        // delivery has failed.
+        if cfg!(target_os = "macos") {
+            assert_ne!(code, Some(0), "{what}");
+            assert!(
+                incoming.join("file.txt").exists(),
+                "nothing removed\n{what}"
+            );
+            assert!(incoming.join("link").is_symlink(), "{what}");
+            fs::remove_dir_all(&incoming).expect("for the next");
+            let _ = fs::remove_dir_all(lands);
+            continue;
+        }
         assert_eq!(code, Some(1), "the move is not complete\n{what}");
         assert!(
-            said.contains("link': it is a symbolic link, which a move does not carry"),
+            said.contains(&format!("link': {LINK_STAYS}")),
             "and says what stayed, and why\n{what}"
         );
         // What was sent is at the destination, and gone from the source
@@ -565,9 +579,11 @@ fn a_move_removes_what_it_sent_and_leaves_what_it_did_not() {
         );
         // What was not is where it was — and nowhere else.
         assert!(incoming.join("link").is_symlink(), "the link stays\n{what}");
-        assert!(
-            fs::symlink_metadata(lands.join("link")).is_err(),
-            "no transfer carried it\n{what}"
+        // TREE_FIDELITY slice 5: the move carries it, as the link it is.
+        assert_eq!(
+            fs::read_link(lands.join("link")).expect("carried"),
+            std::path::Path::new("file.txt"),
+            "carried as a link\n{what}"
         );
         assert!(
             !incoming.join("sub").exists() && lands.join("sub/empty").is_dir(),
@@ -819,7 +835,7 @@ fn a_move_from_a_read_only_module_is_refused_before_copying() {
 const NOT_CARRIED: &str = "it is a directory the move did not carry";
 
 /// What a move says of a link it leaves (`blit_core::moved::A_LINK_STAYS`).
-const LINK_STAYS: &str = "it is a symbolic link, which a move does not carry";
+const LINK_STAYS: &str = blit_core::moved::A_LINK_STAYS;
 
 /// cr-r46-1, on every route with a daemon in it: from a daemon to this
 /// machine, between two daemons, and from this machine to a daemon. The
@@ -964,6 +980,17 @@ fn a_move_that_leaves_an_entry_reports_what_it_moved_on_every_route() {
                 "{route} ({case}): move {from} -> {to}\nexit {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
                 output.status.code()
             );
+            // TREE_FIDELITY D0, D12 (slice 5): a macOS destination makes no
+            // link yet — the link's delivery fails — and nothing is removed
+            // while any delivery has failed.
+            if cfg!(target_os = "macos") {
+                assert_ne!(output.status.code(), Some(0), "{what}");
+                assert!(
+                    source.join("full/f.txt").exists(),
+                    "nothing removed\n{what}"
+                );
+                continue;
+            }
             assert_eq!(output.status.code(), Some(1), "as it was\n{what}");
             assert_eq!(
                 fs::read_to_string(lands.join("full/f.txt")).unwrap(),
@@ -1044,6 +1071,14 @@ fn a_move_to_a_daemon_removes_what_it_sent_and_leaves_what_it_did_not() {
         "hello",
         "{what}"
     );
+    // TREE_FIDELITY D0, D12 (slice 5): a macOS destination makes no link yet
+    // — each link's delivery fails — and nothing is removed while any
+    // delivery has failed.
+    if cfg!(target_os = "macos") && !links.is_empty() {
+        assert_ne!(code, Some(0), "{what}");
+        assert!(src.join("a.txt").exists(), "nothing removed\n{what}");
+        return;
+    }
     assert!(!src.join("a.txt").exists(), "what was sent is gone\n{what}");
     assert_eq!(code, Some(1), "the move is not complete\n{what}");
     // TREE_FIDELITY D11 (slice 3): the empty directory is carried, and
@@ -1056,7 +1091,7 @@ fn a_move_to_a_daemon_removes_what_it_sent_and_leaves_what_it_did_not() {
     for (name, target) in &links {
         assert!(
             said.contains(&format!(
-                "cannot remove '{}': it is a symbolic link, which a move does not carry",
+                "cannot remove '{}': {LINK_STAYS}",
                 entry_below(&typed, name).display()
             )),
             "{name} is named, and why it stays\n{what}"
@@ -1066,10 +1101,20 @@ fn a_move_to_a_daemon_removes_what_it_sent_and_leaves_what_it_did_not() {
             std::path::Path::new(target),
             "{name} holds what it held\n{what}"
         );
-        assert!(
-            fs::symlink_metadata(lands.join(name)).is_err(),
-            "no transfer carried {name}\n{what}"
-        );
+        // TREE_FIDELITY slice 5: the move carries it, as the link it is —
+        // from a Unix source; a Windows one carries none yet.
+        if cfg!(unix) {
+            assert_eq!(
+                fs::read_link(lands.join(name)).expect("carried"),
+                std::path::Path::new(target),
+                "{name} is carried as a link\n{what}"
+            );
+        } else {
+            assert!(
+                fs::symlink_metadata(lands.join(name)).is_err(),
+                "no transfer carried {name}\n{what}"
+            );
+        }
     }
     assert!(
         src.join("onlylinks").is_dir(),

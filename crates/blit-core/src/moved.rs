@@ -926,7 +926,15 @@ pub fn held(tickets: &[Vec<u8>]) -> Option<Vec<Arc<Closed>>> {
         .collect()
 }
 
+/// Why a move's removal leaves a symbolic link where it is. TREE_FIDELITY
+/// slice 5: a Unix source carries its links — the move makes each at the
+/// destination — and its account does not hold them yet; a Windows source
+/// does not carry them yet.
+#[cfg(unix)]
+pub const A_LINK_STAYS: &str =
+    "it is a symbolic link: a move copies it, and leaves it at the source";
 /// Why a move's removal leaves a symbolic link where it is.
+#[cfg(not(unix))]
 pub const A_LINK_STAYS: &str = "it is a symbolic link, which a move does not carry";
 /// Why it leaves what is neither a file, a directory nor a link: a FIFO,
 /// a socket, a device.

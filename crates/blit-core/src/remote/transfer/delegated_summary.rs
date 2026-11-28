@@ -74,7 +74,7 @@ pub fn delegated_summary_from_session(
         // cr-r49-1: and which of them the source's scan could not read.
         failed_paths_unread: summary.failed_paths_unread.clone(),
         // TREE_FIDELITY D7 (slice 3): and which of them are a directory's.
-        failed_paths_directory: summary.failed_paths_directory.clone(),
+        failed_paths_kind: summary.failed_paths_kind.clone(),
         // TRANSFER_RULINGS T2: every clash, as the destination carried it.
         clashes: summary.clashes.clone(),
         clashes_truncated: summary.clashes_truncated,
@@ -90,6 +90,8 @@ pub fn delegated_summary_from_session(
         not_carried: summary.not_carried.clone(),
         not_carried_named: summary.not_carried_named.clone(),
         not_carried_named_truncated: summary.not_carried_named_truncated,
+        // TREE_FIDELITY D9 (slice 5): the links it made.
+        links_made: summary.links_made,
     }
 }
 
@@ -145,10 +147,11 @@ mod tests {
             failed_paths_place: Vec::new(),
             directories_made: 0,
             source_empty: false,
-            failed_paths_directory: Vec::new(),
+            failed_paths_kind: Vec::new(),
             not_carried: Vec::new(),
             not_carried_named: Vec::new(),
             not_carried_named_truncated: false,
+            links_made: 0,
         }
     }
 
@@ -341,8 +344,7 @@ mod tests {
         let (failed_paths, failed_paths_raw, failed_paths_truncated) =
             contained.wire_failed_identities();
         let failed_paths_unread = contained.wire_failed_unread(&failed_paths, &failed_paths_raw);
-        let failed_paths_directory =
-            contained.wire_failed_directories(&failed_paths, &failed_paths_raw);
+        let failed_paths_kind = contained.wire_failed_kinds(&failed_paths, &failed_paths_raw);
         let failures = contained.wire_failures_linked(&failed_paths, &failed_paths_raw);
         let (left_in_place, left_in_place_raw, left_in_place_truncated) =
             contained.wire_left_account(&failures);
@@ -433,10 +435,11 @@ mod tests {
             removed_incomplete_raw,
             directories_made: u64::MAX,
             source_empty: true,
-            failed_paths_directory,
+            failed_paths_kind,
             not_carried: not_carried_counts,
             not_carried_named,
             not_carried_named_truncated,
+            links_made: 0,
         };
         // Each list really is at its ceiling: cut by its own bound.
         assert!(summary.failed_paths_truncated, "the failed paths are cut");
@@ -445,10 +448,7 @@ mod tests {
             summary.failed_paths_unread.len(),
             summary.failed_paths.len()
         );
-        assert_eq!(
-            summary.failed_paths_directory.len(),
-            summary.failed_paths.len()
-        );
+        assert_eq!(summary.failed_paths_kind.len(), summary.failed_paths.len());
         assert!(
             summary.failures.len() < crate::remote::transfer::MAX_REPORTED_FILE_FAILURES,
             "the report is cut by its bytes"
@@ -509,7 +509,7 @@ mod tests {
                 ..TransferSummary::default()
             }),
             part(TransferSummary {
-                failed_paths_directory: summary.failed_paths_directory.clone(),
+                failed_paths_kind: summary.failed_paths_kind.clone(),
                 ..TransferSummary::default()
             }),
             part(TransferSummary {

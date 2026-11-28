@@ -209,6 +209,7 @@ mod tests {
             unread: false,
             same_file_as: None,
             entry_kind: Default::default(),
+            link_failure: crate::generated::LinkFailure::None,
         }
     }
 
@@ -320,6 +321,7 @@ mod tests {
             same_file_as: String::new(),
             same_file_as_raw: Vec::new(),
             entry_kind: Default::default(),
+            link_failure: crate::generated::LinkFailure::None as i32,
         }];
         let read_back = failures_from_wire(&wire);
         assert_eq!(read_back.len(), 1);

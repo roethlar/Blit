@@ -1277,6 +1277,7 @@ async fn skip_for_an_ungranted_path_is_a_violation() {
         same_file_as: String::new(),
         same_file_as_raw: Vec::new(),
         entry_kind: Default::default(),
+        link_failure: blit_core::generated::LinkFailure::None as i32,
     })))
     .await
     .unwrap();
@@ -1340,6 +1341,7 @@ async fn skip_for_a_granted_need_then_source_done_completes_with_the_failure_rep
         same_file_as: String::new(),
         same_file_as_raw: Vec::new(),
         entry_kind: Default::default(),
+        link_failure: blit_core::generated::LinkFailure::None as i32,
     })))
     .await
     .unwrap();

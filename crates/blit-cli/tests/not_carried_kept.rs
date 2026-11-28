@@ -36,7 +36,9 @@ fn not_run(guard: &str, route: rig::Route, case: &str, why: &str) {
 /// mirror keeps what stands at each name not carried, and every directory on
 /// the way to it, under either scope; removes what is in a kept directory
 /// that the source lacks, and the unrelated entry; keeps the excluded
-/// name's counterpart or removes it as its scope says; and exits 2.
+/// name's counterpart or removes it as its scope says; and exits 2. (Slice 5:
+/// the link is carried, and the directory at its name keeps it out — that
+/// entry fails, and what stands there is kept, as D7 says.)
 #[test]
 fn what_stands_at_a_name_not_carried_is_kept_under_either_scope_on_every_route() {
     for route in ROUTES {
@@ -70,7 +72,14 @@ fn what_stands_at_a_name_not_carried_is_kept_under_either_scope_on_every_route()
             let output = rig.run("mirror", &extra, &src_arg, &dst_arg);
             let what = format!("scope {scope:?}: {}", rig.said(&output));
             assert_eq!(output.status.code(), Some(EXIT_PARTIAL_FAILURE), "{what}");
-            assert_eq!(rig.json(&output)["not_carried"]["total"], 5, "{what}");
+            // TREE_FIDELITY slice 5: the link is carried — a directory stands
+            // at its name, so that entry fails, said as a link's, and what
+            // stands there is kept (D7); it is no longer one not carried.
+            let summary = rig.json(&output);
+            assert_eq!(summary["not_carried"]["total"], 4, "{what}");
+            assert_eq!(summary["files_failed"], 1, "{what}");
+            assert_eq!(summary["failures"][0]["relative_path"], "link", "{what}");
+            assert_eq!(summary["failures"][0]["link"], true, "{what}");
             let mut expected = vec![
                 "a.txt",
                 "link/",

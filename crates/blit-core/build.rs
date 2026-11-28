@@ -31,6 +31,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // And its closing summary, which carries every list of what failed,
         // comes once as well.
         .boxed(".blit.v2.TransferFrame.frame.summary")
+        // TREE_FIDELITY slice 5: what a link's entry holds rides boxed — every
+        // other entry, a file's, holds none, and a header is in every frame
+        // that names an entry (tests/stack_budget.rs).
+        .boxed(".blit.v2.FileHeader.link")
         .compile_protos(&[proto_file.as_path()], &[proto_dir.as_path()])?;
     Ok(())
 }

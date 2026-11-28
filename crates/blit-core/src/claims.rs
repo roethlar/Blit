@@ -432,11 +432,28 @@ pub struct DestinationClaims {
     /// and asked of a writer only while any is set.
     rules: Mutex<HashMap<EntryName, PlaceRule>>,
     any_rule: AtomicBool,
+    /// TREE_FIDELITY D5 (slice 5): the run found that its destination's
+    /// filesystem makes no links — asked once a run, by the first link it
+    /// would make: every later one fails in that kind, unasked.
+    links_refused: AtomicBool,
 }
 
 impl DestinationClaims {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// TREE_FIDELITY D5 (slice 5): whether the run has found that its
+    /// destination makes no links.
+    pub fn refuses_links(&self) -> bool {
+        self.links_refused
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The run has found that its destination makes no links.
+    pub fn note_links_refused(&self) {
+        self.links_refused
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Note that a session of the run is using them now.

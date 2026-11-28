@@ -5,7 +5,8 @@
 //!
 //! Before, everything the source's walk met that is no file and no
 //! directory — a link (until links are carried), a FIFO, a socket, a device
-//! — was passed over in silence, exit 0.
+//! — was passed over in silence, exit 0. Since slice 5 a link is carried as
+//! a link (`links_carried.rs`): the trees here hold none.
 #![cfg(unix)]
 
 mod common;
@@ -16,13 +17,12 @@ use std::path::Path;
 
 use rig::{entries_below, fifo, socket, Rig, EXIT_PARTIAL_FAILURE, ROUTES};
 
-/// A source holding a file, a FIFO, a socket, a link, and a directory that
-/// holds only a FIFO.
+/// A source holding a file, a FIFO, a socket, and a directory that holds
+/// only a FIFO. (TREE_FIDELITY slice 5: and no link, which is carried.)
 fn tree(src: &Path) {
     fs::write(src.join("kept.txt"), b"kept").unwrap();
     fifo(&src.join("pipe"));
     socket(&src.join("sock"));
-    std::os::unix::fs::symlink("kept.txt", src.join("link")).unwrap();
     fs::create_dir_all(src.join("only")).unwrap();
     fifo(&src.join("only/p"));
 }
@@ -45,8 +45,8 @@ fn named(summary: &serde_json::Value) -> Vec<(String, String)> {
     named
 }
 
-/// AC-7 (D9): a FIFO, a socket, a link and a FIFO in a directory of its own
-/// are not carried — counted by kind in `--json`, said in one line, each
+/// AC-7 (D9): a FIFO, a socket and a FIFO in a directory of its own are not
+/// carried — counted by kind in `--json`, said in one line, each
 /// named with `-v`, exit 2 — and everything else is copied; the directory
 /// holding only what is not carried is not made (D4). The run's record and
 /// the destination daemon's keep the counts, and the destination's log of
@@ -63,15 +63,13 @@ fn what_is_not_carried_is_counted_by_kind_said_and_exits_2_on_every_route() {
         assert_eq!(entries_below(&dst), ["kept.txt"], "{what}");
         assert_eq!(fs::read(dst.join("kept.txt")).unwrap(), b"kept");
         let summary = rig.json(&output);
-        assert_eq!(summary["not_carried"]["total"], 4, "{what}");
+        assert_eq!(summary["not_carried"]["total"], 3, "{what}");
         assert_eq!(summary["not_carried"]["by_kind"]["fifo"], 2, "{what}");
         assert_eq!(summary["not_carried"]["by_kind"]["socket"], 1, "{what}");
-        assert_eq!(summary["not_carried"]["by_kind"]["link"], 1, "{what}");
         assert_eq!(summary["not_carried"]["truncated"], false, "{what}");
         assert_eq!(
             named(&summary),
             [
-                ("link".to_string(), "link".to_string()),
                 ("only/p".to_string(), "fifo".to_string()),
                 ("pipe".to_string(), "fifo".to_string()),
                 ("sock".to_string(), "socket".to_string()),
@@ -91,15 +89,11 @@ fn what_is_not_carried_is_counted_by_kind_said_and_exits_2_on_every_route() {
             record["not_carried"]["socket"], 1,
             "the run's record: {record}"
         );
-        assert_eq!(
-            record["not_carried"]["link"], 1,
-            "the run's record: {record}"
-        );
         let run_id = record["run_id"].as_str().unwrap().to_string();
         if let Some(host) = rig.destination_daemon() {
             let records = rig.daemon_records(&host);
             assert!(
-                records.iter().any(|job| job["not_carried"]["total"] == 4
+                records.iter().any(|job| job["not_carried"]["total"] == 3
                     && job["not_carried"]["by_kind"]["fifo"] == 2),
                 "the daemon's record: {records:?}"
             );
@@ -110,15 +104,15 @@ fn what_is_not_carried_is_counted_by_kind_said_and_exits_2_on_every_route() {
         let listed = rig.blit(&["jobs", "list"]);
         let listed = String::from_utf8_lossy(&listed.stdout).to_string();
         assert!(
-            listed.contains("failed: not carried: 4 (1 link, 2 FIFO, 1 socket) (")
-                && listed.contains("0 failed, 4 not carried)"),
+            listed.contains("failed: not carried: 3 (2 FIFO, 1 socket) (")
+                && listed.contains("0 failed, 3 not carried)"),
             "{route:?}: {listed}"
         );
         if let Some(host) = rig.destination_daemon() {
             let listed = rig.blit(&["jobs", "list", &host]);
             let listed = String::from_utf8_lossy(&listed.stdout).to_string();
             assert!(
-                listed.contains("FAILED: not carried: 4 (1 link, 2 FIFO, 1 socket)"),
+                listed.contains("FAILED: not carried: 3 (2 FIFO, 1 socket)"),
                 "{route:?}: {listed}"
             );
         }
@@ -127,7 +121,6 @@ fn what_is_not_carried_is_counted_by_kind_said_and_exits_2_on_every_route() {
         for line in [
             "not carried  pipe (FIFO)",
             "not carried  sock (socket)",
-            "not carried  link (link)",
             "not carried  only/p (FIFO)",
         ] {
             assert!(logged.contains(line), "{route:?}: {line} in\n{logged}");
@@ -140,10 +133,7 @@ fn what_is_not_carried_is_counted_by_kind_said_and_exits_2_on_every_route() {
         let what = rig.said(&output);
         assert_eq!(output.status.code(), Some(EXIT_PARTIAL_FAILURE), "{what}");
         let said = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            said.contains("Not carried: 4 (1 link, 2 FIFO, 1 socket)"),
-            "{what}"
-        );
+        assert!(said.contains("Not carried: 3 (2 FIFO, 1 socket)"), "{what}");
         assert!(
             !said.contains("  pipe (FIFO)"),
             "named only with -v: {what}"
@@ -155,10 +145,9 @@ fn what_is_not_carried_is_counted_by_kind_said_and_exits_2_on_every_route() {
         assert_eq!(output.status.code(), Some(EXIT_PARTIAL_FAILURE), "{what}");
         let said = String::from_utf8_lossy(&output.stdout);
         for line in [
-            "Not carried: 4 (1 link, 2 FIFO, 1 socket)",
+            "Not carried: 3 (2 FIFO, 1 socket)",
             "\n  pipe (FIFO)",
             "\n  sock (socket)",
-            "\n  link (link)",
             "\n  only/p (FIFO)",
         ] {
             assert!(said.contains(line), "{line:?}: {what}");
@@ -170,7 +159,7 @@ fn what_is_not_carried_is_counted_by_kind_said_and_exits_2_on_every_route() {
         let output = rig.run("mirror", &["--json"], &src_arg, &dst_arg);
         let what = rig.said(&output);
         assert_eq!(output.status.code(), Some(EXIT_PARTIAL_FAILURE), "{what}");
-        assert_eq!(rig.json(&output)["not_carried"]["total"], 4, "{what}");
+        assert_eq!(rig.json(&output)["not_carried"]["total"], 3, "{what}");
 
         // A tree of files and directories alone exits 0, and says nothing
         // of it.
@@ -389,7 +378,8 @@ fn a_detached_job_that_did_not_carry_everything_did_not_succeed() {
 }
 
 /// D9 (slice 4, mend 1), LIST_JOBS rule 5: a name a list asks for that is
-/// there and not carried — a FIFO, a link — is said once, as not carried,
+/// there and not carried — a FIFO (slice 5: a link is carried, and a list
+/// that names one takes it, `links_carried.rs`) — is said once, as not carried,
 /// with its kind; it is no failed path, not "missing", and not retried. A
 /// name that is not there stays what it was: missing, and retried. Exit 2,
 /// on every route.
@@ -400,9 +390,8 @@ fn a_listed_name_that_is_not_carried_is_said_once_and_not_retried_on_every_route
         let (src, dst, src_arg, dst_arg) = rig.case("listed");
         fs::write(src.join("a.txt"), b"a").unwrap();
         fifo(&src.join("p"));
-        std::os::unix::fs::symlink("a.txt", src.join("l")).unwrap();
         let list = rig.config_dir.join("list.txt");
-        fs::write(&list, "a.txt\np\nl\ngone\n").unwrap();
+        fs::write(&list, "a.txt\np\ngone\n").unwrap();
         let output = rig.blit(&[
             "copy",
             "--yes",
@@ -420,8 +409,8 @@ fn a_listed_name_that_is_not_carried_is_said_once_and_not_retried_on_every_route
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"a", "{what}");
         let said = String::from_utf8_lossy(&output.stdout);
         let warned = String::from_utf8_lossy(&output.stderr);
-        assert!(said.contains("Not carried: 2 (1 link, 1 FIFO)"), "{what}");
-        for name in ["p", "l"] {
+        assert!(said.contains("Not carried: 1 (1 FIFO)"), "{what}");
+        for name in ["p"] {
             for text in [&said, &warned] {
                 assert!(
                     !text.contains(&format!("{name}: source: missing"))
@@ -546,7 +535,7 @@ fn a_dry_run_says_the_same_and_makes_nothing() {
         let what = rig.said(&output);
         assert_eq!(output.status.code(), Some(EXIT_PARTIAL_FAILURE), "{what}");
         let summary = rig.json(&output);
-        assert_eq!(summary["not_carried"]["total"], 4, "{what}");
+        assert_eq!(summary["not_carried"]["total"], 3, "{what}");
         assert_eq!(summary["not_carried"]["by_kind"]["fifo"], 2, "{what}");
         assert!(entries_below(&dst).is_empty(), "nothing made: {what}");
     }

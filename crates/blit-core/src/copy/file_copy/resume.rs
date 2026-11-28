@@ -2155,6 +2155,32 @@ impl Resolved {
         entry_at(self.directory.as_raw_fd(), &self.name)
     }
 
+    /// TREE_FIDELITY D5 (slice 5): a link holding `target` made at the name,
+    /// in the held directory (`symlinkat`): no link at the name is followed,
+    /// and where the new one leads is never looked at. Something standing at
+    /// the name is the system's `EEXIST`, and is left as it is.
+    pub(crate) fn make_link(&self, target: &std::ffi::CStr) -> std::io::Result<()> {
+        use std::os::unix::io::AsRawFd as _;
+        #[cfg(test)]
+        if let Some(refused) = super::link_making_fault(&self.name) {
+            return Err(refused);
+        }
+        // SAFETY: the held directory is open for the call; the target and the
+        // name are NUL-terminated strings that outlive it.
+        let made = unsafe {
+            libc::symlinkat(
+                target.as_ptr(),
+                self.directory.as_raw_fd(),
+                self.name.as_ptr(),
+            )
+        };
+        if made == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    }
+
     /// The fresh partial, made in place (D-2026-11-23-1). `occupant` is what
     /// the caller judged at the name, or nothing.
     ///

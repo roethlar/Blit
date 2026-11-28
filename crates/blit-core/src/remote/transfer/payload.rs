@@ -123,6 +123,7 @@ pub async fn prepare_payload_beneath(
                         unread: false,
                         same_file_as: None,
                         entry_kind: Default::default(),
+                        link_failure: crate::generated::LinkFailure::None,
                     }),
                 }
             };
@@ -152,6 +153,7 @@ pub async fn prepare_payload_beneath(
                         unread: false,
                         same_file_as: None,
                         entry_kind: Default::default(),
+                        link_failure: crate::generated::LinkFailure::None,
                     }),
                 }
             }
@@ -193,6 +195,7 @@ pub async fn prepare_payload_beneath(
                         unread: false,
                         same_file_as: None,
                         entry_kind: Default::default(),
+                        link_failure: crate::generated::LinkFailure::None,
                     }),
                 }
             };
@@ -599,6 +602,7 @@ pub fn build_tar_shard_with(
                 unread: false,
                 same_file_as: None,
                 entry_kind: Default::default(),
+                link_failure: crate::generated::LinkFailure::None,
             });
         };
 

@@ -176,7 +176,7 @@ use crate::generated::{
 ///     directories — the empty ones, and its root — are on its manifest; the
 ///     destination makes each, counts them in its summary
 ///     (`DelegatedPullSummary.directories_made`, `source_empty`) and says
-///     which failed paths are a directory's (`failed_paths_directory`); and
+///     which failed paths are a directory's (`failed_paths_kind`); and
 ///     a mirror keeps every directory the source carries, removing one the
 ///     source has but does not carry — the filter left nothing of it — when
 ///     nothing in it is kept. A version-18 daemon would take a directory's
@@ -198,7 +198,17 @@ use crate::generated::{
 ///     daemon would not read the names, and a mirror of it would delete what
 ///     they protect; the request names the version it expects, and each
 ///     refuses the other's number.
-pub const SUPPORTED_SPEC_VERSION: u32 = 20;
+///   - 21: links are carried as links (TREE_FIDELITY slice 5): on the
+///     daemon-to-daemon route too, a link below the source is an entry that
+///     carries its target as bytes, never followed; the destination makes it
+///     in its held parent, fails one it cannot make in a kind of its own, and
+///     counts what it made (`DelegatedPullSummary.links_made`); the failed
+///     paths' marks say each one's kind (`failed_paths_kind`, widened from a
+///     directory's mark). A version-20 daemon would refuse a link's entry
+///     as of a kind it does not carry, or send links as not carried; the
+///     request names the version it expects, and each refuses the other's
+///     number.
+pub const SUPPORTED_SPEC_VERSION: u32 = 21;
 
 /// Normalized, internal-friendly view of a transfer operation. Folds
 /// proto-`Unspecified` into concrete defaults, converts `FilterSpec`
@@ -1480,6 +1490,30 @@ mod tests {
             "what is not carried protects its name since version 20, not {version}"
         );
         for other in [19, version + 1] {
+            let mut spec = empty_spec();
+            spec.spec_version = other;
+            let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();
+            let said = error.to_string();
+            assert!(
+                said.contains(&format!("spec_version {other}"))
+                    && said.contains(&format!("expected {version}")),
+                "{said}"
+            );
+        }
+    }
+
+    /// TREE_FIDELITY D1 (slice 5), AC-8: links are carried as links since
+    /// version 21. A daemon of version 20 — one that carries directories and
+    /// counts a link as not carried — is not asked by this build, and does
+    /// not answer it: each refuses the other's number, naming both.
+    #[test]
+    fn a_daemon_that_does_not_carry_links_as_this_one_does_is_not_asked() {
+        let version = std::hint::black_box(SUPPORTED_SPEC_VERSION);
+        assert!(
+            version >= 21,
+            "links are carried as links since version 21, not {version}"
+        );
+        for other in [20, version + 1] {
             let mut spec = empty_spec();
             spec.spec_version = other;
             let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();

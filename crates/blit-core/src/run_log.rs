@@ -78,6 +78,8 @@ pub struct RunTotals {
     pub files_copied: u64,
     /// TREE_FIDELITY D9 (slice 3): the directories the destination made.
     pub directories_made: u64,
+    /// TREE_FIDELITY D9 (slice 5): the links the destination made.
+    pub links_made: u64,
     pub files_deleted: u64,
     pub files_failed: u64,
     pub bytes_copied: u64,
@@ -110,11 +112,11 @@ pub struct RunTotals {
     /// `failed_paths` (`TransferSummary.failed_paths_place`); a shorter list
     /// leaves the rest not known.
     pub failed_paths_place: Vec<crate::generated::FailedPlace>,
-    /// TREE_FIDELITY D7 (slice 3): whether each of `failed_paths` is a
-    /// directory's entry, at its place (`TransferSummary
-    /// .failed_paths_directory`); a shorter list says it of none of the
-    /// rest.
-    pub failed_paths_directory: Vec<bool>,
+    /// TREE_FIDELITY D7 (slice 3): what each of `failed_paths` is the entry
+    /// of — slice 5: a file's, a directory's or a link's — at its place
+    /// (`TransferSummary.failed_paths_kind`, `ManifestEntryKind` values); a
+    /// shorter list says each of the rest is a file's.
+    pub failed_paths_kind: Vec<i32>,
     /// TREE_FIDELITY D9 (slice 4): what the source did not carry, by kind.
     pub not_carried: crate::not_carried::NotCarriedCounts,
 }
@@ -124,6 +126,7 @@ impl RunTotals {
     pub fn merge(&mut self, other: RunTotals) {
         self.files_copied += other.files_copied;
         self.directories_made += other.directories_made;
+        self.links_made += other.links_made;
         self.files_deleted += other.files_deleted;
         self.files_failed += other.files_failed;
         self.bytes_copied += other.bytes_copied;
@@ -144,12 +147,12 @@ impl RunTotals {
         self.failed_paths_place
             .resize(self.failed_paths.len(), Default::default());
         self.failed_paths_place.extend(other_place);
-        // TREE_FIDELITY D7 (slice 3): and the directories' marks at theirs.
-        let mut other_directory = other.failed_paths_directory;
-        other_directory.resize(other.failed_paths.len(), false);
-        self.failed_paths_directory
-            .resize(self.failed_paths.len(), false);
-        self.failed_paths_directory.extend(other_directory);
+        // TREE_FIDELITY D7 (slice 3): and the kinds' marks at theirs.
+        let file = crate::generated::ManifestEntryKind::File as i32;
+        let mut other_kind = other.failed_paths_kind;
+        other_kind.resize(other.failed_paths.len(), file);
+        self.failed_paths_kind.resize(self.failed_paths.len(), file);
+        self.failed_paths_kind.extend(other_kind);
         self.failed_paths.extend(other.failed_paths);
         self.failed_paths_raw.extend(other_raw);
         self.failed_paths_truncated |= other.failed_paths_truncated;
@@ -227,10 +230,8 @@ impl RunTotals {
             .iter()
             .enumerate()
             .filter(|(at, _)| {
-                self.failed_paths_directory
-                    .get(*at)
-                    .copied()
-                    .unwrap_or(false)
+                self.failed_paths_kind.get(*at).copied()
+                    == Some(crate::generated::ManifestEntryKind::Directory as i32)
             })
             .map(|(at, path)| {
                 let bytes = self.failed_paths_raw.get(at).map_or(&[][..], Vec::as_slice);
@@ -324,6 +325,7 @@ impl From<&TransferSummary> for RunTotals {
         Self {
             files_copied: summary.files_transferred,
             directories_made: summary.directories_made,
+            links_made: summary.links_made,
             files_deleted: summary.entries_deleted,
             files_failed: summary.files_failed,
             bytes_copied: summary.bytes_transferred,
@@ -337,7 +339,7 @@ impl From<&TransferSummary> for RunTotals {
             left_in_place_truncated: summary.left_in_place_truncated,
             left_in_place_raw: summary.left_in_place_raw.clone(),
             failed_paths_place: summary.failed_paths_place.clone(),
-            failed_paths_directory: summary.failed_paths_directory.clone(),
+            failed_paths_kind: summary.failed_paths_kind.clone(),
             not_carried: crate::not_carried::NotCarriedCounts::from_wire(&summary.not_carried),
         }
     }
@@ -1133,6 +1135,7 @@ impl RunLog {
             bodies.push(EventBody::Summary(Summary {
                 files_copied: if written { totals.files_copied } else { 0 },
                 directories_made: if written { totals.directories_made } else { 0 },
+                links_made: if written { totals.links_made } else { 0 },
                 files_deleted: if written { totals.files_deleted } else { 0 },
                 files_failed: totals.files_failed,
                 bytes_copied: if written { totals.bytes_copied } else { 0 },
@@ -1476,6 +1479,7 @@ mod tests {
                 unread: false,
                 same_file_as: None,
                 entry_kind: Default::default(),
+                link_failure: crate::generated::LinkFailure::None,
             }],
             ..RunTotals::default()
         };
@@ -1791,6 +1795,7 @@ mod tests {
                 unread: false,
                 same_file_as: None,
                 entry_kind: Default::default(),
+                link_failure: crate::generated::LinkFailure::None,
             }],
             ..RunTotals::default()
         };
@@ -2782,6 +2787,7 @@ mod tests {
                     unread: false,
                     same_file_as: None,
                     entry_kind: Default::default(),
+                    link_failure: crate::generated::LinkFailure::None,
                 },
                 FileFailure {
                     relative_path: text.clone(),
@@ -2793,6 +2799,7 @@ mod tests {
                     unread: false,
                     same_file_as: None,
                     entry_kind: Default::default(),
+                    link_failure: crate::generated::LinkFailure::None,
                 },
             ],
             ..RunTotals::default()

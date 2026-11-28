@@ -888,6 +888,7 @@ async fn file_record_for_resume_flagged_path_is_protocol_violation() {
         windows_metadata: None,
         raw_relative_path: None,
         kind: Default::default(),
+        link: None,
     };
     peer.send(wire(Frame::ManifestEntry(header.clone())))
         .await
@@ -4160,6 +4161,7 @@ async fn cancel_mid_file_record_surfaces_the_peers_fault() {
         windows_metadata: None,
         raw_relative_path: None,
         kind: Default::default(),
+        link: None,
     };
     peer.send(wire(Frame::ManifestEntry(header.clone())))
         .await
@@ -4270,6 +4272,7 @@ async fn incomplete_scan_refused_when_completeness_required() {
         windows_metadata: None,
         raw_relative_path: None,
         kind: Default::default(),
+        link: None,
     })))
     .await
     .unwrap();
@@ -4409,13 +4412,32 @@ async fn directories_are_made_once_the_manifest_passes_and_a_refused_session_mad
     // A kind this contract does not have, and a directory's entry that
     // carries a file's Windows metadata: each the peer's breach, refused
     // where it arrives — before anything of the manifest is made, and with
-    // the rest of it sent.
+    // the rest of it sent. TREE_FIDELITY D1 (slice 5): 2 is a link since
+    // contract 41, so the kind no contract has is 3; and a link's entry
+    // that holds no target, one of a family no contract has, one that
+    // carries a file's metadata, one whose target holds a NUL, and a file's
+    // entry that carries a link's target, are each a breach of their own.
+    let a_link = |target: &[u8]| {
+        blit_core::link::header(
+            "a-link".into(),
+            None,
+            target.to_vec(),
+            blit_core::generated::LinkPointsTo::NotKnown,
+        )
+    };
+    let mut no_target = a_link(b"x");
+    no_target.link = None;
+    let mut unknown_family = a_link(b"x");
+    unknown_family.link.as_mut().unwrap().family =
+        blit_core::generated::LinkFamily::Unspecified as i32;
+    let mut a_file_with_a_target = a_link(b"x");
+    a_file_with_a_target.kind = blit_core::generated::ManifestEntryKind::File as i32;
     let breaches = [
         (
             "a kind this contract does not have",
             FileHeader {
-                relative_path: "a-link".into(),
-                kind: 2,
+                relative_path: "a-kind".into(),
+                kind: 3,
                 ..Default::default()
             },
         ),
@@ -4426,6 +4448,17 @@ async fn directories_are_made_once_the_manifest_passes_and_a_refused_session_mad
                 ..blit_core::entry_kind::directory_header("attributed".into(), None)
             },
         ),
+        ("a link that holds no target", no_target),
+        ("a link of a family no contract has", unknown_family),
+        (
+            "a link that carries a file's size",
+            FileHeader {
+                size: 5,
+                ..a_link(b"x")
+            },
+        ),
+        ("a link whose target holds a NUL", a_link(b"a\0b")),
+        ("a file that carries a link's target", a_file_with_a_target),
     ];
     for (breach, header) in breaches {
         let tmp = tempfile::tempdir().unwrap();
@@ -4542,6 +4575,157 @@ async fn a_need_for_a_directory_faults_the_source() {
         session_error::Code::ProtocolViolation,
         "{err:#}"
     );
+}
+
+/// TREE_FIDELITY D1 (slice 5): a link has no payload — a need for one is a
+/// need for no entry the source sent, and the source refuses it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_need_for_a_link_faults_the_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_root = tmp.path().join("src");
+    std::fs::create_dir_all(&src_root).unwrap();
+    std::os::unix::fs::symlink("anywhere", src_root.join("l")).unwrap();
+    let source_cfg = SourceSessionConfig {
+        instruments: Default::default(),
+        hello: HelloConfig::default(),
+        endpoint: SessionEndpoint::initiator(basic_open(TransferRole::Source)),
+        plan_options: PlanOptions::default(),
+        data_plane_host: None,
+    };
+    let (source_transport, mut peer) = loopback_pair();
+    let source = tokio::spawn(run_source(
+        source_cfg,
+        source_transport,
+        Arc::new(FsTransferSource::new(src_root)),
+    ));
+    assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
+    peer.send(hello_frame()).await.unwrap();
+    assert!(matches!(recv_or_panic(&mut peer).await, Frame::Open(_)));
+    peer.send(wire(Frame::Accept(Default::default())))
+        .await
+        .unwrap();
+    let link = loop {
+        match recv_or_panic(&mut peer).await {
+            Frame::ManifestEntry(header) if blit_core::entry_kind::is_link(&header) => {
+                break header
+            }
+            _ => continue,
+        }
+    };
+    assert_eq!(
+        blit_core::link::target_of(&link).map(|link| link.target.clone()),
+        Some(b"anywhere".to_vec()),
+        "the link's entry holds its target, as bytes"
+    );
+    peer.send(wire(Frame::NeedBatch(NeedBatch {
+        entries: vec![NeedEntry {
+            relative_path: link.relative_path.clone(),
+            resume: false,
+            raw_relative_path: None,
+        }],
+    })))
+    .await
+    .unwrap();
+    let err = tokio::time::timeout(SUITE_TIMEOUT, source)
+        .await
+        .expect("the source refuses the need, and does not go on")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        fault_of(&err).code,
+        session_error::Code::ProtocolViolation,
+        "{err:#}"
+    );
+}
+
+/// TREE_FIDELITY D1 (slice 5), AC-8: links are carried as links since
+/// contract 41. A peer of contract 40 — one that carries directories and
+/// counts links as not carried — would refuse a link's entry as of a kind it
+/// does not carry, or, as the source, send a link as what is not carried;
+/// a peer of a contract after 41 would send what this one cannot read. At
+/// either end, both ways, it is refused at HELLO, naming both versions, and
+/// nothing at the destination is touched: the directory standing at the
+/// link's name keeps what is in it, on a mirror of either delete scope.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_peer_that_does_not_carry_links_as_this_one_does_is_refused() {
+    let contract = std::hint::black_box(CONTRACT_VERSION);
+    assert!(
+        contract >= 41,
+        "links are carried as links since contract 41, not {contract}"
+    );
+    for other in [40, contract + 1] {
+        for older in [TransferRole::Source, TransferRole::Destination] {
+            for scope in [MirrorMode::FilteredSubset, MirrorMode::All] {
+                let tmp = tempfile::tempdir().unwrap();
+                let src_root = tmp.path().join("src");
+                let dst_root = tmp.path().join("dst");
+                write_tree(&src_root, &[("a.txt", b"source".to_vec(), 1_600_000_000)]);
+                std::os::unix::fs::symlink("a.txt", src_root.join("latest")).unwrap();
+                std::fs::create_dir_all(dst_root.join("latest")).unwrap();
+                std::fs::write(dst_root.join("latest/kept"), b"kept").unwrap();
+                let version_of = |end: TransferRole| if end == older { other } else { contract };
+                let mut open = basic_open(TransferRole::Source);
+                open.mirror_enabled = true;
+                open.mirror_kind = scope as i32;
+                let source_cfg = SourceSessionConfig {
+                    instruments: Default::default(),
+                    hello: HelloConfig {
+                        build_id: HelloConfig::default().build_id,
+                        contract_version: version_of(TransferRole::Source),
+                    },
+                    endpoint: SessionEndpoint::initiator(open),
+                    plan_options: PlanOptions::default(),
+                    data_plane_host: None,
+                };
+                let dest_cfg = DestinationSessionConfig {
+                    hello: HelloConfig {
+                        build_id: HelloConfig::default().build_id,
+                        contract_version: version_of(TransferRole::Destination),
+                    },
+                    endpoint: SessionEndpoint::Responder,
+                    data_plane_host: None,
+                    receiver_capacity: None,
+                    instruments: Default::default(),
+                    local_apply: None,
+                };
+                let (a, b) = loopback_pair();
+                let source = Arc::new(FsTransferSource::new(src_root.clone()));
+                let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
+                    tokio::join!(
+                        run_source(source_cfg, a, source),
+                        run_destination(dest_cfg, b, DestinationTarget::Fixed(dst_root.clone())),
+                    )
+                })
+                .await
+                .unwrap();
+                for (end, err) in [
+                    ("source", source_result.unwrap_err()),
+                    ("destination", dest_result.err().unwrap()),
+                ] {
+                    let fault = fault_of(&err);
+                    assert_eq!(
+                        fault.code,
+                        session_error::Code::BuildMismatch,
+                        "{end} refuses a peer of contract {other} (that end {older:?})"
+                    );
+                    assert!(
+                        fault.message.contains(&format!("v{other}"))
+                            && fault.message.contains(&format!("v{contract}")),
+                        "{end} names both contracts: {}",
+                        fault.message
+                    );
+                }
+                assert_eq!(
+                    std::fs::read(dst_root.join("latest/kept")).unwrap(),
+                    b"kept",
+                    "nothing at the destination is touched on a refused handshake"
+                );
+                assert!(!dst_root.join("a.txt").exists(), "nothing is copied");
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -4768,6 +4952,7 @@ async fn in_stream_payload_before_manifest_complete_is_protocol_violation() {
         windows_metadata: None,
         raw_relative_path: None,
         kind: Default::default(),
+        link: None,
     };
     peer.send(wire(Frame::ManifestEntry(header.clone())))
         .await
@@ -5231,6 +5416,7 @@ async fn manifest_entry_after_manifest_complete_is_protocol_violation() {
         windows_metadata: None,
         raw_relative_path: None,
         kind: Default::default(),
+        link: None,
     })))
     .await
     .unwrap();

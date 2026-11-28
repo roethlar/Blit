@@ -54,6 +54,7 @@ fn fold_local_retry(
     summary.directories_made = summary
         .directories_made
         .saturating_add(retry.added_directories);
+    summary.links_made = summary.links_made.saturating_add(retry.added_links);
     // TREE_FIDELITY D9 (slice 4, mend 1): what a retry pass found it could
     // not carry — a file that failed and became a FIFO before its retry —
     // is the run's too: counted, its names in the log (the sample here is
@@ -988,6 +989,7 @@ async fn run_transfer_inner(
                             files_transferred: pass.copied_files as u64,
                             bytes_transferred: pass.total_bytes,
                             directories_made: pass.directories_made,
+                            links_made: pass.links_made,
                             failures: retry::PassFailures::from_local(&pass),
                             not_carried: pass.not_carried,
                             in_stream_carrier_used: false,
@@ -1067,6 +1069,7 @@ async fn run_transfer_inner(
                             files_transferred: pass.summary.files_transferred,
                             bytes_transferred: pass.summary.bytes_transferred,
                             directories_made: pass.summary.directories_made,
+                            links_made: pass.summary.links_made,
                             failures: retry::PassFailures::from_summary(&pass.summary),
                             not_carried: blit_core::not_carried::NotCarriedCounts::from_wire(
                                 &pass.summary.not_carried,
@@ -1134,6 +1137,7 @@ async fn run_transfer_inner(
                             files_transferred: pass.summary.files_transferred,
                             bytes_transferred: pass.summary.bytes_transferred,
                             directories_made: pass.summary.directories_made,
+                            links_made: pass.summary.links_made,
                             failures: retry::PassFailures::from_summary(&pass.summary),
                             not_carried: blit_core::not_carried::NotCarriedCounts::from_wire(
                                 &pass.summary.not_carried,
@@ -1210,6 +1214,7 @@ async fn run_transfer_inner(
                                 files_transferred: pass.summary.files_transferred,
                                 bytes_transferred: pass.summary.bytes_transferred,
                                 directories_made: pass.summary.directories_made,
+                                links_made: pass.summary.links_made,
                                 failures: retry::PassFailures::from_delegated(&pass),
                                 not_carried: blit_core::not_carried::NotCarriedCounts::from_wire(
                                     &pass.summary.not_carried,
@@ -1381,6 +1386,7 @@ async fn run_move_inner(
                             files_transferred: pass.copied_files as u64,
                             bytes_transferred: pass.total_bytes,
                             directories_made: pass.directories_made,
+                            links_made: pass.links_made,
                             failures: retry::PassFailures::from_local(&pass),
                             not_carried: pass.not_carried,
                             in_stream_carrier_used: false,
@@ -1518,6 +1524,7 @@ async fn run_move_inner(
                             files_transferred: pass.summary.files_transferred,
                             bytes_transferred: pass.summary.bytes_transferred,
                             directories_made: pass.summary.directories_made,
+                            links_made: pass.summary.links_made,
                             failures: retry::PassFailures::from_summary(&pass.summary),
                             not_carried: blit_core::not_carried::NotCarriedCounts::from_wire(
                                 &pass.summary.not_carried,
@@ -1636,6 +1643,7 @@ async fn run_move_inner(
                             files_transferred: pass.summary.files_transferred,
                             bytes_transferred: pass.summary.bytes_transferred,
                             directories_made: pass.summary.directories_made,
+                            links_made: pass.summary.links_made,
                             failures: retry::PassFailures::from_summary(&pass.summary),
                             not_carried: blit_core::not_carried::NotCarriedCounts::from_wire(
                                 &pass.summary.not_carried,
@@ -1745,6 +1753,7 @@ async fn run_move_inner(
                             files_transferred: pass.summary.files_transferred,
                             bytes_transferred: pass.summary.bytes_transferred,
                             directories_made: pass.summary.directories_made,
+                            links_made: pass.summary.links_made,
                             failures: retry::PassFailures::from_delegated(&pass),
                             not_carried: blit_core::not_carried::NotCarriedCounts::from_wire(
                                 &pass.summary.not_carried,

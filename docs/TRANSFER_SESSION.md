@@ -2,7 +2,15 @@
 
 **Status**: Active (contract; the session is the ONLY remote transfer
 path since cutover, otp-10c-2)
-**Contract version**: 40 (v40 = what is not carried is counted, said and
+**Contract version**: 41 (v41 = links are carried as links: a link below a
+Unix source is a manifest entry of kind `MANIFEST_ENTRY_KIND_LINK` that
+holds its target's bytes (`FileHeader.link`) and has no payload; the
+destination makes each once every payload has landed, in the directory
+that holds it beneath the root it holds, never following it, fails one it
+does not make in a kind of its own (`FileFailure.link_failure`), says each
+failed path's kind (`TransferSummary.failed_paths_kind`, which replaces
+`failed_paths_directory`) and counts what it made (`links_made`);
+v40 = what is not carried is counted, said and
 protecting: after its last manifest entry and before `ManifestComplete`, on
 every session, the source sends every entry its walk met below its root and
 did not carry that the run selects by name — a link, a FIFO, a socket, a
@@ -481,7 +489,8 @@ size.
 - `TransferSummary.directories_made` (22) counts every directory the session
   made — those carried, and parents made for files — or, in a run that writes
   nothing, would make; `source_empty` (23) says the manifest named nothing but
-  the source's root; `failed_paths_directory` (24) says, at the place of each
+  the source's root; `failed_paths_directory` (24; since v41
+  `failed_paths_kind`, below) says, at the place of each
   of `failed_paths`, whether it is a directory's entry — from the exact set,
   not the sampled `failures`; no list at all when none is.
   `DelegatedPullSummary` carries the three (23, 24, 25).
@@ -497,8 +506,9 @@ size.
 
 ### What is not carried (contract v40)
 
-- The SOURCE's walk records each entry below its root that is neither a file
-  nor a directory — a link (until links are carried), a FIFO, a socket, a
+- The SOURCE's walk records each entry below its root that is neither a file,
+  a directory nor a link it carries — a link on a Windows source (which
+  carries none yet), a FIFO, a socket, a
   character or block device, what the system has no name for — where the
   run's selection takes it by its name (includes, excludes, a list; size and
   age limits take none of them), by the kind its listing gave or, where the
@@ -546,6 +556,43 @@ size.
   asks for it again. What a retry pass's walk did not carry is the run's:
   the initiator adds it to the run's counts.
 - Spec version 20 carries the same to a daemon-to-daemon request.
+
+### Links (contract v41)
+
+- A link below a Linux or macOS source is a manifest entry of kind
+  `MANIFEST_ENTRY_KIND_LINK` (2). Its `FileHeader.link` (9) is a `LinkTarget
+  { target, family, points_to }`: `target` the bytes `readlinkat` gave in
+  the directory the walk holds; `family` the family of system that stored it
+  (`LINK_FAMILY_UNIX`, `LINK_FAMILY_WINDOWS`); `points_to` `DIRECTORY` or
+  `NOT_A_DIRECTORY` only where the target resolves beneath the source's root
+  (`RESOLVE_BENEATH`), `NOT_KNOWN` otherwise, never guessed. It has no
+  payload: no need, no tar shard, no resume, no hash; its size, time,
+  permissions, checksum and Windows metadata are empty. It is taken or left
+  by its name as a file is; size and age limits take none. A directory
+  holding only a link is carried. A Windows source sends none: its links
+  stay not carried (v40).
+- The DESTINATION refuses, as a `PROTOCOL_VIOLATION`, before anything is
+  made: a link's entry without a target, with an empty one or one holding
+  NUL, of a family or a `points_to` it does not have, or carrying a file's
+  metadata; and an entry of another kind that carries `link`.
+- A link is compared by what stands at its own name, never followed; only
+  the directory that holds it is resolved within the destination. Nothing
+  there: it is made. A link holding the same bytes: up to date. Each is made
+  at `SourceDone`, once every payload has landed — nothing of the run is
+  written through a link the run carries — in the directory that holds it,
+  held beneath the root (`symlinkat`), never looking at where it leads.
+- A link's entry at a Windows or macOS destination, one whose target the
+  other family stored (D6's translation waits for a Windows host), and one a
+  filesystem does not make (asked once a run) fail in a kind of their own —
+  `FileFailure.link_failure` (13): `NOT_ON_THIS_SYSTEM`, `OTHER_FAMILY`,
+  `NOT_ON_THIS_FILESYSTEM` — and nothing at the name is touched.
+- `TransferSummary.failed_paths_kind` (24; `DelegatedPullSummary` 25)
+  replaces `failed_paths_directory`: each failed path's `ManifestEntryKind`,
+  in the same encoding (a directory is 1 as `true` was; a link 2), for a
+  retry to ask for each again as what it is. `links_made`: `TransferSummary`
+  28, `DelegatedPullSummary` 29, `TransferRecord` 22, `TransferComplete` 8 —
+  in a run that writes nothing, what it would make.
+- Spec version 21 carries the same to a daemon-to-daemon request.
 
 ### `TransferSummary` per-file failure report (contract v6)
 

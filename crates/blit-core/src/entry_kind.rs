@@ -5,14 +5,41 @@
 //! means, and what every entry was before — or a directory. A directory has
 //! no payload: it is never asked for, never put in a tar shard, never
 //! resumed and never hashed. What it is is read from this field alone,
-//! never from the shape of its name or its size of 0 (D-2026-11-24-1). Room
-//! is kept for a link, which a later slice carries.
+//! never from the shape of its name or its size of 0 (D-2026-11-24-1).
+//! Contract 41 (slice 5): or a link, which holds its target and has no
+//! payload either ([`crate::link`]).
 
 use crate::generated::{FileHeader, ManifestEntryKind};
 
 /// Whether `header` is a directory's entry.
 pub fn is_directory(header: &FileHeader) -> bool {
     header.kind == ManifestEntryKind::Directory as i32
+}
+
+/// TREE_FIDELITY D1 (slice 5): whether `header` is a link's entry.
+pub fn is_link(header: &FileHeader) -> bool {
+    header.kind == ManifestEntryKind::Link as i32
+}
+
+/// Whether `header` is a regular file's entry — the one kind that has a
+/// payload: asked for, put in a tar shard, resumed, hashed.
+pub fn has_payload(header: &FileHeader) -> bool {
+    header.kind == ManifestEntryKind::File as i32
+}
+
+/// What `header` is, as a kind — a file for a kind this build does not know
+/// (which intake refuses before anything reads it so).
+pub fn kind_of(header: &FileHeader) -> ManifestEntryKind {
+    ManifestEntryKind::try_from(header.kind).unwrap_or(ManifestEntryKind::File)
+}
+
+/// The word a person is told an entry of `kind` is.
+pub fn said(kind: ManifestEntryKind) -> &'static str {
+    match kind {
+        ManifestEntryKind::File => "file",
+        ManifestEntryKind::Directory => "directory",
+        ManifestEntryKind::Link => "link",
+    }
 }
 
 /// Whether `header` says a kind this build knows. A peer of the same

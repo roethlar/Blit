@@ -150,7 +150,7 @@ fn emit_summary(
             crate::transfers::failures::Failed::of(
                 summary.files_failed,
                 summary.failed_paths.len(),
-                &summary.failed_paths_directory,
+                &summary.failed_paths_kind,
                 summary.failed_paths_truncated,
             ),
             &summary.failures,
@@ -172,7 +172,7 @@ fn emit_summary(
             crate::transfers::failures::Failed::of(
                 summary.files_failed,
                 summary.failed_paths.len(),
-                &summary.failed_paths_directory,
+                &summary.failed_paths_kind,
                 summary.failed_paths_truncated,
             ),
             &summary.failures,
@@ -1558,6 +1558,13 @@ fn outcome_lines(
             &format!("• Directories made: {}", summary.directories_made),
         ));
     }
+    // TREE_FIDELITY D9 (slice 5): and the links made.
+    if summary.links_made > 0 {
+        lines.push(palette.paint(
+            Role::Count,
+            &format!("• Links made: {}", summary.links_made),
+        ));
+    }
 
     if summary.deleted_files > 0 || summary.deleted_dirs > 0 {
         // Orange, matching the row's deleting phase — the same work, named
@@ -1709,6 +1716,7 @@ fn print_summary_json(
         "files_transferred": summary.copied_files,
         "files_examined": summary.scanned_files,
         "directories_made": summary.directories_made,
+        "links_made": summary.links_made,
         "total_bytes": summary.total_bytes,
         "deleted_files": summary.deleted_files,
         "deleted_dirs": summary.deleted_dirs,
