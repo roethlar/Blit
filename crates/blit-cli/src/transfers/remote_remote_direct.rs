@@ -354,8 +354,8 @@ fn describe_delegated_result(
         } else {
             ""
         },
-        format_remote_endpoint(src),
-        format_remote_endpoint(dst)
+        blit_core::shown::name(&format_remote_endpoint(src), None),
+        blit_core::shown::name(&format_remote_endpoint(dst), None)
     );
     if summary.entries_deleted > 0 {
         outln!(

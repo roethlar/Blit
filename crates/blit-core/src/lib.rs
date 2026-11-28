@@ -41,6 +41,7 @@ pub mod rooted;
 pub mod run_log;
 pub mod scan;
 pub mod seed_store;
+pub mod shown;
 pub mod stderr_log;
 pub mod transfer_plan;
 pub mod transfer_session;

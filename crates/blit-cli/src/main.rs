@@ -19,6 +19,7 @@ mod jobs;
 mod list_modules;
 mod ls;
 mod profile;
+mod report;
 mod rm;
 mod run_log;
 mod scan;
@@ -74,9 +75,10 @@ async fn main() -> Result<ExitCode> {
 
 async fn run_cli(lifecycle_trace: &TransferLifecycleTrace) -> Result<ExitCode> {
     // w5-1: without a backend every log::warn!/error! in blit-core is
-    // silently discarded. Stderr, warn level, `blit: <level>: <msg>`.
-    blit_core::stderr_log::init("blit");
-    color_eyre::install()?;
+    // silently discarded. Stderr, warn level, `blit: <level>: <msg>` —
+    // shown as every text for people is (names-raw-on-terminal).
+    blit_core::stderr_log::init_for_people("blit");
+    report::install()?;
     // `--help` and `--version` are the command's answer, written as every
     // answer is (closed-output-endings); clap would exit 0 behind a closed
     // output.

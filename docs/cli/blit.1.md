@@ -860,7 +860,15 @@ Under a saved job that has a note, the note, on a line of its own after
 line or the text around it is shown as `\n`, `\t` or `\u{…}`. `--json`
 gives each saved job's note exactly, as `note` (`null` when it has none).
 A job's source, destination and name, and each line of `blit jobs log`,
-are shown the same way.
+are shown the same way — and so is every name, and every text blit did
+not write, in what blit says to a person: warnings, the `-v` lists,
+progress, the lists of files that failed, summaries, questions and
+errors. There a byte that is not valid UTF-8 is shown as `\xNN`, the
+marks that reorder the text around them (the right-to-left override among
+them) as `\u{…}`, and in a name a backslash that would read as one of
+these is doubled, so that two names never show as one. `--json` and what
+is stored keep every name exactly, and `ls`, `find`, `du` and `check`
+print the names they list as they are.
 With HOST: the daemon's release, uptime, whether it accepts delegated
 transfers, its modules, its active transfers and its recent ones.
 

@@ -271,7 +271,7 @@ pub(crate) fn spawn_progress_monitor_with_options(
                                 // ticks are normal from here (phase 3).
                                 window.begin_post_payload();
                             }
-                            if let ProgressEvent::FileComplete { path, .. } = &event {
+                            if let ProgressEvent::FileComplete { path, raw } = &event {
                                 if json {
                                     // `bytes` stays in the JSON shape for
                                     // stream compatibility; per-event bytes
@@ -283,7 +283,16 @@ pub(crate) fn spawn_progress_monitor_with_options(
                                         path.replace('\\', "\\\\").replace('"', "\\\""),
                                     );
                                 } else if verbose {
-                                    outln!("{}", super::listed_name(path, one_file.as_deref()));
+                                    // names-raw-on-terminal: a name is
+                                    // shown as every message shows one, by
+                                    // the bytes the event carries.
+                                    outln!(
+                                        "{}",
+                                        blit_core::shown::name(
+                                            super::listed_name(path, one_file.as_deref()),
+                                            raw.as_deref()
+                                        )
+                                    );
                                 }
                             }
                         }
@@ -860,7 +869,7 @@ pub fn describe_pull_result(summary: &blit_core::generated::TransferSummary, des
         } else {
             ""
         },
-        dest_root.display()
+        blit_core::shown::path(dest_root)
     );
     if summary.entries_deleted > 0 {
         let plural = if summary.entries_deleted == 1 {
@@ -886,7 +895,7 @@ pub fn describe_push_result(summary: &blit_core::generated::TransferSummary, des
     if summary.files_transferred == 0 && summary.files_resumed == 0 && summary.files_failed == 0 {
         outln!(
             "Remote already up to date; nothing to upload ({}).",
-            destination
+            blit_core::shown::name(destination, None)
         );
     }
     let resumed = if summary.files_resumed > 0 {
@@ -919,7 +928,7 @@ pub fn describe_push_result(summary: &blit_core::generated::TransferSummary, des
             plural
         );
     }
-    outln!("Destination: {}", destination);
+    outln!("Destination: {}", blit_core::shown::name(destination, None));
 }
 
 // This module's test surface is reserved for CLI-entry-point

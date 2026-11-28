@@ -232,42 +232,13 @@ pub(crate) fn note_lines(name: &str, changed: &NoteChanged, given: bool) -> Vec<
 /// record or log says of it: on one line, its characters as typed but for
 /// those that move the terminal or the text — control characters (a line
 /// break, a tab, an escape), the line and paragraph separators, and the
-/// marks that reorder text — each written as `\n`, `\r`, `\t` or `\u{…}`.
-/// So such a text cannot begin a line of what `blit jobs list` and `blit
-/// jobs log` show, nor change how the rest is read; its exact text is in
-/// the job's files and in their `--json`.
+/// marks that reorder text — each written as `\n`, `\r`, `\t` or `\u{…}`:
+/// the one rendering of what blit shows people (`blit_core::shown`,
+/// names-raw-on-terminal). So such a text cannot begin a line of what `blit
+/// jobs list` and `blit jobs log` show, nor change how the rest is read; its
+/// exact text is in the job's files and in their `--json`.
 pub(crate) fn shown_text(text: &str) -> String {
-    let mut shown = String::with_capacity(text.len());
-    for character in text.chars() {
-        match character {
-            '\n' => shown.push_str("\\n"),
-            '\r' => shown.push_str("\\r"),
-            '\t' => shown.push_str("\\t"),
-            c if c.is_control() || moves_text(c) => {
-                shown.push_str(&format!("\\u{{{:x}}}", u32::from(c)))
-            }
-            c => shown.push(c),
-        }
-    }
-    shown
-}
-
-/// The characters that are no control character and still break a line or
-/// reorder the text around them: the line and paragraph separators, the
-/// bidirectional marks, embeddings, overrides and isolates, and the zero
-/// width no-break space.
-fn moves_text(character: char) -> bool {
-    matches!(
-        character,
-        '\u{2028}'
-            | '\u{2029}'
-            | '\u{061c}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}'
-    )
+    blit_core::shown::text(text)
 }
 
 fn no_such_run(run_id: &str) -> eyre::Report {
@@ -2103,7 +2074,7 @@ async fn print_failed_files(
     .await;
     let named = std::mem::take(&mut *named.lock().unwrap_or_else(|e| e.into_inner()));
     for (path, reason) in &named.shown {
-        eprintln!("  {path}: {reason}");
+        eprintln!("  {path}: {}", shown_text(reason));
     }
     if let Err(error) = read {
         eprintln!("  (could not read the job's log: {error:#})");
@@ -2153,7 +2124,7 @@ fn emit_human_finished(r: &blit_core::generated::TransferRecord) {
     eprintln!(
         "[done] {} {} bytes={} files={} carrier={} duration={} {}",
         jobs::kind_label(r.kind),
-        module_path(&r.module, &r.path),
+        shown_text(&module_path(&r.module, &r.path)),
         r.bytes,
         r.files,
         if !r.ok {
@@ -4176,7 +4147,7 @@ mod tests {
         let mut named = FailedNames::default();
         named.add("caf\u{fffd}".into(), Some("caf\\xe9".into()), "a".into());
         named.add("caf\\xe9".into(), None, "b".into());
-        // A UTF-8 name that reads exactly like the raw one's label.
+        // A UTF-8 name that reads like the label the raw one once had.
         named.add("raw:caf\\xe9".into(), None, "c".into());
         named.add(
             "caf\u{fffd}".into(),
@@ -4187,9 +4158,9 @@ mod tests {
         assert_eq!(
             named.shown,
             [
-                ("raw:caf\\xe9".to_string(), "a".to_string()),
-                ("caf\\xe9".to_string(), "b".to_string()),
-                ("utf8:raw:caf\\xe9".to_string(), "c".to_string()),
+                ("caf\\xe9".to_string(), "a".to_string()),
+                ("caf\\\\xe9".to_string(), "b".to_string()),
+                ("raw:caf\\\\xe9".to_string(), "c".to_string()),
             ]
         );
     }

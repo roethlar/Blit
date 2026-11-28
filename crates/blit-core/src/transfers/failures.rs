@@ -26,6 +26,18 @@ pub fn shown_path(relative_path: &str) -> &str {
     }
 }
 
+/// names-raw-on-terminal: how one failed file is named to a person — the
+/// root by [`shown_path`]'s convention, every other name as every message
+/// for people shows it ([`crate::shown::name`]), by its exact bytes when it
+/// is not text. For people only: what a script reads keeps the name.
+pub fn failed_name(relative_path: &str, raw: Option<&[u8]>) -> String {
+    if relative_path.is_empty() && raw.is_none() {
+        shown_path(relative_path).to_string()
+    } else {
+        crate::shown::name(relative_path, raw)
+    }
+}
+
 /// A peer's carried report read back into the in-memory shape the
 /// gate and the renderers take, so push / pull / delegated share the
 /// local carrier's code path instead of each handling the wire type.
@@ -85,7 +97,13 @@ pub fn refuse_source_delete_on_failures(
         .iter()
         .filter(|failure| failure.same_file_as.is_none())
         .take(REFUSAL_NAMED_FAILURES)
-        .map(|failure| format!("{}: {}", shown_path(&failure.relative_path), failure.reason))
+        .map(|failure| {
+            format!(
+                "{}: {}",
+                failed_name(&failure.relative_path, failure.raw_relative_path.as_deref()),
+                crate::shown::text(&failure.reason)
+            )
+        })
         .collect::<Vec<_>>();
     let mut said = format!(
         "refusing to remove source {source}: {} file(s) did not land at the destination — \
@@ -101,8 +119,8 @@ pub fn refuse_source_delete_on_failures(
             .map(|clash| {
                 format!(
                     "{} (the same file as {})",
-                    clash.name.shown(),
-                    clash.other.shown()
+                    failed_name(&clash.name.text, clash.name.raw.as_deref()),
+                    failed_name(&clash.other.text, clash.other.raw.as_deref())
                 )
             })
             .collect::<Vec<_>>()

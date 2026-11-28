@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use blit_core::remote::transfer::FileFailure;
 use serde_json::{json, Value};
 
-use blit_core::transfers::failures::shown_path;
+use blit_core::transfers::failures::failed_name;
 pub(crate) use blit_core::transfers::failures::{failures_of, refuse_source_delete_on_failures};
 
 use crate::style::{Palette, Role};
@@ -38,16 +38,6 @@ pub(crate) fn exit_for_failures(files_failed: u64) -> ExitCode {
     } else {
         ExitCode::from(EXIT_PARTIAL_FAILURE)
     }
-}
-
-/// A wire path may legally carry control bytes (a newline-bearing
-/// filename is valid on unix), which would break the block's
-/// one-entry-per-line shape. Rendered text only — the transfer always
-/// uses the untouched path.
-fn sanitize(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
-        .collect()
 }
 
 /// The end-of-operation failure block (otp-7 D4 rider pattern,
@@ -150,8 +140,8 @@ fn failure_block_of(
     for failure in failures {
         block.push_str(&format!(
             "\n  {}: {}",
-            sanitize(shown_path(&failure.relative_path)),
-            palette.paint(Role::Failure, &sanitize(&failure.reason))
+            failed_name(&failure.relative_path, failure.raw_relative_path.as_deref()),
+            palette.paint(Role::Failure, &blit_core::shown::text(&failure.reason))
         ));
     }
     if unretried > 0 {
@@ -244,8 +234,8 @@ pub(crate) fn unseen_clash_note(clash: &blit_core::transfer_session::UnseenClash
         "note: {} and {} differ only in case{more}; where the destination ignores case they \
          are one file, which a dry run cannot see: only a run finds it, copies one, and reports \
          the other as not copied",
-        shown_path(&clash.first.text),
-        shown_path(&clash.second.text)
+        failed_name(&clash.first.text, clash.first.raw.as_deref()),
+        failed_name(&clash.second.text, clash.second.raw.as_deref())
     )
 }
 
@@ -580,16 +570,27 @@ mod tests {
     }
 
     /// A control byte in a path must not break the one-entry-per-line
-    /// shape (a newline-bearing filename is valid on unix).
+    /// shape (a newline-bearing filename is valid on unix), nor reach the
+    /// terminal (names-raw-on-terminal): the name and the reason are shown
+    /// as every message shows them, and a name that is not text by its
+    /// bytes.
     #[test]
     fn control_bytes_never_add_lines_to_the_block() {
-        let block = failure_block(1, &[failure("two\nlines.bin", "b\u{1b}[2Joom")]).expect("block");
+        let mut not_text = failure("bad\u{fffd}.bin", "denied");
+        not_text.raw_relative_path = Some(b"bad\xff.bin".to_vec());
+        let block = failure_block(2, &[failure("two\nlines.bin", "b\u{1b}[2Joom"), not_text])
+            .expect("block");
         assert_eq!(
             block.lines().count(),
-            3,
-            "header + one entry + hint: {block}"
+            4,
+            "header + two entries + hint: {block}"
         );
-        assert!(block.contains("two\u{FFFD}lines.bin"), "{block}");
+        assert!(block.contains(r"two\nlines.bin: b\u{1b}[2Joom"), "{block}");
+        assert!(block.contains(r"bad\xff.bin: denied"), "{block}");
+        assert!(
+            !block.chars().any(|c| c.is_control() && c != '\n'),
+            "{block:?}"
+        );
     }
 
     /// A completed run with failures exits with the named partial-failure

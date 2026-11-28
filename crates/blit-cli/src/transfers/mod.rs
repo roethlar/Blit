@@ -122,9 +122,11 @@ use endpoints::{ensure_remote_pull_supported, ensure_remote_push_supported};
 /// `$SRC`. This is display-only; the actual path handling is unchanged
 /// so rsync trailing-slash semantics still apply.
 fn display_endpoint(e: &Endpoint) -> String {
+    // names-raw-on-terminal: for people — the banner, the question, the
+    // notes — and so shown as every message shows a name.
     match e {
-        Endpoint::Local(p) => collapse_slashes(&p.display().to_string()),
-        Endpoint::Remote(r) => format_remote_endpoint(r),
+        Endpoint::Local(p) => collapse_slashes(&blit_core::shown::path(p)),
+        Endpoint::Remote(r) => blit_core::shown::name(&format_remote_endpoint(r), None),
     }
 }
 
@@ -202,10 +204,16 @@ fn warn_unmatchable_excludes(
         None => std::sync::Arc::new(resolved_excludes(args)),
     };
     for pattern in &resolved.unmatchable {
-        eprintln!("blit: --exclude '{pattern}' cannot match anything under {source_display}");
+        eprintln!(
+            "blit: --exclude '{}' cannot match anything under {source_display}",
+            blit_core::shown::name(pattern, None)
+        );
     }
     for (pattern, patterns) in &resolved.expanded {
-        eprintln!("{}", filter::shared_entry_note(pattern, patterns));
+        eprintln!(
+            "{}",
+            blit_core::shown::text(&filter::shared_entry_note(pattern, patterns))
+        );
     }
     resolved
 }

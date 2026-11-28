@@ -348,8 +348,10 @@ impl LiveRowState {
             }
             // Bytes are landing.
             ProgressEvent::Payload { .. } => LivePhase::Copying,
-            ProgressEvent::FileComplete { path, .. } => {
-                self.current_file = Some(sanitize_row_text(path));
+            // names-raw-on-terminal: shown as every message shows a name,
+            // by the exact bytes the event carries where it is not text.
+            ProgressEvent::FileComplete { path, raw } => {
+                self.current_file = Some(blit_core::shown::name(path, raw.as_deref()));
                 LivePhase::Copying
             }
             // A file that did not land names nothing to show as
@@ -568,24 +570,15 @@ trait RowOutput: Send + Sync + 'static {
     fn println(&self, line: &str);
 }
 
-/// A wire path may legally carry control bytes (a newline-bearing
-/// filename is valid on unix) or ANSI escapes; rendered raw they break
-/// the one-row invariant or smuggle sequences into the terminal.
-/// Rendered text only — the transfer always uses the untouched path.
-fn sanitize_row_text(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
-        .collect()
-}
-
 /// The sink the `log` backend routes through while a row is live — a
 /// named seam so the CLI half of the redirect wiring is provable
 /// without a terminal (the backend half is guarded in `stderr_log`).
 /// Backend lines interpolate wire filenames (an unreadable entry's
-/// warn), so they get the same control-byte sanitizing as every other
-/// rendered text path.
+/// warn), so they are shown as every text for people is
+/// (`blit_core::shown`, names-raw-on-terminal): nothing in them reaches the
+/// terminal as a control byte.
 fn row_line_sink<O: RowOutput>(output: O) -> blit_core::stderr_log::LineSink {
-    std::sync::Arc::new(move |line: &str| output.println(&sanitize_row_text(line)))
+    std::sync::Arc::new(move |line: &str| output.println(&blit_core::shown::text(line)))
 }
 
 /// What the writer thread applies to the terminal. One ordered channel
@@ -704,15 +697,17 @@ async fn drain_progress_lane_with(
                         },
                         other => other,
                     };
+                    state.apply(&event);
                     if verbose {
-                        if let ProgressEvent::FileComplete { path, .. } = &event {
+                        if let ProgressEvent::FileComplete { path, raw } = &event {
                             // Through the row's handle, never raw
                             // stderr: the line scrolls above the row and
                             // the row is redrawn intact underneath it.
-                            output.println(&sanitize_row_text(path));
+                            // names-raw-on-terminal: as every message shows
+                            // a name.
+                            output.println(&blit_core::shown::name(path, raw.as_deref()));
                         }
                     }
-                    state.apply(&event);
                     pending_repaint = true;
                 }
                 None => break,
@@ -823,8 +818,8 @@ impl LiveProgressRow {
         threaded.set_message(format!(
             "{} {} → {}",
             if mirror { "Mirroring" } else { "Copying" },
-            src_path.display(),
-            dest_path.display()
+            blit_core::shown::path(src_path),
+            blit_core::shown::path(dest_path)
         ));
         let log_redirect = blit_core::stderr_log::redirect_lines(row_line_sink(threaded.clone()));
 
@@ -2330,6 +2325,9 @@ mod live_row_loop_tests {
             lines.len() == 1 && !lines[0].contains('\n') && !lines[0].contains('\x1b'),
             "control bytes must be sanitized out of -v lines: {lines:?}"
         );
+        // names-raw-on-terminal: shown as every message shows a name —
+        // nothing lost, two names never one text.
+        assert_eq!(lines[0], r"evil\ndir/\u{1b}[31mname.txt");
     }
 
     /// clp-2 residue (b): drive the whole consumer through a channel and

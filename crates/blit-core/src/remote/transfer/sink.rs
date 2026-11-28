@@ -723,12 +723,19 @@ impl SinkOutcome {
         // and the log is the only surface a failure has until the summary
         // carries the report. `merge`/`merge_failures` copy records rather
         // than re-recording them, so no file is logged twice.
+        // names-raw-on-terminal: said for people, so the name is shown as
+        // every message shows one — by the exact bytes it was recorded
+        // with, where it is not text (manifest-key-display-text: every
+        // write site records a failure by the exact name it holds).
         let named = if name.text.is_empty() {
-            "<destination root>"
+            "<destination root>".to_string()
         } else {
-            name.text.as_str()
+            crate::shown::name(&name.text, name.raw.as_deref())
         };
-        log::warn!("file failed, session continues: {named} ({reason})");
+        log::warn!(
+            "file failed, session continues: {named} ({})",
+            crate::shown::text(&reason)
+        );
         self.files_failed_total = self.files_failed_total.saturating_add(1);
         if left_in_place {
             self.left_in_place.insert(name.clone());

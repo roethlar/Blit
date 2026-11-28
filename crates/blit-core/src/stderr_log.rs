@@ -22,6 +22,12 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 struct StderrLogger {
     binary: &'static str,
+    /// names-raw-on-terminal: a person reads this binary's standard error
+    /// (the CLI's), so each line is shown as every text for people is
+    /// ([`crate::shown::text`]): a name a message carries never reaches the
+    /// terminal as a control byte. A daemon's log is a stored form, and
+    /// keeps what it was given.
+    for_people: bool,
 }
 
 impl Log for StderrLogger {
@@ -31,12 +37,17 @@ impl Log for StderrLogger {
 
     fn log(&self, record: &Record) {
         if self.enabled(record.metadata()) {
-            route_line(&format!(
+            let line = format!(
                 "{}: {}: {}",
                 self.binary,
                 level_str(record.level()),
                 record.args()
-            ));
+            );
+            if self.for_people {
+                route_line(&crate::shown::text(&line));
+            } else {
+                route_line(&line);
+            }
         }
     }
 
@@ -131,7 +142,17 @@ static LOGGER: OnceLock<StderrLogger> = OnceLock::new();
 /// Default max level is warn; `BLIT_LOG` overrides. Idempotent: only the
 /// first successful install in a process takes effect.
 pub fn init(binary: &'static str) {
-    let logger = LOGGER.get_or_init(|| StderrLogger { binary });
+    install(binary, false);
+}
+
+/// [`init`] for a binary whose standard error a person reads (the CLI):
+/// each line is shown as every text for people is (names-raw-on-terminal).
+pub fn init_for_people(binary: &'static str) {
+    install(binary, true);
+}
+
+fn install(binary: &'static str, for_people: bool) {
+    let logger = LOGGER.get_or_init(|| StderrLogger { binary, for_people });
     if log::set_logger(logger).is_ok() {
         log::set_max_level(level_from_env(std::env::var("BLIT_LOG").ok().as_deref()));
     }
@@ -176,7 +197,10 @@ mod tests {
                     .push(line.to_string())
             })
         };
-        let logger = StderrLogger { binary: "blit" };
+        let logger = StderrLogger {
+            binary: "blit",
+            for_people: false,
+        };
         let redirect = redirect_lines(sink);
         emit(&logger, Level::Warn, "permission denied");
         // The guard restores the raw backend, so this second line must
@@ -207,7 +231,10 @@ mod tests {
                     .push(line.to_string())
             }) as LineSink
         };
-        let logger = StderrLogger { binary: "blit" };
+        let logger = StderrLogger {
+            binary: "blit",
+            for_people: false,
+        };
 
         let outer_guard = redirect_lines(sink_for(&outer));
         let inner_guard = redirect_lines(sink_for(&inner));
@@ -223,6 +250,41 @@ mod tests {
         assert_eq!(
             outer.lock().expect("capture poisoned").as_slice(),
             ["blit: error: outer"]
+        );
+    }
+
+    /// names-raw-on-terminal: the CLI's backend shows each line as every
+    /// text for people is — a name's escape, carriage return or line break
+    /// never reaches the terminal — and a daemon's keeps what it was given.
+    #[test]
+    fn a_line_for_people_carries_no_control_byte() {
+        let _turn = SINK_TURN.lock().unwrap_or_else(|p| p.into_inner());
+        let captured: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = {
+            let captured = Arc::clone(&captured);
+            Arc::new(move |line: &str| {
+                captured
+                    .lock()
+                    .expect("capture poisoned")
+                    .push(line.to_string())
+            })
+        };
+        let redirect = redirect_lines(sink);
+        let hostile = "file failed: t\u{1b}]0;PWNED\u{7}\r\u{8}x\ny (denied)";
+        for for_people in [true, false] {
+            let logger = StderrLogger {
+                binary: "blit",
+                for_people,
+            };
+            emit(&logger, Level::Warn, hostile);
+        }
+        drop(redirect);
+        assert_eq!(
+            captured.lock().expect("capture poisoned").as_slice(),
+            [
+                r"blit: warn: file failed: t\u{1b}]0;PWNED\u{7}\r\u{8}x\ny (denied)".to_string(),
+                format!("blit: warn: {hostile}"),
+            ]
         );
     }
 

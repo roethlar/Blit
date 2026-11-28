@@ -362,7 +362,7 @@ impl CommandRun {
         })
         .await??;
         if !quiet {
-            sayln!("blit: wrote this job to {}", file.display());
+            sayln!("blit: wrote this job to {}", blit_core::shown::path(file));
         }
         Ok(())
     }

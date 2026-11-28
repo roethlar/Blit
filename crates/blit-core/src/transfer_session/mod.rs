@@ -780,16 +780,14 @@ impl SessionFault {
         // "" is the single-file-root transfer's identity (the root IS
         // the file) — render it as such rather than a blank name
         // (review 7b-2 G1).
-        let shown = if path.is_empty() {
-            "<the transfer root file>"
-        } else {
-            path
-        };
+        // names-raw-on-terminal: said for people — the name and the
+        // message as every message for people shows them.
+        let shown = crate::transfers::failures::failed_name(path, None);
         Some(format!(
             "transfer aborted: {}\naffected file: {shown} — partial data at the \
              destination is preserved; re-run the same command to converge \
              (resume transfers only what is still missing)",
-            self.message
+            crate::shown::text(&self.message)
         ))
     }
 

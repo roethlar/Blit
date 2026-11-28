@@ -35,12 +35,14 @@ pub(crate) fn confirm(
     if skip {
         return Ok(true);
     }
+    // names-raw-on-terminal: the question names what it deletes, and a
+    // name holding a control byte must not change what the person reads.
     if let Some(note) = note {
-        eprintln!("{note}");
+        eprintln!("{}", blit_core::shown::text(note));
     }
     // Standard error is not buffered: the question is there before the
     // answer is waited for.
-    eprint!("{message} [y/N]: ");
+    eprint!("{} [y/N]: ", blit_core::shown::text(message));
     let mut input = String::new();
     if io::stdin().read_line(&mut input)? == 0 {
         // The question is left without its line end; give it one.

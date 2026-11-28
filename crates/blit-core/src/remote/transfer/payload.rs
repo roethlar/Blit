@@ -580,9 +580,11 @@ pub fn build_tar_shard_with(
         let full_path = crate::raw_name::source_path(source_root, header);
         let size = header.size;
         let mut skip = |reason: String| {
+            // names-raw-on-terminal: the name as every message shows one.
             log::warn!(
-                "tar shard member skipped, shard continues: {} ({reason})",
-                header.relative_path
+                "tar shard member skipped, shard continues: {} ({})",
+                crate::shown::name(&header.relative_path, header.raw_relative_path.as_deref()),
+                crate::shown::text(&reason)
             );
             skipped.push(FileFailure {
                 relative_path: header.relative_path.clone(),

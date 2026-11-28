@@ -672,6 +672,12 @@ holding one entry.
 
 ### Fixes
 
+- A file's name could set the terminal's title, move the cursor or hide
+  lines when blit printed it in a warning, a `-v` list or a list of failed
+  files, and a name that is not valid UTF-8 showed as a replacement
+  character. Every message for a person now shows such characters
+  escaped (`\u{1b}`, `\xff`); `--json` and the listing commands are
+  unchanged.
 - On a daemon listening on `::`, `blit jobs cancel 127.0.0.1 …` was
   refused as not the transfer's owner, and IPv4 clients were listed as
   `::ffff:…`. An IPv4 client is the IPv4 address it is.
