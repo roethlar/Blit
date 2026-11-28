@@ -91,7 +91,7 @@ Four things every transfer does are made what the owner ruled, and said where a 
 
 1. **T1** — the one comparison, every time stamped, its guards on every route, its version, the words. **Landed 2026-11-27 (`tr-t1`).**
 2. **T4** — `move`'s help. **Landed 2026-11-27 (`tr-t4`).**
-3. **T2** — the destination's claims, the clash's kind on the wire, the retry rules, the guards on a folding filesystem; its version.
+3. **T2** — the destination's claims, the clash's kind on the wire, the retry rules, the guards on a folding filesystem; its version. **Landed 2026-11-28 in part (`resume-linked-dest-writers`, `tr-t2`, `tr-t2b`): a run, its own retry pass, `move`, `mirror`; contract 36, spec 16. STILL OPEN: a later retry (`blit jobs retry`: the clash in the run's record, the second look, the exclusive creation), the dry run's sentence, Windows' identity (blocked on a host), macOS on CI.**
 4. **T3** — the clone rule; the windowed exchange, measured; its version.
 5. **T5** — the manual and the CHANGELOG (with the manual's own bringing up to date).
 

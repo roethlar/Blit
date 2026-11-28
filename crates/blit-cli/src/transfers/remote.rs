@@ -758,6 +758,10 @@ fn print_pull_json(
         "tcp_fallback": summary.in_stream_carrier_used,
         "files_failed": summary.files_failed,
         "failures": super::failures::failures_json(&failures),
+        "clashes": super::failures::clashes_json(
+            &blit_core::remote::transfer::sink::clashes_from_wire(&summary.clashes),
+            summary.clashes_truncated,
+        ),
         "files_not_retried": unretried,
     });
     println!("{}", serde_json::to_string_pretty(&summary).unwrap());
@@ -785,6 +789,10 @@ fn print_push_json(
         "tcp_fallback": summary.in_stream_carrier_used,
         "files_failed": summary.files_failed,
         "failures": super::failures::failures_json(&failures),
+        "clashes": super::failures::clashes_json(
+            &blit_core::remote::transfer::sink::clashes_from_wire(&summary.clashes),
+            summary.clashes_truncated,
+        ),
         "files_not_retried": unretried,
     });
     println!("{}", serde_json::to_string_pretty(&summary).unwrap());

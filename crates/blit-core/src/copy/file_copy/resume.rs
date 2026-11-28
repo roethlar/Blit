@@ -111,8 +111,15 @@ pub fn open_resume_partial(
     src_len: u64,
     within: Option<&super::Within>,
 ) -> Result<(File, u64)> {
-    open_resume_partial_with(dst, source_mode, src_len, within, false)
-        .map(|(file, _, len)| (file, len))
+    open_resume_partial_with(
+        dst,
+        source_mode,
+        src_len,
+        within,
+        false,
+        &crate::claims::Claimer::none(),
+    )
+    .map(|(file, _, len)| (file, len))
 }
 
 /// cr-ecm24-2: [`open_resume_partial`], with a second handle to the partial
@@ -128,7 +135,30 @@ pub fn open_resume_partial_held(
     src_len: u64,
     within: Option<&super::Within>,
 ) -> Result<(File, File, u64)> {
-    let (file, cleanup, len) = open_resume_partial_with(dst, source_mode, src_len, within, true)?;
+    open_resume_partial_claimed(
+        dst,
+        source_mode,
+        src_len,
+        within,
+        &crate::claims::Claimer::none(),
+    )
+}
+
+/// TRANSFER_RULINGS T2: [`open_resume_partial_held`], claiming under
+/// `claim`'s name what stands at the name — before it is made private,
+/// before it is replaced — and the fresh partial that replaces it. A file
+/// another name holds is the clash, left as it is. A file replaced that had
+/// no other name no longer exists: its claim ends with it.
+#[cfg(unix)]
+pub(crate) fn open_resume_partial_claimed(
+    dst: &Path,
+    source_mode: Option<u32>,
+    src_len: u64,
+    within: Option<&super::Within>,
+    claim: &crate::claims::Claimer,
+) -> Result<(File, File, u64)> {
+    let (file, cleanup, len) =
+        open_resume_partial_with(dst, source_mode, src_len, within, true, claim)?;
     let cleanup = cleanup.ok_or_else(|| eyre::eyre!("no second handle to {}", dst.display()))?;
     Ok((file, cleanup, len))
 }
@@ -140,6 +170,7 @@ fn open_resume_partial_with(
     src_len: u64,
     within: Option<&super::Within>,
     cleanup: bool,
+    claim: &crate::claims::Claimer,
 ) -> Result<(File, Option<File>, u64)> {
     use std::os::unix::fs::MetadataExt as _;
     // cr-ecm24-1: had where the chain of links at the name ends — checked
@@ -152,10 +183,18 @@ fn open_resume_partial_with(
     // what the look found, or — once it is opened — what was opened. Looked
     // at again when the partial was made, a file come there since was taken
     // for it and replaced.
+    // TRANSFER_RULINGS T2: what replaces it is claimed as it is made; and
+    // what it replaced, if that was its only name, is gone — its claim ends.
     let fresh = |resolved: &Resolved, seen: Entry| -> Result<(File, Option<File>, u64)> {
         let (file, kept) = resolved.fresh(dst, src_len.saturating_add(1), seen, |file| {
+            file.metadata()
+                .and_then(|made| claim.claim_looked(&made))
+                .map_err(eyre::Report::new)?;
             keep(file).map_err(eyre::Report::new)
         })?;
+        if seen.links <= 1 {
+            claim.release(Some(seen.identity));
+        }
         Ok((file, kept, 0))
     };
     // cr-ecm22-4, cr-ecm23-4: a file is reused only when this run's user
@@ -173,12 +212,24 @@ fn open_resume_partial_with(
         .look()
         .with_context(|| format!("looking at {}", dst.display()))?;
     after_a_destination_is_looked_at(dst);
+    // TRANSFER_RULINGS T2: a file there is claimed before anything of it is
+    // changed; held by another name, it is left as it is.
+    if let Some(found) = &seen {
+        if is_regular(found.mode) {
+            claim
+                .claim(Some(found.identity))
+                .map_err(eyre::Report::new)?;
+        }
+    }
     let seen = match seen {
         // cr-ecm26-1: nothing there: the partial is made exclusively from
         // this look on. An open after it could adopt a file made in between.
         None => {
             let (file, kept) =
                 resolved.fresh_exclusive(dst, src_len.saturating_add(1), |file| {
+                    file.metadata()
+                        .and_then(|made| claim.claim_looked(&made))
+                        .map_err(eyre::Report::new)?;
                     keep(file).map_err(eyre::Report::new)
                 })?;
             while_a_partial_is_opened(dst);
@@ -213,6 +264,9 @@ fn open_resume_partial_with(
         Err(absent) if absent.kind() == std::io::ErrorKind::NotFound => {
             let (file, kept) =
                 resolved.fresh_exclusive(dst, src_len.saturating_add(1), |file| {
+                    file.metadata()
+                        .and_then(|made| claim.claim_looked(&made))
+                        .map_err(eyre::Report::new)?;
                     keep(file).map_err(eyre::Report::new)
                 })?;
             while_a_partial_is_opened(dst);
@@ -245,6 +299,11 @@ fn open_resume_partial_with(
     };
     while_a_partial_is_opened(dst);
     let found = file.metadata()?;
+    // TRANSFER_RULINGS T2: and what was opened is claimed, as it is, before
+    // it is made private or replaced.
+    if found.is_file() {
+        claim.claim_looked(&found).map_err(eyre::Report::new)?;
+    }
     // cr-ecm26-5: and what was opened is a regular file, or it is replaced.
     if !found.is_file() {
         drop(file);
@@ -1805,6 +1864,9 @@ pub(crate) struct Entry {
     pub(crate) mode: u32,
     pub(crate) owner: u32,
     pub(crate) identity: (u64, u64),
+    /// TRANSFER_RULINGS T2: how many names it has — one, and replacing it
+    /// takes away its last, ending the claim on it.
+    pub(crate) links: u64,
     /// cr-ecm30-1: the entry as it stood — its size, its times and which it
     /// is: what a removal must find again, unchanged, to take it. A device
     /// and number alone may be another file's, given the number once the
@@ -1821,6 +1883,7 @@ impl Entry {
             mode: found.mode(),
             owner: found.uid(),
             identity: (found.dev(), found.ino()),
+            links: found.nlink(),
             version: crate::moved::Version::of(found),
         }
     }
@@ -1857,6 +1920,7 @@ fn entry_at(
             mode: found.st_mode as u32,
             owner: found.st_uid as u32,
             identity: (found.st_dev as u64, found.st_ino as u64),
+            links: found.st_nlink as u64,
             // As `crate::moved::Version::of` reads the same times.
             version: crate::moved::Version {
                 size: found.st_size as u64,
@@ -2016,6 +2080,18 @@ fn while_a_partial_is_opened(_dst: &Path) {
             hook(_dst);
         }
     }
+}
+
+/// Off Unix: claimed by nothing — no look there gives a file's identity.
+#[cfg(not(unix))]
+pub(crate) fn open_resume_partial_claimed(
+    dst: &Path,
+    source_mode: Option<u32>,
+    src_len: u64,
+    within: Option<&super::Within>,
+    _claim: &crate::claims::Claimer,
+) -> Result<(File, File, u64)> {
+    open_resume_partial_held(dst, source_mode, src_len, within)
 }
 
 /// [`open_resume_partial`], with a second handle to the partial for the

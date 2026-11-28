@@ -71,6 +71,9 @@ pub fn delegated_summary_from_session(
         failed_paths_raw: summary.failed_paths_raw.clone(),
         // cr-r49-1: and which of them the source's scan could not read.
         failed_paths_unread: summary.failed_paths_unread.clone(),
+        // TRANSFER_RULINGS T2: every clash, as the destination carried it.
+        clashes: summary.clashes.clone(),
+        clashes_truncated: summary.clashes_truncated,
     }
 }
 
@@ -120,6 +123,8 @@ mod tests {
             removed_incomplete: Vec::new(),
             removed_incomplete_truncated: false,
             failed_paths_unread: Vec::new(),
+            clashes: Vec::new(),
+            clashes_truncated: false,
         }
     }
 

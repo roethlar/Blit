@@ -107,6 +107,7 @@ pub async fn prepare_payload_with(
                         left_unknown: false,
                         identity_known: false,
                         unread: false,
+                        same_file_as: None,
                     }),
                 }
             };
@@ -135,6 +136,7 @@ pub async fn prepare_payload_with(
                         left_unknown: false,
                         identity_known: false,
                         unread: false,
+                        same_file_as: None,
                     }),
                 }
             }
@@ -183,6 +185,7 @@ pub async fn prepare_payload_with(
                         left_unknown: false,
                         identity_known: false,
                         unread: false,
+                        same_file_as: None,
                     }),
                 }
             };
@@ -525,6 +528,7 @@ pub fn build_tar_shard_with(
                 left_unknown: false,
                 identity_known: false,
                 unread: false,
+                same_file_as: None,
             });
         };
 

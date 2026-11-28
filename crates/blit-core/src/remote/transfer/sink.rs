@@ -210,6 +210,11 @@ pub struct FileFailure {
     /// again by the run's own rules. Set where the scan knows it, never read
     /// from `reason`.
     pub unread: bool,
+    /// TRANSFER_RULINGS T2 (D-2026-11-24-1): not copied because the
+    /// destination file this name leads to is one the run vouched for under
+    /// this other name — the failure's kind, carried, never read from
+    /// `reason`.
+    pub same_file_as: Option<crate::claims::EntryName>,
 }
 
 impl FileFailure {
@@ -243,6 +248,17 @@ impl FileFailure {
             left_unknown: self.left_unknown,
             failed_path_at: 0,
             unread: self.unread,
+            same_file: self.same_file_as.is_some(),
+            same_file_as: self
+                .same_file_as
+                .as_ref()
+                .map(|other| other.text.clone())
+                .unwrap_or_default(),
+            same_file_as_raw: self
+                .same_file_as
+                .as_ref()
+                .and_then(|other| other.raw.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -262,6 +278,11 @@ impl FileFailure {
             identity_known: false,
             // cr-r49-1: as the wire carries it.
             unread: wire.unread,
+            // TRANSFER_RULINGS T2: as the wire carries it (contract 36).
+            same_file_as: wire.same_file.then(|| crate::claims::EntryName {
+                text: wire.same_file_as.clone(),
+                raw: (!wire.same_file_as_raw.is_empty()).then(|| wire.same_file_as_raw.clone()),
+            }),
         }
     }
 }
@@ -329,6 +350,61 @@ pub fn failures_from_report(
                 failure.path_shortened = false;
             }
             failure
+        })
+        .collect()
+}
+
+/// TRANSFER_RULINGS T2: ceiling on the encoded clash list one summary
+/// carries ([`SinkOutcome::wire_clashes`]) — past the 64 failures the report
+/// samples, every clash it can fit; past it the list says it is cut short and
+/// `files_failed` stays exact. Beside the summary's other budgets, far below
+/// tonic's 4 MiB frame.
+pub const MAX_WIRE_CLASHES_ENCODED_BYTES: usize = 512 * 1024;
+
+/// TRANSFER_RULINGS T2: clashes in wire form, in the order they were met,
+/// bounded by [`MAX_WIRE_CLASHES_ENCODED_BYTES`] — `(clashes, truncated)`.
+/// A name longer than a report's path bound travels as its text alone.
+pub fn clashes_to_wire(
+    clashes: &[crate::claims::SameFile],
+) -> (Vec<crate::generated::FileClash>, bool) {
+    use prost::Message as _;
+    let mut out = Vec::new();
+    let mut remaining = MAX_WIRE_CLASHES_ENCODED_BYTES;
+    for clash in clashes {
+        let raw = |name: &crate::claims::EntryName| {
+            name.raw
+                .clone()
+                .filter(|raw| raw.len() <= MAX_FAILURE_PATH_BYTES)
+                .unwrap_or_default()
+        };
+        let entry = crate::generated::FileClash {
+            relative_path: clash.name.text.clone(),
+            raw_relative_path: raw(&clash.name),
+            same_file_as: clash.other.text.clone(),
+            same_file_as_raw: raw(&clash.other),
+        };
+        let cost = entry
+            .encoded_len()
+            .saturating_add(WIRE_FAILURE_ENVELOPE_BYTES);
+        let Some(left) = remaining.checked_sub(cost) else {
+            return (out, true);
+        };
+        remaining = left;
+        out.push(entry);
+    }
+    (out, false)
+}
+
+/// The inverse of [`clashes_to_wire`], for a summary read back.
+pub fn clashes_from_wire(wire: &[crate::generated::FileClash]) -> Vec<crate::claims::SameFile> {
+    let name = |text: &str, raw: &[u8]| crate::claims::EntryName {
+        text: text.to_string(),
+        raw: (!raw.is_empty()).then(|| raw.to_vec()),
+    };
+    wire.iter()
+        .map(|entry| crate::claims::SameFile {
+            name: name(&entry.relative_path, &entry.raw_relative_path),
+            other: name(&entry.same_file_as, &entry.same_file_as_raw),
         })
         .collect()
 }
@@ -417,6 +493,9 @@ pub struct SinkOutcome {
     /// could not read ([`FileFailure::unread`]) — exact, uncapped, merged
     /// like `failed_identities`, so the retry set says it of each.
     unread: std::collections::HashSet<(String, Option<Vec<u8>>)>,
+    /// TRANSFER_RULINGS T2: every clash recorded, uncapped — the summary
+    /// carries them all, past the 64 failures it samples.
+    clashes: Vec<crate::claims::SameFile>,
 }
 
 impl SinkOutcome {
@@ -438,6 +517,7 @@ impl SinkOutcome {
             left_unknown_total: 0,
             unnamed_texts: std::collections::HashSet::new(),
             unread: std::collections::HashSet::new(),
+            clashes: Vec::new(),
         }
     }
 
@@ -635,8 +715,43 @@ impl SinkOutcome {
                 identity_known: known,
                 path_shortened: false,
                 unread,
+                same_file_as: None,
             });
         }
+    }
+
+    /// TRANSFER_RULINGS T2: record one clash — a name not copied because
+    /// the destination file it leads to is one this run vouched for under
+    /// another name. A failure of its own kind (exit 2), with both names
+    /// exact; and, past the reported sample, kept whole in [`Self::clashes`].
+    pub fn record_clash(&mut self, clash: &crate::claims::SameFile) {
+        let sampled = self.failures.len();
+        self.record_failure_as(
+            clash.name.text.clone(),
+            clash.name.raw.clone(),
+            clash.to_string(),
+            Some(false),
+            true,
+            false,
+        );
+        if self.failures.len() > sampled {
+            if let Some(entry) = self.failures.last_mut() {
+                entry.same_file_as = Some(clash.other.clone());
+            }
+        }
+        self.clashes.push(clash.clone());
+    }
+
+    /// Every clash recorded, whole — the report's sample holds at most
+    /// [`MAX_REPORTED_FILE_FAILURES`] failures of every kind.
+    pub fn clashes(&self) -> &[crate::claims::SameFile] {
+        &self.clashes
+    }
+
+    /// TRANSFER_RULINGS T2: the clashes in wire form, bounded by
+    /// [`MAX_WIRE_CLASHES_ENCODED_BYTES`] — `(clashes, truncated)`.
+    pub fn wire_clashes(&self) -> (Vec<crate::generated::FileClash>, bool) {
+        clashes_to_wire(&self.clashes)
     }
 
     /// cr-ssc6-1: count failures the peer could not name (a scoped scan's
@@ -715,6 +830,7 @@ impl SinkOutcome {
         self.unnamed_texts
             .extend(other.unnamed_texts.iter().cloned());
         self.unread.extend(other.unread.iter().cloned());
+        self.clashes.extend(other.clashes.iter().cloned());
     }
 
     /// cr-rework-1: the failed paths whose failure left this run's own
@@ -1143,6 +1259,13 @@ fn per_file_failure(
     relative_path: &str,
     error: eyre::Report,
 ) -> Result<SinkOutcome> {
+    if let Some(clash) = crate::claims::same_file_of(&error) {
+        // TRANSFER_RULINGS T2: a clash is this entry's failure whatever the
+        // root's state — nothing of it was written.
+        let mut outcome = SinkOutcome::default();
+        outcome.record_clash(clash);
+        return Ok(outcome);
+    }
     if failure_is_containable(dst_root, relative_path, &error) {
         Ok(SinkOutcome::failed_leaving(
             relative_path,
@@ -1196,6 +1319,13 @@ pub(super) fn classify_shard_member<S>(
 ) -> ClassifiedMember<S> {
     match result {
         Ok((bytes, sample)) => ClassifiedMember::Written(bytes, sample),
+        // TRANSFER_RULINGS T2: a clash is the member's own failure.
+        Err(failed) if crate::claims::same_file_of(&failed.error).is_some() => {
+            ClassifiedMember::Contained {
+                error: failed.error,
+                removed: failed.removed,
+            }
+        }
         Err(failed) if failure_is_containable(dst_root, relative_path, &failed.error) => {
             ClassifiedMember::Contained {
                 error: failed.error,
@@ -1418,6 +1548,12 @@ pub struct FsSinkConfig {
     /// telling it from a file someone put in its place is not something a
     /// retry can do for certain.
     pub ignore_existing: bool,
+    /// TRANSFER_RULINGS T2: the run's claims on its destination's files.
+    /// Every writer claims the file it opens, under the exact name of the
+    /// entry it writes, before it changes anything of it; a file another
+    /// name holds is not written ([`crate::claims::SameFile`]). `None`
+    /// claims nothing.
+    pub claims: Option<Arc<crate::claims::DestinationClaims>>,
 }
 
 impl Default for FsSinkConfig {
@@ -1429,7 +1565,19 @@ impl Default for FsSinkConfig {
             resume: false,
             compare_mode: ComparisonMode::SizeMtime,
             ignore_existing: false,
+            claims: None,
         }
+    }
+}
+
+impl FsSinkConfig {
+    /// What a writer of the entry `header` claims with.
+    pub(crate) fn claimer(&self, header: &FileHeader) -> crate::claims::Claimer {
+        crate::claims::Claimer::new(
+            self.claims.as_ref(),
+            &header.relative_path,
+            header.raw_relative_path.as_deref(),
+        )
     }
 }
 
@@ -1478,6 +1626,8 @@ pub struct FsTransferSink {
     /// for a file whose blocks and completion arrive on different
     /// sockets.
     failed_resume_reasons: std::sync::Mutex<std::collections::HashMap<String, (String, bool)>>,
+    /// TRANSFER_RULINGS T2: of those, the ones that are a clash, by path.
+    resume_clashes: std::sync::Mutex<std::collections::HashMap<String, crate::claims::SameFile>>,
     /// Resume partials already held unfinished this session
     /// ([`TransferSink::hold_resume_partial`] runs before every block).
     resume_held: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -1557,6 +1707,7 @@ impl FsTransferSink {
             byte_progress: None,
             small_file_probe: None,
             failed_resume_reasons: std::sync::Mutex::new(std::collections::HashMap::new()),
+            resume_clashes: std::sync::Mutex::new(std::collections::HashMap::new()),
             resume_held: std::sync::Mutex::new(std::collections::HashSet::new()),
             resume_baselines: std::sync::Mutex::new(std::collections::HashMap::new()),
             resume_files: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -1675,11 +1826,34 @@ impl FsTransferSink {
     /// record, so several failed blocks of one file cannot inflate the
     /// failure count.
     fn hold_resume_block_failure(&self, relative_path: &str, error: &eyre::Report) {
-        self.failed_resume_reasons
+        let mut held = self
+            .failed_resume_reasons
             .lock()
-            .expect("failed-resume-reasons lock poisoned")
-            .entry(relative_path.to_string())
-            .or_insert_with(|| (format!("{error:#}"), leaves_in_place(error)));
+            .expect("failed-resume-reasons lock poisoned");
+        if held.contains_key(relative_path) {
+            return;
+        }
+        held.insert(
+            relative_path.to_string(),
+            (format!("{error:#}"), leaves_in_place(error)),
+        );
+        // TRANSFER_RULINGS T2: and a clash, as what it is, for the record
+        // that names the failure.
+        if let Some(clash) = crate::claims::same_file_of(error) {
+            self.resume_clashes
+                .lock()
+                .expect("resume-clashes lock poisoned")
+                .insert(relative_path.to_string(), clash.clone());
+        }
+    }
+
+    /// TRANSFER_RULINGS T2: the clash held for `relative_path`'s resume, if
+    /// its held failure is one.
+    fn take_resume_clash(&self, relative_path: &str) -> Option<crate::claims::SameFile> {
+        self.resume_clashes
+            .lock()
+            .expect("resume-clashes lock poisoned")
+            .remove(relative_path)
     }
 
     /// Take the held resume-block failure for `relative_path`, if any: its
@@ -1761,6 +1935,7 @@ impl FsTransferSink {
         dst: &Path,
         source_size: u64,
         windows_metadata: Option<&crate::generated::WindowsFileMetadata>,
+        claim: crate::claims::Claimer,
     ) -> Result<Made> {
         let parent_readiness = match dst.parent() {
             Some(parent) => Some((parent, self.ensure_parent_ready(parent).await?)),
@@ -1789,9 +1964,10 @@ impl FsTransferSink {
         let create = || {
             let dst = dst.to_path_buf();
             let within = self.within.clone();
+            let claim = claim.clone();
             async move {
                 tokio::task::spawn_blocking(move || -> std::io::Result<Made> {
-                    let file = create_to_write(&dst, new_only, resume, within.as_deref())?;
+                    let file = create_to_write(&dst, new_only, resume, within.as_deref(), &claim)?;
                     let identity = file.metadata().ok().as_ref().and_then(file_identity);
                     let made = Made {
                         file: Some(file),
@@ -1976,8 +2152,13 @@ impl TransferSink for FsTransferSink {
             .remove(relative_path);
         // cr-ecm38-2: from the root this transfer holds.
         let within = self.within.clone();
+        let claim = crate::claims::Claimer::new(
+            self.config.claims.as_ref(),
+            relative_path,
+            self.raw_name_for(relative_path).as_deref(),
+        );
         let held = tokio::task::spawn_blocking(move || {
-            hold_partial(&dst, total_size, baseline, within.as_deref())
+            hold_partial(&dst, total_size, baseline, within.as_deref(), &claim)
         })
         .await
         .context("sink worker panicked")?;
@@ -2023,6 +2204,8 @@ impl TransferSink for FsTransferSink {
     /// reason first, the destination's account after it, and its flag.
     async fn fail_resume_record(&self, relative_path: &str, reason: &str) -> Result<SinkOutcome> {
         let held = self.take_resume_block_failure(relative_path);
+        // The source's reason is the file's: a clash held for it goes too.
+        let _ = self.take_resume_clash(relative_path);
         // cr-ecm35-4, cr-ecm36-5: what the hold holds — whether this run made
         // it, and which file it is — and what stands at the name as the record
         // closes: the held partial, there still, stays (unstamped, one byte
@@ -2266,7 +2449,14 @@ impl TransferSink for FsTransferSink {
                         }
                     }
                     let (reason, left) = reason;
-                    SinkOutcome::failed_leaving(&relative_path, reason, left)
+                    match self.take_resume_clash(&relative_path) {
+                        Some(clash) => {
+                            let mut outcome = SinkOutcome::default();
+                            outcome.record_clash(&clash);
+                            outcome
+                        }
+                        None => SinkOutcome::failed_leaving(&relative_path, reason, left),
+                    }
                 } else {
                     match self
                         .finalize_resumed_file(
@@ -2435,7 +2625,12 @@ impl TransferSink for FsTransferSink {
         // reports the failure at commit (A16). A fatal class ends the
         // session here; there is no next record to stay aligned with.
         let prepared = self
-            .create_stream_destination(&dst, header.size, header.windows_metadata.as_ref())
+            .create_stream_destination(
+                &dst,
+                header.size,
+                header.windows_metadata.as_ref(),
+                self.config.claimer(header),
+            )
             .await;
         // cr-ecm18-1: claimed, with nothing awaited between, by the writer
         // whose guard removes what it made — the file it made, by which
@@ -3104,31 +3299,48 @@ pub const THE_NAME_IS_TAKEN: &str = "something stands at the destination that wa
 /// it is replaced by a fresh file, and the other name keeps its bytes — the
 /// one rule every writer under `--resume` holds to, small files written
 /// together from one batch and a destination of no length among them.
+///
+/// TRANSFER_RULINGS T2: what is opened, or made, is claimed under `claim`'s
+/// name before anything of it is changed; a file another name holds is the
+/// clash, and is left as it is. A name a run that keeps what exists finds
+/// taken by a file this run vouched for under another name is that clash
+/// too, not a file passed over.
 fn create_to_write(
     dst: &Path,
     new_only: bool,
     resume: bool,
     within: Option<&crate::copy::Within>,
+    claim: &crate::claims::Claimer,
 ) -> std::io::Result<std::fs::File> {
-    if !new_only && resume {
-        return crate::copy::create_regular_alone_within(dst, within);
-    }
-    if new_only {
-        #[cfg(unix)]
-        {
-            crate::copy::open_to_write(dst, within, true)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = within;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dst)
-        }
-    } else {
+    if !new_only {
         // cr-ecm31-4: without waiting on a FIFO, and only a regular file.
-        crate::copy::create_regular_within(dst, within)
+        return crate::copy::create_regular_claimed(dst, within, resume, claim);
+    }
+    #[cfg(unix)]
+    let made = crate::copy::open_to_write(dst, within, true);
+    #[cfg(not(unix))]
+    let made = {
+        let _ = within;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dst)
+    };
+    match made {
+        Ok(file) => {
+            // Made by this write — claimed by it, unless another name's
+            // writer opened it first, whose it then is.
+            file.metadata()
+                .and_then(|found| claim.claim_looked(&found))?;
+            Ok(file)
+        }
+        Err(taken) if taken.kind() == std::io::ErrorKind::AlreadyExists => {
+            if let Ok(found) = std::fs::metadata(dst) {
+                claim.check(crate::claims::identity_of(&found))?;
+            }
+            Err(taken)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -3526,23 +3738,26 @@ fn hold_partial(
     total_size: u64,
     baseline: Option<ResumeBaseline>,
     within: Option<&crate::copy::Within>,
+    claim: &crate::claims::Claimer,
 ) -> Result<Option<HeldPartial>> {
     hold_fault(dst)?;
     #[cfg(unix)]
     match baseline {
-        Some(ResumeBaseline::Whole) => return hold_whole(dst, total_size, within, None),
+        Some(ResumeBaseline::Whole) => return hold_whole(dst, total_size, within, None, claim),
         Some(ResumeBaseline::WholeOf { leaf, end, place }) => {
-            return hold_whole(dst, total_size, within, Some((leaf, end, place)))
+            return hold_whole(dst, total_size, within, Some((leaf, end, place)), claim)
         }
         Some(ResumeBaseline::Unjustified) => eyre::bail!(
             "{} could not be looked at when it was compared; it is left as it is",
             dst.display()
         ),
-        Some(ResumeBaseline::Hashed(version)) => return hold_hashed(dst, total_size, &version),
+        Some(ResumeBaseline::Hashed(version)) => {
+            return hold_hashed(dst, total_size, &version, claim)
+        }
         None => {}
     }
     let _ = baseline;
-    let held = hold_partial_unfinished_made(dst, total_size, within);
+    let held = hold_partial_unfinished_made(dst, total_size, within, claim);
     // cr-ecm23-2: on Unix every block and the completion go through what
     // the hold holds, so a hold that cannot be had is the file's failure:
     // its first look that failed was dropped, and the completion, holding
@@ -3576,6 +3791,7 @@ fn hold_whole(
         Option<crate::moved::Version>,
         Option<crate::copy::Place>,
     )>,
+    claim: &crate::claims::Claimer,
 ) -> Result<Option<HeldPartial>> {
     // cr-ecm21-3, D-2026-11-23-1: something there — a file, or a link to
     // one — is replaced by a fresh private partial made in place: what
@@ -3595,6 +3811,17 @@ fn hold_whole(
             dst.display()
         )
     };
+    // TRANSFER_RULINGS T2: a name that leads to a file another name holds
+    // is that clash, whatever else has changed there since it was compared —
+    // a file whose other name was replaced by its own fresh partial reads as
+    // changed, and would fail as that, and then be retried over the winner.
+    if let Ok(found) = std::fs::metadata(dst) {
+        if found.is_file() {
+            claim
+                .check(crate::claims::identity_of(&found))
+                .map_err(eyre::Report::new)?;
+        }
+    }
     // cr-ecm31-2: the name itself first, never through a link, as the
     // comparison found it: a link put at a name found empty is not taken for
     // nothing. Followed, its empty end passed for the empty name, and the
@@ -3627,7 +3854,12 @@ fn hold_whole(
             return Err(conflict());
         }
     }
-    let ready = |file: &std::fs::File| HeldPartial::identity_of(file, dst);
+    // TRANSFER_RULINGS T2: the fresh partial is claimed as it is made.
+    let ready = |file: &std::fs::File| {
+        let identity = HeldPartial::identity_of(file, dst)?;
+        claim.claim(identity).map_err(eyre::Report::new)?;
+        Ok(identity)
+    };
     let unfinished = total_size.saturating_add(1);
     let seen = resolved
         .look()
@@ -3654,12 +3886,24 @@ fn hold_whole(
     // followed — is left as it is, and the file fails: replaced, the link
     // was overwritten.
     // cr-ecm29-2: and what it found is what the fresh partial may replace.
+    // TRANSFER_RULINGS T2: what stands there is claimed before it is
+    // replaced — held by another name, it is left as it is — and, where it
+    // had no other name, its claim ends once it is gone.
     let (file, identity) = match seen {
         Some(seen) if crate::copy::is_link(seen.mode) => eyre::bail!(
             "{} became a link while it was being had; it is left as it is",
             dst.display()
         ),
-        Some(seen) => resolved.fresh(dst, unfinished, seen, ready)?,
+        Some(seen) => {
+            claim
+                .claim(Some(seen.identity))
+                .map_err(eyre::Report::new)?;
+            let replaced = resolved.fresh(dst, unfinished, seen, ready)?;
+            if seen.links <= 1 {
+                claim.release(Some(seen.identity));
+            }
+            replaced
+        }
         None => resolved.fresh_exclusive(dst, unfinished, ready)?,
     };
     while_a_file_is_made(dst);
@@ -3675,6 +3919,7 @@ fn hold_hashed(
     dst: &Path,
     total_size: u64,
     hashed: &crate::moved::Version,
+    claim: &crate::claims::Claimer,
 ) -> Result<Option<HeldPartial>> {
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
     // Had as it was hashed — to be read — made private and writable
@@ -3694,6 +3939,9 @@ fn hold_hashed(
     if !seen.is_file() {
         eyre::bail!("{} is no longer a regular file", dst.display());
     }
+    // TRANSFER_RULINGS T2: claimed before it is made private and patched —
+    // and a file another name holds is that clash, changed since or not.
+    claim.claim_looked(&seen).map_err(eyre::Report::new)?;
     if crate::moved::Version::of(&seen) != *hashed {
         eyre::bail!(
             "{} is not the file whose blocks were hashed: it changed, or was replaced, since",
@@ -3826,7 +4074,8 @@ fn hold_partial_unfinished(
     total_size: u64,
     within: Option<&crate::copy::Within>,
 ) -> std::io::Result<std::fs::File> {
-    hold_partial_unfinished_made(dst, total_size, within).map(|(file, _)| file)
+    hold_partial_unfinished_made(dst, total_size, within, &crate::claims::Claimer::none())
+        .map(|(file, _)| file)
 }
 
 /// [`hold_partial_unfinished`], saying whether it made the partial
@@ -3836,6 +4085,7 @@ fn hold_partial_unfinished_made(
     dst: &Path,
     total_size: u64,
     within: Option<&crate::copy::Within>,
+    claim: &crate::claims::Claimer,
 ) -> std::io::Result<(std::fs::File, bool)> {
     // cr-ecm19-4: a partial made here is made private (600), and one here
     // already is made so through this handle — whatever the mask it was
@@ -3869,6 +4119,10 @@ fn hold_partial_unfinished_made(
         #[cfg(unix)]
         identity_fault(dst)?;
         let meta = file.metadata()?;
+        // TRANSFER_RULINGS T2: claimed before anything of it is changed.
+        if meta.is_file() {
+            claim.claim_looked(&meta)?;
+        }
         // cr-ecm24-5: a partial that cannot be made private is not written:
         // the hold fails, and the file with it. The refusal was logged, and
         // the file patched with whatever mode it had.
@@ -4377,7 +4631,7 @@ fn copy_resolved_file_payload(
 /// to be written as any file is, a FIFO waited for a reader, and the
 /// transfer with it.
 #[cfg(not(all(unix, not(target_os = "macos"))))]
-fn probe_destination_writable(dst: &Path) -> Result<()> {
+fn probe_destination_writable(dst: &Path, claim: &crate::claims::Claimer) -> Result<()> {
     let mut open = std::fs::OpenOptions::new();
     open.write(true);
     #[cfg(unix)]
@@ -4386,7 +4640,13 @@ fn probe_destination_writable(dst: &Path) -> Result<()> {
         open.custom_flags(libc::O_NONBLOCK);
     }
     match open.open(dst) {
-        Ok(file) if file.metadata().is_ok_and(|found| found.is_file()) => Ok(()),
+        Ok(file) if file.metadata().is_ok_and(|found| found.is_file()) => {
+            // TRANSFER_RULINGS T2: the file there, claimed from this look.
+            match file.metadata().and_then(|found| claim.claim_looked(&found)) {
+                Ok(()) => Ok(()),
+                Err(clash) => Err(eyre::Report::new(clash)),
+            }
+        }
         Ok(_) => Err(eyre::eyre!("{} is not a regular file", dst.display())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         #[cfg(unix)]
@@ -4417,6 +4677,8 @@ fn copy_and_stamp_opened(
     use eyre::eyre;
     let mut did_copy = false;
     let mut resumed: Option<std::fs::File> = None;
+    // TRANSFER_RULINGS T2: what this write claims with.
+    let claim = config.claimer(header);
     // cr-ecm14-2: a run that keeps what exists makes the name first, by
     // a creation that fails if anything has it — and what it made is its
     // own from here: removed, should the copy fail (cr-ecm13-1: with
@@ -4429,7 +4691,7 @@ fn copy_and_stamp_opened(
     // truncated whatever another hand had put there in between.
     let made_here = config.ignore_existing;
     let made = if made_here {
-        let made = create_to_write(dst, true, false, within)
+        let made = create_to_write(dst, true, false, within, &claim)
             .map_err(|error| creation_failed(dst, error, true))?;
         // cr-ecm34-2 (Linux): and the cleanup HOLDS it — the handle the
         // copy writes through, still writable — as an ordinary copy's does
@@ -4474,11 +4736,12 @@ fn copy_and_stamp_opened(
         // could write but not take was cut to one byte longer than the
         // source. From here a failure marks the partial through a handle to
         // it, not whatever stands at the name.
-        let (mut held, cleanup, held_len) = crate::copy::open_resume_partial_held(
+        let (mut held, cleanup, held_len) = crate::copy::open_resume_partial_claimed(
             dst,
             Some(crate::wire_metadata::permissions_mode(src_meta)),
             header.size,
             within,
+            &claim,
         )
         .with_context(|| format!("resume copy {}", header.relative_path))?;
         partial.arm_held(cleanup, OnFailure::KeepUnfinished { created });
@@ -4514,8 +4777,9 @@ fn copy_and_stamp_opened(
         {
             // The source's path is for the clone paths elsewhere.
             let _ = src;
-            let target =
-                crate::copy::create_regular_within(dst, within).map_err(eyre::Report::new)?;
+            // TRANSFER_RULINGS T2: claimed as it is opened, before it is cut.
+            let target = crate::copy::create_regular_claimed(dst, within, false, &claim)
+                .map_err(eyre::Report::new)?;
             // cr-ssc4-2: from here until the validated success, any exit
             // removes what was opened — and only while it stands at the
             // name, or a link there leads to it — so nothing partial can
@@ -4535,12 +4799,27 @@ fn copy_and_stamp_opened(
             // a file the user may not write — is not this copy's: the
             // cleanup would delete the user's file without having written a
             // byte, or report a folder as this run's incomplete copy.
-            probe_destination_writable(dst)?;
+            // TRANSFER_RULINGS T2: a file there is claimed as the probe
+            // opens it, before anything of it is changed.
+            probe_destination_writable(dst, &claim)?;
             // cr-ssc4-2: from here until the validated success, any exit
             // removes the destination, so nothing partial can pass for a
             // finished copy.
             partial.arm(OnFailure::Remove);
             crate::copy::copy_opened(src_file, src, dst, header.size, &sizer, false)?;
+            // And a file the copy made where nothing stood (macOS clones
+            // into an empty name) is claimed once it is made. Held by another
+            // name by then, it is that name's writer's: left to it, unremoved.
+            // (Known gap: off Linux two names that came to one empty place
+            // at once may both write it before either claims; Linux opens
+            // and claims before any byte, above.)
+            if let Err(clash) = std::fs::metadata(dst).and_then(|found| claim.claim_looked(&found))
+            {
+                if crate::claims::same_file_in_io(&clash).is_some() {
+                    partial.disarm();
+                }
+                return Err(eyre::Report::new(clash));
+            }
         }
         run_after_copy_fault_hook(dst).map_err(|e| eyre!("source: read error: {e}"))?;
         did_copy = true;
@@ -4791,6 +5070,8 @@ fn write_tar_shard_payload(
     // resume-linked-dest-writers: and under `--resume`, a member whose
     // destination has a second name is not written through it.
     let resume = config.resume;
+    // TRANSFER_RULINGS T2: and each member claims what it opens.
+    let claims = config.claims.as_ref();
     if config.preserve_times {
         restamp_local_tar_mtimes(src_root, &mut extracted);
     } else {
@@ -4814,8 +5095,9 @@ fn write_tar_shard_payload(
         let results: Vec<(String, ClassifiedMember<()>)> = extracted
             .into_par_iter()
             .map(|f: ExtractedFile| {
-                let written =
-                    write_shard_member(&f, new_only, resume, within).map(|bytes| (bytes, ()));
+                let claim = crate::claims::Claimer::new(claims, &f.rel, f.raw.as_deref());
+                let written = write_shard_member(&f, new_only, resume, within, &claim)
+                    .map(|bytes| (bytes, ()));
                 let member = classify_shard_member(dst_root, &f.rel, written);
                 (f.rel, member)
             })
@@ -4849,8 +5131,14 @@ fn write_tar_shard_payload(
                 prepare_to_write(&f.dest_path, f.windows_metadata.as_ref(), new_only)?;
 
                 let open_started = std::time::Instant::now();
-                let mut file = create_to_write(&f.dest_path, new_only, resume, within)
-                    .map_err(|error| creation_failed(&f.dest_path, error, new_only))?;
+                let mut file = create_to_write(
+                    &f.dest_path,
+                    new_only,
+                    resume,
+                    within,
+                    &crate::claims::Claimer::new(claims, &f.rel, f.raw.as_deref()),
+                )
+                .map_err(|error| creation_failed(&f.dest_path, error, new_only))?;
                 // cr-ecm19-2: which file it made, in any run.
                 let own = file.metadata().ok().as_ref().and_then(file_identity);
                 let open = open_started.elapsed();
@@ -4924,6 +5212,7 @@ fn write_shard_member(
     new_only: bool,
     resume: bool,
     within: Option<&crate::copy::Within>,
+    claim: &crate::claims::Claimer,
 ) -> std::result::Result<u64, FailedWrite> {
     if let Some(parent) = file.dest_path.parent() {
         crate::copy::create_dirs_within(parent, within)
@@ -4932,7 +5221,7 @@ fn write_shard_member(
     prepare_to_write(&file.dest_path, file.windows_metadata.as_ref(), new_only)?;
     // cr-ecm14-2: a run that keeps what exists creates, or fails — and a
     // name it could not take is not its to settle.
-    let mut target = create_to_write(&file.dest_path, new_only, resume, within)
+    let mut target = create_to_write(&file.dest_path, new_only, resume, within, claim)
         .map_err(|error| creation_failed(&file.dest_path, error, new_only))?;
     // cr-ecm19-2: which file it made, in any run.
     let own = target.metadata().ok().as_ref().and_then(file_identity);
@@ -5045,6 +5334,13 @@ pub(super) fn fold_shard_member_results<S>(
                 record_sample(sample);
             }
             ClassifiedMember::Fatal(error) => return Err(error),
+            ClassifiedMember::Contained { error, .. }
+                if crate::claims::same_file_of(&error).is_some() =>
+            {
+                if let Some(clash) = crate::claims::same_file_of(&error) {
+                    outcome.record_clash(clash);
+                }
+            }
             ClassifiedMember::Contained { error, removed } => {
                 if removed {
                     outcome.mark_removed_incomplete(relative_path.clone());
@@ -5778,6 +6074,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         )
     }
@@ -6014,6 +6311,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -6048,6 +6346,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -6086,6 +6385,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -6124,6 +6424,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -6158,6 +6459,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         ));
 
@@ -6199,6 +6501,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -6247,6 +6550,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -6307,6 +6611,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         ));
 
@@ -6352,6 +6657,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -6550,6 +6856,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -6608,6 +6915,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -6696,6 +7004,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -6774,6 +7083,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
         let header = make_file_header(rel, 4);
@@ -6849,6 +7159,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -6886,6 +7197,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -6935,6 +7247,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -6996,6 +7309,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -7068,6 +7382,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         );
 
@@ -7144,6 +7459,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         )
         .with_byte_progress(sink_progress);
@@ -7193,6 +7509,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         )
         .with_byte_progress(sink_progress);
@@ -7766,6 +8083,7 @@ mod tests {
                 left_unknown: false,
                 identity_known: false,
                 unread: false,
+                same_file_as: None,
             })
             .collect();
         unbounded.files_failed_total = unbounded.failures.len() as u64;
@@ -7814,6 +8132,8 @@ mod tests {
             removed_incomplete_truncated: false,
             left_in_place_raw: Vec::new(),
             failed_paths_unread: Vec::new(),
+            clashes: Vec::new(),
+            clashes_truncated: false,
         }
     }
 
@@ -8023,6 +8343,7 @@ mod tests {
             left_unknown: false,
             identity_known: false,
             unread: false,
+            same_file_as: None,
         };
         assert_eq!(FileFailure::from_wire(&failure.to_wire()), failure);
     }
@@ -8524,7 +8845,9 @@ mod tests {
 
         // The real member writer, failing for the real reason.
         let member = shard_member(&dst_root, "deep/one.bin", b"payload");
-        let written = write_shard_member(&member, false, false, None).map(|bytes| (bytes, ()));
+        let written =
+            write_shard_member(&member, false, false, None, &crate::claims::Claimer::none())
+                .map(|bytes| (bytes, ()));
         let chain = format!(
             "{:#}",
             written
@@ -8558,7 +8881,8 @@ mod tests {
         // One member lands while the root is alive.
         let landed = shard_member(&dst_root, "landed.bin", b"landed!");
         let landed_result =
-            write_shard_member(&landed, false, false, None).map(|bytes| (bytes, ()));
+            write_shard_member(&landed, false, false, None, &crate::claims::Claimer::none())
+                .map(|bytes| (bytes, ()));
         assert!(
             landed_result.is_ok(),
             "the fixture's healthy member must actually land"
@@ -8568,8 +8892,14 @@ mod tests {
         // Then the root dies under a concurrent member.
         kill_root(&dst_root);
         let refused = shard_member(&dst_root, "refused.bin", b"refused");
-        let refused_result =
-            write_shard_member(&refused, false, false, None).map(|bytes| (bytes, ()));
+        let refused_result = write_shard_member(
+            &refused,
+            false,
+            false,
+            None,
+            &crate::claims::Claimer::none(),
+        )
+        .map(|bytes| (bytes, ()));
         assert!(
             refused_result.is_err(),
             "the member must fail against the dead root"
@@ -10050,7 +10380,8 @@ mod cr_win_1_tests {
             &member,
             false,
             false,
-            Some(&crate::copy::Within::hold(&root))
+            Some(&crate::copy::Within::hold(&root)),
+            &crate::claims::Claimer::none()
         )
         .is_err());
         assert!(!outside.join("member.bin").exists(), "nothing made outside");
@@ -10080,7 +10411,14 @@ mod cr_win_1_tests {
             windows_metadata: None,
         };
         let within = crate::copy::Within::hold(&root).named(dst.clone(), PathBuf::new());
-        assert!(write_shard_member(&member, false, false, Some(&within)).is_err());
+        assert!(write_shard_member(
+            &member,
+            false,
+            false,
+            Some(&within),
+            &crate::claims::Claimer::none()
+        )
+        .is_err());
         assert!(!outside.join("x").exists(), "nothing made outside");
     }
 
@@ -10211,7 +10549,8 @@ mod cr_win_1_tests {
             let made = made.clone();
             std::thread::spawn(move || {
                 let _ = done.send((
-                    create_to_write(&made, false, false, None).is_err(),
+                    create_to_write(&made, false, false, None, &crate::claims::Claimer::none())
+                        .is_err(),
                     crate::copy::create_regular(&made).is_err(),
                 ));
             });
@@ -12112,7 +12451,14 @@ mod cr_win_1_tests {
         };
         // Free: written, with its time and mode.
         assert_eq!(
-            write_shard_member(&member("free"), true, false, None).ok(),
+            write_shard_member(
+                &member("free"),
+                true,
+                false,
+                None,
+                &crate::claims::Claimer::none()
+            )
+            .ok(),
             Some(3)
         );
         let landed = std::fs::metadata(tmp.path().join("free")).unwrap();
@@ -12144,8 +12490,14 @@ mod cr_win_1_tests {
                 }
                 Hooked(dest.clone())
             };
-            let failed = write_shard_member(&member(name), true, false, None)
-                .expect_err("the name is taken");
+            let failed = write_shard_member(
+                &member(name),
+                true,
+                false,
+                None,
+                &crate::claims::Claimer::none(),
+            )
+            .expect_err("the name is taken");
             if !tail_fails {
                 assert!(
                     format!("{:#}", failed.error).contains(THE_NAME_IS_TAKEN),
@@ -12167,7 +12519,14 @@ mod cr_win_1_tests {
         }
         // A run that keeps nothing: as ever.
         assert_eq!(
-            write_shard_member(&member("plain"), false, false, None).ok(),
+            write_shard_member(
+                &member("plain"),
+                false,
+                false,
+                None,
+                &crate::claims::Claimer::none()
+            )
+            .ok(),
             Some(3)
         );
         assert_eq!(std::fs::read(tmp.path().join("plain")).unwrap(), b"new");
@@ -12583,7 +12942,9 @@ mod cr_win_1_tests {
             ));
             Hooked(dest.clone())
         };
-        let failed = write_shard_member(&member, false, false, None).expect_err("replaced");
+        let failed =
+            write_shard_member(&member, false, false, None, &crate::claims::Claimer::none())
+                .expect_err("replaced");
         assert!(
             format!("{:#}", failed.error).contains(REPLACED_WHILE_WRITTEN),
             "{:#}",
@@ -12662,8 +13023,14 @@ mod cr_win_1_tests {
         std::os::unix::fs::symlink("made", tmp.path().join("taken")).unwrap();
         std::fs::write(tmp.path().join("file"), b"old").unwrap();
         for name in ["taken", "file"] {
-            let refused = write_shard_member(&member(name), true, false, None)
-                .expect_err("the name is taken");
+            let refused = write_shard_member(
+                &member(name),
+                true,
+                false,
+                None,
+                &crate::claims::Claimer::none(),
+            )
+            .expect_err("the name is taken");
             assert!(
                 format!("{:#}", refused.error).contains(THE_NAME_IS_TAKEN),
                 "{name}: {:#}",
@@ -12673,13 +13040,27 @@ mod cr_win_1_tests {
         assert!(tmp.path().join("taken").is_symlink() && !tmp.path().join("made").exists());
         assert_eq!(std::fs::read(tmp.path().join("file")).unwrap(), b"old");
         assert_eq!(
-            write_shard_member(&member("free"), true, false, None).ok(),
+            write_shard_member(
+                &member("free"),
+                true,
+                false,
+                None,
+                &crate::claims::Claimer::none()
+            )
+            .ok(),
             Some(3)
         );
         assert_eq!(std::fs::read(tmp.path().join("free")).unwrap(), b"new");
         // Without the option the file that is there is written over.
         assert_eq!(
-            write_shard_member(&member("file"), false, false, None).ok(),
+            write_shard_member(
+                &member("file"),
+                false,
+                false,
+                None,
+                &crate::claims::Claimer::none()
+            )
+            .ok(),
             Some(3)
         );
         assert_eq!(std::fs::read(tmp.path().join("file")).unwrap(), b"new");

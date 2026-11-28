@@ -1159,6 +1159,10 @@ message DelegatedPullSummary {
   repeated bytes failed_paths_raw = 17;
   // cr-r49-1: see TransferSummary.failed_paths_unread, re-encoded verbatim.
   repeated bool failed_paths_unread = 18;
+  // Contract 36 (TRANSFER_RULINGS T2): see TransferSummary.clashes,
+  // re-encoded verbatim.
+  repeated FileClash clashes = 19;
+  bool clashes_truncated = 20;
 }
 
 message DelegatedPullError {
@@ -1650,6 +1654,24 @@ message FileFailure {
   // (`FilterSpec.files_from_unread`). Set where the scan knows it, never
   // read from `reason`.
   bool unread = 8;
+  // Contract 36 (TRANSFER_RULINGS T2, D-2026-11-24-1): this entry was not
+  // copied because the destination file its name leads to is one this run
+  // vouched for under another source name — `same_file_as`, its exact bytes
+  // in `same_file_as_raw` where they are not its text. The kind is carried
+  // here, never read from `reason`.
+  bool same_file = 9;
+  string same_file_as = 10;
+  bytes same_file_as_raw = 11;
+}
+
+// Contract 36 (TRANSFER_RULINGS T2): one name not copied because the
+// destination file it leads to is one this run vouched for under another
+// source name; both names exact.
+message FileClash {
+  string relative_path = 1;
+  bytes raw_relative_path = 2;
+  string same_file_as = 3;
+  bytes same_file_as_raw = 4;
 }
 
 // DESTINATION → SOURCE at close: the end that wrote bytes and
@@ -1719,6 +1741,14 @@ message TransferSummary {
   // for such a path as one to read again under the run's own rules
   // (`FilterSpec.files_from_unread`), and for every other as itself.
   repeated bool failed_paths_unread = 17;
+  // Contract 36 (TRANSFER_RULINGS T2): every clash of the run — a name not
+  // copied because its destination file is one this run vouched for under
+  // another name — past the 64 details `failures` samples. Each is also a
+  // failure (`files_failed`, `failed_paths`). Bounded by encoded bytes
+  // (MAX_WIRE_CLASHES_ENCODED_BYTES); `clashes_truncated` says the list
+  // could not carry them all.
+  repeated FileClash clashes = 18;
+  bool clashes_truncated = 19;
 }
 
 // Structured refusal/abort — an end says why before closing.

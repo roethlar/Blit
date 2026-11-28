@@ -4,6 +4,7 @@ pub mod buffer;
 pub(crate) mod case_fold;
 pub mod check;
 pub mod checksum;
+pub mod claims;
 pub mod client;
 pub mod config;
 pub mod copy;

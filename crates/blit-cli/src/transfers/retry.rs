@@ -200,6 +200,12 @@ pub(crate) struct PassFailures {
     /// names and reasons.
     pub withheld: Vec<FileFailure>,
     pub withheld_paths: Vec<(String, Vec<u8>)>,
+    /// TRANSFER_RULINGS T2: the names not copied because their destination
+    /// file is one the run vouched for under another name — never given to
+    /// a retry pass (sent again, the name would be written over the file
+    /// that won), carried to the end with their failures, both names exact.
+    pub clashes: Vec<blit_core::claims::SameFile>,
+    pub clashes_truncated: bool,
 }
 
 impl PassFailures {
@@ -223,6 +229,8 @@ impl PassFailures {
             retried: false,
             withheld: Vec::new(),
             withheld_paths: Vec::new(),
+            clashes: blit_core::remote::transfer::sink::clashes_from_wire(&summary.clashes),
+            clashes_truncated: summary.clashes_truncated,
         }
     }
 
@@ -246,6 +254,8 @@ impl PassFailures {
             retried: false,
             withheld: Vec::new(),
             withheld_paths: Vec::new(),
+            clashes: summary.clashes.clone(),
+            clashes_truncated: summary.clashes_truncated,
         }
     }
 
@@ -269,6 +279,43 @@ impl PassFailures {
             retried: false,
             withheld: Vec::new(),
             withheld_paths: Vec::new(),
+            clashes: blit_core::remote::transfer::sink::clashes_from_wire(&outcome.summary.clashes),
+            clashes_truncated: outcome.summary.clashes_truncated,
+        }
+    }
+
+    /// TRANSFER_RULINGS T2: the clashes' names — and, where the list was cut,
+    /// those the report names as clashes — which no pass is given.
+    fn clash_set(&self) -> RetrySet {
+        let mut set = RetrySet::default();
+        let mut add = |text: &str, raw: Option<&Vec<u8>>| match raw {
+            Some(raw) => {
+                set.raw.insert(raw.clone());
+            }
+            None => {
+                set.text.insert(PathBuf::from(text));
+            }
+        };
+        for clash in &self.clashes {
+            add(&clash.name.text, clash.name.raw.as_ref());
+        }
+        for failure in self
+            .failures
+            .iter()
+            .filter(|failure| failure.same_file_as.is_some() && !failure.path_shortened)
+        {
+            add(&failure.relative_path, failure.raw_relative_path.as_ref());
+        }
+        set
+    }
+
+    /// Whether the failure of `text` (bytes `raw`, empty for a text name) is
+    /// one of the clashes.
+    fn is_clash(clashes: &RetrySet, text: &str, raw: &[u8]) -> bool {
+        if raw.is_empty() {
+            clashes.text.contains(std::path::Path::new(text))
+        } else {
+            clashes.raw.contains(raw)
         }
     }
 
@@ -276,6 +323,12 @@ impl PassFailures {
     /// sender could carry it; otherwise the named report's paths, with
     /// `truncated` telling the caller to say so.
     fn retry_set(&self) -> (RetrySet, bool) {
+        let (set, truncated) = self.retry_set_with_clashes();
+        // TRANSFER_RULINGS T2: a clash is not sent again.
+        (set.difference(&self.clash_set()), truncated)
+    }
+
+    fn retry_set_with_clashes(&self) -> (RetrySet, bool) {
         // cr-ecm13-3: each path by its text, or — where its name is not
         // text — by its bytes and by nothing else.
         // cr-r49-1: and as an entry the scan could not read where the
@@ -424,6 +477,8 @@ impl PassFailures {
         self.unretried = self.unretried.saturating_add(other.unretried);
         self.withheld.extend(other.withheld);
         self.withheld_paths.extend(other.withheld_paths);
+        self.clashes.extend(other.clashes);
+        self.clashes_truncated |= other.clashes_truncated;
     }
 
     /// Mark every remaining failure as one that survived a retry — once:
@@ -435,7 +490,12 @@ impl PassFailures {
         if std::mem::replace(&mut self.retried, true) {
             return;
         }
-        for failure in &mut self.failures {
+        // TRANSFER_RULINGS T2: a clash was not retried, and is not said to be.
+        for failure in self
+            .failures
+            .iter_mut()
+            .filter(|failure| failure.same_file_as.is_none())
+        {
             failure.reason.push_str(RETRIED_SUFFIX);
         }
     }
@@ -454,14 +514,76 @@ impl PassFailures {
         mut next: PassFailures,
     ) -> PassFailures {
         let retried = given.len();
-        let previously_named = self.files_failed.saturating_sub(self.unretried);
+        // TRANSFER_RULINGS T2: the clashes are carried, not retried — nor
+        // counted among the failures no pass was given.
+        let clashes = self.clash_set();
+        let carried_failures: Vec<FileFailure> = self
+            .failures
+            .iter()
+            .filter(|failure| {
+                !failure.path_shortened
+                    && Self::is_clash(
+                        &clashes,
+                        &failure.relative_path,
+                        failure.raw_relative_path.as_deref().unwrap_or_default(),
+                    )
+            })
+            .cloned()
+            .collect();
+        // cr-r49-1: each with its own mark, at its place.
+        let carried_paths: Vec<(String, Vec<u8>, bool)> = self
+            .failed_paths
+            .iter()
+            .enumerate()
+            .map(|(at, path)| {
+                (
+                    path.clone(),
+                    self.failed_paths_raw.get(at).cloned().unwrap_or_default(),
+                    self.failed_paths_unread.get(at).copied().unwrap_or(false),
+                )
+            })
+            .filter(|(path, raw, _)| Self::is_clash(&clashes, path, raw))
+            .collect();
+        let carried_count = carried_paths.len() as u64;
+        let previously_named = self
+            .files_failed
+            .saturating_sub(self.unretried)
+            .saturating_sub(carried_count);
         let not_given = if truncated {
             previously_named.saturating_sub(retried as u64)
         } else {
             0
         };
         next.unretried = self.unretried.saturating_add(not_given);
-        next.files_failed = next.files_failed.saturating_add(next.unretried);
+        next.files_failed = next
+            .files_failed
+            .saturating_add(next.unretried)
+            .saturating_add(carried_count);
+        let mut carried_clashes = self.clashes.clone();
+        carried_clashes.append(&mut next.clashes);
+        next.clashes = carried_clashes;
+        next.clashes_truncated |= self.clashes_truncated;
+        let mut failures = carried_failures;
+        failures.append(&mut next.failures);
+        next.failures = failures;
+        let at_places = at_their_places(&next.failed_paths, &next.failed_paths_raw);
+        // cr-r49-1: the marks stay one for every path, at its place.
+        let unread_at_places =
+            unread_at_their_places(&next.failed_paths, &next.failed_paths_unread);
+        let mut paths = Vec::with_capacity(carried_paths.len() + next.failed_paths.len());
+        let mut raw = Vec::with_capacity(paths.capacity());
+        let mut unread = Vec::with_capacity(paths.capacity());
+        for (path, bytes, mark) in carried_paths {
+            paths.push(path);
+            raw.push(bytes);
+            unread.push(mark);
+        }
+        paths.append(&mut next.failed_paths);
+        raw.extend(at_places);
+        unread.extend(unread_at_places);
+        next.failed_paths = paths;
+        next.failed_paths_raw = raw;
+        next.failed_paths_unread = unread;
         // cr-ecm38-5: those of them this report names go on by name, with
         // their reasons, beside the anonymous remainder.
         next.withheld = self.withheld.clone();
@@ -476,13 +598,16 @@ impl PassFailures {
             };
             for (at, path) in self.failed_paths.iter().enumerate() {
                 let bytes = self.failed_paths_raw.get(at).cloned().unwrap_or_default();
-                if !was_given(path, &bytes) {
+                if !was_given(path, &bytes) && !Self::is_clash(&clashes, path, &bytes) {
                     next.withheld_paths.push((path.clone(), bytes));
                 }
             }
             for failure in &self.failures {
                 let bytes = failure.raw_relative_path.clone().unwrap_or_default();
-                if !failure.path_shortened && !was_given(&failure.relative_path, &bytes) {
+                if !failure.path_shortened
+                    && !was_given(&failure.relative_path, &bytes)
+                    && !Self::is_clash(&clashes, &failure.relative_path, &bytes)
+                {
                     next.withheld.push(failure.clone());
                 }
             }
@@ -565,6 +690,9 @@ impl PassFailures {
         summary.left_in_place_truncated = self.left_in_place_truncated;
         summary.removed_incomplete = self.removed_incomplete.clone();
         summary.removed_incomplete_truncated = self.removed_incomplete_truncated;
+        let (clashes, cut) = blit_core::remote::transfer::sink::clashes_to_wire(&self.clashes);
+        summary.clashes = clashes;
+        summary.clashes_truncated = self.clashes_truncated || cut;
     }
 
     /// Write the final state back onto a local summary.
@@ -582,6 +710,8 @@ impl PassFailures {
         summary.left_in_place_truncated = self.left_in_place_truncated;
         summary.removed_incomplete = self.removed_incomplete.clone();
         summary.removed_incomplete_truncated = self.removed_incomplete_truncated;
+        summary.clashes = self.clashes.clone();
+        summary.clashes_truncated = self.clashes_truncated;
     }
 }
 
@@ -708,6 +838,10 @@ impl RetryOutcome {
         summary.left_in_place_truncated = self.final_failures.left_in_place_truncated;
         summary.removed_incomplete = self.final_failures.removed_incomplete.clone();
         summary.removed_incomplete_truncated = self.final_failures.removed_incomplete_truncated;
+        let (clashes, cut) =
+            blit_core::remote::transfer::sink::clashes_to_wire(&self.final_failures.clashes);
+        summary.clashes = clashes;
+        summary.clashes_truncated = self.final_failures.clashes_truncated || cut;
     }
 }
 
@@ -1085,6 +1219,7 @@ mod tests {
             left_unknown: false,
             identity_known: false,
             unread: false,
+            same_file_as: None,
         }
     }
 
@@ -1105,6 +1240,8 @@ mod tests {
             withheld: Vec::new(),
             withheld_paths: Vec::new(),
             failed_paths_unread: Vec::new(),
+            clashes: Vec::new(),
+            clashes_truncated: false,
         }
     }
 
@@ -1892,6 +2029,7 @@ mod cr_fix2_2_tests {
                 left_unknown: false,
                 identity_known: false,
                 unread: false,
+                same_file_as: None,
             }],
             failed_paths: vec!["a".to_string()],
             failed_paths_truncated: false,
@@ -1904,6 +2042,8 @@ mod cr_fix2_2_tests {
             withheld: Vec::new(),
             withheld_paths: Vec::new(),
             failed_paths_unread: Vec::new(),
+            clashes: Vec::new(),
+            clashes_truncated: false,
         };
         let mut args = TransferArgs::for_tests("src", "dst");
         args.retries = 2;

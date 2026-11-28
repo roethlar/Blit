@@ -1105,6 +1105,9 @@ async fn skip_for_an_ungranted_path_is_a_violation() {
         left_unknown: false,
         failed_path_at: 0,
         unread: false,
+        same_file: false,
+        same_file_as: String::new(),
+        same_file_as_raw: Vec::new(),
     })))
     .await
     .unwrap();
@@ -1164,6 +1167,9 @@ async fn skip_for_a_granted_need_then_source_done_completes_with_the_failure_rep
         left_unknown: false,
         failed_path_at: 0,
         unread: false,
+        same_file: false,
+        same_file_as: String::new(),
+        same_file_as_raw: Vec::new(),
     })))
     .await
     .unwrap();

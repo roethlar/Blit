@@ -90,6 +90,9 @@ pub enum SweptEntry {
         size: u64,
         mtime: i64,
         attributes: Option<u32>,
+        /// TRANSFER_RULINGS T2: which file it is — its device and number,
+        /// from the same record — where the system gives it (Unix).
+        identity: Option<crate::claims::FileIdentity>,
     },
     /// Present but not a regular file (a directory, say). A file write
     /// must replace it, so it diffs exactly as absent does — and unlike a
@@ -426,6 +429,7 @@ fn judge_entry(entry: &std::fs::DirEntry) -> SweptEntry {
                 size: meta.len(),
                 mtime,
                 attributes: Some(attributes),
+                identity: crate::claims::identity_of(&meta),
             };
         }
         SweptEntry::NonFile
@@ -437,6 +441,7 @@ fn judge_entry(entry: &std::fs::DirEntry) -> SweptEntry {
                 size: meta.len(),
                 mtime,
                 attributes: None,
+                identity: crate::claims::identity_of(&meta),
             };
         }
         SweptEntry::NonFile
@@ -771,6 +776,7 @@ mod tests {
                     size: meta.len(),
                     mtime: crate::wire_metadata::mtime_seconds(&meta).expect("a time"),
                     attributes: swept_attributes(&meta),
+                    identity: crate::claims::identity_of(&meta),
                 }),
                 Err(_) => panic!("fixture file vanished"),
             }

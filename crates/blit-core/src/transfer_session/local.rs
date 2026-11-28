@@ -254,6 +254,11 @@ pub struct LocalMirrorOptions {
     /// inert; a caller that needs deterministic behaviour installs its own
     /// with [`LocalPhaseProbe::capture`] or [`LocalPhaseProbe::disabled`].
     pub phase_probe: LocalPhaseProbe,
+    /// TRANSFER_RULINGS T2: the claims of the run this session belongs to.
+    /// The passes of one run share them, so a name a later pass sends meets
+    /// the file an earlier pass vouched for under another; `None`, the
+    /// session keeps its own.
+    pub claims: Option<Arc<crate::claims::DestinationClaims>>,
 }
 
 impl LocalMirrorOptions {
@@ -331,6 +336,7 @@ impl Default for LocalMirrorOptions {
             dir_stat_probe: None,
             checker_pool: None,
             phase_probe: LocalPhaseProbe::default(),
+            claims: None,
         }
     }
 }
@@ -429,6 +435,12 @@ pub struct LocalMirrorSummary {
     /// ([`LocalMirrorOptions::source_removed_after`]); empty otherwise.
     /// What a move's removal presents (`admin::rm::delete_local_path`).
     pub source_ticket: Vec<u8>,
+    /// TRANSFER_RULINGS T2: every name not copied because its destination
+    /// file is one this run vouched for under another name — both names
+    /// exact, past the 64 `failures` sample; each is among the failures too.
+    pub clashes: Vec<crate::claims::SameFile>,
+    /// The clash list could not carry them all (`files_failed` is exact).
+    pub clashes_truncated: bool,
 }
 
 /// Process-local destination extension: apply needed files in-process
@@ -481,6 +493,9 @@ pub struct LocalApply {
     /// (see [`super::dir_stat::DirStatCache`]). Carried here so the
     /// session drive loop shares the instance a test may have injected.
     pub(super) dir_stats: Arc<super::dir_stat::DirStatCache>,
+    /// TRANSFER_RULINGS T2: the run's claims on its destination's files,
+    /// shared by the diff and the sink's writers.
+    pub(super) claims: Arc<crate::claims::DestinationClaims>,
 }
 
 /// Destination-side counters for the local summary. Atomics because
@@ -907,11 +922,16 @@ pub async fn run_local_session(
         .map(|SinkOverride(sink)| Arc::clone(sink));
     #[cfg(not(test))]
     let test_override: Option<Arc<dyn TransferSink>> = None;
+    // TRANSFER_RULINGS T2: the claims of the run this session is part of —
+    // the caller's, where its passes share them, or this session's own.
+    let claims = options.claims.clone().unwrap_or_default();
     let sink: Arc<dyn TransferSink> = if let Some(sink) = test_override {
         sink
     } else if options.null_sink {
         Arc::new(NullSink::new())
     } else {
+        // TRANSFER_RULINGS T2: its writers claim what they open, in the
+        // run's claims — the same the diff claims in.
         Arc::new(FsTransferSink::new(
             src_root.to_path_buf(),
             dst_root.to_path_buf(),
@@ -926,6 +946,7 @@ pub async fn run_local_session(
                 resume: options.resume,
                 compare_mode,
                 ignore_existing: options.ignore_existing,
+                claims: Some(Arc::clone(&claims)),
             },
         ))
     };
@@ -953,6 +974,7 @@ pub async fn run_local_session(
         phase_probe: phase_probe.clone(),
         checker_pool: checker_pool.clone(),
         dir_stats,
+        claims,
     };
 
     let source_cfg = SourceSessionConfig {
@@ -1104,6 +1126,8 @@ pub async fn run_local_session(
         left_in_place_raw: outcome.summary.left_in_place_raw.clone(),
         removed_incomplete: outcome.summary.removed_incomplete.clone(),
         removed_incomplete_truncated: outcome.summary.removed_incomplete_truncated,
+        clashes: crate::remote::transfer::sink::clashes_from_wire(&outcome.summary.clashes),
+        clashes_truncated: outcome.summary.clashes_truncated,
         // pfc-6: destination-local, so it comes off the outcome rather
         // than the wire summary the carriers exchange.
         files_repaired: outcome.files_repaired,
@@ -1394,6 +1418,7 @@ mod tests {
             phase_probe: LocalPhaseProbe::disabled(),
             checker_pool: CheckerPool::new(1).expect("checker pool"),
             dir_stats: Arc::default(),
+            claims: Arc::default(),
         };
         let source_cfg = SourceSessionConfig {
             hello: HelloConfig::default(),
@@ -1524,6 +1549,7 @@ mod tests {
             phase_probe: LocalPhaseProbe::disabled(),
             checker_pool: CheckerPool::new(1).expect("checker pool"),
             dir_stats: Arc::default(),
+            claims: Arc::default(),
         };
         let source_cfg = SourceSessionConfig {
             hello: HelloConfig::default(),
@@ -1653,6 +1679,7 @@ mod tests {
             phase_probe: LocalPhaseProbe::disabled(),
             checker_pool: CheckerPool::new(1).expect("checker pool"),
             dir_stats: Arc::default(),
+            claims: Arc::default(),
         };
         let source_cfg = SourceSessionConfig {
             hello: HelloConfig::default(),
@@ -1826,6 +1853,7 @@ mod tests {
             phase_probe: LocalPhaseProbe::disabled(),
             checker_pool: CheckerPool::new(1).expect("checker pool"),
             dir_stats: Arc::default(),
+            claims: Arc::default(),
         };
         let source_cfg = SourceSessionConfig {
             hello: HelloConfig::default(),
@@ -2366,6 +2394,7 @@ mod tests {
             phase_probe: slow_probe.clone(),
             checker_pool: CheckerPool::new(1).expect("checker pool"),
             dir_stats: Arc::default(),
+            claims: Arc::default(),
         };
         let open = SessionOpen {
             initiator_role: TransferRole::Source as i32,
@@ -3344,6 +3373,7 @@ mod tests {
             phase_probe: LocalPhaseProbe::disabled(),
             checker_pool: CheckerPool::new(1).expect("checker pool"),
             dir_stats: Arc::default(),
+            claims: Arc::default(),
         };
         let open = SessionOpen {
             initiator_role: TransferRole::Source as i32,

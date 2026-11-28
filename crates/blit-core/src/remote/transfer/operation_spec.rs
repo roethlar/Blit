@@ -128,7 +128,31 @@ use crate::generated::{
 ///     The same number marks the move's rule as cr-r46-1 and cr-r46-7 left
 ///     it (a directory removed only where the destination has it; a source
 ///     put in place of the one read refused).
-pub const SUPPORTED_SPEC_VERSION: u32 = 15;
+///   - 16: what counts as delivered changed (TRANSFER_RULINGS T2,
+///     D-2026-11-27-4 (2)): on the daemon-to-daemon route too, one
+///     destination file is never accounted to two source names; the second
+///     is a clash, not copied, carried with both names in the summary the
+///     delegated pull relays (`DelegatedPullSummary.clashes`). A version-15
+///     daemon, asked by a newer CLI, would write the second name over the
+///     first and report both copied; the request names the version of the
+///     rule it expects, and each refuses the other's number. The same number
+///     marks the rules that landed after 15 was set, which a version-15
+///     daemon does not follow: `rm` and `find -delete` open a module's root
+///     a name at a time and hold it, count one path's links once, and `find`
+///     lists and removes a link start named plainly as the link (cr-r47-1,
+///     cr-r47-2, cr-r47-3); a move's removal shows its source is the one
+///     read before it looks below it, and a move from a read-only module is
+///     refused when its session opens (cr-r50-2, cr-r50-3); a mirror shields
+///     a failed entry by its bytes with the directories above it and deletes
+///     nothing where a failure cannot be named, and a time the comparison
+///     cannot read is that entry's failure (cr-r50-1, cr-r50-4); a retry's
+///     targets are exact or unread and travel as fields — the spec's one
+///     new pair, `FilterSpec.files_from_unread` and `files_from_unread_raw`
+///     — and an entry the walk cannot look at is that entry's failure
+///     (cr-r49-1, cr-r49-4, scan-entry-look-ends-run); and why a
+///     daemon-to-daemon transfer could not start crosses as a field
+///     (`DelegatedPullError.transport_failure`, cr-r49-5).
+pub const SUPPORTED_SPEC_VERSION: u32 = 16;
 
 /// Normalized, internal-friendly view of a transfer operation. Folds
 /// proto-`Unspecified` into concrete defaults, converts `FilterSpec`
@@ -1284,6 +1308,31 @@ mod tests {
             "a newer destination of the source's size is copied since version 15, not {version}"
         );
         for other in [14, version + 1] {
+            let mut spec = empty_spec();
+            spec.spec_version = other;
+            let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();
+            let said = error.to_string();
+            assert!(
+                said.contains(&format!("spec_version {other}"))
+                    && said.contains(&format!("expected {version}")),
+                "{said}"
+            );
+        }
+    }
+
+    /// TRANSFER_RULINGS T2: what counts as delivered changed at version 16 —
+    /// one destination file is never accounted to two source names, the
+    /// second a clash. A daemon of version 15, which would write the second
+    /// over the first and report both copied, is not asked by this build,
+    /// and does not answer it: each refuses the other's number, naming both.
+    #[test]
+    fn a_daemon_that_writes_one_file_under_two_names_is_not_asked() {
+        let version = std::hint::black_box(SUPPORTED_SPEC_VERSION);
+        assert!(
+            version >= 16,
+            "one destination file has one source name since version 16, not {version}"
+        );
+        for other in [15, version + 1] {
             let mut spec = empty_spec();
             spec.spec_version = other;
             let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();

@@ -274,7 +274,33 @@ use transport::{FrameRx, FrameTransport, FrameTx};
 /// cr-r46-7); and a scan reports every entry it could not read, not a
 /// retry's alone, so a mirror over a source that was not read whole
 /// deletes nothing (unreadable-dir-exit-0).
-pub const CONTRACT_VERSION: u32 = 35;
+/// v36: what counts as delivered changed, and a failure has a kind of its
+/// own (TRANSFER_RULINGS T2, D-2026-11-27-4 (2)) — one run never accounts one
+/// destination file to two source names. Each file the destination vouches
+/// for is claimed by its identity under the exact name it is vouched for;
+/// a second name that meets a claimed file is not written and not counted:
+/// it fails as a clash, `FileFailure.same_file` with both names exact
+/// (`same_file_as`, `same_file_as_raw`), and every clash is carried in
+/// `TransferSummary.clashes` past the 64 failures the report samples. A peer
+/// of contract 35 writes the second name over the first and reports both
+/// copied, and could not read the clash it was sent, so the two are refused
+/// each other before anything is written. The same raise marks the rules
+/// that landed after contract 35 was set, which a peer of contract 35 does
+/// not follow: `rm` and `find -delete` open a module's root a name at a time
+/// and hold it, count one path's links once, and `find` lists and removes a
+/// link start named plainly as the link (cr-r47-1, cr-r47-2, cr-r47-3); a
+/// move's removal shows its source is the one read before it looks below
+/// it, and a move from a read-only module is refused when its session opens
+/// (cr-r50-2, cr-r50-3); a mirror shields a failed entry by its bytes with
+/// the directories above it and deletes nothing where a failure cannot be
+/// named, and a time the comparison cannot read is that entry's failure
+/// (cr-r50-1, cr-r50-4); a retry's targets are exact or unread and travel
+/// as fields — `FileFailure.unread`, `TransferSummary.failed_paths_unread`,
+/// `FilterSpec.files_from_unread` — and an entry the walk cannot look at is
+/// that entry's failure (cr-r49-1, cr-r49-4, scan-entry-look-ends-run); and
+/// why a daemon-to-daemon transfer could not start crosses as a field
+/// (`DelegatedPullError.transport_failure`, cr-r49-5).
+pub const CONTRACT_VERSION: u32 = 36;
 
 /// cr-g3fix6-2: ceiling on one `ManifestPruned` frame's encoded paths. The
 /// pruned set scales with the excluded entries, so it rides as many frames
@@ -1956,6 +1982,9 @@ impl ScanFailureReport {
             left_unknown: false,
             failed_path_at: 0,
             unread,
+            same_file: false,
+            same_file_as: String::new(),
+            same_file_as_raw: Vec::new(),
         });
     }
 }
@@ -2954,6 +2983,9 @@ async fn source_send_half(
                                             left_unknown: false,
                                             failed_path_at: 0,
                                             unread: false,
+                                            same_file: false,
+                                            same_file_as: String::new(),
+                                            same_file_as_raw: Vec::new(),
                                         },
                                     )))
                                     .await?;
@@ -4104,6 +4136,9 @@ async fn send_payload_records(
                     left_unknown: false,
                     failed_path_at: 0,
                     unread: false,
+                    same_file: false,
+                    same_file_as: String::new(),
+                    same_file_as_raw: Vec::new(),
                 })))
                 .await?;
             }
@@ -4127,6 +4162,9 @@ async fn send_payload_records(
                             left_unknown: false,
                             failed_path_at: 0,
                             unread: false,
+                            same_file: false,
+                            same_file_as: String::new(),
+                            same_file_as_raw: Vec::new(),
                         })))
                         .await?;
                         continue;
@@ -4146,6 +4184,9 @@ async fn send_payload_records(
                             left_unknown: false,
                             failed_path_at: 0,
                             unread: false,
+                            same_file: false,
+                            same_file_as: String::new(),
+                            same_file_as_raw: Vec::new(),
                         })))
                         .await?;
                         continue;
@@ -4164,6 +4205,9 @@ async fn send_payload_records(
                         left_unknown: false,
                         failed_path_at: 0,
                         unread: false,
+                        same_file: false,
+                        same_file_as: String::new(),
+                        same_file_as_raw: Vec::new(),
                     })))
                     .await?;
                     continue;
@@ -4256,6 +4300,9 @@ async fn send_payload_records(
                         left_unknown: false,
                         failed_path_at: 0,
                         unread: false,
+                        same_file: false,
+                        same_file_as: String::new(),
+                        same_file_as_raw: Vec::new(),
                     })))
                     .await?;
                 }
@@ -4401,6 +4448,9 @@ async fn send_resume_block_records(
                     left_unknown: false,
                     failed_path_at: 0,
                     unread: false,
+                    same_file: false,
+                    same_file_as: String::new(),
+                    same_file_as_raw: Vec::new(),
                 })))
                 .await?;
                 return Ok(());
@@ -5065,6 +5115,60 @@ async fn destination_session(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// TRANSFER_RULINGS T2: the claims are the run's, not the session's. A run's
+/// own retry pass opens a new session under the same run (`SessionOpen.run_id`)
+/// and meets the claims its earlier passes made on this destination, so a
+/// name that failed for another reason is not then written over the file
+/// that won. Kept in this process by run and destination while any session
+/// of the run holds them, and for a while after (a pass waits before it
+/// starts); a session of no run keeps its own.
+fn claims_of_run(run_id: &str, dst_root: &Path) -> Arc<crate::claims::DestinationClaims> {
+    /// How long a run's claims outlast its last session.
+    const KEPT_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+    /// How many idle runs' claims are kept at most.
+    const KEPT_RUNS: usize = 16;
+    type Kept = Vec<(String, PathBuf, Arc<crate::claims::DestinationClaims>)>;
+    static RUNS: std::sync::Mutex<Kept> = std::sync::Mutex::new(Vec::new());
+    if run_id.is_empty() {
+        return Arc::default();
+    }
+    let mut runs = RUNS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Idle runs go after a while, the longest idle first past the cap; a
+    // run a session still holds stays.
+    runs.retain(|(_, _, claims)| Arc::strong_count(claims) > 1 || claims.idle_for() < KEPT_IDLE);
+    while runs.len() >= KEPT_RUNS {
+        let Some(oldest) = runs
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, _, claims))| Arc::strong_count(claims) == 1)
+            .max_by_key(|(_, (_, _, claims))| claims.idle_for())
+            .map(|(at, _)| at)
+        else {
+            break;
+        };
+        runs.remove(oldest);
+    }
+    let claims = match runs
+        .iter()
+        .find(|(run, root, _)| run == run_id && root == dst_root)
+    {
+        Some((_, _, kept)) => Arc::clone(kept),
+        None => {
+            let claims = Arc::new(crate::claims::DestinationClaims::new());
+            runs.push((
+                run_id.to_string(),
+                dst_root.to_path_buf(),
+                Arc::clone(&claims),
+            ));
+            claims
+        }
+    };
+    claims.touch();
+    claims
+}
+
 async fn destination_session_inner(
     transport: &mut FrameTransport,
     negotiated: Negotiated,
@@ -5096,6 +5200,14 @@ async fn destination_session_inner(
     // carrier (otp-11) brings its own fully-configured sink, where
     // File payloads are the point. `Arc` so the data-plane receive
     // task (otp-4b) can share the one sink across sockets.
+    // TRANSFER_RULINGS T2: the claims this run makes on its destination's
+    // files — by the diff, for what it vouches for unwritten, and by every
+    // writer, for what it opens — one set for both. The local carrier's sink
+    // was built with its own.
+    let claims: Arc<crate::claims::DestinationClaims> = match &local_apply {
+        Some(la) => Arc::clone(&la.claims),
+        None => claims_of_run(&negotiated.open.run_id, dst_root),
+    };
     let sink: Arc<dyn TransferSink> = match &local_apply {
         Some(la) => Arc::clone(&la.sink),
         None => {
@@ -5121,6 +5233,7 @@ async fn destination_session_inner(
                     // so a file put at the destination after the need
                     // was worked out was truncated and written over.
                     ignore_existing: negotiated.open.ignore_existing,
+                    claims: Some(Arc::clone(&claims)),
                 },
             );
             // otp-9a: applied payload bytes report against the caller's live
@@ -5402,6 +5515,9 @@ async fn destination_session_inner(
             .as_ref()
             .map(|apply| apply.phase_probe.clone())
             .unwrap_or_else(LocalPhaseProbe::disabled),
+        // TRANSFER_RULINGS T2: the run's claims, the ones its writers make.
+        claims: Arc::clone(&claims),
+        clashes: std::sync::Mutex::new(Vec::new()),
     });
     // ls-5: ONE destination directory-sweep cache for the whole session,
     // shared by both carriers for the same reason the repair state is —
@@ -5440,7 +5556,11 @@ async fn destination_session_inner(
     let raced: Option<Result<DestinationOutcome>> = tokio::select! {
     biased;
     () = worker_failure(worker_failed.as_ref()) => None,
-    result = async {
+    // The driver rides boxed (tests/stack_budget.rs): held by value, every
+    // debug frame above it — this one, the session's, the caller's — kept a
+    // copy of its whole state, and with TRANSFER_RULINGS T2 the small stack
+    // the sessions are held to overflowed.
+    result = Box::pin(async {
     loop {
         let received = match transport.recv().await? {
             Some(f) => f,
@@ -6424,6 +6544,17 @@ async fn destination_session_inner(
                 ) {
                     contained_failures.record_known_failure(path, raw, kind.reason());
                 }
+                // TRANSFER_RULINGS T2: and each name the diff found to be a
+                // file this run vouched for under another, a failure of its
+                // own kind.
+                for clash in std::mem::take(
+                    &mut *attribute_repair
+                        .clashes
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ) {
+                    contained_failures.record_clash(&clash);
+                }
                 // Review cr-jl4fix2-1: each failure, and its left-in-place
                 // status, by the exact bytes the manifest granted its text.
                 let contained_failures =
@@ -6444,6 +6575,10 @@ async fn destination_session_inner(
                     contained_failures.wire_left_account(&failures);
                 let (removed_incomplete, removed_incomplete_truncated) =
                     contained_failures.wire_removed_incomplete();
+                // TRANSFER_RULINGS T2: every clash, past the 64 sampled. And
+                // the run's claims are kept from now, for its next pass.
+                let (clashes, clashes_truncated) = contained_failures.wire_clashes();
+                claims.touch();
                 let summary = TransferSummary {
                     files_transferred: files_written,
                     bytes_transferred: bytes_written,
@@ -6474,6 +6609,8 @@ async fn destination_session_inner(
                     removed_incomplete,
                     removed_incomplete_truncated,
                     source_ticket: std::mem::take(&mut source_ticket),
+                    clashes,
+                    clashes_truncated,
                 };
                 // ph-1c: this end is the scorer and its score is now
                 // final — signal terminal state before the send, whose
@@ -6516,7 +6653,7 @@ async fn destination_session_inner(
             }
         }
     }
-    } => Some(result),
+    }) => Some(result),
     };
     // cr-r49-3: the loop stopped where it waited because a worker failed;
     // the plane gives the failure (a worker that failed is collected at
@@ -7150,6 +7287,13 @@ struct AttributeRepair {
     /// into it. The field check's 5445 repairs are the reason this is a
     /// phase of its own.
     phase_probe: LocalPhaseProbe,
+    /// TRANSFER_RULINGS T2: the run's claims on its destination's files —
+    /// the same the writers claim through — made here for each file the
+    /// diff vouches for without writing it.
+    claims: Arc<crate::claims::DestinationClaims>,
+    /// The clashes the diff met: failures of this session, recorded with
+    /// the rest when it ends.
+    clashes: std::sync::Mutex<Vec<crate::claims::SameFile>>,
 }
 
 /// ls-5: resolve one destination target — `(size, mtime)` when a regular
@@ -7173,7 +7317,12 @@ fn resolve_destination_target(
     dir_stats: &dir_stat::DirStatCache,
     repair: &AttributeRepair,
     ask_link: bool,
-) -> (Option<(u64, Option<i64>)>, Option<u32>, bool) {
+) -> (
+    Option<(u64, Option<i64>)>,
+    Option<u32>,
+    bool,
+    Option<crate::claims::FileIdentity>,
+) {
     use dir_stat::{DirStatLookup, SweptEntry};
     let looked = match (dst.parent(), dst.file_name()) {
         (Some(dir), Some(name)) => dir_stats.lookup(dir, name, &repair.phase_probe),
@@ -7186,11 +7335,14 @@ fn resolve_destination_target(
             size,
             mtime,
             attributes,
-        }) => (Some((size, Some(mtime))), attributes, false),
+            identity,
+        }) => (Some((size, Some(mtime))), attributes, false, identity),
         // Absent — or present as a directory/other, which a file write
         // must replace: both diff as "target does not have it" (matches
         // the push daemon's file_requires_upload).
-        DirStatLookup::Entry(SweptEntry::NonFile) | DirStatLookup::Absent => (None, None, false),
+        DirStatLookup::Entry(SweptEntry::NonFile) | DirStatLookup::Absent => {
+            (None, None, false, None)
+        }
         DirStatLookup::Entry(SweptEntry::NeedsStat) | DirStatLookup::Fallback => {
             let link = ask_link
                 && std::fs::symlink_metadata(dst).is_ok_and(|entry| entry.file_type().is_symlink());
@@ -7210,14 +7362,19 @@ fn resolve_destination_target(
             };
             #[cfg(not(windows))]
             let stat_attributes: Option<u32> = None;
-            let target = match stat_result {
-                Ok(meta) if meta.is_file() => Some((
-                    meta.len(),
-                    crate::wire_metadata::mtime_seconds_at(dst, &meta),
-                )),
-                _ => None,
+            // TRANSFER_RULINGS T2: and which file the name leads to, from
+            // the same stat — through a link too.
+            let (target, identity) = match stat_result {
+                Ok(meta) if meta.is_file() => (
+                    Some((
+                        meta.len(),
+                        crate::wire_metadata::mtime_seconds_at(dst, &meta),
+                    )),
+                    crate::claims::identity_of(&meta),
+                ),
+                _ => (None, None),
             };
-            (target, stat_attributes, link)
+            (target, stat_attributes, link, identity)
         }
     }
 }
@@ -7284,7 +7441,7 @@ fn destination_needs(
     // ls-1 numbers stay comparable; COMPARE_SWEEP appears inside it as a
     // component on the sweeping thread.
     let stat_span = repair.phase_probe.is_enabled().then(Instant::now);
-    let (target, stat_attributes, link_stands) =
+    let (target, stat_attributes, link_stands, identity) =
         resolve_destination_target(&dst, dir_stats, repair, opts.ignore_existing);
     if let Some(started) = stat_span {
         repair
@@ -7403,7 +7560,45 @@ fn destination_needs(
         }
         _ => DestinationMetadataVerdict::Converged,
     };
-    let verdict = match finalize_need_verdict(status, target.map(|(size, _)| size), metadata) {
+    let settled = finalize_need_verdict(status, target.map(|(size, _)| size), metadata);
+    // TRANSFER_RULINGS T2: a file the diff vouches for without writing it —
+    // accepted as up to date, passed over by `--ignore-existing`, or about to
+    // have its attributes put right — is claimed here, under this entry's
+    // exact name, from the look just made (no call of its own). A run that
+    // writes nothing claims by looking what it would write, too. One this
+    // run will write is claimed by its writer, as it is opened; here it is
+    // only asked whether another name holds it already, so that no byte is
+    // sent for a write that would meet the clash. A second name is not
+    // written and not counted delivered: the clash is this entry's failure.
+    if target.is_some() {
+        let name = crate::claims::EntryName::of(
+            &header.relative_path,
+            header.raw_relative_path.as_deref(),
+        );
+        let vouched_unwritten = match settled {
+            DiffVerdict::Settled(NeedVerdict::Skip) | DiffVerdict::RepairAttributes { .. } => true,
+            DiffVerdict::Settled(NeedVerdict::Transfer { .. }) => !repair.enabled,
+            // cr-r50-4: an entry the comparison could not compare is not
+            // claimed — it fails as itself (returned above, before this).
+            DiffVerdict::Settled(NeedVerdict::Uncomparable(kind)) => {
+                return Ok(NeedVerdict::Uncomparable(kind))
+            }
+        };
+        let claimed = if vouched_unwritten {
+            repair.claims.claim(identity, &name)
+        } else {
+            repair.claims.check(identity, &name)
+        };
+        if let Err(clash) = claimed {
+            repair
+                .clashes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(clash);
+            return Ok(NeedVerdict::Skip);
+        }
+    }
+    let verdict = match settled {
         DiffVerdict::Settled(verdict) => verdict,
         // A destination that writes nothing must not repair either; it
         // still PLANS the file, so a dry run's would-copy count is exactly
@@ -9498,6 +9693,8 @@ mod tests {
             kept: std::sync::Mutex::new(Vec::new()),
             uncompared: std::sync::Mutex::new(Vec::new()),
             phase_probe: LocalPhaseProbe::disabled(),
+            claims: Arc::default(),
+            clashes: std::sync::Mutex::new(Vec::new()),
         };
         let needs = |name: &str| {
             destination_needs(
@@ -9609,6 +9806,8 @@ mod tests {
                 kept: std::sync::Mutex::new(Vec::new()),
                 uncompared: std::sync::Mutex::new(Vec::new()),
                 phase_probe: LocalPhaseProbe::disabled(),
+                claims: Arc::default(),
+                clashes: std::sync::Mutex::new(Vec::new()),
             },
             &dir_stat::DirStatCache::default(),
         )
@@ -14463,6 +14662,8 @@ mod own_incomplete_copy_tests {
             kept: std::sync::Mutex::new(Vec::new()),
             uncompared: std::sync::Mutex::new(Vec::new()),
             phase_probe: LocalPhaseProbe::disabled(),
+            claims: Arc::default(),
+            clashes: std::sync::Mutex::new(Vec::new()),
         }
     }
 

@@ -49,9 +49,100 @@ struct Rig {
     _ctx: Option<TestContext>,
     _second: Option<SpawnedDaemon>,
     _tmp: Option<tempfile::TempDir>,
+    // Daemons first: fields go in the order they are declared.
+    _daemons: Vec<SpawnedDaemon>,
+    _keep: Vec<tempfile::TempDir>,
+}
+
+/// A directory beside this test binary's own files, under the target
+/// directory — never under `TMPDIR`, which `scripts/linux/fold-run.sh`
+/// points at a filesystem that folds case.
+fn beside_the_target() -> tempfile::TempDir {
+    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir beside the target")
 }
 
 impl Rig {
+    /// TRANSFER_RULINGS T2 (AC-2): `route`'s two ends with the SOURCE on the
+    /// filesystem the target directory is on, and the DESTINATION under
+    /// `TMPDIR` — in the folding run, a filesystem that folds case. Whether
+    /// either is so is for the test to find out, at run time.
+    fn with_the_source_beside_the_target(route: Route) -> Self {
+        let with_slash = |path: &Path| format!("{}/", path.display());
+        let near = beside_the_target();
+        let config_dir = near.path().join("cli-config");
+        fs::create_dir_all(&config_dir).unwrap();
+        match route {
+            Route::Local | Route::Push => {
+                let src_dir = near.path().join("src");
+                fs::create_dir_all(&src_dir).unwrap();
+                let (dst_dir, dst_arg, ctx, tmp) = if route == Route::Local {
+                    let tmp = tempfile::tempdir().expect("tempdir");
+                    let dst_dir = tmp.path().join("dst");
+                    fs::create_dir_all(&dst_dir).unwrap();
+                    (dst_dir.clone(), with_slash(&dst_dir), None, Some(tmp))
+                } else {
+                    let ctx = TestContext::new();
+                    let arg = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
+                    (ctx.module_dir.clone(), arg, Some(ctx), None)
+                };
+                Rig {
+                    route,
+                    config_dir,
+                    src_arg: with_slash(&src_dir),
+                    dst_arg,
+                    src_dir,
+                    dst_dir,
+                    _ctx: ctx,
+                    _second: None,
+                    _tmp: tmp,
+                    _keep: vec![near],
+                    _daemons: Vec::new(),
+                }
+            }
+            Route::Pull | Route::DaemonToDaemon => {
+                let src_dir = near.path().join("module");
+                let source = common::spawn_daemon(
+                    near.path(),
+                    "source",
+                    &src_dir,
+                    &DaemonOptions::default(),
+                );
+                let far = tempfile::tempdir().expect("tempdir");
+                let (dst_dir, dst_arg, daemons) = if route == Route::Pull {
+                    let dst_dir = far.path().join("dst");
+                    fs::create_dir_all(&dst_dir).unwrap();
+                    (dst_dir.clone(), with_slash(&dst_dir), vec![source])
+                } else {
+                    let dst_dir = far.path().join("module");
+                    let destination = common::spawn_daemon(
+                        far.path(),
+                        "destination",
+                        &dst_dir,
+                        &DaemonOptions {
+                            delegation: true,
+                            ..Default::default()
+                        },
+                    );
+                    let arg = format!("127.0.0.1:{}:/test/", destination.port);
+                    (dst_dir, arg, vec![source, destination])
+                };
+                Rig {
+                    route,
+                    config_dir,
+                    src_arg: format!("127.0.0.1:{}:/test/", daemons[0].port),
+                    dst_arg,
+                    src_dir,
+                    dst_dir,
+                    _ctx: None,
+                    _second: None,
+                    _tmp: None,
+                    _keep: vec![near, far],
+                    _daemons: daemons,
+                }
+            }
+        }
+    }
+
     fn new(route: Route) -> Self {
         let with_slash = |path: &Path| format!("{}/", path.display());
         match route {
@@ -73,6 +164,8 @@ impl Rig {
                     _ctx: None,
                     _second: None,
                     _tmp: Some(tmp),
+                    _keep: Vec::new(),
+                    _daemons: Vec::new(),
                 }
             }
             Route::Push => {
@@ -89,6 +182,8 @@ impl Rig {
                     _ctx: Some(ctx),
                     _second: None,
                     _tmp: None,
+                    _keep: Vec::new(),
+                    _daemons: Vec::new(),
                 }
             }
             Route::Pull => {
@@ -105,6 +200,8 @@ impl Rig {
                     _ctx: Some(ctx),
                     _second: None,
                     _tmp: None,
+                    _keep: Vec::new(),
+                    _daemons: Vec::new(),
                 }
             }
             Route::DaemonToDaemon => {
@@ -127,6 +224,8 @@ impl Rig {
                     _ctx: Some(ctx),
                     _second: Some(second),
                     _tmp: None,
+                    _keep: Vec::new(),
+                    _daemons: Vec::new(),
                 }
             }
         }
@@ -252,4 +351,330 @@ fn a_plain_copy_writes_through_a_linked_destination() {
         fs::read(rig.dst_dir.join("empty.other")).unwrap(),
         b"the source's bytes for the empty one"
     );
+}
+
+// ---------------------------------------------------------------------
+// TRANSFER_RULINGS T2 (AC-2, D-2026-11-27-4 (2)): one run never accounts one
+// destination file to two source names — "fail the second, exit 2".
+// ---------------------------------------------------------------------
+
+/// One clash as a run's `--json` outcome carries it: (the name not copied,
+/// the name it is the same file as).
+fn clashes_of(doc: &serde_json::Value) -> Vec<(String, String)> {
+    doc["clashes"]["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a clash list in {doc}"))
+        .iter()
+        .map(|entry| {
+            (
+                entry["relative_path"]["path"].as_str().unwrap().to_string(),
+                entry["same_file_as"]["path"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+/// `blit copy --json --yes [extra]`: exit 2 and one JSON document.
+fn copy_with_clashes(rig: &Rig, extra: &[&str]) -> serde_json::Value {
+    let mut args = vec!["--json"];
+    args.extend_from_slice(extra);
+    let output = rig.copy(&args);
+    assert_eq!(output.status.code(), Some(2), "{}", rig.said(&output));
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|e| panic!("one JSON document ({e}): {}", rig.said(&output)))
+}
+
+/// The pair's clash, said with both names in T2's words: one name of the
+/// pair written, the other reported. Returns (written, reported).
+fn one_written_one_reported(
+    rig: &Rig,
+    doc: &serde_json::Value,
+    pair: (&str, &str),
+) -> (String, String) {
+    let clashes = clashes_of(doc);
+    let ours: Vec<&(String, String)> = clashes
+        .iter()
+        .filter(|(name, other)| {
+            (name == pair.0 && other == pair.1) || (name == pair.1 && other == pair.0)
+        })
+        .collect();
+    assert_eq!(
+        ours.len(),
+        1,
+        "{:?}: one clash for {pair:?} in {doc}",
+        rig.route
+    );
+    let (reported, written) = ours[0].clone();
+    let words = format!("not copied: {reported} is the same file as {written} at the destination");
+    assert!(
+        doc["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|failure| failure["relative_path"] == reported.as_str()
+                && failure["reason"] == words.as_str()),
+        "{:?}: the report says {words:?}: {doc}",
+        rig.route
+    );
+    (written, reported)
+}
+
+/// Two destination names that are hard links to one file; the source's two
+/// files differ. One is written — the file holds its bytes — and the other
+/// is reported, exit 2. Runs on any Unix filesystem.
+fn two_links_to_one_file_on(route: Route, resume: bool) {
+    let rig = Rig::new(route);
+    source(&rig, "x.txt", b"the source's x, the larger of the two");
+    source(&rig, "y.txt", b"the source's y");
+    linked(&rig, "x.txt", "y.txt", b"what the destination held");
+    let extra: &[&str] = if resume { &["--resume"] } else { &[] };
+    let doc = copy_with_clashes(&rig, extra);
+    let (written, reported) = one_written_one_reported(&rig, &doc, ("x.txt", "y.txt"));
+    assert_eq!(doc["files_failed"], 1, "{route:?}: {doc}");
+    let wanted = fs::read(rig.src_dir.join(&written)).unwrap();
+    assert_eq!(
+        fs::read(rig.dst_dir.join(&written)).unwrap(),
+        wanted,
+        "{route:?}: {written} holds its source's bytes"
+    );
+    if resume {
+        // D-2026-11-23-1: the first name's file is replaced; the other name
+        // keeps what the destination held.
+        assert_eq!(
+            fs::read(rig.dst_dir.join(&reported)).unwrap(),
+            b"what the destination held",
+            "{route:?}: under --resume {reported} keeps its bytes"
+        );
+    } else {
+        assert_eq!(
+            fs::read(rig.dst_dir.join(&reported)).unwrap(),
+            wanted,
+            "{route:?}: {reported} is the same file, written once"
+        );
+    }
+}
+
+#[test]
+fn two_links_to_one_file_are_one_written_and_one_reported_on_every_route() {
+    for route in ROUTES {
+        two_links_to_one_file_on(route, false);
+    }
+}
+
+#[test]
+fn two_links_to_one_file_under_resume_leave_the_other_name_its_bytes() {
+    for route in ROUTES {
+        two_links_to_one_file_on(route, true);
+    }
+}
+
+/// An entry accepted as up to date by `--checksum` and another name for the
+/// same file: the second fails, and the first's bytes stand.
+#[test]
+fn a_file_accepted_as_up_to_date_is_not_written_under_another_name() {
+    for route in ROUTES {
+        let rig = Rig::new(route);
+        source(&rig, "kept.txt", b"the same bytes as the destination's");
+        source(&rig, "other.txt", b"other bytes entirely");
+        linked(
+            &rig,
+            "kept.txt",
+            "other.txt",
+            b"the same bytes as the destination's",
+        );
+        let doc = copy_with_clashes(&rig, &["--checksum"]);
+        let (written, reported) = one_written_one_reported(&rig, &doc, ("kept.txt", "other.txt"));
+        assert_eq!(
+            (written.as_str(), reported.as_str()),
+            ("kept.txt", "other.txt"),
+            "{route:?}"
+        );
+        assert_eq!(
+            fs::read(rig.dst_dir.join("other.txt")).unwrap(),
+            b"the same bytes as the destination's",
+            "{route:?}: the first's bytes stand"
+        );
+    }
+}
+
+/// With `--ignore-existing` both names find a file there; the second is the
+/// clash, not a file passed over.
+#[test]
+fn under_ignore_existing_the_second_name_is_the_clash() {
+    for route in ROUTES {
+        let rig = Rig::new(route);
+        source(&rig, "x.txt", b"x of the source");
+        source(&rig, "y.txt", b"y of the source");
+        linked(&rig, "x.txt", "y.txt", b"kept as it is");
+        let doc = copy_with_clashes(&rig, &["--ignore-existing"]);
+        one_written_one_reported(&rig, &doc, ("x.txt", "y.txt"));
+        assert_eq!(
+            fs::read(rig.dst_dir.join("x.txt")).unwrap(),
+            b"kept as it is",
+            "{route:?}"
+        );
+    }
+}
+
+/// The two names in different manifest batches (the destination compares
+/// 128 entries at a time): the same.
+#[test]
+fn two_names_in_different_batches_are_one_written_and_one_reported() {
+    for route in ROUTES {
+        let rig = Rig::new(route);
+        source(&rig, "a-first.txt", b"the first name's bytes");
+        for i in 0..300 {
+            source(&rig, &format!("m{i:03}.txt"), b"between");
+        }
+        source(&rig, "z-last.txt", b"the last name's bytes");
+        linked(&rig, "a-first.txt", "z-last.txt", b"old");
+        let doc = copy_with_clashes(&rig, &[]);
+        let (written, _) = one_written_one_reported(&rig, &doc, ("a-first.txt", "z-last.txt"));
+        assert_eq!(
+            fs::read(rig.dst_dir.join(&written)).unwrap(),
+            fs::read(rig.src_dir.join(&written)).unwrap(),
+            "{route:?}"
+        );
+        assert_eq!(doc["files_failed"], 1, "{route:?}: {doc}");
+    }
+}
+
+/// Many writers: 200 pairs of names, each pair one file at the destination.
+/// Every pair has exactly one written and one reported, and all 200 are in
+/// the structured outcome — past the 64 failures the report samples.
+#[test]
+fn two_hundred_pairs_are_each_one_written_and_one_reported() {
+    const PAIRS: usize = 200;
+    for route in ROUTES {
+        let rig = Rig::new(route);
+        for i in 0..PAIRS {
+            source(
+                &rig,
+                &format!("p{i:03}-a.txt"),
+                format!("pair {i}, a").as_bytes(),
+            );
+            source(
+                &rig,
+                &format!("p{i:03}-b.txt"),
+                format!("pair {i}, b, longer").as_bytes(),
+            );
+            linked(
+                &rig,
+                &format!("p{i:03}-a.txt"),
+                &format!("p{i:03}-b.txt"),
+                b"old",
+            );
+        }
+        let doc = copy_with_clashes(&rig, &[]);
+        assert_eq!(doc["files_failed"], PAIRS as u64, "{route:?}: {doc}");
+        assert_eq!(
+            clashes_of(&doc).len(),
+            PAIRS,
+            "{route:?}: every clash carried"
+        );
+        assert_eq!(doc["clashes"]["truncated"], false, "{route:?}");
+        for i in 0..PAIRS {
+            let pair = (format!("p{i:03}-a.txt"), format!("p{i:03}-b.txt"));
+            let clashes = clashes_of(&doc);
+            let mine: Vec<&(String, String)> = clashes
+                .iter()
+                .filter(|(name, other)| {
+                    (*name == pair.0 && *other == pair.1) || (*name == pair.1 && *other == pair.0)
+                })
+                .collect();
+            assert_eq!(mine.len(), 1, "{route:?}: pair {i}");
+            let written = &mine[0].1;
+            assert_eq!(
+                fs::read(rig.dst_dir.join(written)).unwrap(),
+                fs::read(rig.src_dir.join(written)).unwrap(),
+                "{route:?}: pair {i} holds the bytes of {written}"
+            );
+        }
+    }
+}
+
+/// Where this run's case guards record whether they could run.
+fn record_guard(name: &str, ran: Result<(), String>) {
+    use std::io::Write as _;
+    let line = match ran {
+        Ok(()) => format!("ran {name}\n"),
+        Err(why) => format!("could not run {name}: {why}\n"),
+    };
+    eprint!("{line}");
+    if let Ok(mut log) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(Path::new(env!("CARGO_TARGET_TMPDIR")).join("t2-case-guards.log"))
+    {
+        let _ = log.write_all(line.as_bytes());
+    }
+}
+
+/// Whether `dir` keeps `Case` and `case` apart, as two files.
+fn keeps_case_apart(dir: &Path) -> bool {
+    let probe = dir.join(".t2-probe");
+    let _ = fs::create_dir_all(&probe);
+    let kept = fs::write(probe.join("Case"), b"1").is_ok()
+        && fs::write(probe.join("case"), b"2").is_ok()
+        && fs::read_dir(&probe)
+            .map(|entries| entries.count())
+            .unwrap_or(0)
+            == 2;
+    let _ = fs::remove_dir_all(&probe);
+    kept
+}
+
+/// `A` and `a` — a source that demonstrably holds both — to a destination
+/// that folds case: one written, the other reported in T2's words with both
+/// names, exit 2, the file holding the bytes of the one reported written.
+/// The source sits beside the target directory and the destination under
+/// `TMPDIR`; the guard runs only where the first keeps case apart and the
+/// second folds it (`scripts/linux/fold-run.sh`), and says so otherwise.
+fn the_case_pair_on(route: Route) {
+    let name = format!("the_case_pair_on({route:?})");
+    let rig = Rig::with_the_source_beside_the_target(route);
+    source(&rig, "Report.txt", b"the capital one's bytes");
+    source(&rig, "report.txt", b"the small one's, not the same");
+    let names: Vec<String> = fs::read_dir(&rig.src_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.eq_ignore_ascii_case("report.txt"))
+        .collect();
+    if names.len() != 2 {
+        record_guard(&name, Err("the source does not hold both names".into()));
+        return;
+    }
+    if keeps_case_apart(&rig.dst_dir) {
+        record_guard(&name, Err("the destination keeps case apart".into()));
+        return;
+    }
+    let doc = copy_with_clashes(&rig, &[]);
+    let (written, reported) = one_written_one_reported(&rig, &doc, ("Report.txt", "report.txt"));
+    let kept = fs::read(rig.dst_dir.join("report.txt")).unwrap();
+    assert_eq!(
+        kept,
+        fs::read(rig.src_dir.join(&written)).unwrap(),
+        "{route:?}: the file holds {written}'s bytes, not {reported}'s"
+    );
+    record_guard(&name, Ok(()));
+}
+
+#[test]
+fn the_case_pair_to_a_folding_destination_locally() {
+    the_case_pair_on(Route::Local);
+}
+
+#[test]
+fn the_case_pair_to_a_folding_destination_pushed() {
+    the_case_pair_on(Route::Push);
+}
+
+#[test]
+fn the_case_pair_to_a_folding_destination_pulled() {
+    the_case_pair_on(Route::Pull);
+}
+
+#[test]
+fn the_case_pair_to_a_folding_destination_daemon_to_daemon() {
+    the_case_pair_on(Route::DaemonToDaemon);
 }

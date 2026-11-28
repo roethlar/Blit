@@ -1184,6 +1184,8 @@ mod tests {
             removed_incomplete_truncated: false,
             left_in_place_raw: Vec::new(),
             failed_paths_unread: Vec::new(),
+            clashes: Vec::new(),
+            clashes_truncated: false,
         };
         let endpoint = delegated_endpoint(RemotePath::Module {
             module: "mod".to_string(),

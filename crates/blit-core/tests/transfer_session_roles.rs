@@ -2753,6 +2753,81 @@ async fn contract_version_mismatch_is_refused() {
     );
 }
 
+/// TRANSFER_RULINGS T2: what counts as delivered changed at contract 36 —
+/// one destination file is never accounted to two source names; the second
+/// is a clash of its own kind. A peer of contract 35 would write the second
+/// name over the first and report both copied, and could not read the clash.
+/// At either end it is refused at HELLO, and nothing at the destination is
+/// touched.
+#[tokio::test]
+async fn a_peer_that_writes_one_file_under_two_names_is_refused() {
+    let contract = std::hint::black_box(CONTRACT_VERSION);
+    assert!(
+        contract >= 36,
+        "one destination file has one source name since contract 36, not {contract}"
+    );
+    for older in [TransferRole::Source, TransferRole::Destination] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_root = tmp.path().join("src");
+        let dst_root = tmp.path().join("dst");
+        write_tree(&src_root, &[("a.txt", b"source".to_vec(), 1_600_000_000)]);
+        write_tree(&dst_root, &[("a.txt", b"theirs".to_vec(), 1_600_000_100)]);
+        let version_of = |end: TransferRole| if end == older { 35 } else { contract };
+        let source_cfg = SourceSessionConfig {
+            instruments: Default::default(),
+            hello: HelloConfig {
+                build_id: HelloConfig::default().build_id,
+                contract_version: version_of(TransferRole::Source),
+            },
+            endpoint: SessionEndpoint::initiator(basic_open(TransferRole::Source)),
+            plan_options: PlanOptions::default(),
+            data_plane_host: None,
+        };
+        let dest_cfg = DestinationSessionConfig {
+            hello: HelloConfig {
+                build_id: HelloConfig::default().build_id,
+                contract_version: version_of(TransferRole::Destination),
+            },
+            endpoint: SessionEndpoint::Responder,
+            data_plane_host: None,
+            receiver_capacity: None,
+            instruments: Default::default(),
+            local_apply: None,
+        };
+        let (a, b) = loopback_pair();
+        let source = Arc::new(FsTransferSource::new(src_root.clone()));
+        let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
+            tokio::join!(
+                run_source(source_cfg, a, source),
+                run_destination(dest_cfg, b, DestinationTarget::Fixed(dst_root.clone())),
+            )
+        })
+        .await
+        .unwrap();
+        for (end, err) in [
+            ("source", source_result.unwrap_err()),
+            ("destination", dest_result.err().unwrap()),
+        ] {
+            let fault = fault_of(&err);
+            assert_eq!(
+                fault.code,
+                session_error::Code::BuildMismatch,
+                "{end} refuses a peer of contract 35 (older end {older:?})"
+            );
+            assert!(
+                fault.message.contains("v35"),
+                "{end} names the older contract: {}",
+                fault.message
+            );
+        }
+        assert_eq!(
+            std::fs::read(dst_root.join("a.txt")).unwrap(),
+            b"theirs",
+            "nothing is written on a refused handshake"
+        );
+    }
+}
+
 /// TRANSFER_RULINGS T1: what the default comparison means changed at
 /// contract 35 — a destination of the source's size and another time,
 /// newer too, is copied, and every second is stamped, those at and before

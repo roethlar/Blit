@@ -1223,6 +1223,7 @@ mod tests {
                 left_unknown: false,
                 identity_known: false,
                 unread: false,
+                same_file_as: None,
             }],
             ..RunTotals::default()
         };
@@ -1479,6 +1480,7 @@ mod tests {
                 left_unknown: false,
                 identity_known: false,
                 unread: false,
+                same_file_as: None,
             }],
             ..RunTotals::default()
         };
@@ -2482,6 +2484,7 @@ mod tests {
                     left_unknown: false,
                     identity_known: false,
                     unread: false,
+                    same_file_as: None,
                 },
                 FileFailure {
                     relative_path: text.clone(),
@@ -2492,6 +2495,7 @@ mod tests {
                     left_unknown: false,
                     identity_known: false,
                     unread: false,
+                    same_file_as: None,
                 },
             ],
             ..RunTotals::default()

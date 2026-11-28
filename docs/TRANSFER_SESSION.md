@@ -2,7 +2,13 @@
 
 **Status**: Active (contract; the session is the ONLY remote transfer
 path since cutover, otp-10c-2)
-**Contract version**: 35 (v35 = what the default comparison means: a
+**Contract version**: 36 (v36 = one destination file is never accounted to
+two source names: a second name that meets a file the run has vouched for
+fails in a kind of its own that carries both names (`FileFailure.same_file`
+and the summaries' `clashes`); and the same raise marks what changed after
+35 was set — the retry's unread targets and the daemon-to-daemon failure's
+kind as fields, and the rules of `rm`, `find -delete`, `move` and `mirror`
+named where the number is defined; v35 = what the default comparison means: a
 destination file is up to date only at the source's size and whole second,
 and one of another time, newer as well as older, is copied; a time before
 1970 travels and is stamped as itself; and beside it a move's removal takes

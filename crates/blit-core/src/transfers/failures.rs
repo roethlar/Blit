@@ -104,6 +104,7 @@ mod tests {
             left_unknown: false,
             identity_known: false,
             unread: false,
+            same_file_as: None,
         }
     }
 
@@ -172,6 +173,9 @@ mod tests {
             left_unknown: false,
             failed_path_at: 0,
             unread: false,
+            same_file: false,
+            same_file_as: String::new(),
+            same_file_as_raw: Vec::new(),
         }];
         let read_back = failures_from_wire(&wire);
         assert_eq!(read_back.len(), 1);

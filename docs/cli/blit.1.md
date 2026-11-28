@@ -691,6 +691,14 @@ Between two local paths, to a daemon and from one:
 - `move` leaves at its source what it did not carry — symbolic links,
   special files, and directories that held no file it carried, an empty
   directory among them — names each, and exits 1.
+- Two source names that are one file at the destination — `A` and `a` on a
+  disk that ignores case, or two names that are hard links to one file
+  there — are written once: one is copied, the other is not, and is
+  reported as `not copied: NAME is the same file as OTHER at the
+  destination`; the exit status is 2. Which of the two is copied is not
+  promised. A retry pass does not send such a name again. (`blit jobs
+  retry` does not yet know of it, and a Windows destination does not yet
+  tell: there the second is written over the first, as before.)
 
 At the destination:
 
@@ -872,9 +880,8 @@ they run):
 
 - `0` — every file landed, or nothing needed sending.
 - `1` — the transfer did not run, or stopped: a refused option or
-  location, a daemon that could not be reached or refused, a destination
-  link that points outside it, a full destination, no answer to the
-  question.
+  location, a daemon that could not be reached or refused, a full
+  destination, no answer to the question.
 - `2` — the transfer ran to its end, and the files it lists did not land.
 - `130` — Ctrl-C during the retry passes or their waits. The files listed
   did not land.

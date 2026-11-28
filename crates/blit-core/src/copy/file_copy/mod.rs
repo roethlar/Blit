@@ -300,7 +300,7 @@ pub fn create_regular(dst: &Path) -> std::io::Result<File> {
 /// is removed only while that place still holds it, its handle held.
 #[cfg(unix)]
 pub fn create_regular_within(dst: &Path, within: Option<&Within>) -> std::io::Result<File> {
-    create_regular_with(dst, within, false)
+    create_regular_with(dst, within, false, &crate::claims::Claimer::none())
 }
 
 /// resume-linked-dest-writers (D-2026-11-23-1): [`create_regular_within`] for
@@ -310,22 +310,49 @@ pub fn create_regular_within(dst: &Path, within: Option<&Within>) -> std::io::Re
 /// private (600) file is made at the empty name by a creation that fails if
 /// the name is taken; the other name keeps its bytes. Anything come to the
 /// name meanwhile is left as it is, and the write fails. One name, or a file
-/// this write made, is written as [`create_regular_within`] writes it.
+/// this write made, is written as [`create_regular_within`] writes it
+/// (`alone`: only under `--resume`).
+///
+/// TRANSFER_RULINGS T2: and the file opened is CLAIMED under the name `claim`
+/// writes, before anything of it is changed — before it is cut short, before
+/// it is replaced — from the look the opener makes of it anyway; where a
+/// fresh file replaces it, that one too. A file another name holds is the
+/// clash ([`crate::claims::SameFile`], inside the error): nothing of it is
+/// touched, not even a file this write made, which the other name's writer
+/// has by then.
 #[cfg(unix)]
-pub fn create_regular_alone_within(dst: &Path, within: Option<&Within>) -> std::io::Result<File> {
-    create_regular_with(dst, within, true)
+pub(crate) fn create_regular_claimed(
+    dst: &Path,
+    within: Option<&Within>,
+    alone: bool,
+    claim: &crate::claims::Claimer,
+) -> std::io::Result<File> {
+    create_regular_with(dst, within, alone, claim)
 }
 
 /// Off Unix: as [`create_regular_within`] — written through (Windows: the
 /// opener takes the file there whatever its links, as before; nothing here
-/// has been run on Windows to promise otherwise).
+/// has been run on Windows to promise otherwise), and claimed by nothing: no
+/// look there gives a file's identity (`crate::claims::identity_of`).
 #[cfg(not(unix))]
-pub fn create_regular_alone_within(dst: &Path, within: Option<&Within>) -> std::io::Result<File> {
-    create_regular_within(dst, within)
+pub(crate) fn create_regular_claimed(
+    dst: &Path,
+    within: Option<&Within>,
+    _alone: bool,
+    claim: &crate::claims::Claimer,
+) -> std::io::Result<File> {
+    let file = create_regular_within(dst, within)?;
+    claim.claim(None)?;
+    Ok(file)
 }
 
 #[cfg(unix)]
-fn create_regular_with(dst: &Path, within: Option<&Within>, alone: bool) -> std::io::Result<File> {
+fn create_regular_with(
+    dst: &Path,
+    within: Option<&Within>,
+    alone: bool,
+    claim: &crate::claims::Claimer,
+) -> std::io::Result<File> {
     use std::os::unix::fs::MetadataExt as _;
     let (file, made) = acquire_to_write(dst, within)?;
     // Which file was made, taken before anything else is asked of it: the
@@ -346,18 +373,26 @@ fn create_regular_with(dst: &Path, within: Option<&Within>, alone: bool) -> std:
                 )))
             }
         });
-    // resume-linked-dest-writers: a file that stood there with a second name
-    // is replaced, under `--resume`, before anything of it is changed.
     if let Ok(found) = &looked {
+        // TRANSFER_RULINGS T2: claimed first, from this look. Held by
+        // another name, it is that name's — left exactly as it is.
+        claim.claim_looked(found)?;
+        // resume-linked-dest-writers: a file that stood there with a second
+        // name is replaced, under `--resume`, before anything of it is
+        // changed — and what replaces it is this write's claim too.
         if alone && made.is_none() && found.nlink() > 1 {
             let seen = resume::Entry::of(found);
             drop(file);
             let resolved =
                 crate::copy::resolve_destination(dst, within).map_err(resume::system_error)?;
-            return resolved
-                .fresh(dst, 0, seen, |_| Ok(()))
-                .map(|(fresh, ())| fresh)
-                .map_err(fresh_failed);
+            let (fresh, ()) = resolved
+                .fresh(dst, 0, seen, |made| {
+                    made.metadata()
+                        .and_then(|found| claim.claim_looked(&found))
+                        .map_err(eyre::Report::new)
+                })
+                .map_err(fresh_failed)?;
+            return Ok(fresh);
         }
     }
     let checked = looked.and_then(|_| file.set_len(0));
@@ -385,6 +420,10 @@ fn create_regular_with(dst: &Path, within: Option<&Within>, alone: bool) -> std:
 /// its type (D-2026-11-24-1), which the system's error alone would drop.
 #[cfg(unix)]
 fn fresh_failed(report: eyre::Report) -> std::io::Error {
+    // TRANSFER_RULINGS T2: a clash stays one, by its type.
+    if let Some(clash) = crate::claims::same_file_of(&report) {
+        return std::io::Error::other(clash.clone());
+    }
     if crate::remote::transfer::sink::leaves_in_place(&report) {
         return std::io::Error::other(crate::remote::transfer::sink::LeftInPlace(format!(
             "{report:#}"

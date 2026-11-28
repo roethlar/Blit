@@ -7,11 +7,12 @@ pub use compare::{
     file_needs_copy, file_needs_copy_with_checksum_type, file_needs_copy_with_mode,
     file_needs_copy_with_mode_opened,
 };
-pub(crate) use file_copy::create_regular_alone_within;
+pub(crate) use file_copy::create_regular_claimed;
 #[cfg(unix)]
 pub use file_copy::open_to_write;
 #[cfg(target_os = "linux")]
 pub(crate) use file_copy::resume::lies_within;
+pub(crate) use file_copy::resume::open_resume_partial_claimed;
 #[cfg(unix)]
 pub(crate) use file_copy::resume::{effective_user, is_link, resolve_destination, Resolved};
 pub use file_copy::resume::{Place, DEFAULT_BLOCK_SIZE, MAX_BLOCK_SIZE};

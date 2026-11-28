@@ -916,6 +916,9 @@ fn build_local_options(
         // sent, by the account its source end keeps of it.
         source_removed_after: move_verb,
         filter: super::build_filter(args)?,
+        // TRANSFER_RULINGS T2: the claims are the run's — every pass of
+        // this command meets those its earlier passes made.
+        claims: Some(run_claims()),
         ..LocalMirrorOptions::default()
     };
     if let Some(workers) = args.workers {
@@ -923,6 +926,15 @@ fn build_local_options(
         options.debug_mode = true;
     }
     Ok(options)
+}
+
+/// TRANSFER_RULINGS T2: the claims of the one run this process is — its main
+/// pass and the retry passes after it share them, so a name that failed for
+/// another reason is not then written over the file another name won.
+fn run_claims() -> std::sync::Arc<blit_core::claims::DestinationClaims> {
+    static RUN: std::sync::OnceLock<std::sync::Arc<blit_core::claims::DestinationClaims>> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(RUN.get_or_init(Default::default))
 }
 
 /// Threshold below which the `• Throughput / Workers used` line is noise:
@@ -1222,6 +1234,7 @@ fn print_summary_json(
         "outcome": outcome,
         "files_failed": summary.files_failed,
         "failures": crate::transfers::failures::failures_json(&summary.failures),
+        "clashes": crate::transfers::failures::clashes_json(&summary.clashes, summary.clashes_truncated),
         "files_not_retried": unretried,
         "files_repaired": summary.files_repaired,
     });

@@ -164,6 +164,27 @@ pub(crate) fn failures_json(failures: &[FileFailure]) -> Value {
     )
 }
 
+/// TRANSFER_RULINGS T2: the `clashes` array every route's summary JSON
+/// carries — every name not copied because its destination file is one the
+/// run vouched for under another name, both names exact (their bytes as an
+/// array where a name is not text), past the 64 `failures` sample.
+pub(crate) fn clashes_json(clashes: &[blit_core::claims::SameFile], truncated: bool) -> Value {
+    let name = |name: &blit_core::claims::EntryName| match &name.raw {
+        Some(raw) => json!({ "path": name.text, "bytes": raw }),
+        None => json!({ "path": name.text }),
+    };
+    json!({
+        "entries": clashes
+            .iter()
+            .map(|clash| json!({
+                "relative_path": name(&clash.name),
+                "same_file_as": name(&clash.other),
+            }))
+            .collect::<Vec<_>>(),
+        "truncated": truncated,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +199,7 @@ mod tests {
             left_unknown: false,
             identity_known: false,
             unread: false,
+            same_file_as: None,
         }
     }
 

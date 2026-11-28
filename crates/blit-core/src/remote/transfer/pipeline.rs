@@ -1969,6 +1969,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         ));
 
@@ -2018,6 +2019,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         ));
 
@@ -2083,6 +2085,7 @@ mod tests {
                     resume: false,
                     compare_mode: ComparisonMode::SizeMtime,
                     ignore_existing: false,
+                    claims: None,
                 },
             )) as Arc<dyn TransferSink>
         };
@@ -2134,6 +2137,7 @@ mod tests {
                     resume: false,
                     compare_mode: ComparisonMode::SizeMtime,
                     ignore_existing: false,
+                    claims: None,
                 },
             ));
             // Header promises 4 bytes; the body carries two 4-byte
@@ -2218,6 +2222,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         ));
 
@@ -2755,6 +2760,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         ));
 
@@ -2854,6 +2860,7 @@ mod tests {
                     resume: false,
                     compare_mode: ComparisonMode::SizeMtime,
                     ignore_existing: false,
+                    claims: None,
                 },
             ))
         };
@@ -3116,6 +3123,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         ));
 
@@ -3156,6 +3164,7 @@ mod tests {
                 resume: false,
                 compare_mode: ComparisonMode::SizeMtime,
                 ignore_existing: false,
+                claims: None,
             },
         ));
 

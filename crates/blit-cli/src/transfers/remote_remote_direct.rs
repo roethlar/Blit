@@ -216,6 +216,8 @@ async fn run_remote_to_remote_direct_inner(
             removed_incomplete_truncated: false,
             left_in_place_raw: Vec::new(),
             failed_paths_unread: Vec::new(),
+            clashes: Vec::new(),
+            clashes_truncated: false,
         };
         let state = DeferredDelegatedState {
             summary,
@@ -301,6 +303,10 @@ fn print_delegated_json(
         "source_peer_observed": summary.source_peer_observed,
         "files_failed": summary.files_failed,
         "failures": super::failures::failures_json(&failures),
+        "clashes": super::failures::clashes_json(
+            &blit_core::remote::transfer::sink::clashes_from_wire(&summary.clashes),
+            summary.clashes_truncated,
+        ),
         "files_not_retried": unretried,
     });
     println!("{}", serde_json::to_string_pretty(&body).unwrap());

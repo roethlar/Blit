@@ -672,6 +672,16 @@ holding one entry.
 
 ### Fixes
 
+- **Two source names that are one file at the destination no longer
+  overwrite each other.** `A` and `a` copied to a disk that ignores case,
+  or two files copied onto two names that are hard links to one file, were
+  each written in turn and both counted as copied: the destination held
+  whichever came last, and the run said all was well. One is now copied
+  and the other is reported — `not copied: NAME is the same file as OTHER
+  at the destination` — and the exit status is 2; `--json` lists every
+  such pair under `clashes`. Not yet on a Windows destination, and not yet
+  for `blit jobs retry`. Both ends of a remote transfer must be of this
+  build (protocol 36).
 - With `--resume`, a small file sent in a batch, and a transfer onto an
   empty file, wrote through a destination file that had a second name (a
   hard link), changing the other name's contents — where `--resume`
