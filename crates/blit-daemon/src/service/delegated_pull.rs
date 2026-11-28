@@ -117,6 +117,7 @@ fn phased_error(phase: i32, message: impl Into<String>) -> DelegatedPullError {
         phase,
         transport_failure: TransportFailureKind::Unspecified as i32,
         so_far: None,
+        cancelled: false,
     }
 }
 

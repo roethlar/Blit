@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- A cancelled transfer was reported in several different wordings, some
+  of them another error's, with a source location. Every place says it
+  was cancelled: the command that ran it (exit 1), `jobs list`, `jobs
+  watch`, and `--json` (`"cancelled": true`).
 - A cancelled run's record said "0 copied, 0 deleted" whatever had
   landed. A run that ends early records what it had done by then, and the
   command says it as it ends.

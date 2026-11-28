@@ -264,6 +264,10 @@ pub struct TransferRecord {
     /// destination. A record from before this field reads as zero.
     #[serde(default)]
     pub entries_deleted: u64,
+    /// cancel-has-no-kind: the job was cancelled. A record from before this
+    /// field reads as not.
+    #[serde(default)]
+    pub cancelled: bool,
     /// `true` if the handler reported success (Subscribe-era
     /// `TransferComplete`); `false` if it failed or the
     /// guard drained without a recorded outcome (panic,
@@ -1092,6 +1096,8 @@ pub struct ActiveJobGuard {
 struct RecordedOutcome {
     ok: bool,
     error_message: String,
+    /// cancel-has-no-kind: the job was cancelled.
+    cancelled: bool,
 }
 
 /// See [`ActiveJobGuard::updater`]. Same no-op-after-drain posture as
@@ -1235,12 +1241,35 @@ impl ActiveJobGuard {
     /// `ok=false` and a "cancelled before outcome recorded"
     /// error_message so the ring carries a placeholder rather
     /// than silently dropping the run.
+    /// (The dispatchers record their end by kind: [`Self::record_end`].)
+    #[cfg(test)]
     pub fn record_outcome(&self, ok: bool, error_message: Option<String>) {
         let mut cell = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
         *cell = Some(RecordedOutcome {
             ok,
             error_message: error_message.unwrap_or_default(),
+            cancelled: false,
         });
+    }
+
+    /// cancel-has-no-kind: capture how the job ended, as its dispatcher saw
+    /// it, before Drop — a cancel recorded as one, by its kind.
+    pub fn record_end(&self, end: &crate::job_logs::JobEnd) {
+        let mut cell = self.outcome.lock().unwrap_or_else(|e| e.into_inner());
+        *cell = Some(RecordedOutcome {
+            ok: end.ok(),
+            error_message: end.message().unwrap_or_default(),
+            cancelled: *end == crate::job_logs::JobEnd::Cancelled,
+        });
+    }
+
+    /// Whether the job's recorded end is a cancel.
+    pub fn recorded_cancelled(&self) -> bool {
+        self.outcome
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|outcome| outcome.cancelled)
     }
 }
 
@@ -1299,9 +1328,13 @@ fn build_record(
 ) -> TransferRecord {
     let drop_unix_ms = unix_ms_now();
     let duration_ms = drop_unix_ms.saturating_sub(row.start_unix_ms);
-    let (ok, error_message) = match outcome {
-        Some(o) => (o.ok, o.error_message),
-        None => (false, "cancelled before outcome recorded".to_string()),
+    let (ok, error_message, cancelled) = match outcome {
+        Some(o) => (o.ok, o.error_message, o.cancelled),
+        None => (
+            false,
+            "cancelled before outcome recorded".to_string(),
+            false,
+        ),
     };
     TransferRecord {
         transfer_id: row.transfer_id,
@@ -1319,6 +1352,7 @@ fn build_record(
         files_failed: progress.files_failed,
         run_id: row.run_id,
         entries_deleted: progress.entries_deleted,
+        cancelled,
     }
 }
 
@@ -1738,6 +1772,7 @@ mod tests {
             files_failed: 0,
             run_id: String::new(),
             entries_deleted: 0,
+            cancelled: false,
         }
     }
 

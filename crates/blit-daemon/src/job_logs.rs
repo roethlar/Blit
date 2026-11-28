@@ -170,38 +170,59 @@ impl JobLog {
     }
 }
 
-/// How a job ended, for its log: `ok` and `error` as the dispatcher scored
-/// them, whether its `CancelJob` token fired, and how many files failed on
-/// their own.
-pub(crate) fn job_outcome(
-    ok: bool,
-    error: Option<&str>,
-    cancelled: bool,
-    files_failed: u64,
-) -> (Outcome, Option<String>) {
-    if ok {
-        return if files_failed > 0 {
-            (
-                Outcome::Failed,
-                Some(format!("{files_failed} file(s) failed")),
-            )
-        } else {
-            (Outcome::Ok, None)
-        };
-    }
-    if cancelled {
-        return (Outcome::Cancelled, Some("cancelled via CancelJob".into()));
-    }
-    if error == Some(CLIENT_HUNG_UP) {
-        return (
-            Outcome::Cancelled,
-            Some("the client hung up before the job finished".into()),
-        );
-    }
-    (Outcome::Failed, error.map(str::to_string))
+/// cancel-has-no-kind: how a job's dispatcher saw it end — a fact each
+/// place that tells it reads, never words read back. (The words a client
+/// hanging up was recorded under were compared to tell that end apart.)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum JobEnd {
+    /// Its handler ran to its end.
+    Done,
+    /// Its handler failed, for this reason — words for people.
+    Failed(String),
+    /// `CancelJob` fired its token.
+    Cancelled,
+    /// Its client went away before it ended.
+    ClientHungUp,
 }
 
-/// The dispatcher's error marker for a job whose client hung up mid-run.
+impl JobEnd {
+    /// Whether it ran to its end.
+    pub(crate) fn ok(&self) -> bool {
+        matches!(self, JobEnd::Done)
+    }
+
+    /// The words its row keeps for people (`TransferRecord.error_message`);
+    /// none for a job that ran to its end.
+    pub(crate) fn message(&self) -> Option<String> {
+        match self {
+            JobEnd::Done => None,
+            JobEnd::Failed(reason) => Some(reason.clone()),
+            JobEnd::Cancelled => Some(blit_core::transfer_session::CANCELLED_WORDS.into()),
+            JobEnd::ClientHungUp => Some(CLIENT_HUNG_UP.into()),
+        }
+    }
+}
+
+/// How a job ended, for its log: how its dispatcher saw it end, and how
+/// many files failed on their own.
+pub(crate) fn job_outcome(end: &JobEnd, files_failed: u64) -> (Outcome, Option<String>) {
+    match end {
+        JobEnd::Done if files_failed > 0 => (
+            Outcome::Failed,
+            Some(format!("{files_failed} file(s) failed")),
+        ),
+        JobEnd::Done => (Outcome::Ok, None),
+        // cancel-has-no-kind: its kind says it; no words are added.
+        JobEnd::Cancelled => (Outcome::Cancelled, None),
+        JobEnd::ClientHungUp => (
+            Outcome::Cancelled,
+            Some("the client hung up before the job finished".into()),
+        ),
+        JobEnd::Failed(reason) => (Outcome::Failed, Some(reason.clone())),
+    }
+}
+
+/// The words a job whose client hung up mid-run is recorded under.
 pub(crate) const CLIENT_HUNG_UP: &str = "client cancelled";
 
 /// The transfer options a log's `run-start` lists, in words.
@@ -446,6 +467,40 @@ mod tests {
     use blit_core::job_log::{EventBody, LogLine, LogLines, Outcome};
     use std::io::Read;
     use tokio_stream::StreamExt;
+
+    /// cancel-has-no-kind: a job's end is told by its kind — a cancel is the
+    /// log's `cancelled` and its row's `cancelled`, in plain words — and a
+    /// client that hung up is told apart by its kind, never by comparing
+    /// the words it was recorded under.
+    #[test]
+    fn a_cancel_is_told_by_its_kind() {
+        assert_eq!(
+            job_outcome(&JobEnd::Cancelled, 0),
+            (Outcome::Cancelled, None)
+        );
+        let words = JobEnd::Cancelled.message().unwrap();
+        assert!(!words.contains("CancelJob"), "{words}");
+        assert_eq!(
+            job_outcome(&JobEnd::Failed(CLIENT_HUNG_UP.into()), 0).0,
+            Outcome::Failed,
+            "a failure whose words are a hang-up's is a failure"
+        );
+        assert_eq!(job_outcome(&JobEnd::ClientHungUp, 0).0, Outcome::Cancelled);
+        assert_eq!(job_outcome(&JobEnd::Done, 2).0, Outcome::Failed);
+
+        let table = crate::active_jobs::ActiveJobs::new();
+        let guard = table.register(
+            crate::active_jobs::ActiveJobKind::Push,
+            "p".into(),
+            "m".into(),
+            "/".into(),
+        );
+        guard.record_end(&JobEnd::Cancelled);
+        assert!(guard.recorded_cancelled());
+        drop(guard);
+        let recent = table.recent();
+        assert!(recent[0].cancelled && !recent[0].ok, "{:?}", recent[0]);
+    }
 
     fn run_info() -> RunInfo {
         RunInfo {

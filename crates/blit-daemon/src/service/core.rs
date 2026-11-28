@@ -413,6 +413,8 @@ pub(crate) fn build_transfer_finished_event(
             payload: Some(daemon_event::Payload::TransferError(TransferError {
                 transfer_id: guard.transfer_id().to_string(),
                 message: error_message.unwrap_or("").to_string(),
+                // cancel-has-no-kind: as the job's recorded end says.
+                cancelled: guard.recorded_cancelled(),
             })),
         }
     }
@@ -533,7 +535,7 @@ impl Blit for BlitService {
             let job_progress = job.progress();
             // Session variant: cancel surfaces as a framed
             // SessionError{CANCELLED}, not a bare Status (review F1).
-            let (ok, err_msg) = resolve_transfer_session_outcome(
+            let end = resolve_transfer_session_outcome(
                 super::transfer::run_transfer_session(
                     modules,
                     default_root,
@@ -559,6 +561,7 @@ impl Blit for BlitService {
                 },
             )
             .await;
+            let (ok, err_msg) = (end.ok(), end.message());
             // ph-1c: a hangup after the terminal summary was scored ok
             // above but may have dropped the responder before its own
             // `finish` — pin the jobs row to the summary's final counts
@@ -594,7 +597,7 @@ impl Blit for BlitService {
                 active_jobs.emit_event(&events_tx, job.transfer_id(), event);
             }
             job.updater().set_run_id(job_log.run_id());
-            job.record_outcome(ok, err_msg.clone());
+            job.record_end(&end);
             let finished_event = build_transfer_finished_event(&job, ok, err_msg.as_deref());
             drop(job);
             drop(guard);
@@ -604,9 +607,7 @@ impl Blit for BlitService {
             // moment, and the job's row and events must not wait on it.
             let summary = recorder.terminal_summary();
             let (outcome, detail) = crate::job_logs::job_outcome(
-                ok,
-                err_msg.as_deref(),
-                cancel_token.is_cancelled(),
+                &end,
                 summary.as_ref().map_or(0, |summary| summary.files_failed),
             );
             job_log.close(outcome, detail, summary).await;
@@ -873,9 +874,9 @@ impl Blit for BlitService {
             //                   cancelled, the cause was
             //                   CancelJob; otherwise it was the
             //                   client.
-            let (job_ok, job_err) = match &outcome {
-                Some(Ok(())) => (true, None),
-                Some(Err(reason)) => (false, Some(reason.clone())),
+            let end = match &outcome {
+                Some(Ok(())) => crate::job_logs::JobEnd::Done,
+                Some(Err(reason)) => crate::job_logs::JobEnd::Failed(reason.clone()),
                 None if cancel_token.is_cancelled() => {
                     // cancelled-record-zero-counts: the handler was dropped
                     // and sent nothing; the initiator is told here, with what
@@ -885,23 +886,27 @@ impl Blit for BlitService {
                             payload: Some(
                                 blit_core::generated::delegated_pull_progress::Payload::Error(
                                     blit_core::generated::DelegatedPullError {
-                                        upstream_message: "cancelled via CancelJob".into(),
+                                        upstream_message:
+                                            blit_core::transfer_session::CANCELLED_WORDS.into(),
                                         phase:
                                             blit_core::generated::delegated_pull_error::Phase::Transfer
                                                 as i32,
                                         so_far: Some(job.progress_snapshot().account_so_far()),
+                                        // cancel-has-no-kind: said as a fact.
+                                        cancelled: true,
                                         ..Default::default()
                                     },
                                 ),
                             ),
                         }))
                         .await;
-                    (false, Some("cancelled via CancelJob".to_string()))
+                    crate::job_logs::JobEnd::Cancelled
                 }
-                None => (false, Some(crate::job_logs::CLIENT_HUNG_UP.to_string())),
+                None => crate::job_logs::JobEnd::ClientHungUp,
             };
+            let (job_ok, job_err) = (end.ok(), end.message());
             job.updater().set_run_id(job_log.run_id());
-            job.record_outcome(job_ok, job_err.clone());
+            job.record_end(&end);
             // c-3 round 2: build the terminal event while the
             // guard is still alive (we need its byte counter
             // + start_unix_ms), but defer the broadcast until
@@ -934,12 +939,8 @@ impl Blit for BlitService {
             metrics_for_log.log_completion("delegated_pull", started.elapsed(), ok);
             // jl-1b: close the log last (see `transfer`); the summary and
             // the real failure message were noted from inside the handler.
-            let (outcome, detail) = crate::job_logs::job_outcome(
-                job_ok,
-                job_err.as_deref(),
-                cancel_token.is_cancelled(),
-                job_log.noted_files_failed(),
-            );
+            let (outcome, detail) =
+                crate::job_logs::job_outcome(&end, job_log.noted_files_failed());
             job_log.close(outcome, detail, None).await;
         });
 
@@ -1138,6 +1139,7 @@ impl Blit for BlitService {
                 files_failed: r.files_failed,
                 run_id: r.run_id,
                 entries_deleted: r.entries_deleted,
+                cancelled: r.cancelled,
             })
             .collect();
 
@@ -1172,9 +1174,7 @@ impl Blit for BlitService {
         let caller = request.remote_addr();
         let req = request.into_inner();
         if req.transfer_id.trim().is_empty() {
-            return Err(Status::invalid_argument(
-                "CancelJobRequest.transfer_id must not be empty",
-            ));
+            return Err(Status::invalid_argument("a transfer ID is needed"));
         }
         // `ActiveJobs::cancel_authorized` is synchronous and short — the
         // critical section is one `HashMap::get` + an IP comparison +
@@ -1565,10 +1565,11 @@ async fn resolve_transfer_session_outcome<H>(
     // cancelled-record-zero-counts: this end's account so far, when it is
     // the destination; sent with a cancel.
     so_far: impl Fn() -> Option<blit_core::generated::AccountSoFar>,
-) -> (bool, Option<String>)
+) -> crate::job_logs::JobEnd
 where
     H: std::future::Future<Output = Result<(), Status>>,
 {
+    use crate::job_logs::JobEnd;
     let outcome =
         resolve_transfer_outcome(handler, tx.closed(), cancel_token.cancelled(), false).await;
     match outcome {
@@ -1578,20 +1579,24 @@ where
                 metrics.inc_error();
                 let _ = tx.send(Err(status)).await;
             }
-            (ok, err_msg)
+            if ok {
+                JobEnd::Done
+            } else {
+                JobEnd::Failed(err_msg.unwrap_or_default())
+            }
         }
-        None if session_completed() => (true, None),
+        None if session_completed() => JobEnd::Done,
         None if cancel_token.is_cancelled() => {
             let _ = tx
                 .send(Ok(blit_core::transfer_session::session_error_frame_so_far(
                     blit_core::generated::session_error::Code::Cancelled,
-                    "transfer cancelled via CancelJob",
+                    blit_core::transfer_session::CANCELLED_WORDS,
                     so_far(),
                 )))
                 .await;
-            (false, Some("cancelled via CancelJob".to_string()))
+            JobEnd::Cancelled
         }
-        None => (false, Some(crate::job_logs::CLIENT_HUNG_UP.to_string())),
+        None => JobEnd::ClientHungUp,
     }
 }
 
@@ -1780,11 +1785,12 @@ mod tests {
         let metrics = TransferMetrics::disabled();
         // A session that never completes on its own — cancel must win.
         let never = std::future::pending::<Result<(), Status>>();
-        let (ok, msg) =
+        let end =
             resolve_transfer_session_outcome(never, &tx, &cancel, &metrics, &|| false, || None)
                 .await;
-        assert!(!ok, "cancel is not a success");
-        assert_eq!(msg.as_deref(), Some("cancelled via CancelJob"));
+        assert!(!end.ok(), "cancel is not a success");
+        // cancel-has-no-kind: a cancel is told by its kind.
+        assert_eq!(end, crate::job_logs::JobEnd::Cancelled);
 
         let frame = rx
             .recv()
@@ -1835,7 +1841,7 @@ mod tests {
         drop(rx); // client hung up: tonic drops the ReceiverStream
         let token = CancellationToken::new();
         let metrics = TransferMetrics::disabled();
-        let (ok, err) = resolve_transfer_session_outcome(
+        let end = resolve_transfer_session_outcome(
             pending::<Result<(), Status>>(),
             &tx,
             &token,
@@ -1844,6 +1850,7 @@ mod tests {
             || None,
         )
         .await;
+        let (ok, err) = (end.ok(), end.message());
         assert!(!ok, "a hangup-terminated transfer must record ok=false");
         assert_eq!(err.as_deref(), Some("client cancelled"));
     }
@@ -1861,7 +1868,7 @@ mod tests {
         drop(rx); // client hung up right after receiving the summary
         let token = CancellationToken::new();
         let metrics = TransferMetrics::disabled();
-        let (ok, err) = resolve_transfer_session_outcome(
+        let end = resolve_transfer_session_outcome(
             pending::<Result<(), Status>>(),
             &tx,
             &token,
@@ -1870,6 +1877,7 @@ mod tests {
             || None,
         )
         .await;
+        let (ok, err) = (end.ok(), end.message());
         assert!(ok, "a completed session must not score as a cancel");
         assert_eq!(err, None);
     }
@@ -1886,7 +1894,7 @@ mod tests {
         let token = CancellationToken::new();
         token.cancel();
         let metrics = TransferMetrics::disabled();
-        let (ok, err) = resolve_transfer_session_outcome(
+        let end = resolve_transfer_session_outcome(
             ready(Ok(())),
             &tx,
             &token,
@@ -1895,6 +1903,7 @@ mod tests {
             || None,
         )
         .await;
+        let (ok, err) = (end.ok(), end.message());
         assert!(ok, "a completed handler must beat simultaneous cancels");
         assert_eq!(err, None);
     }
@@ -1908,7 +1917,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<Result<blit_core::generated::TransferFrame, Status>>(1);
         let token = CancellationToken::new();
         let metrics = TransferMetrics::disabled();
-        let (ok, err) = resolve_transfer_session_outcome(
+        let end = resolve_transfer_session_outcome(
             ready(Err(Status::internal("boom"))),
             &tx,
             &token,
@@ -1917,6 +1926,7 @@ mod tests {
             || None,
         )
         .await;
+        let (ok, err) = (end.ok(), end.message());
         assert!(!ok);
         assert_eq!(err.as_deref(), Some("boom"));
         let status = rx
@@ -1937,7 +1947,7 @@ mod tests {
         let (tx, mut rx) = mpsc::channel::<Result<blit_core::generated::TransferFrame, Status>>(1);
         let token = CancellationToken::new();
         let metrics = TransferMetrics::disabled();
-        let (ok, err) = resolve_transfer_session_outcome(
+        let end = resolve_transfer_session_outcome(
             ready(Ok(())),
             &tx,
             &token,
@@ -1946,6 +1956,7 @@ mod tests {
             || None,
         )
         .await;
+        let (ok, err) = (end.ok(), end.message());
         assert!(ok);
         assert!(err.is_none());
         drop(tx);

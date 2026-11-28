@@ -69,6 +69,11 @@ async fn main() -> Result<ExitCode> {
             eprintln!("Error: {error:?}");
             Ok(ExitCode::from(2))
         }
+        // cancel-has-no-kind: a transfer cancelled on its daemon — said in
+        // plain words as its run ended (`CommandRun::finish`), with no error
+        // chain and no source location; the status stays 1, as for any
+        // transfer that stopped.
+        Err(error) if blit_core::transfers::failures::cancelled(&error) => Ok(ExitCode::from(1)),
         // question-eof-words: the question got no answer — said in its own
         // words, with no source location; the status stays 1.
         Err(error) if confirm::no_answer(&error).is_some() => {
@@ -405,6 +410,16 @@ async fn run_command(
     // held since it was made (`transfers::render_result`). A run whose
     // summary has been seen is listed, and can be retried.
     output::release();
+    // cancel-has-no-kind: the run says a cancel in its own words as it ends
+    // (`CommandRun::finish`); a command that keeps no run says them here.
+    // `main` ends it (its arm beside `source_kept`'s and `NoAnswer`'s).
+    if run.is_none() {
+        if let Err(error) = &result {
+            if blit_core::transfers::failures::cancelled(error) {
+                sayln!("blit: {}", crate::run_log::CANCELLED_LINE);
+            }
+        }
+    }
     result
 }
 

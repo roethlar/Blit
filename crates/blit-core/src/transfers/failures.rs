@@ -177,6 +177,23 @@ pub fn account_so_far(error: &eyre::Report) -> Option<crate::generated::AccountS
     })
 }
 
+/// cancel-has-no-kind: whether `error` ended a transfer because it was
+/// cancelled — the session's `CANCELLED`, or a delegated transfer's
+/// `cancelled` — by its kind, never its words.
+pub fn cancelled(error: &eyre::Report) -> bool {
+    use crate::generated::session_error::Code;
+    use crate::remote::transfer::lifecycle_trace::TransferLifecycleFailure;
+    use crate::transfer_session::SessionFault;
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<SessionFault>()
+            .is_some_and(|fault| fault.code == Code::Cancelled)
+            || cause
+                .downcast_ref::<TransferLifecycleFailure>()
+                .is_some_and(TransferLifecycleFailure::cancelled)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

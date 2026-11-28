@@ -544,11 +544,10 @@ fn a_cancelled_push_records_what_landed() {
     records_what_landed(&ctx, &pushed, landed);
 }
 
-/// cancelled-record-zero-counts: a pull cancelled with files written here:
-/// this end, the destination, counts what it wrote.
-#[test]
-fn a_cancelled_pull_records_what_landed() {
-    let ctx = TestContext::new();
+/// A pull of `PULLED_FILES` through a relay held once three files' worth
+/// has come down and a file has landed here, cancelled on its daemon, then
+/// let go: the pulling command's output, and how many files stand whole.
+fn pull_cancelled(ctx: &TestContext) -> (Output, u64) {
     // More than a daemon holds queued for its peer, so the cancel lands
     // before the last file whatever it had queued.
     let files = tree_of(&ctx.module_dir.join("src"), PULLED_FILES);
@@ -556,7 +555,7 @@ fn a_cancelled_pull_records_what_landed() {
     let relay = HoldingRelay::to(ctx.daemon_port);
     relay.hold_after(Way::Down, 3 * FILE_BYTES as u64);
     let going = start(
-        &ctx,
+        ctx,
         &[
             "copy",
             "--force-grpc",
@@ -566,15 +565,24 @@ fn a_cancelled_pull_records_what_landed() {
     );
     wait_until("the relay holds the pull", || relay.held(Way::Down));
     wait_until("a file has landed here", || landed(&dst, &files) >= 1);
-    let id = landed_one(&ctx);
+    let id = landed_one(ctx);
     let host = format!("127.0.0.1:{}", ctx.daemon_port);
-    let cancel = blit(&ctx, &["jobs", "cancel", &host, &id]);
+    let cancel = blit(ctx, &["jobs", "cancel", &host, &id]);
     assert_eq!(cancel.status.code(), Some(0), "{}", said(&cancel));
     relay.release();
     let pulled = going.end();
-    assert_eq!(pulled.status.code(), Some(1), "{}", said(&pulled));
     let landed = landed(&dst, &files);
     assert!(landed < PULLED_FILES as u64, "the cancel came too late");
+    (pulled, landed)
+}
+
+/// cancelled-record-zero-counts: a pull cancelled with files written here:
+/// this end, the destination, counts what it wrote.
+#[test]
+fn a_cancelled_pull_records_what_landed() {
+    let ctx = TestContext::new();
+    let (pulled, landed) = pull_cancelled(&ctx);
+    assert_eq!(pulled.status.code(), Some(1), "{}", said(&pulled));
     records_what_landed(&ctx, &pulled, landed);
 }
 
@@ -651,5 +659,322 @@ fn a_push_whose_connection_was_lost_says_what_landed_is_not_known() {
         text(&listed.stdout).contains("(what landed before it stopped is not known)"),
         "{}",
         said(&listed)
+    );
+}
+
+/// cancel-has-no-kind: what a person is told of a cancel, in one set of
+/// plain words, with no wire name and no source location.
+fn told_cancelled(output: &Output) {
+    let stderr = text(&output.stderr);
+    assert!(
+        stderr.contains("the transfer was cancelled on the daemon"),
+        "{}",
+        said(output)
+    );
+    for wire in ["CancelJob", "session CANCELLED", "Location:", ".rs:"] {
+        assert!(!stderr.contains(wire), "{wire}: {}", said(output));
+    }
+    assert_eq!(output.status.code(), Some(1), "{}", said(output));
+}
+
+/// cancel-has-no-kind: the run's record and its log say it was cancelled,
+/// by their outcome.
+fn recorded_cancelled(ctx: &TestContext) {
+    let record = &jobs(ctx)[0];
+    assert_eq!(record["outcome"], "cancelled", "{record}");
+    let run_id = record["run_id"].as_str().unwrap();
+    let log = blit(ctx, &["jobs", "log", run_id]);
+    let last = text(&log.stdout);
+    let last = last.lines().last().unwrap_or_default();
+    assert!(
+        last.contains("end") && last.ends_with("cancelled"),
+        "{}",
+        said(&log)
+    );
+}
+
+/// cancel-has-no-kind: a pushed copy cancelled on its daemon was told as
+/// "session CANCELLED: transfer cancelled via CancelJob" with a source
+/// location; the daemon's list said "FAILED: cancelled via CancelJob", its
+/// `--json` had no field that said cancelled, and `jobs watch` the same
+/// words. Each place tells it by the kind the daemon carries.
+#[test]
+fn a_cancelled_push_is_told_cancelled_everywhere() {
+    let ctx = TestContext::new();
+    let src = ctx.workspace.join("src");
+    tree(&src);
+    // On Unix, a destination whose name holds an escape sequence: every
+    // place that names it shows it as every name is shown.
+    let dst = if cfg!(unix) { "dst\u{1b}[7m" } else { "dst" };
+    let (pushed, _) = push_cancelled(&ctx, &["copy"], &src, dst);
+    told_cancelled(&pushed);
+    recorded_cancelled(&ctx);
+
+    let host = format!("127.0.0.1:{}", ctx.daemon_port);
+    let state = daemon_state(&ctx);
+    let row = &state["recent"].as_array().unwrap()[0];
+    assert_eq!(row["cancelled"], true, "{row}");
+    let id = row["transfer_id"].as_str().unwrap().to_string();
+    let listed = blit(&ctx, &["jobs", "list", &host]);
+    let line = text(&listed.stdout)
+        .lines()
+        .find(|line| line.contains(&id))
+        .unwrap_or_default()
+        .to_string();
+    assert!(line.ends_with("CANCELLED"), "{}", said(&listed));
+    let watched = blit(&ctx, &["jobs", "watch", &host, &id]);
+    assert!(
+        text(&watched.stderr).contains("CANCELLED") && !text(&watched.stderr).contains("CancelJob"),
+        "{}",
+        said(&watched)
+    );
+    if cfg!(unix) {
+        for (said_there, output) in [(line.clone(), &listed), (text(&watched.stderr), &watched)] {
+            assert!(
+                !said_there.contains('\u{1b}') && said_there.contains("dst\\u{1b}[7m"),
+                "{}",
+                said(output)
+            );
+        }
+    }
+    let watched = blit(&ctx, &["jobs", "watch", "--json", &host, &id]);
+    let last: serde_json::Value =
+        serde_json::from_str(text(&watched.stdout).lines().last().unwrap()).unwrap();
+    assert_eq!(last["cancelled"], true, "{last}");
+    let daemon_log = blit(&ctx, &["jobs", "log", &host, &id]);
+    assert!(
+        text(&daemon_log.stdout).trim_end().ends_with("cancelled"),
+        "{}",
+        said(&daemon_log)
+    );
+}
+
+/// cancel-has-no-kind: a delegated copy cancelled on its destination daemon
+/// ended "delegation ended before summary", no word of a cancel.
+#[test]
+fn a_cancelled_delegated_copy_is_told_cancelled() {
+    let ctx = TestContext::new();
+    tree(&ctx.module_dir.join("src"));
+    let dst = ctx.spawn_second_daemon(
+        "dst",
+        &common::DaemonOptions {
+            delegation: true,
+            ..Default::default()
+        },
+    );
+    let relay = HoldingRelay::to(ctx.daemon_port);
+    relay.hold_after(Way::Down, 3 * FILE_BYTES as u64);
+    let going = start(
+        &ctx,
+        &[
+            "copy",
+            "--force-grpc",
+            &format!("127.0.0.1:{}:/test/src/", relay.port),
+            &format!("127.0.0.1:{}:/test/dst/", dst.port),
+        ],
+    );
+    wait_until("the relay holds the transfer", || relay.held(Way::Down));
+    let id = landed_one_at(&ctx, dst.port);
+    let cancel = blit(
+        &ctx,
+        &["jobs", "cancel", &format!("127.0.0.1:{}", dst.port), &id],
+    );
+    assert_eq!(cancel.status.code(), Some(0), "{}", said(&cancel));
+    relay.release();
+    told_cancelled(&going.end());
+    recorded_cancelled(&ctx);
+}
+
+/// cancel-has-no-kind: a pull cancelled on its daemon is told so here, the
+/// end that was writing, as every other place tells it.
+#[test]
+fn a_cancelled_pull_is_told_cancelled() {
+    let ctx = TestContext::new();
+    let (pulled, _) = pull_cancelled(&ctx);
+    told_cancelled(&pulled);
+    recorded_cancelled(&ctx);
+}
+
+/// `blit jobs watch HOST ID` going, each line of its standard error handed
+/// on as it comes.
+fn watching(ctx: &TestContext, host: &str, id: &str) -> (Child, std::sync::mpsc::Receiver<String>) {
+    use std::io::BufRead as _;
+    let mut child = Command::new(cli_bin())
+        .current_dir(&ctx.workspace)
+        .arg("--config-dir")
+        .arg(&ctx.config_dir)
+        .args(["jobs", "watch", host, id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (lines_tx, lines) = std::sync::mpsc::channel();
+    let stderr = child.stderr.take().unwrap();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if lines_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    (child, lines)
+}
+
+/// The next line `lines` hands on that `holds`, and every line before it.
+fn line_that(
+    lines: &std::sync::mpsc::Receiver<String>,
+    what: &str,
+    holds: impl Fn(&str) -> bool,
+) -> (String, Vec<String>) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut seen = Vec::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(left) {
+            Ok(line) if holds(&line) => return (line, seen),
+            Ok(line) => seen.push(line),
+            Err(_) => panic!("never: {what}\n{}", seen.join("\n")),
+        }
+    }
+}
+
+/// cancel-has-no-kind: a watch that sees the cancel as it happens told it
+/// as "transfer ... failed: cancelled ..." — it says CANCELLED, as a watch
+/// of a transfer already ended does.
+#[test]
+fn a_watch_that_sees_the_cancel_says_cancelled() {
+    let ctx = TestContext::new();
+    let src = ctx.workspace.join("src");
+    tree(&src);
+    let relay = HoldingRelay::to(ctx.daemon_port);
+    relay.hold_after(Way::Up, 2 * FILE_BYTES as u64);
+    let going = start(
+        &ctx,
+        &[
+            "copy",
+            "--force-grpc",
+            &format!("{}/", src.display()),
+            &format!("127.0.0.1:{}:/test/dst/", relay.port),
+        ],
+    );
+    wait_until("the relay holds the push", || relay.held(Way::Up));
+    let id = landed_one(&ctx);
+    let host = format!("127.0.0.1:{}", ctx.daemon_port);
+    let (mut watch, lines) = watching(&ctx, &host, &id);
+    line_that(&lines, "the watch shows the transfer active", |line| {
+        line.starts_with("[active]")
+    });
+    let cancel = blit(&ctx, &["jobs", "cancel", &host, &id]);
+    assert_eq!(cancel.status.code(), Some(0), "{}", said(&cancel));
+    let (done, _) = line_that(&lines, "the watch says how it ended", |line| {
+        line.starts_with("[done]") || line.contains("failed")
+    });
+    assert!(done.ends_with("CANCELLED"), "{done}");
+    assert_eq!(watch.wait().unwrap().code(), Some(1));
+    relay.release();
+    going.end();
+}
+
+/// What a terminal shows of `bytes`, line by line: a carriage return goes
+/// back to the start of the line, `ESC [ K` erases, and what is written
+/// after overwrites what was there; colours and the other sequences show
+/// nothing.
+#[cfg(target_os = "linux")]
+fn visible_lines(bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines = Vec::new();
+    for raw in text.split('\n') {
+        let mut line: Vec<char> = Vec::new();
+        let mut col = 0;
+        let mut chars = raw.chars().peekable();
+        while let Some(character) = chars.next() {
+            match character {
+                '\r' => col = 0,
+                '\u{1b}' => match chars.next() {
+                    Some('[') => {
+                        let mut params = String::new();
+                        for next in chars.by_ref() {
+                            if ('@'..='~').contains(&next) {
+                                if next == 'K' {
+                                    match params.as_str() {
+                                        "" | "0" => line.truncate(col),
+                                        _ => line.clear(),
+                                    }
+                                }
+                                break;
+                            }
+                            params.push(next);
+                        }
+                    }
+                    Some(']') => {
+                        for next in chars.by_ref() {
+                            if next == '\u{7}' {
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                c if c.is_control() => {}
+                c => {
+                    while line.len() < col {
+                        line.push(' ');
+                    }
+                    if col < line.len() {
+                        line[col] = c;
+                    } else {
+                        line.push(c);
+                    }
+                    col += 1;
+                }
+            }
+        }
+        lines.push(line.into_iter().collect::<String>().trim_end().to_string());
+    }
+    lines
+}
+
+/// cancel-has-no-kind: on a terminal, with the live row drawn, the words a
+/// cancelled run ends with come out whole on a line of their own — never
+/// torn into the row.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancel_beside_a_live_row_is_said_whole() {
+    let ctx = TestContext::new();
+    let src = ctx.workspace.join("src");
+    let files = tree(&src);
+    let relay = HoldingRelay::to(ctx.daemon_port);
+    relay.hold_after(Way::Up, 2 * FILE_BYTES as u64);
+    let mut cmd = Command::new(cli_bin());
+    cmd.current_dir(&ctx.workspace)
+        .arg("--config-dir")
+        .arg(&ctx.config_dir)
+        .args(["copy", "-p", "--force-grpc"])
+        .arg(format!("{}/", src.display()))
+        .arg(format!("127.0.0.1:{}:/test/dst/", relay.port));
+    let run = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            wait_until("the relay holds the push", || relay.held(Way::Up));
+            let id = landed_one(&ctx);
+            let host = format!("127.0.0.1:{}", ctx.daemon_port);
+            let cancel = blit(&ctx, &["jobs", "cancel", &host, &id]);
+            assert_eq!(cancel.status.code(), Some(0), "{}", said(&cancel));
+            relay.release();
+        });
+        common::on_terminal(cmd, 80, "xterm-256color", &[])
+    });
+    let shown = visible_lines(&run.bytes);
+    assert_eq!(run.status.code(), Some(1), "{shown:#?}");
+    let landed = landed(&ctx.module_dir.join("dst"), &files);
+    let words = format!(
+        "blit: the transfer was cancelled on the daemon; before it stopped: {landed} copied, 0 \
+         deleted, 0 failed"
+    );
+    assert!(
+        shown.contains(&words),
+        "{words:?} is not a line of its own: {shown:#?}\n{:?}",
+        String::from_utf8_lossy(&run.bytes)
     );
 }

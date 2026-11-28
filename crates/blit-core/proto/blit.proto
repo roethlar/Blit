@@ -1296,6 +1296,9 @@ message DelegatedPullError {
   // done when the transfer ended before its end, for the initiator's
   // record. Absent from a daemon of a build before it. (7-9 are left free.)
   AccountSoFar so_far = 10;
+  // cancel-has-no-kind: the transfer was cancelled on this daemon
+  // (`CancelJob`) — a fact, carried here; `upstream_message` is for people.
+  bool cancelled = 11;
 }
 
 // cancelled-record-zero-counts: what the DESTINATION of a transfer had done
@@ -1438,6 +1441,9 @@ message TransferRecord {
   // before its end has its whole account. Zero from a daemon of a build
   // before it. (15-17 are left free.)
   uint64 entries_deleted = 18;
+  // cancel-has-no-kind: the job was cancelled (`CancelJob`). `ok` is false
+  // for it; `error_message` is for people only.
+  bool cancelled = 19;
 }
 
 message Counters {
@@ -1616,6 +1622,9 @@ message TransferError {
   // recorded" when the spawn task didn't reach the
   // record_outcome call.
   string message = 2;
+  // cancel-has-no-kind: the transfer was cancelled (`CancelJob`); `message`
+  // is for people only. (3-5 are left free.)
+  bool cancelled = 6;
 }
 
 // ═══════════════════════════════════════════════════════════════════

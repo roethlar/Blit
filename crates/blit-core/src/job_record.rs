@@ -1439,6 +1439,8 @@ pub fn settle(
             let (outcome, detail) = match (job.ok, job.files_failed) {
                 (true, 0) => (Outcome::Ok, None),
                 (true, failed) => (Outcome::Failed, Some(format!("{failed} file(s) failed"))),
+                // cancel-has-no-kind: by its kind, which needs no words.
+                (false, _) if job.cancelled => (Outcome::Cancelled, None),
                 (false, _) => (Outcome::Failed, Some(job.error_message.clone())),
             };
             ended.outcome = Some(outcome);
@@ -1653,6 +1655,40 @@ mod tests {
                 }
                 DaemonAnswer::Going => panic!("the job finished"),
             }
+        }
+    }
+
+    /// cancel-has-no-kind: a detached run its daemon cancelled is recorded
+    /// as cancelled, by the job's kind, whatever words its row keeps.
+    #[test]
+    fn a_detached_run_its_daemon_cancelled_is_recorded_cancelled() {
+        let mut waiting = RunRecord::starting(RUN, &spec());
+        waiting.state = RunState::Waiting {
+            daemon: "server:9031".into(),
+            job_id: "t1-0".into(),
+        };
+        let job = crate::generated::TransferRecord {
+            transfer_id: "t1-0".into(),
+            ok: false,
+            cancelled: true,
+            files: 2,
+            error_message: "words for people".into(),
+            ..crate::generated::TransferRecord::default()
+        };
+        let read = LogRead::default();
+        match settle(
+            &waiting,
+            &read,
+            Some(&crate::admin::jobs::WatchSnapshot::Finished(job)),
+        )
+        .unwrap()
+        {
+            DaemonAnswer::Ended(ended) => {
+                assert_eq!(ended.outcome, Some(Outcome::Cancelled), "{ended:?}");
+                assert_eq!(ended.detail, None, "{ended:?}");
+                assert_eq!(ended.files_copied, 2);
+            }
+            DaemonAnswer::Going => panic!("the job finished"),
         }
     }
 

@@ -38,6 +38,9 @@ pub struct TransferLifecycleFailure {
     /// when it ended a delegated transfer before its end
     /// (`DelegatedPullError.so_far`).
     so_far: Option<crate::generated::AccountSoFar>,
+    /// cancel-has-no-kind: the transfer was cancelled on the destination
+    /// daemon (`DelegatedPullError.cancelled`).
+    cancelled: bool,
 }
 
 impl TransferLifecycleFailure {
@@ -47,7 +50,19 @@ impl TransferLifecycleFailure {
             message: message.into(),
             io_kind: None,
             so_far: None,
+            cancelled: false,
         }
+    }
+
+    /// This failure, a cancel or not.
+    pub fn with_cancelled(mut self, cancelled: bool) -> Self {
+        self.cancelled = cancelled;
+        self
+    }
+
+    /// Whether the transfer was cancelled.
+    pub fn cancelled(&self) -> bool {
+        self.cancelled
     }
 
     /// This failure, with what the destination had done so far.

@@ -1740,6 +1740,7 @@ impl ActiveSnapshot {
             error_message: e.message.clone(),
             files_failed: 0,
             run_id: String::new(),
+            cancelled: e.cancelled,
             ..Default::default()
         }
     }
@@ -1959,6 +1960,10 @@ async fn run_jobs_watch(args: JobsWatchArgs) -> Result<ExitCode> {
                     if args.json {
                         let merged = active_snapshot.to_finished_error(&e);
                         print_watch_json(&WatchSnapshot::Finished(merged));
+                    } else if e.cancelled {
+                        // cancel-has-no-kind: a cancel seen as it happens is
+                        // told as one seen after — by its kind.
+                        emit_human_finished(&active_snapshot.to_finished_error(&e));
                     } else {
                         eprintln!("blit: transfer '{}' failed: {}", e.transfer_id, e.message);
                         print_other_passes(&remote, &args.remote, &e.transfer_id).await;
@@ -2074,7 +2079,10 @@ fn emit_human_active(a: &blit_core::generated::ActiveTransfer, note: Option<&str
 /// How a finished job ended, in words: a job whose files failed on their
 /// own ran to its end but did not succeed (jl-1c).
 fn finished_status(r: &blit_core::generated::TransferRecord) -> String {
-    if !r.ok {
+    // cancel-has-no-kind: by its kind, in its own word.
+    if r.cancelled {
+        "CANCELLED".to_string()
+    } else if !r.ok {
         format!("FAILED: {}", r.error_message)
     } else if r.files_failed > 0 {
         format!("FAILED: {} file(s) did not land", r.files_failed)
@@ -2307,6 +2315,9 @@ fn watch_json(snap: &WatchSnapshot) -> serde_json::Value {
             "ok": r.ok,
             "error_message": r.error_message,
             "files_failed": r.files_failed,
+            // cancel-has-no-kind: said as a fact.
+            "cancelled": r.cancelled,
+            "files_deleted": r.entries_deleted,
         }),
         WatchSnapshot::NotFound => json!({
             "state": "not_found",
@@ -2416,6 +2427,9 @@ fn print_json(state: &DaemonState) -> Result<()> {
                 "error_message": r.error_message,
                 "files_failed": r.files_failed,
                 "run_id": r.run_id,
+                // cancel-has-no-kind: said as a fact.
+                "cancelled": r.cancelled,
+                "files_deleted": r.entries_deleted,
             })
         })
         .collect();
@@ -4348,6 +4362,7 @@ mod tests {
         let err = blit_core::generated::TransferError {
             transfer_id: "t1-7".to_string(),
             message: "module not found".to_string(),
+            ..Default::default()
         };
         let merged = snap.to_finished_error(&err);
         assert_eq!(merged.transfer_id, "t1-7");

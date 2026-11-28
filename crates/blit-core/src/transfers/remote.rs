@@ -653,7 +653,8 @@ pub fn map_delegated_error(error: &DelegatedPullError) -> eyre::Report {
             .with_io_kind(crate::remote::retry::io_kind_of_transport_failure(
                 error.transport_failure,
             ))
-            .with_so_far(error.so_far),
+            .with_so_far(error.so_far)
+            .with_cancelled(error.cancelled),
     )
 }
 

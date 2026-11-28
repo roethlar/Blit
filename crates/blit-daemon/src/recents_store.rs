@@ -158,6 +158,7 @@ mod tests {
             files_failed: 0,
             run_id: String::new(),
             entries_deleted: 0,
+            cancelled: false,
         }
     }
 

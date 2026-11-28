@@ -703,6 +703,11 @@ pub struct ResponderInstruments {
     pub destination: DestinationInstruments,
 }
 
+/// cancel-has-no-kind: the words a daemon tells a cancelled transfer in —
+/// for people only; the kind is `SessionError{CANCELLED}`, the delegated
+/// error's `cancelled`, a record's `cancelled`.
+pub const CANCELLED_WORDS: &str = "cancelled on the daemon";
+
 /// A session-terminating fault: either end refusing, aborting, or
 /// catching the peer in a protocol violation. Carried as the error
 /// payload of the drivers' `eyre::Report`s — downcast to inspect the

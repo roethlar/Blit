@@ -84,6 +84,9 @@ pub struct RunOrigin {
     pub parent: Option<(String, u32)>,
 }
 
+/// cancel-has-no-kind: what the command says of a cancelled run.
+pub const CANCELLED_LINE: &str = "the transfer was cancelled on the daemon";
+
 /// How a route said the run ended.
 enum Ending {
     Interrupted(String),
@@ -496,6 +499,11 @@ impl CommandRun {
                     "runs on {daemon} as job {job_id} (`blit jobs log {daemon} {job_id}`)"
                 )),
             ),
+            // cancel-has-no-kind: a cancel is a run's outcome of its own,
+            // told by its kind; it needs no words.
+            (None, Err(error)) if blit_core::transfers::failures::cancelled(error) => {
+                (Outcome::Cancelled, None)
+            }
             (None, Err(error)) => (Outcome::Failed, Some(format!("{error:#}"))),
             (None, Ok(_)) => match self.inner.log.noted_files_failed() {
                 0 => (Outcome::Ok, None),
@@ -518,16 +526,24 @@ impl CommandRun {
             sayln!("{warning}");
         }
         if self.inner.sessions.load(Ordering::Relaxed) > 0 {
+            // cancel-has-no-kind: a cancel said in its own words, by its kind
+            // — the command's error is not said after it (`run_command`).
+            let how = if outcome == Outcome::Cancelled {
+                format!("{CANCELLED_LINE}; ")
+            } else {
+                String::new()
+            };
             match &so_far {
                 Some(SoFar::Known(totals)) => sayln!(
-                    "blit: before it stopped: {} copied, {} deleted, {} failed",
+                    "blit: {how}before it stopped: {} copied, {} deleted, {} failed",
                     totals.files_copied,
                     totals.files_deleted,
                     totals.files_failed
                 ),
                 Some(SoFar::NotKnown) => {
-                    sayln!("blit: what landed before it stopped is not known")
+                    sayln!("blit: {how}what landed before it stopped is not known")
                 }
+                None if outcome == Outcome::Cancelled => sayln!("blit: {CANCELLED_LINE}"),
                 None => {}
             }
         }

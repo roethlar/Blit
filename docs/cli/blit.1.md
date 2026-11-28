@@ -934,6 +934,11 @@ names the files that failed.
 
 Stops an active transfer on a daemon. `--json` prints the outcome as JSON.
 
+The command that was running the transfer says `the transfer was cancelled
+on the daemon`, with what it had done by then, and exits 1. `blit jobs
+list` and `blit jobs watch` show the transfer as `CANCELLED`; under
+`--json` it has `"cancelled": true`.
+
 ### jobs save, note, export, run, delete
 `blit jobs save [--note TEXT] JOB_ID NAME` keeps a run made here as the
 saved job NAME, with the note TEXT.
