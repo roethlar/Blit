@@ -257,6 +257,133 @@ pub fn execute_deletion_plan_reporting(
     Ok(stats)
 }
 
+/// [`execute_deletion_plan_reporting`] for a plan of entries below
+/// `named_root` — the destination as the run names it — that removes each
+/// one relative to the directory that holds it (TREE_FIDELITY D10, slice 2).
+///
+/// On Unix, with a canonical root and directories removed only when empty
+/// (`mirror`'s plan): the named root is checked, once, to lie in the
+/// canonical root, and each entry is then removed by its name IN its
+/// directory, that directory reached from the canonical root — opened from
+/// `/` one name at a time and held — one name at a time, never through a
+/// link ([`Remover`]): a link is removed as the link it is, and nothing is
+/// deleted through one. A directory on the way exchanged for a link after
+/// the plan was made is an error for that entry, not a way out; by its
+/// path, a check of the whole path and then a removal by the same path
+/// deleted whatever a link put there between the two led to. Elsewhere,
+/// and for any other plan, as [`execute_deletion_plan_reporting`].
+pub fn execute_deletion_plan_beneath(
+    files: &[PathBuf],
+    dirs: &[PathBuf],
+    named_root: &Path,
+    options: DeletionOptions<'_>,
+    removed: &mut dyn FnMut(&Path, bool),
+) -> Result<DeletionStats, DeletionError> {
+    #[cfg(unix)]
+    if let (Some(canonical), DirectoryMode::EmptyOnly { tolerate_nonempty }) =
+        (options.canonical_root, options.directory_mode)
+    {
+        return remove_beneath(
+            files,
+            dirs,
+            named_root,
+            canonical,
+            tolerate_nonempty,
+            &options,
+            removed,
+        );
+    }
+    let _ = named_root;
+    execute_deletion_plan_reporting(files, dirs, options, removed)
+}
+
+/// [`execute_deletion_plan_beneath`]'s removal by held parent (Unix).
+#[cfg(unix)]
+fn remove_beneath(
+    files: &[PathBuf],
+    dirs: &[PathBuf],
+    named_root: &Path,
+    canonical: &Path,
+    tolerate_nonempty: bool,
+    options: &DeletionOptions<'_>,
+    removed: &mut dyn FnMut(&Path, bool),
+) -> Result<DeletionStats, DeletionError> {
+    let operation = options.operation;
+    let containment = |target: &Path, source: eyre::Report| DeletionError::Containment {
+        operation,
+        target: target.to_path_buf(),
+        source,
+    };
+    // R46-F3's check, once for the pass: the root the plan names lies in the
+    // canonical root. Below it nothing is looked up by its path again.
+    crate::path_safety::verify_contained(canonical, named_root)
+        .map_err(|source| containment(named_root, source))?;
+    let named = crate::path_safety::canonical_target_path(named_root)
+        .map_err(|source| containment(named_root, source))?;
+    let mut remover = Remover::below(canonical);
+    let filesystem_error =
+        |action: &'static str, target: &Path, source: std::io::Error| DeletionError::Filesystem {
+            operation,
+            action,
+            target: target.to_path_buf(),
+            source,
+        };
+    let beneath = |target: &Path| -> Result<PathBuf, DeletionError> {
+        if options
+            .abort
+            .is_some_and(|abort| abort.load(Ordering::Acquire))
+        {
+            return Err(DeletionError::Cancelled { operation });
+        }
+        match target.strip_prefix(named_root) {
+            Ok(below) if !below.as_os_str().is_empty() => Ok(named.join(below)),
+            _ => Err(containment(
+                target,
+                eyre::eyre!("it lies beneath no part of the destination"),
+            )),
+        }
+    };
+
+    let mut stats = DeletionStats::default();
+    for file in files {
+        let at = beneath(file)?;
+        if !options.execute {
+            stats.files += 1;
+            continue;
+        }
+        between("removing a planned entry", file);
+        match remover.remove(&at, false) {
+            Ok(()) => {
+                stats.files += 1;
+                removed(file, false);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(filesystem_error("remove file", file, error)),
+        }
+    }
+    for dir in dirs {
+        let at = beneath(dir)?;
+        if !options.execute {
+            stats.dirs += 1;
+            continue;
+        }
+        between("removing a planned entry", dir);
+        match remover.remove(&at, true) {
+            Ok(()) => {
+                stats.dirs += 1;
+                removed(dir, true);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error)
+                if tolerate_nonempty
+                    && (error.kind() == std::io::ErrorKind::DirectoryNotEmpty
+                        || error.raw_os_error() == Some(libc::ENOTEMPTY)) => {}
+            Err(error) => return Err(filesystem_error("remove directory", dir, error)),
+        }
+    }
+    Ok(stats)
+}
+
 /// One entry [`remove_as_rm`] could not remove, and why.
 #[derive(Debug)]
 pub struct RemovalFailure {
@@ -1792,6 +1919,21 @@ fn between(_stage: &'static str, _path: &Path) {
 
 #[cfg(all(test, unix))]
 type Between = Box<dyn FnMut(&'static str, &Path)>;
+
+/// What a test of another module does between a check and the act it
+/// guards ([`between`]), on this thread, until the value returned is
+/// dropped.
+#[cfg(all(test, unix))]
+pub(crate) fn between_each_in_tests(hook: impl FnMut(&'static str, &Path) + 'static) -> impl Drop {
+    struct Cleared;
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            BETWEEN.with(|between| between.borrow_mut().take());
+        }
+    }
+    BETWEEN.with(|between| *between.borrow_mut() = Some(Box::new(hook)));
+    Cleared
+}
 
 #[cfg(all(test, unix))]
 thread_local! {
@@ -3895,6 +4037,106 @@ mod rm_tests {
     /// listed, and emptied, the other tree. `sub` is opened IN `dir` and
     /// never through a link: what stands there now is removed as the link
     /// it is, and the tree it points to is whole.
+    /// TREE_FIDELITY D10 (slice 2): `mirror`'s planned removal of
+    /// `sub/victim.txt`, after the plan and before the removal, meets `sub`
+    /// exchanged for a link to another tree holding a `victim.txt` of its
+    /// own. Removed by its name in its directory, reached from the root held
+    /// and never through a link, nothing in the other tree is touched — and
+    /// the planned file, moved aside with its directory, is not lost either.
+    /// Checked by its whole path and then removed by that path again, the
+    /// other tree's file was deleted.
+    #[cfg(unix)]
+    #[test]
+    fn a_planned_removal_is_never_made_through_a_link_put_on_its_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(dst.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(dst.join("sub/victim.txt"), b"planned").unwrap();
+        std::fs::write(outside.join("victim.txt"), b"keep").unwrap();
+        let canonical = std::fs::canonicalize(&dst).unwrap();
+        let (sub, saved, to) = (dst.join("sub"), dst.join("sub.saved"), outside.clone());
+        let _seam = between_each(move |stage, _| {
+            if stage == "removing a planned entry"
+                && std::fs::symlink_metadata(&sub).is_ok_and(|found| found.is_dir())
+            {
+                std::fs::rename(&sub, &saved).unwrap();
+                std::os::unix::fs::symlink(&to, &sub).unwrap();
+            }
+        });
+        let result = execute_deletion_plan_beneath(
+            &[dst.join("sub/victim.txt")],
+            &[],
+            &dst,
+            DeletionOptions {
+                operation: "mirror delete",
+                canonical_root: Some(&canonical),
+                abort: None,
+                execute: true,
+                directory_mode: DirectoryMode::EmptyOnly {
+                    tolerate_nonempty: false,
+                },
+            },
+            &mut |_, _| {},
+        );
+        assert!(
+            std::fs::symlink_metadata(dst.join("sub")).is_ok_and(|sub| sub.is_symlink()),
+            "the seam ran"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("victim.txt")).unwrap(),
+            b"keep",
+            "nothing is deleted through a link: {result:?}"
+        );
+        assert_eq!(
+            std::fs::read(dst.join("sub.saved/victim.txt")).unwrap(),
+            b"planned"
+        );
+        assert!(result.is_err(), "{result:?}");
+    }
+
+    /// The same plan with nothing in the way removes what it planned, and a
+    /// directory left empty, each by its name in its directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_planned_removal_beneath_the_root_removes_by_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(dst.join("sub/deeper")).unwrap();
+        std::fs::write(dst.join("sub/deeper/a.txt"), b"a").unwrap();
+        std::fs::write(dst.join("top.txt"), b"t").unwrap();
+        std::os::unix::fs::symlink("/nonexistent", dst.join("sub/link")).unwrap();
+        let canonical = std::fs::canonicalize(&dst).unwrap();
+        let mut seen = Vec::new();
+        let stats = execute_deletion_plan_beneath(
+            &[
+                dst.join("sub/deeper/a.txt"),
+                dst.join("top.txt"),
+                dst.join("sub/link"),
+                dst.join("sub/gone.txt"),
+            ],
+            &[dst.join("sub/deeper"), dst.join("sub")],
+            &dst,
+            DeletionOptions {
+                operation: "mirror delete",
+                canonical_root: Some(&canonical),
+                abort: None,
+                execute: true,
+                directory_mode: DirectoryMode::EmptyOnly {
+                    tolerate_nonempty: false,
+                },
+            },
+            &mut |path, is_dir| seen.push((path.to_path_buf(), is_dir)),
+        )
+        .unwrap();
+        assert_eq!((stats.files, stats.dirs), (3, 2));
+        assert_eq!(seen.len(), 5);
+        assert_eq!(seen[0], (dst.join("sub/deeper/a.txt"), false));
+        assert!(!dst.join("sub").exists() && !dst.join("top.txt").exists());
+        assert!(dst.exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_directory_swapped_for_a_link_mid_walk_is_not_followed() {

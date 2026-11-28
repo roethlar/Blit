@@ -598,6 +598,12 @@ kept.
 source does not hold, including the ones the filter left out. When a
 filter is given, `mirror`'s question says so.
 
+Each entry is deleted by its name in the directory that holds it, never
+through a symbolic link: if a directory on the way to it has become a
+link since the destination was read, the deleting stops there with an
+error, and nothing the link points to is touched. (On Windows an entry is
+still checked and deleted by its path.)
+
 `mirror` does not take `--files-from`: a list chooses files, and a mirror
 would delete what it does not name. It is refused before anything is read
 or changed, under either scope, with or without `-y`; so is a saved job

@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- `mirror` checked each entry it deleted by its whole path and then deleted
+  by that path: a directory on the way exchanged for a symbolic link
+  between the two had what the link pointed to deleted. Each entry is now
+  deleted by its name in the directory that holds it (Linux and macOS).
 - A symbolic link pointing out of the destination that came to a file's
   place while a run was writing ended the whole run. That file fails alone
   now, and the rest is copied.

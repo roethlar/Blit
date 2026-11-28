@@ -5130,9 +5130,13 @@ fn mirror_delete_pass_keeping(
     // review otp-9b F2: a dropped session future (client disconnect,
     // CancelJob) cannot abort a running blocking task — the shared executor
     // checks this drop-guard before every filesystem operation.
-    let stats = crate::deletion::execute_deletion_plan_reporting(
+    // TREE_FIDELITY D10 (slice 2): each entry removed relative to the
+    // directory that holds it, reached from the root held, never through a
+    // link.
+    let stats = crate::deletion::execute_deletion_plan_beneath(
         &plan.files,
         &plan.dirs,
+        dst_root,
         crate::deletion::DeletionOptions {
             operation: "mirror delete",
             canonical_root: canonical_dst_root,
@@ -11928,6 +11932,58 @@ mod tests {
         .expect("in-root deletion proceeds");
         assert_eq!(deleted, (1, 0));
         assert!(!dst.join("extraneous.txt").exists());
+    }
+
+    /// TREE_FIDELITY D10 (slice 2): `mirror`'s deletion removes each entry
+    /// relative to the directory that holds it, never through a link. The
+    /// pass plans `sub/victim.txt` and `sub` as extraneous; before the
+    /// removal, `sub` is exchanged for a link to another tree with a
+    /// `victim.txt` of its own. That tree's file stays. Checked by its path
+    /// and removed by that path again, it was deleted.
+    #[cfg(unix)]
+    #[test]
+    fn mirror_delete_pass_never_removes_through_a_link_put_on_the_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(dst.join("sub")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(dst.join("sub/victim.txt"), b"planned").unwrap();
+        std::fs::write(outside.join("victim.txt"), b"keep").unwrap();
+        let canonical = crate::path_safety::canonical_dest_root(&dst).unwrap();
+        let (sub, saved, to) = (dst.join("sub"), dst.join("sub.saved"), outside.clone());
+        let _seam = crate::deletion::between_each_in_tests(move |stage, _| {
+            if stage == "removing a planned entry"
+                && std::fs::symlink_metadata(&sub).is_ok_and(|found| found.is_dir())
+            {
+                std::fs::rename(&sub, &saved).unwrap();
+                std::os::unix::fs::symlink(&to, &sub).unwrap();
+            }
+        });
+        let result = mirror_delete_pass(
+            &dst,
+            &HashSet::new(),
+            &[],
+            &HashSet::new(),
+            &[],
+            &crate::fs_enum::FileFilter::default(),
+            &[],
+            false,
+            Some(&canonical),
+            &AtomicBool::new(false),
+            true,
+            &mut |_, _| {},
+        );
+        assert!(
+            std::fs::symlink_metadata(dst.join("sub")).is_ok_and(|sub| sub.is_symlink()),
+            "the seam ran"
+        );
+        assert_eq!(
+            std::fs::read(outside.join("victim.txt")).unwrap(),
+            b"keep",
+            "nothing is deleted through a link: {result:?}"
+        );
+        assert!(result.is_err(), "{result:?}");
     }
 
     /// cr-r50-1: a source whose scan also could not read the time of
