@@ -331,7 +331,7 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
 | F52 | the performance history's settings are emptied before they are written, and a reader at that moment takes the defaults | `perf-settings-truncated-in-place`, LOW, made to happen and fixed 2026-11-28 |
 | F53 | one line that is not text stops the performance history's trimming for good | `perf-rotation-stops-on-bad-line`, LOW, made to happen and fixed 2026-11-28 |
 | F54 | a record appended after a cut-off last line is joined to it and lost | `perf-append-after-cut-line`, LOW, made to happen and fixed 2026-11-28 |
-| F55 | one byte that is not text empties the daemon's recent-transfers list | `recents-load-one-bad-byte`, LOW, admitted (read) |
+| F55 | one byte that is not text empties the daemon's recent-transfers list | `recents-load-one-bad-byte`, LOW, made to happen and fixed 2026-11-28 |
 
 ## Still to sweep
 

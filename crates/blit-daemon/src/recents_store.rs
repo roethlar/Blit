@@ -47,8 +47,14 @@ pub fn recents_path() -> eyre::Result<PathBuf> {
 /// informational and must not block daemon startup. Only the last
 /// `limit` records are kept (matching the ring's eviction policy), so a
 /// file that grew beyond `limit` from an older build is trimmed on load.
+///
+/// recents-load-one-bad-byte: the file is read as bytes and taken line by
+/// line, and a line that is not text is passed over like any other line
+/// that is no record, the lines around it kept, in order. It was read as
+/// one string: one byte that was not UTF-8 anywhere failed the read and
+/// emptied the list, and the next write replaced the store from it.
 pub fn load(path: &Path, limit: usize) -> Vec<TransferRecord> {
-    let contents = match std::fs::read_to_string(path) {
+    let contents = match std::fs::read(path) {
         Ok(c) => c,
         // Missing file is the common first-run case; any other read
         // error (permissions, etc.) degrades to "no recents" rather
@@ -56,7 +62,8 @@ pub fn load(path: &Path, limit: usize) -> Vec<TransferRecord> {
         Err(_) => return Vec::new(),
     };
     let mut records: Vec<TransferRecord> = contents
-        .lines()
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
         .filter(|line| !line.trim().is_empty())
         .filter_map(|line| serde_json::from_str::<TransferRecord>(line).ok())
         .collect();
@@ -180,6 +187,49 @@ mod tests {
         let loaded = load(&path, 50);
         assert_eq!(loaded.len(), 2);
         assert!(loaded.iter().all(|r| r.transfer_id == "good"));
+    }
+
+    /// recents-load-one-bad-byte: a store with one line in its middle that
+    /// is not text keeps every other record, in order — through a load, and
+    /// through the next write, as the daemon makes it: the ring it loaded,
+    /// one transfer more, written back. Read as one string, the store was
+    /// all or nothing: one byte that was not UTF-8 emptied the list, and the
+    /// next write replaced the store from that empty list.
+    #[test]
+    fn a_line_that_is_not_text_keeps_every_other_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recents.jsonl");
+        let line = |id: &str| serde_json::to_vec(&rec(id)).unwrap();
+        let mut bytes = Vec::new();
+        for id in ["a", "b"] {
+            bytes.extend(line(id));
+            bytes.push(b'\n');
+        }
+        // A record with one byte in it that is not UTF-8.
+        let mut bad = line("bad");
+        let at = bad.iter().position(|&b| b == b'b').unwrap();
+        bad[at] = 0xFF;
+        bytes.extend(bad);
+        bytes.push(b'\n');
+        for id in ["c", "d"] {
+            bytes.extend(line(id));
+            bytes.push(b'\n');
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let ids = |records: &[TransferRecord]| -> Vec<String> {
+            records.iter().map(|r| r.transfer_id.clone()).collect()
+        };
+        let mut ring = load(&path, 50);
+        assert_eq!(ids(&ring), ["a", "b", "c", "d"], "through a load");
+
+        ring.push(rec("e"));
+        write_atomic(&path, &ring).unwrap();
+        assert_eq!(
+            ids(&load(&path, 50)),
+            ["a", "b", "c", "d", "e"],
+            "through the next write"
+        );
     }
 
     #[test]
