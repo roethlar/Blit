@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- `--dry-run` reported two names that are one file at the destination in
+  the words of a run that had failed, and said nothing when two names it
+  would make differ only in case. It says what would not be copied, and
+  that only a run finds a clash where nothing stands yet.
 - `blit jobs retry` of a run in which two names were one file at the
   destination sent the second name again and wrote it over the first. A
   run now records what stood at each failed file's place, and its retry

@@ -131,10 +131,21 @@ fn emit_summary(
         );
     } else {
         print_summary(options, summary, elapsed);
-        crate::transfers::failures::print_failure_block(
+        // TRANSFER_RULINGS T2 (a dry run): said as what a run would do.
+        crate::transfers::failures::print_failure_block_of(
+            summary.dry_run,
             summary.files_failed,
             &summary.failures,
             unretried,
+        );
+    }
+    // TRANSFER_RULINGS T2 (a dry run): and, once, that a clash at a place
+    // where nothing stands is found only by a run — when it would make two
+    // names that differ only in case.
+    if let Some(clash) = &summary.unseen_clash {
+        sayln!(
+            "blit: {}",
+            crate::transfers::failures::unseen_clash_note(clash)
         );
     }
 }

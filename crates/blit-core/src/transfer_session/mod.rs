@@ -4540,6 +4540,92 @@ pub struct DestinationOutcome {
     /// design: the wire `TransferSummary` is not extended for it, so a
     /// remote destination repairs without the initiator seeing the count.
     pub files_repaired: u64,
+    /// TRANSFER_RULINGS T2 (a dry run): two names a dry run would make where
+    /// nothing stands that differ only in case — destination-local, as a dry
+    /// run is: see [`UnseenClash`].
+    pub unseen_clash: Option<UnseenClash>,
+}
+
+/// TRANSFER_RULINGS T2 (a dry run): a dry run claims by looking, so where
+/// something stands at a name it finds the clash as a run would. Where
+/// nothing stands it cannot know that two names will be one file there: two
+/// names in one folder that differ only in case (the Unicode simple case
+/// fold) are one file at a destination that folds case, and only a run can
+/// find that. The first such pair it would make, and how many more names it
+/// would make that differ only in case from another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnseenClash {
+    pub first: crate::claims::EntryName,
+    pub second: crate::claims::EntryName,
+    pub more: u64,
+}
+
+/// The names a dry run would make where nothing stands, by folder and by
+/// their letters folded to one case ([`UnseenClash`]).
+#[derive(Debug, Default)]
+struct UnseenFolds {
+    by_fold: HashMap<(String, String), Vec<crate::claims::EntryName>>,
+}
+
+impl UnseenFolds {
+    /// Note an entry the run would make where nothing stands.
+    fn note(&mut self, name: crate::claims::EntryName) {
+        let (folder, leaf) = match name.text.rsplit_once('/') {
+            Some((folder, leaf)) => (folder.to_string(), leaf),
+            None => (String::new(), name.text.as_str()),
+        };
+        let names = self.by_fold.entry((folder, fold_case(leaf))).or_default();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+
+    /// What is said of them: the pair that comes first by name, the lesser
+    /// of the two first, and how many more names differ only in case from
+    /// another. By name, never by the order the names were met in: the
+    /// checkers run side by side, and what a run says of one tree is the
+    /// same every time (tr-t2d: the pair was said in either order, run by
+    /// run).
+    fn clash(&self) -> Option<UnseenClash> {
+        fn by_name(name: &crate::claims::EntryName) -> (&str, Option<&[u8]>) {
+            (name.text.as_str(), name.raw.as_deref())
+        }
+        let mut differing = 0u64;
+        let mut least: Option<(&crate::claims::EntryName, &crate::claims::EntryName)> = None;
+        for names in self.by_fold.values().filter(|names| names.len() > 1) {
+            let mut sorted: Vec<&crate::claims::EntryName> = names.iter().collect();
+            sorted.sort_by(|a, b| by_name(a).cmp(&by_name(b)));
+            differing = differing.saturating_add(sorted.len() as u64 - 1);
+            if least.is_none_or(|(first, _)| by_name(sorted[0]) < by_name(first)) {
+                least = Some((sorted[0], sorted[1]));
+            }
+        }
+        let (first, second) = least?;
+        Some(UnseenClash {
+            first: first.clone(),
+            second: second.clone(),
+            more: differing - 1,
+        })
+    }
+}
+
+/// `name` with each letter folded to one case — the letter of the lowest
+/// code point among those sharing its Unicode simple case fold
+/// (`crate::case_fold::case_variants`), so `k`, `K` and the Kelvin sign are
+/// one.
+fn fold_case(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii() {
+                c.to_ascii_uppercase()
+            } else {
+                crate::case_fold::case_variants(c)
+                    .first()
+                    .copied()
+                    .unwrap_or(c)
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -5130,9 +5216,20 @@ fn mirror_delete_pass_keeping(
                 .and_then(|found| crate::claims::identity_of(&found))
                 .and_then(|identity| claims.holder(identity));
             match held {
-                Some(holder) => {
+                // TRANSFER_RULINGS T2 (a dry run): a dry run says what a run
+                // would do — it claims by looking, as a run would.
+                Some(holder) if execute => {
                     log::warn!(
                         "kept {}: this run vouched for it as {}; a mirror deletes nothing it claimed",
+                        candidate.display(),
+                        holder.shown()
+                    );
+                    false
+                }
+                Some(holder) => {
+                    log::warn!(
+                        "{} would be kept: a run would vouch for it as {}; a mirror deletes \
+                         nothing it claimed",
                         candidate.display(),
                         holder.shown()
                     );
@@ -5722,6 +5819,12 @@ async fn destination_session_inner(
         // session was opened with.
         retry_places: retry_places.clone(),
         refused: std::sync::Mutex::new(Vec::new()),
+        // TRANSFER_RULINGS T2 (a dry run): a dry run notes the names it
+        // would make where nothing stands.
+        folds: local_apply
+            .as_ref()
+            .is_some_and(|la| la.dry_run)
+            .then(|| std::sync::Mutex::new(UnseenFolds::default())),
     });
     // ls-5: ONE destination directory-sweep cache for the whole session,
     // shared by both carriers for the same reason the repair state is —
@@ -6870,6 +6973,12 @@ async fn destination_session_inner(
                     needed_paths,
                     data_plane_streams,
                     files_repaired: attribute_repair.repaired.load(Ordering::Relaxed),
+                    unseen_clash: attribute_repair.folds.as_ref().and_then(|folds| {
+                        folds
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clash()
+                    }),
                 });
             }
             Some(Frame::Error(err)) => {
@@ -7537,6 +7646,9 @@ struct AttributeRepair {
     /// place is not shown to be their own — failures of this session,
     /// recorded with the rest when it ends.
     refused: std::sync::Mutex<Vec<crate::claims::PlaceRefused>>,
+    /// TRANSFER_RULINGS T2 (a dry run): in a dry run only, the names it would
+    /// make where nothing stands ([`UnseenClash`]).
+    folds: Option<std::sync::Mutex<UnseenFolds>>,
 }
 
 /// ls-5: resolve one destination target — `(size, mtime)` when a regular
@@ -7918,6 +8030,18 @@ fn destination_needs(
     // Windows reaches one directory through several of them.
     if matches!(verdict, NeedVerdict::Transfer { .. }) {
         dir_stats.mark_write_pending();
+        // TRANSFER_RULINGS T2 (a dry run): a name it would make where
+        // nothing stands — two that differ only in case could be one file
+        // there, which only a run can find.
+        if let (Some(folds), None) = (&repair.folds, target) {
+            folds
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .note(crate::claims::EntryName::of(
+                    &header.relative_path,
+                    header.raw_relative_path.as_deref(),
+                ));
+        }
     }
     Ok(verdict)
 }
@@ -9987,6 +10111,7 @@ mod tests {
             clashes: std::sync::Mutex::new(Vec::new()),
             retry_places: None,
             refused: std::sync::Mutex::new(Vec::new()),
+            folds: None,
         };
         let needs = |name: &str| {
             destination_needs(
@@ -10065,6 +10190,74 @@ mod tests {
         );
     }
 
+    /// TRANSFER_RULINGS T2 (a dry run): of the names a dry run would make
+    /// where nothing stands, two in one folder that differ only in case —
+    /// the Unicode simple case fold, the Kelvin sign and `k` among them — are
+    /// noted, the first pair named and the rest counted; names in two
+    /// folders, or the same name twice, are not.
+    #[test]
+    fn a_dry_run_notes_names_that_differ_only_in_case() {
+        use crate::claims::EntryName;
+        let mut folds = UnseenFolds::default();
+        for name in ["d/Report.txt", "e/report.txt", "Report.txt", "Report.txt"] {
+            folds.note(EntryName::of(name, None));
+        }
+        assert_eq!(folds.clash(), None);
+        folds.note(EntryName::of("d/report.txt", None));
+        assert_eq!(
+            folds.clash(),
+            Some(UnseenClash {
+                first: EntryName::of("d/Report.txt", None),
+                second: EntryName::of("d/report.txt", None),
+                more: 0,
+            })
+        );
+        folds.note(EntryName::of("d/REPORT.txt", None));
+        folds.note(EntryName::of("\u{212a}elvin", None));
+        folds.note(EntryName::of("kelvin", None));
+        assert_eq!(folds.clash().as_ref().map(|clash| clash.more), Some(2));
+        assert_eq!(fold_case("Σίσυφος"), fold_case("σίσυφοσ"));
+    }
+
+    /// tr-t2d, found by its own gate: the checkers run side by side, so the
+    /// order names are noted in is not the tree's — and the note named its
+    /// pair in either order, run by run (the guard with the real binary
+    /// failed four runs in ten). What is said is settled by the names: the
+    /// pair that comes first by name, the lesser of the two first, whatever
+    /// order they were met in.
+    #[test]
+    fn a_dry_runs_note_is_the_same_whatever_order_the_names_were_met_in() {
+        use crate::claims::EntryName;
+        let names = [
+            "b/x",
+            "b/X",
+            "report.txt",
+            "Report.txt",
+            "REPORT.txt",
+            "a/k",
+            "a/K",
+        ];
+        let said = |order: &[usize]| {
+            let mut folds = UnseenFolds::default();
+            for &at in order {
+                folds.note(EntryName::of(names[at], None));
+            }
+            folds.clash()
+        };
+        let expected = Some(UnseenClash {
+            first: EntryName::of("REPORT.txt", None),
+            second: EntryName::of("Report.txt", None),
+            more: 3,
+        });
+        assert_eq!(said(&[0, 1, 2, 3, 4, 5, 6]), expected);
+        assert_eq!(said(&[6, 5, 4, 3, 2, 1, 0]), expected);
+        assert_eq!(said(&[3, 6, 0, 2, 5, 1, 4]), expected);
+        assert_eq!(
+            said(&[1, 0, 3, 2]).map(|clash| (clash.first.text, clash.second.text)),
+            Some(("Report.txt".to_string(), "report.txt".to_string()))
+        );
+    }
+
     /// TRANSFER_RULINGS T2 (a later retry): the diff holds each entry a
     /// retry sends to what the run it retries found at its place — whatever
     /// the comparison says: a place found empty, now taken, is refused (in
@@ -10113,6 +10306,7 @@ mod tests {
                 clashes: std::sync::Mutex::new(Vec::new()),
                 retry_places: Some(Arc::clone(&places)),
                 refused: std::sync::Mutex::new(Vec::new()),
+                folds: None,
             };
             let opts = CompareOptions {
                 ignore_existing,
@@ -10210,6 +10404,7 @@ mod tests {
                 clashes: std::sync::Mutex::new(Vec::new()),
                 retry_places: None,
                 refused: std::sync::Mutex::new(Vec::new()),
+                folds: None,
             },
             &dir_stat::DirStatCache::default(),
         )
@@ -15445,6 +15640,7 @@ mod own_incomplete_copy_tests {
             clashes: std::sync::Mutex::new(Vec::new()),
             retry_places: None,
             refused: std::sync::Mutex::new(Vec::new()),
+            folds: None,
         }
     }
 

@@ -426,7 +426,12 @@ describes are named here and described there.
 
 - `--dry-run` — compare and report what would be copied and deleted, and
   change nothing. Between two local paths only; refused with a daemon at
-  either end. `mirror` asks nothing under it.
+  either end. `mirror` asks nothing under it. A name it can see is
+  another name's file at the destination is reported as a run reports
+  it, exit 2, and what a `mirror` would keep is said. Where nothing
+  stands yet it cannot see that two names will be one file: when it would
+  make two names that differ only in case, it says once that only a run
+  finds such a clash.
 - `-v`, `--verbose` — say more: the run ID first (see JOBS), then
   planning detail.
 - `-p`, `--progress` — show progress while the transfer runs. It is on by
@@ -730,7 +735,8 @@ At the destination:
 - A symbolic link at the destination that points to a place inside the
   destination is written through: the place it points to gets the file,
   and the link stays. `mirror` deletes nothing the run wrote or vouched
-  for: a file written through such a link is kept, and the run says so.
+  for: a file written through such a link is kept, and the run says so
+  (`--dry-run` says it would be kept).
 - A symbolic link at the destination that points outside the destination —
   at a file's name, or at a directory on the way to it, whether it stood
   there when the run began or came there while the run was writing — is
@@ -926,7 +932,8 @@ they run):
 - `1` — the transfer did not run, or stopped: a refused option or
   location, a daemon that could not be reached or refused, a full
   destination, no answer to the question.
-- `2` — the transfer ran to its end, and the files it lists did not land.
+- `2` — the transfer ran to its end, and the files it lists did not land
+  (under `--dry-run`: would not be copied).
 - `130` — Ctrl-C during the retry passes or their waits. The files listed
   did not land.
 

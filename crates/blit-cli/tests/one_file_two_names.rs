@@ -818,9 +818,9 @@ fn a_mirror_keeps_the_file_it_wrote_through_a_link() {
         if route == Route::Local {
             let output = rig.blit(&["mirror", "--yes", "--dry-run", &rig.src_arg, &rig.dst_arg]);
             assert!(output.status.success(), "{}", rig.said(&output));
+            // TRANSFER_RULINGS T2 (a dry run): said as what a run would do.
             assert!(
-                String::from_utf8_lossy(&output.stderr).contains("kept")
-                    && String::from_utf8_lossy(&output.stderr).contains("backing"),
+                String::from_utf8_lossy(&output.stderr).contains("backing would be kept"),
                 "{route:?}: the dry run says it would keep backing\n{}",
                 rig.said(&output)
             );
@@ -1104,4 +1104,96 @@ fn a_later_retry_of_the_case_pair_to_a_folding_destination_pulled() {
 #[test]
 fn a_later_retry_of_the_case_pair_to_a_folding_destination_daemon_to_daemon() {
     a_later_retry_of_the_case_pair_on(Route::DaemonToDaemon);
+}
+
+// ---------------------------------------------------------------------
+// TRANSFER_RULINGS T2 (AC-3): a dry run claims by looking, not writing.
+// ---------------------------------------------------------------------
+
+/// Where something stands at a name, a dry run takes the entry's identity
+/// from it and reports the clash as a run would — in what a run would do,
+/// never that anything landed — and changes nothing.
+#[test]
+fn a_dry_run_reports_the_clash_it_can_see() {
+    let rig = Rig::new(Route::Local);
+    source(&rig, "x.txt", b"the source's x, the larger of the two");
+    source(&rig, "y.txt", b"the source's y");
+    linked(&rig, "x.txt", "y.txt", b"what the destination held");
+    let output = rig.copy(&["--dry-run"]);
+    assert_eq!(output.status.code(), Some(2), "{}", rig.said(&output));
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        said.contains("1 file(s) would not be copied:")
+            && (said.contains("not copied: x.txt is the same file as y.txt at the destination")
+                || said.contains("not copied: y.txt is the same file as x.txt at the destination"))
+            && said.contains("Everything else in the manifest would be copied.")
+            && !said.contains("landed"),
+        "{}",
+        rig.said(&output)
+    );
+    for name in ["x.txt", "y.txt"] {
+        assert_eq!(
+            fs::read(rig.dst_dir.join(name)).unwrap(),
+            b"what the destination held",
+            "{name}: a dry run changes nothing"
+        );
+    }
+}
+
+/// `A` and `a` to an empty destination — one that folds case, in the
+/// folding run: where nothing stands a dry run cannot know that two names
+/// will be one file there, and says, once, that such a clash is found only
+/// by a run. Two names that do not differ only in case draw no word of it.
+#[test]
+fn a_dry_run_says_a_clash_where_nothing_stands_is_found_only_by_a_run() {
+    let rig = Rig::with_the_source_beside_the_target(Route::Local);
+    source(&rig, "Report.txt", b"the capital one's bytes");
+    source(&rig, "report.txt", b"the small one's, not the same");
+    let held: Vec<String> = fs::read_dir(&rig.src_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.eq_ignore_ascii_case("report.txt"))
+        .collect();
+    let name = format!(
+        "a_dry_run_says_a_clash_where_nothing_stands_is_found_only_by_a_run (the destination {})",
+        if keeps_case_apart(&rig.dst_dir) {
+            "keeps case apart"
+        } else {
+            "folds case"
+        }
+    );
+    if held.len() != 2 {
+        record_guard(&name, Err("the source does not hold both names".into()));
+        return;
+    }
+    let output = rig.copy(&["--dry-run"]);
+    assert!(output.status.success(), "{}", rig.said(&output));
+    let said = String::from_utf8_lossy(&output.stderr);
+    let notes: Vec<&str> = said
+        .lines()
+        .filter(|line| line.contains("differ only in case"))
+        .collect();
+    assert_eq!(notes.len(), 1, "said once:\n{}", rig.said(&output));
+    assert!(
+        notes[0].contains("Report.txt and report.txt") && notes[0].contains("only a run finds it"),
+        "{}",
+        rig.said(&output)
+    );
+    assert_eq!(
+        fs::read_dir(&rig.dst_dir).unwrap().count(),
+        0,
+        "a dry run writes nothing"
+    );
+
+    let other = Rig::new(Route::Local);
+    source(&other, "Report.txt", b"one");
+    source(&other, "report-2.txt", b"two");
+    let output = other.copy(&["--dry-run"]);
+    assert!(output.status.success(), "{}", other.said(&output));
+    assert!(
+        !String::from_utf8_lossy(&output.stderr).contains("differ only in case"),
+        "{}",
+        other.said(&output)
+    );
+    record_guard(&name, Ok(()));
 }

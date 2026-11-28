@@ -452,6 +452,11 @@ pub struct LocalMirrorSummary {
     /// of each of `failed_paths` (`TransferSummary.failed_paths_place`); a
     /// shorter list leaves the rest not known.
     pub failed_paths_place: Vec<crate::generated::FailedPlace>,
+    /// TRANSFER_RULINGS T2 (a dry run): two names this dry run would make
+    /// where nothing stands that differ only in case — one file at a
+    /// destination that folds case, which only a run can find
+    /// ([`super::UnseenClash`]). Always `None` for a run that writes.
+    pub unseen_clash: Option<super::UnseenClash>,
 }
 
 /// Process-local destination extension: apply needed files in-process
@@ -1146,6 +1151,7 @@ pub async fn run_local_session(
         // TRANSFER_RULINGS T2 (a later retry): what stood at each failed
         // entry's place as the session ended.
         failed_paths_place: outcome.summary.failed_paths_place.clone(),
+        unseen_clash: outcome.unseen_clash.clone(),
         // pfc-6: destination-local, so it comes off the outcome rather
         // than the wire summary the carriers exchange.
         files_repaired: outcome.files_repaired,

@@ -62,7 +62,7 @@ fn sanitize(text: &str) -> String {
 /// Entries render exactly as carried: an over-long path or reason was
 /// already bounded and marked by the wire bound (cr-pfc4-2), so marking
 /// it again here would double the annotation.
-/// Production always goes through [`failure_block_styled`] — with a disabled
+/// Production always goes through [`failure_block_of`] — with a disabled
 /// palette when colour is unwanted — so this plain form exists only as the
 /// reference the clp-3 guards and the format pins compare against.
 #[cfg(test)]
@@ -70,10 +70,11 @@ pub(crate) fn failure_block(files_failed: u64, failures: &[FileFailure]) -> Opti
     failure_block_styled(files_failed, failures, 0, Palette::disabled())
 }
 
-/// clp-3: the same block, coloured. A [`Palette::disabled`] palette returns
-/// the input unchanged at every call, so `failure_block` above is the plain
-/// form by construction rather than by a parallel implementation that could
-/// drift from it.
+/// clp-3: the same block, coloured — as a run that writes says it
+/// ([`failure_block_of`]). A [`Palette::disabled`] palette returns the input
+/// unchanged at every call, so `failure_block` above is the plain form by
+/// construction rather than by a parallel implementation that could drift
+/// from it.
 ///
 /// Only the header, the per-file reason and the hint are painted. The failed
 /// PATH stays default-foreground: it is the thing the operator copies out of
@@ -83,7 +84,22 @@ pub(crate) fn failure_block(files_failed: u64, failures: &[FileFailure]) -> Opti
 /// `unretried` (cr-ssc6-1) counts the failures no retry pass was given; the
 /// block says so in a line of its own, made here from the count
 /// (cr-ecm34-7) — never a failure entry, whose name a real file can have.
+#[cfg(test)]
 pub(crate) fn failure_block_styled(
+    files_failed: u64,
+    failures: &[FileFailure],
+    unretried: u64,
+    palette: Palette,
+) -> Option<String> {
+    failure_block_of(false, files_failed, failures, unretried, palette)
+}
+
+/// TRANSFER_RULINGS T2 (a dry run): the block as a run says it, or — a dry
+/// run, which writes nothing — as what a run would do: the files it would
+/// not copy, the clashes it can see among them, and everything else that
+/// it would copy.
+fn failure_block_of(
+    dry_run: bool,
     files_failed: u64,
     failures: &[FileFailure],
     unretried: u64,
@@ -92,10 +108,12 @@ pub(crate) fn failure_block_styled(
     if files_failed == 0 {
         return None;
     }
-    let mut block = palette.paint(
-        Role::Failure,
-        &format!("{files_failed} file(s) did not land at the destination:"),
-    );
+    let header = if dry_run {
+        format!("{files_failed} file(s) would not be copied:")
+    } else {
+        format!("{files_failed} file(s) did not land at the destination:")
+    };
+    let mut block = palette.paint(Role::Failure, &header);
     for failure in failures {
         block.push_str(&format!(
             "\n  {}: {}",
@@ -123,7 +141,11 @@ pub(crate) fn failure_block_styled(
     }
     block.push_str(&palette.paint(
         Role::Muted,
-        "\nEverything else in the manifest landed; re-run the same command to converge.",
+        if dry_run {
+            "\nEverything else in the manifest would be copied."
+        } else {
+            "\nEverything else in the manifest landed; re-run the same command to converge."
+        },
     ));
     Some(block)
 }
@@ -138,10 +160,38 @@ fn not_retried(unretried: u64) -> String {
 /// clp-3: the block goes to STDOUT, so the palette is resolved against
 /// stdout's own terminal state — not the live row's, which owns stderr.
 pub(crate) fn print_failure_block(files_failed: u64, failures: &[FileFailure], unretried: u64) {
+    print_failure_block_of(false, files_failed, failures, unretried);
+}
+
+/// [`print_failure_block`] for a run that writes, or for a dry run
+/// (`dry_run`), which says what a run would do.
+pub(crate) fn print_failure_block_of(
+    dry_run: bool,
+    files_failed: u64,
+    failures: &[FileFailure],
+    unretried: u64,
+) {
     let palette = Palette::detect(console::Term::stdout().features().colors_supported());
-    if let Some(block) = failure_block_styled(files_failed, failures, unretried, palette) {
+    if let Some(block) = failure_block_of(dry_run, files_failed, failures, unretried, palette) {
         outln!("{block}");
     }
+}
+
+/// TRANSFER_RULINGS T2 (a dry run): what a dry run says, once, of names it
+/// would make where nothing stands that differ only in case — that at a
+/// destination that folds case they are one file, which only a run finds.
+pub(crate) fn unseen_clash_note(clash: &blit_core::transfer_session::UnseenClash) -> String {
+    let more = match clash.more {
+        0 => String::new(),
+        n => format!(" (and {n} more name(s) differ only in case from another)"),
+    };
+    format!(
+        "note: {} and {} differ only in case{more}; where the destination ignores case they \
+         are one file, which a dry run cannot see: only a run finds it, copies one, and reports \
+         the other as not copied",
+        shown_path(&clash.first.text),
+        shown_path(&clash.second.text)
+    )
 }
 
 /// The `failures` array every route's summary JSON carries, so one shape
@@ -225,6 +275,47 @@ mod tests {
             "{block}"
         );
         assert!(block.contains("… and 1 more"), "{block}");
+    }
+
+    /// TRANSFER_RULINGS T2 (a dry run): a dry run writes nothing, and its
+    /// block says what a run would do — the files it would not copy, the
+    /// clash among them in a run's own words, and that the rest would be
+    /// copied — never that anything landed. The note on names that differ
+    /// only in case names both and says only a run finds such a clash.
+    #[test]
+    fn a_dry_run_says_what_a_run_would_do() {
+        let clash = FileFailure {
+            relative_path: "y.txt".into(),
+            reason: "not copied: y.txt is the same file as x.txt at the destination".into(),
+            ..FileFailure::default()
+        };
+        let block = failure_block_of(true, 1, &[clash], 0, Palette::disabled()).expect("block");
+        assert!(
+            block.starts_with("1 file(s) would not be copied:"),
+            "{block}"
+        );
+        assert!(block.contains("y.txt is the same file as x.txt"), "{block}");
+        assert!(
+            block.ends_with("Everything else in the manifest would be copied."),
+            "{block}"
+        );
+        assert!(!block.contains("land"), "{block}");
+        let note = unseen_clash_note(&blit_core::transfer_session::UnseenClash {
+            first: blit_core::claims::EntryName::of("Report.txt", None),
+            second: blit_core::claims::EntryName::of("report.txt", None),
+            more: 0,
+        });
+        assert!(
+            note.contains("Report.txt and report.txt differ only in case")
+                && note.contains("only a run finds it"),
+            "{note}"
+        );
+        let more = unseen_clash_note(&blit_core::transfer_session::UnseenClash {
+            first: blit_core::claims::EntryName::of("A", None),
+            second: blit_core::claims::EntryName::of("a", None),
+            more: 2,
+        });
+        assert!(more.contains("and 2 more"), "{more}");
     }
 
     #[test]
