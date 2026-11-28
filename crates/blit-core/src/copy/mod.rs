@@ -11,6 +11,8 @@ pub(crate) use file_copy::create_regular_claimed;
 #[cfg(unix)]
 pub use file_copy::open_to_write;
 #[cfg(target_os = "linux")]
+pub(crate) use file_copy::openat2_resolving;
+#[cfg(target_os = "linux")]
 pub(crate) use file_copy::resume::lies_within;
 pub(crate) use file_copy::resume::open_resume_partial_claimed;
 #[cfg(unix)]
@@ -20,6 +22,8 @@ pub use file_copy::resume::{Place, DEFAULT_BLOCK_SIZE, MAX_BLOCK_SIZE};
 pub(crate) use file_copy::resume::{
     AFTER_A_RESOLVE_HOOKS, BEFORE_A_FRESH_PARTIAL_IS_MADE_HOOKS, FRESH_LOOK_FAULTS, RUN_AS,
 };
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use file_copy::NO_OPENAT2;
 pub use file_copy::{
     copy_file, copy_opened, copy_opened_into, mmap_copy_file, open_resume_partial,
     open_resume_partial_held, resume_copy_file, resume_copy_from, resume_copy_into,

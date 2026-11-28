@@ -1,0 +1,550 @@
+//! TREE_FIDELITY D2 (slice 2): the rooted read — a source's bytes are read
+//! from the entry the walk saw, beneath the source's root.
+//!
+//! A transfer's source root is HELD, open, from the moment the source is
+//! made, and every file read beneath it is opened from that directory,
+//! never by a path looked up again from the top: on Linux by the kernel's
+//! own walk, which refuses a link anywhere on the way and at the name
+//! itself (`openat2`, `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`); where the
+//! kernel has no `openat2`, and off Linux, one name at a time, none of them
+//! followed (`openat`, `O_NOFOLLOW`). The walk never enters a link and
+//! never sends one, so nothing a transfer reads lies through one: a
+//! directory on the way, or the file itself, exchanged for a link between
+//! the walk and the read is not followed — the read fails, as THAT file's
+//! failure, and the rest is read.
+//!
+//! The root itself is the operand as it was typed: a link at it is
+//! followed, as it always was (TREE_FIDELITY D3 changes that in a later
+//! slice), once, when it is held.
+//!
+//! Off Unix a file is opened by its path, as before: nothing here has been
+//! run on Windows to promise more.
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::generated::FileHeader;
+
+/// A transfer's source root, held (Unix) — see the module.
+pub struct SourceRoot {
+    path: PathBuf,
+    #[cfg(unix)]
+    held: std::sync::OnceLock<std::os::unix::io::OwnedFd>,
+}
+
+impl std::fmt::Debug for SourceRoot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceRoot")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// TREE_FIDELITY D2: a file to be read beneath a source's root was reached
+/// through a link, or is one — exchanged since the walk saw it — and is not
+/// read. Carried as this type inside the `io::Error`, so a caller tells it
+/// by its type, never by its words (D-2026-11-24-1).
+#[derive(Debug)]
+pub struct ThroughALink {
+    /// The file, by its path below the root.
+    pub relative: PathBuf,
+}
+
+impl std::fmt::Display for ThroughALink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a link stands at `{}` in the source, or on the way to it, and nothing is read \
+             through a link",
+            self.relative.display()
+        )
+    }
+}
+
+impl std::error::Error for ThroughALink {}
+
+/// Whether `error` is a [`ThroughALink`] refusal.
+pub fn is_through_a_link(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ThroughALink>())
+}
+
+impl SourceRoot {
+    /// The root at `path`, held now (Unix) — or, where it cannot be held
+    /// yet (not there), at the first read beneath it.
+    pub fn hold(path: impl Into<PathBuf>) -> Self {
+        let root = Self {
+            path: path.into(),
+            #[cfg(unix)]
+            held: std::sync::OnceLock::new(),
+        };
+        #[cfg(unix)]
+        let _ = root.directory();
+        root
+    }
+
+    /// The root at `path` as `directory` holds it — reached by whoever
+    /// opened it (a daemon, from its module's root by descriptor).
+    #[cfg(unix)]
+    pub fn held(path: impl Into<PathBuf>, directory: std::os::unix::io::OwnedFd) -> Self {
+        let held = std::sync::OnceLock::new();
+        let _ = held.set(directory);
+        Self {
+            path: path.into(),
+            held,
+        }
+    }
+
+    /// The root's path, as the transfer names it.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Where the file `header` names lies below the root: its raw name
+    /// bytes when it carries them, its text otherwise; empty for the root
+    /// itself.
+    pub fn relative_of(header: &FileHeader) -> PathBuf {
+        match header.raw_relative_path.as_deref() {
+            Some(raw) => crate::raw_name::path_from_raw(raw),
+            None => PathBuf::from(&header.relative_path),
+        }
+    }
+
+    /// The file `header` names, opened as [`Self::open_regular`] opens it.
+    pub fn open_header(&self, header: &FileHeader) -> io::Result<File> {
+        self.open_regular(&Self::relative_of(header))
+    }
+
+    /// The regular file at `relative` beneath the root — the root itself
+    /// when `relative` is empty — opened to be read without waiting (a FIFO
+    /// put in its place cannot hold the read), and kept only if what was
+    /// opened is a regular file. On Unix never through a link, on the way
+    /// or at the name: that is a [`ThroughALink`].
+    pub fn open_regular(&self, relative: &Path) -> io::Result<File> {
+        let file = self.open_to_read(relative)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other(format!(
+                "{} is not a regular file",
+                self.path.join(relative).display()
+            )));
+        }
+        Ok(file)
+    }
+
+    /// What stands at `relative` beneath the root — the root itself when
+    /// it is empty — opened to be read without waiting, whatever it is
+    /// ([`crate::copy::open_to_read`]); on Unix never through a link.
+    pub fn open_to_read(&self, relative: &Path) -> io::Result<File> {
+        if relative.as_os_str().is_empty() {
+            return crate::copy::open_to_read(&self.path);
+        }
+        before_a_rooted_read(&self.path.join(relative));
+        #[cfg(unix)]
+        {
+            Ok(File::from(self.open_beneath(relative)?))
+        }
+        #[cfg(not(unix))]
+        {
+            crate::copy::open_to_read(&self.path.join(relative))
+        }
+    }
+
+    /// The held directory, held now if it was not yet: the root as typed,
+    /// a link at it followed.
+    #[cfg(unix)]
+    fn directory(&self) -> io::Result<std::os::unix::io::RawFd> {
+        use std::os::unix::io::AsRawFd as _;
+        if let Some(held) = self.held.get() {
+            return Ok(held.as_raw_fd());
+        }
+        let opened = unix::open_path(&self.path, unix::TO_SEARCH | libc::O_DIRECTORY)?;
+        // Two first reads at once: one hold is kept, the other let go.
+        let _ = self.held.set(opened);
+        Ok(self.held.get().expect("set just above").as_raw_fd())
+    }
+
+    #[cfg(unix)]
+    fn open_beneath(&self, relative: &Path) -> io::Result<std::os::unix::io::OwnedFd> {
+        use std::path::Component;
+        let names = relative
+            .components()
+            .map(|component| match component {
+                Component::Normal(name) => Ok(name),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{} is no name below the source", relative.display()),
+                )),
+            })
+            .collect::<io::Result<Vec<_>>>()?;
+        let root = self.directory()?;
+        let to_read = libc::O_RDONLY | libc::O_NONBLOCK;
+        #[cfg(target_os = "linux")]
+        match crate::copy::openat2_resolving(
+            root,
+            relative,
+            to_read | libc::O_NOFOLLOW,
+            0,
+            libc::RESOLVE_BENEATH | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS,
+        ) {
+            Ok(opened) => return Ok(opened),
+            // No `openat2` here (a kernel before 5.6, or a filter that
+            // refuses it): a name at a time, below.
+            Err(error) if matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) => {}
+            // `RESOLVE_NO_SYMLINKS`: a link met anywhere on the way.
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(self.through_a_link(relative))
+            }
+            Err(error) => return Err(error),
+        }
+        unix::walk(root, &names, to_read).map_err(|error| match error {
+            unix::Walked::ThroughALink => self.through_a_link(relative),
+            unix::Walked::Failed(error) => error,
+        })
+    }
+
+    #[cfg(unix)]
+    fn through_a_link(&self, relative: &Path) -> io::Error {
+        io::Error::other(ThroughALink {
+            relative: relative.to_path_buf(),
+        })
+    }
+}
+
+#[cfg(test)]
+type BeforeARootedRead = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
+/// Test seam: hooks run before a file is opened beneath a source's root,
+/// each keyed by a path the file's path starts with — for a test to
+/// exchange something on the way for a link, on whatever thread the read
+/// runs. Production never sets it.
+#[cfg(test)]
+static BEFORE_A_ROOTED_READ: std::sync::Mutex<Vec<(PathBuf, BeforeARootedRead)>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn before_a_rooted_read(_path: &Path) {
+    #[cfg(test)]
+    {
+        let hooks: Vec<BeforeARootedRead> = BEFORE_A_ROOTED_READ
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(under, _)| _path.starts_with(under))
+                    .map(|(_, hook)| std::sync::Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(_path);
+        }
+    }
+}
+
+/// Run `hook` before each rooted read of a file beneath `under` while the
+/// guard lives.
+#[cfg(all(test, unix))]
+pub(crate) fn before_each_rooted_read(
+    under: &Path,
+    hook: impl Fn(&Path) + Send + Sync + 'static,
+) -> impl Drop {
+    struct Cleared(PathBuf);
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            if let Ok(mut hooks) = BEFORE_A_ROOTED_READ.lock() {
+                hooks.retain(|(under, _)| under != &self.0);
+            }
+        }
+    }
+    BEFORE_A_ROOTED_READ
+        .lock()
+        .expect("rooted-read seams")
+        .push((under.to_path_buf(), std::sync::Arc::new(hook)));
+    Cleared(under.to_path_buf())
+}
+
+/// Test helper: before the first rooted read beneath `root`, the directory
+/// `root/name` is exchanged for a link to `to` (moved aside to
+/// `root/name.saved`) — the race TREE_FIDELITY D2 closes, made certain.
+#[cfg(all(test, unix))]
+pub(crate) fn exchange_for_a_link_before_its_read(root: &Path, name: &str, to: &Path) -> impl Drop {
+    let (at, saved, to) = (
+        root.join(name),
+        root.join(format!("{name}.saved")),
+        to.to_path_buf(),
+    );
+    // Once, however many reads meet it at once: each waits until the link
+    // stands.
+    let once = std::sync::Once::new();
+    before_each_rooted_read(root, move |_| {
+        once.call_once(|| {
+            if std::fs::symlink_metadata(&at).is_ok_and(|found| found.is_dir()) {
+                std::fs::rename(&at, &saved).expect("move the directory aside");
+                std::os::unix::fs::symlink(&to, &at).expect("a link in its place");
+            }
+        });
+    })
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::ffi::{CString, OsStr};
+    use std::io;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+    use std::path::Path;
+
+    /// How a directory on the way is opened: to be searched and no more,
+    /// where the system has such a way (as `held` opens its passages).
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    pub(super) const TO_SEARCH: libc::c_int = libc::O_PATH;
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
+    pub(super) const TO_SEARCH: libc::c_int = libc::O_SEARCH;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd"
+    )))]
+    pub(super) const TO_SEARCH: libc::c_int = libc::O_RDONLY;
+
+    fn c_name(name: &OsStr) -> io::Result<CString> {
+        CString::new(name.as_bytes())
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+    }
+
+    fn opened(fd: libc::c_int) -> io::Result<OwnedFd> {
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is an open descriptor nothing else owns.
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    pub(super) fn open_path(path: &Path, flags: libc::c_int) -> io::Result<OwnedFd> {
+        let path = c_name(path.as_os_str())?;
+        // SAFETY: `path` is NUL-terminated and outlives the call.
+        opened(unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC) })
+    }
+
+    fn open_at(at: RawFd, name: &CString, flags: libc::c_int) -> io::Result<OwnedFd> {
+        // SAFETY: `at` is open for the call; `name` is NUL-terminated and
+        // outlives it.
+        opened(unsafe { libc::openat(at, name.as_ptr(), flags | libc::O_CLOEXEC) })
+    }
+
+    /// Whether the entry `name` in `at` is a link, itself.
+    fn is_link(at: RawFd, name: &CString) -> bool {
+        // SAFETY: `stat` is plain integers, filled by the call.
+        let mut found: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `at` is open for the call; `name` is NUL-terminated and
+        // `found` a properly sized `stat`, both outliving it.
+        (unsafe { libc::fstatat(at, name.as_ptr(), &mut found, libc::AT_SYMLINK_NOFOLLOW) }) == 0
+            && found.st_mode & libc::S_IFMT == libc::S_IFLNK
+    }
+
+    pub(super) enum Walked {
+        ThroughALink,
+        Failed(io::Error),
+    }
+
+    /// `names` beneath `root`, one at a time from it, none followed: each
+    /// directory on the way opened in the one before to be searched, the
+    /// last opened with `flags`. A link met is [`Walked::ThroughALink`]:
+    /// the system says a link at the name opened `O_NOFOLLOW` is `ELOOP`,
+    /// and a link where a directory is asked for may be `ENOTDIR` — asked
+    /// then whether it is one.
+    pub(super) fn walk(
+        root: RawFd,
+        names: &[&OsStr],
+        flags: libc::c_int,
+    ) -> Result<OwnedFd, Walked> {
+        let mut here: Option<OwnedFd> = None;
+        for (index, name) in names.iter().enumerate() {
+            let at = here.as_ref().map_or(root, |held| held.as_raw_fd());
+            let name = c_name(name).map_err(Walked::Failed)?;
+            let last = index + 1 == names.len();
+            let step = if last {
+                flags
+            } else {
+                TO_SEARCH | libc::O_DIRECTORY
+            };
+            match open_at(at, &name, step | libc::O_NOFOLLOW) {
+                Ok(next) => here = Some(next),
+                Err(error) => {
+                    let a_link = match error.raw_os_error() {
+                        Some(libc::ELOOP) => true,
+                        Some(libc::ENOTDIR | libc::EMLINK) => is_link(at, &name),
+                        _ => false,
+                    };
+                    return Err(if a_link {
+                        Walked::ThroughALink
+                    } else {
+                        Walked::Failed(error)
+                    });
+                }
+            }
+        }
+        here.ok_or_else(|| {
+            Walked::Failed(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "no name to open below the source",
+            ))
+        })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// A source root `src` holding `d/f.txt`, and outside it `outside/`
+    /// holding a `f.txt` of other bytes.
+    fn tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(src.join("d")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(src.join("d/f.txt"), b"inside").unwrap();
+        std::fs::write(outside.join("f.txt"), b"SECRET").unwrap();
+        (tmp, src, outside)
+    }
+
+    fn read(file: io::Result<File>) -> io::Result<Vec<u8>> {
+        use std::io::Read as _;
+        let mut bytes = Vec::new();
+        file?.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Each way of reading: the kernel's walk (Linux), and a name at a
+    /// time — the only way elsewhere, and Linux's without `openat2`.
+    fn each_way(mut check: impl FnMut(&str)) {
+        check("by the kernel's walk");
+        #[cfg(target_os = "linux")]
+        {
+            crate::copy::NO_OPENAT2.with(|no| no.set(true));
+            check("a name at a time");
+            crate::copy::NO_OPENAT2.with(|no| no.set(false));
+        }
+    }
+
+    #[test]
+    fn a_file_beneath_the_root_is_read() {
+        let (_tmp, src, _) = tree();
+        each_way(|way| {
+            let root = SourceRoot::hold(&src);
+            assert_eq!(
+                read(root.open_regular(Path::new("d/f.txt"))).unwrap(),
+                b"inside",
+                "{way}"
+            );
+        });
+    }
+
+    /// The race this closes: the walk saw `d/f.txt`; before it is read,
+    /// `d` is exchanged for a link out of the source. The read is refused
+    /// as a link met — nothing outside is read — and says so by its type.
+    #[test]
+    fn a_directory_exchanged_for_a_link_before_the_read_is_not_followed() {
+        each_way(|way| {
+            let (_tmp, src, outside) = tree();
+            let root = SourceRoot::hold(&src);
+            let _seam = exchange_for_a_link_before_its_read(&src, "d", &outside);
+            let refused = read(root.open_regular(Path::new("d/f.txt"))).unwrap_err();
+            assert!(is_through_a_link(&refused), "{way}: {refused}");
+        });
+    }
+
+    /// The same for the file itself exchanged for a link to a file outside.
+    #[test]
+    fn a_file_exchanged_for_a_link_before_the_read_is_not_followed() {
+        each_way(|way| {
+            let (_tmp, src, outside) = tree();
+            let root = SourceRoot::hold(&src);
+            let f = src.join("d/f.txt");
+            let target = outside.join("f.txt");
+            let _seam = before_each_rooted_read(&src, move |_| {
+                if std::fs::symlink_metadata(&f).is_ok_and(|f| f.is_file()) {
+                    std::fs::remove_file(&f).unwrap();
+                    symlink(&target, &f).unwrap();
+                }
+            });
+            let refused = read(root.open_regular(Path::new("d/f.txt"))).unwrap_err();
+            assert!(is_through_a_link(&refused), "{way}: {refused}");
+        });
+    }
+
+    /// And a link to a directory INSIDE the source is no way either: the walk
+    /// never enters one, so nothing it saw lies through one.
+    #[test]
+    fn a_link_within_the_source_is_not_followed_either() {
+        each_way(|way| {
+            let (_tmp, src, _) = tree();
+            // Relative: the kernel's walk beneath the root alone would take it.
+            symlink("d", src.join("alias")).unwrap();
+            let root = SourceRoot::hold(&src);
+            let refused = read(root.open_regular(Path::new("alias/f.txt"))).unwrap_err();
+            assert!(is_through_a_link(&refused), "{way}: {refused}");
+        });
+    }
+
+    /// The root is held: a root exchanged after it was held is not read —
+    /// what is read is what lies in the directory the transfer started on.
+    #[test]
+    fn the_root_is_the_one_held() {
+        each_way(|way| {
+            let (tmp, src, _) = tree();
+            let root = SourceRoot::hold(&src);
+            let moved = tmp.path().join("moved");
+            std::fs::rename(&src, &moved).unwrap();
+            std::fs::create_dir_all(src.join("d")).unwrap();
+            std::fs::write(src.join("d/f.txt"), b"another").unwrap();
+            assert_eq!(
+                read(root.open_regular(Path::new("d/f.txt"))).unwrap(),
+                b"inside",
+                "{way}"
+            );
+            std::fs::remove_dir_all(&src).unwrap();
+            std::fs::rename(&moved, &src).unwrap();
+        });
+    }
+
+    /// The root typed as a link is followed, as the operand always was.
+    #[test]
+    fn a_root_typed_as_a_link_is_followed() {
+        let (tmp, src, _) = tree();
+        let alias = tmp.path().join("alias");
+        symlink(&src, &alias).unwrap();
+        each_way(|way| {
+            let root = SourceRoot::hold(&alias);
+            assert_eq!(
+                read(root.open_regular(Path::new("d/f.txt"))).unwrap(),
+                b"inside",
+                "{way}"
+            );
+        });
+    }
+
+    /// What is no regular file is refused, as the opener always refused it.
+    #[test]
+    fn a_fifo_is_refused_without_waiting() {
+        let (_tmp, src, _) = tree();
+        let fifo = std::ffi::CString::new(src.join("d/pipe").into_os_string().into_encoded_bytes())
+            .unwrap();
+        // SAFETY: a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        each_way(|way| {
+            let root = SourceRoot::hold(&src);
+            let refused = root.open_regular(Path::new("d/pipe")).unwrap_err();
+            assert!(!is_through_a_link(&refused), "{way}: {refused}");
+            assert!(
+                refused.to_string().contains("not a regular file"),
+                "{way}: {refused}"
+            );
+        });
+    }
+}

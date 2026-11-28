@@ -3051,6 +3051,48 @@ mod tests {
         );
     }
 
+    /// TREE_FIDELITY D2 (slice 2), locally: a directory the walk saw,
+    /// exchanged for a link out of the source before its files are read —
+    /// one small enough for a shard, one copied alone — is not followed:
+    /// nothing outside is copied, though what is outside has the sizes the
+    /// manifest promised. Each of its files fails alone; the rest is copied.
+    /// Copied by a path built again, the files outside were copied in.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_source_directory_exchanged_for_a_link_before_its_read_is_not_followed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (src_root, dst_root, outside) =
+            (root.join("src"), root.join("dst"), root.join("outside"));
+        std::fs::create_dir_all(src_root.join("d")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // As the CLI makes it before a copy begins.
+        std::fs::create_dir_all(&dst_root).unwrap();
+        std::fs::write(src_root.join("good.txt"), b"good").unwrap();
+        std::fs::write(src_root.join("d/small.txt"), b"inside").unwrap();
+        std::fs::write(src_root.join("d/big.bin"), vec![b'i'; 3 << 20]).unwrap();
+        std::fs::write(outside.join("small.txt"), b"SECRET").unwrap();
+        std::fs::write(outside.join("big.bin"), vec![b'S'; 3 << 20]).unwrap();
+        let _seam = crate::rooted::exchange_for_a_link_before_its_read(&src_root, "d", &outside);
+        let summary = run_local_session(&src_root, &dst_root, LocalMirrorOptions::default())
+            .await
+            .expect("the run goes on past the entries it refuses");
+        assert!(
+            std::fs::symlink_metadata(src_root.join("d")).is_ok_and(|d| d.is_symlink()),
+            "the seam ran"
+        );
+        for name in ["d/small.txt", "d/big.bin"] {
+            if let Ok(bytes) = std::fs::read(dst_root.join(name)) {
+                assert!(
+                    !bytes.contains(&b'S'),
+                    "{name}: what lies outside the source was copied"
+                );
+            }
+        }
+        assert_eq!(std::fs::read(dst_root.join("good.txt")).unwrap(), b"good");
+        assert_eq!(summary.files_failed, 2, "{summary:?}");
+    }
+
     #[tokio::test]
     async fn run_local_session_excludes_nested_dest_with_mixed_dot_slash_prefix() {
         let tmp = tempfile::tempdir().unwrap();

@@ -699,6 +699,11 @@ Between two local paths, to a daemon and from one:
 - An empty directory is not carried.
 - A symbolic link is not carried: neither the link nor what it points to,
   for a link to a file or to a directory. Nothing is said about it.
+- A file is read from where the source was found to hold it. A file, or a
+  directory on the way to it, that is replaced by a symbolic link while
+  the run is reading is not read through: that file fails, by its name,
+  every other file is copied, and the exit status is 2. (On Windows a
+  file is still read by its path.)
 - `move` leaves at its source what it did not carry — symbolic links,
   special files, and directories that held no file it carried, an empty
   directory among them — names each, and exits 1.

@@ -467,11 +467,24 @@ pub struct FsTransferSource {
     /// per-file hydration failure is a skip, never a session fault.
     hydrator: crate::remote::transfer::payload::Hydrator,
     excluded_subtree: Option<PathBuf>,
+    /// TREE_FIDELITY D2 (slice 2): the root, held from now on; every file
+    /// this source reads is opened beneath it, never through a link
+    /// (`crate::rooted`).
+    rooted: Arc<crate::rooted::SourceRoot>,
 }
 
 impl FsTransferSource {
     pub fn new(root: PathBuf) -> Self {
+        let rooted = Arc::new(crate::rooted::SourceRoot::hold(&root));
+        Self::rooted(root, rooted)
+    }
+
+    /// A source whose root is held already — a daemon's, reached from its
+    /// module's root by descriptor (TREE_FIDELITY D12). `root` is its path,
+    /// for the walk and for what is said.
+    pub fn rooted(root: PathBuf, rooted: Arc<crate::rooted::SourceRoot>) -> Self {
         Self {
+            rooted,
             root,
             progress: None,
             phase_probe: LocalPhaseProbe::disabled(),
@@ -566,8 +579,13 @@ impl TransferSource for FsTransferSource {
     }
 
     async fn prepare_payload(&self, payload: TransferPayload) -> Result<PreparedPayload> {
-        use crate::remote::transfer::payload::prepare_payload_with;
-        prepare_payload_with(payload, self.root.clone(), Arc::clone(&self.hydrator)).await
+        use crate::remote::transfer::payload::prepare_payload_beneath;
+        prepare_payload_beneath(
+            payload,
+            Arc::clone(&self.rooted),
+            Arc::clone(&self.hydrator),
+        )
+        .await
     }
 
     async fn open_file(&self, header: &FileHeader) -> Result<OpenedSourceFile> {
@@ -583,15 +601,15 @@ impl TransferSource for FsTransferSource {
         // after the scan cannot hold the transfer — and sent only if what was
         // opened is a regular file. Opened to be read, a FIFO waited for a
         // writer, and the transfer with it.
-        let mut open = fs::OpenOptions::new();
-        open.read(true);
-        #[cfg(unix)]
-        open.custom_flags(libc::O_NONBLOCK);
-        let file = open.open(&path).await?;
-        if !file.metadata().await?.is_file() {
-            eyre::bail!("{} is not a regular file", path.display());
-        }
-        Ok(OpenedSourceFile::fs(file, path))
+        // TREE_FIDELITY D2: and opened beneath the root this source holds,
+        // never through a link — the entry the walk saw, not whatever its
+        // path leads to now (`crate::rooted`).
+        let rooted = Arc::clone(&self.rooted);
+        let relative = crate::rooted::SourceRoot::relative_of(header);
+        let file = tokio::task::spawn_blocking(move || rooted.open_regular(&relative))
+            .await
+            .map_err(|joined| eyre::eyre!("source open worker failed: {joined}"))??;
+        Ok(OpenedSourceFile::fs(fs::File::from_std(file), path))
     }
 
     fn root(&self) -> &Path {

@@ -12175,6 +12175,71 @@ mod tests {
         }
     }
 
+    /// TREE_FIDELITY D2 (slice 2), on the wire in both layouts (a push's and
+    /// a pull's): a directory the walk saw, exchanged for a link out of the
+    /// source before its files are read, is not followed — nothing outside
+    /// is read and sent, though what is outside has the very sizes the
+    /// manifest promised. Its files fail, each alone; the rest lands. Read
+    /// by a path built again, the bytes outside were sent as the files.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_source_directory_exchanged_for_a_link_before_its_read_is_not_followed() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = tmp.path().canonicalize().expect("canonical tempdir");
+            let (src_root, dst_root, outside) =
+                (root.join("src"), root.join("dst"), root.join("outside"));
+            std::fs::create_dir_all(src_root.join("d")).unwrap();
+            std::fs::create_dir_all(&dst_root).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(src_root.join("good.txt"), b"good").unwrap();
+            std::fs::write(src_root.join("d/small.txt"), b"inside").unwrap();
+            std::fs::write(src_root.join("d/big.bin"), vec![b'i'; 3 << 20]).unwrap();
+            std::fs::write(outside.join("small.txt"), b"SECRET").unwrap();
+            std::fs::write(outside.join("big.bin"), vec![b'S'; 3 << 20]).unwrap();
+            let _seam =
+                crate::rooted::exchange_for_a_link_before_its_read(&src_root, "d", &outside);
+            let open = SessionOpen {
+                initiator_role: initiator_role as i32,
+                compare_mode: ComparisonMode::SizeMtime as i32,
+                in_stream_bytes: true,
+                ..Default::default()
+            };
+            let (source_result, destination_result) = run_in_stream_session(
+                open,
+                Arc::new(FsTransferSource::new(src_root.clone())),
+                &dst_root,
+            )
+            .await;
+            source_result.unwrap_or_else(|e| panic!("{initiator_role:?}: source: {e:#}"));
+            let summary = destination_result
+                .unwrap_or_else(|e| panic!("{initiator_role:?}: destination: {e:#}"))
+                .summary;
+            assert!(
+                std::fs::symlink_metadata(src_root.join("d")).is_ok_and(|d| d.is_symlink()),
+                "{initiator_role:?}: the seam ran"
+            );
+            for name in ["d/small.txt", "d/big.bin"] {
+                if let Ok(bytes) = std::fs::read(dst_root.join(name)) {
+                    assert!(
+                        !bytes.contains(&b'S'),
+                        "{initiator_role:?}: {name}: what lies outside the source was sent"
+                    );
+                }
+            }
+            assert_eq!(
+                std::fs::read(dst_root.join("good.txt")).unwrap(),
+                b"good",
+                "{initiator_role:?}"
+            );
+            assert_eq!(summary.files_failed, 2, "{initiator_role:?}: {summary:?}");
+            assert_eq!(
+                summary.files_transferred, 1,
+                "{initiator_role:?}: {summary:?}"
+            );
+        }
+    }
+
     /// cr-r50-5, on the wire in both layouts (the source end applies the
     /// filter the open carries): only an entry the run selects fails over
     /// a time that cannot be read — an unselected `.bin` failed a run of

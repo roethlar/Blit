@@ -833,6 +833,27 @@ fn openat2_beneath(
     flags: libc::c_int,
     mode: u64,
 ) -> std::io::Result<std::os::unix::io::OwnedFd> {
+    openat2_resolving(
+        directory,
+        place,
+        flags,
+        mode,
+        libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS,
+    )
+}
+
+/// [`openat2_beneath`], the kernel's walk held to `resolve`
+/// (`RESOLVE_*`) — TREE_FIDELITY D2: a source's read refuses every link on
+/// the way and at the name too (`RESOLVE_NO_SYMLINKS`). The same seams,
+/// the same asking again of a walk a rename raced.
+#[cfg(target_os = "linux")]
+pub(crate) fn openat2_resolving(
+    directory: std::os::unix::io::RawFd,
+    place: &Path,
+    flags: libc::c_int,
+    mode: u64,
+    resolve: u64,
+) -> std::io::Result<std::os::unix::io::OwnedFd> {
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::{FromRawFd as _, OwnedFd};
     #[cfg(test)]
@@ -846,7 +867,7 @@ fn openat2_beneath(
     let mut how: libc::open_how = unsafe { std::mem::zeroed() };
     how.flags = (flags | libc::O_CLOEXEC) as u64;
     how.mode = mode;
-    how.resolve = libc::RESOLVE_BENEATH | libc::RESOLVE_NO_MAGICLINKS;
+    how.resolve = resolve;
     let mut asked_again = 0;
     loop {
         #[cfg(test)]

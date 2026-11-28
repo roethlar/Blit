@@ -92,6 +92,19 @@ pub async fn prepare_payload_with(
     source_root: PathBuf,
     hydrate: Hydrator,
 ) -> Result<PreparedPayload> {
+    let rooted = Arc::new(crate::rooted::SourceRoot::hold(source_root));
+    prepare_payload_beneath(payload, rooted, hydrate).await
+}
+
+/// [`prepare_payload_with`] for a source whose root is held
+/// (TREE_FIDELITY D2): a shard's members are read beneath it, never through
+/// a link ([`build_tar_shard_beneath`]).
+pub async fn prepare_payload_beneath(
+    payload: TransferPayload,
+    rooted: Arc<crate::rooted::SourceRoot>,
+    hydrate: Hydrator,
+) -> Result<PreparedPayload> {
+    let source_root = rooted.path().to_path_buf();
     match payload {
         TransferPayload::File(header) => {
             let hydrate_one = move |mut header: FileHeader| {
@@ -144,7 +157,7 @@ pub async fn prepare_payload_with(
                 data,
                 headers,
                 skipped: packer_skipped,
-            } = build_tar_shard(&source_root, &hydrated)?;
+            } = build_tar_shard_beneath(&rooted, &hydrated)?;
             skipped.extend(packer_skipped);
             Ok(PreparedPayload::TarShard {
                 headers,
@@ -428,7 +441,18 @@ pub struct TarShardBuild {
 /// alone: the probe is what makes the guarantee hold if the file changes
 /// between the stat and the read.
 pub fn build_tar_shard(source_root: &Path, headers: &[FileHeader]) -> Result<TarShardBuild> {
-    build_tar_shard_with(source_root, headers, &open_member_from_fs)
+    build_tar_shard_beneath(&crate::rooted::SourceRoot::hold(source_root), headers)
+}
+
+/// [`build_tar_shard`] beneath a held source root (TREE_FIDELITY D2): each
+/// member opened beneath it, never through a link ([`open_member_beneath`]).
+pub fn build_tar_shard_beneath(
+    rooted: &crate::rooted::SourceRoot,
+    headers: &[FileHeader],
+) -> Result<TarShardBuild> {
+    build_tar_shard_with(rooted.path(), headers, &|path| {
+        open_member_beneath(rooted, path)
+    })
 }
 
 /// One shard member as the packer sees it: the length the opened handle
@@ -478,6 +502,45 @@ pub fn open_member_from_fs(path: &Path) -> Result<OpenedMember, MemberOpenError>
         stage: MemberOpenStage::Open,
         error,
     })?;
+    let found = file.metadata().map_err(|error| MemberOpenError {
+        stage: MemberOpenStage::Stat,
+        error,
+    })?;
+    if !found.is_file() {
+        return Err(MemberOpenError {
+            stage: MemberOpenStage::Open,
+            error: std::io::Error::other(format!("{} is not a regular file", path.display())),
+        });
+    }
+    let len = found.len();
+    Ok(OpenedMember {
+        len,
+        reader: Box::new(file),
+    })
+}
+
+/// [`open_member_from_fs`] beneath a held source root (TREE_FIDELITY D2):
+/// `path` is the member's path, the root's own joined with its name; the
+/// member is opened by that name beneath the root, never through a link.
+pub fn open_member_beneath(
+    rooted: &crate::rooted::SourceRoot,
+    path: &Path,
+) -> Result<OpenedMember, MemberOpenError> {
+    let relative = path
+        .strip_prefix(rooted.path())
+        .map_err(|_| MemberOpenError {
+            stage: MemberOpenStage::Open,
+            error: std::io::Error::other(format!(
+                "{} lies beneath no root of this source",
+                path.display()
+            )),
+        })?;
+    let file = rooted
+        .open_to_read(relative)
+        .map_err(|error| MemberOpenError {
+            stage: MemberOpenStage::Open,
+            error,
+        })?;
     let found = file.metadata().map_err(|error| MemberOpenError {
         stage: MemberOpenStage::Stat,
         error,

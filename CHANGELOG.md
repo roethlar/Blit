@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- A source file, or a directory on the way to it, exchanged for a symbolic
+  link while a run was reading was read through the link: what the link
+  pointed to was copied under the file's name. It is not read through now;
+  that file fails (Linux and macOS).
 - `mirror` and `move` asked their question again on every attempt `--retry`
   made; with the answer piped in, the second attempt found none and
   stopped. The question is asked once.

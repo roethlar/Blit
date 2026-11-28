@@ -1598,6 +1598,10 @@ pub struct FsTransferSink {
     /// cr-ecm37-1: the destination's root as this transfer holds it, from
     /// its start: every file opened and directory made beneath it.
     within: Option<Arc<crate::copy::Within>>,
+    /// TREE_FIDELITY D2 (slice 2): a local copy's source root, held from
+    /// the start — every file it copies opened beneath it, never through a
+    /// link. `None` for a wire receive (no source root).
+    source: Option<Arc<crate::rooted::SourceRoot>>,
     config: FsSinkConfig,
     /// Contract v7 (D-F): raw name bytes noted by the session for text
     /// paths whose resume records carry only the text
@@ -1698,11 +1702,14 @@ impl FsTransferSink {
                         .named(dst_root.clone(), tail.iter().collect::<PathBuf>()),
                 )
             });
+        let source = (!src_root.as_os_str().is_empty())
+            .then(|| Arc::new(crate::rooted::SourceRoot::hold(&src_root)));
         Self {
             src_root,
             dst_root,
             canonical_dst_root,
             within,
+            source,
             config,
             byte_progress: None,
             small_file_probe: None,
@@ -2491,6 +2498,7 @@ impl TransferSink for FsTransferSink {
                 let src_root = self.src_root.clone();
                 let dst_root = self.dst_root.clone();
                 let within = self.within.clone();
+                let source = self.source.clone();
                 let config = self.config.clone();
                 let tar_probe = self
                     .small_file_probe
@@ -2505,6 +2513,7 @@ impl TransferSink for FsTransferSink {
                 let outcome = tokio::task::spawn_blocking(move || match payload {
                     PreparedPayload::File(header) => write_file_payload(
                         &src_root,
+                        source.as_deref(),
                         &dst_root,
                         within.as_deref(),
                         &header,
@@ -3078,11 +3087,15 @@ impl RecordWriter for FsRecordWriter<'_> {
 /// Copy a single file using the zero-copy cascade in `copy::file_copy`.
 fn write_file_payload(
     src_root: &Path,
+    source: Option<&crate::rooted::SourceRoot>,
     dst_root: &Path,
     within: Option<&crate::copy::Within>,
     header: &FileHeader,
     config: &FsSinkConfig,
 ) -> Result<SinkOutcome> {
+    // TREE_FIDELITY D2: the file read is the entry the walk saw — opened
+    // beneath the source root this copy holds, never through a link.
+    let read = SourceRead::of(source, header);
     // An empty relative_path means "the root itself" — the enumeration
     // root was a single file (same rule as FsTransferSource::open_file):
     // joining "" can yield a trailing-slash form the OS reads as
@@ -3090,7 +3103,7 @@ fn write_file_payload(
     // local session route (otp-11) is the first caller to send a
     // file-root File payload through here.
     if header.relative_path.is_empty() {
-        return match copy_root_file_payload(src_root, dst_root, header, config) {
+        return match copy_root_file_payload(src_root, &read, dst_root, header, config) {
             Ok(outcome) => Ok(outcome),
             Err(failed) => failed_write_outcome(dst_root, "", failed),
         };
@@ -3129,7 +3142,7 @@ fn write_file_payload(
     // Past the containment check every remaining failure — this file's
     // own parent mkdir, the source read, the copy, its named streams and
     // its attributes — belongs to exactly this file.
-    match copy_resolved_file_payload(&src, &dst, header, config, within) {
+    match copy_resolved_file_payload(&src, &read, &dst, header, config, within) {
         Ok(outcome) => Ok(outcome),
         Err(failed) if is_unrepresentable_name_failure(&failed.error) => Ok(SinkOutcome::failed(
             &header.relative_path,
@@ -3155,11 +3168,36 @@ fn is_unrepresentable_name_failure(error: &eyre::Report) -> bool {
 /// root cannot escape itself.
 fn copy_root_file_payload(
     src_root: &Path,
+    read: &SourceRead<'_>,
     dst_root: &Path,
     header: &FileHeader,
     config: &FsSinkConfig,
 ) -> std::result::Result<SinkOutcome, FailedWrite> {
-    copy_resolved_file_payload(src_root, dst_root, header, config, None)
+    copy_resolved_file_payload(src_root, read, dst_root, header, config, None)
+}
+
+/// TREE_FIDELITY D2: how a local copy opens the file it reads — beneath the
+/// source root it holds, never through a link; by its path only where no
+/// root is held (a sink made with no source root).
+struct SourceRead<'a> {
+    source: Option<&'a crate::rooted::SourceRoot>,
+    relative: PathBuf,
+}
+
+impl<'a> SourceRead<'a> {
+    fn of(source: Option<&'a crate::rooted::SourceRoot>, header: &FileHeader) -> Self {
+        Self {
+            source,
+            relative: crate::rooted::SourceRoot::relative_of(header),
+        }
+    }
+
+    fn open(&self, src: &Path) -> std::io::Result<std::fs::File> {
+        match self.source {
+            Some(source) => source.open_regular(&self.relative),
+            None => crate::copy::open_regular(src),
+        }
+    }
 }
 
 /// Test seam (ssc-4, A12): runs after the local copy opened its source
@@ -4560,6 +4598,7 @@ fn run_metadata_tail_fault_hook(_dst: &Path) -> Result<()> {
 /// carrier's; a size that drifted is reported and the partial removed.
 fn copy_resolved_file_payload(
     src: &Path,
+    read: &SourceRead<'_>,
     dst: &Path,
     header: &FileHeader,
     config: &FsSinkConfig,
@@ -4574,8 +4613,9 @@ fn copy_resolved_file_payload(
     }
 
     // cr-ecm32-3: without waiting, and only a regular file.
-    let mut src_file =
-        crate::copy::open_regular(src).map_err(|e| eyre!("source: cannot open: {e}"))?;
+    let mut src_file = read
+        .open(src)
+        .map_err(|e| eyre!("source: cannot open: {e}"))?;
     let src_meta = src_file
         .metadata()
         .map_err(|e| eyre!("source: cannot stat: {e}"))?;
@@ -6266,7 +6306,7 @@ mod tests {
         std::fs::write(&src, b"root payload").unwrap();
         let header = make_file_header("", b"root payload".len() as u64);
         let outcome =
-            write_file_payload(&src, &dst, None, &header, &FsSinkConfig::default()).unwrap();
+            write_file_payload(&src, None, &dst, None, &header, &FsSinkConfig::default()).unwrap();
         assert_eq!(outcome.files_written, 1);
         assert_eq!(std::fs::read(&dst).unwrap(), b"root payload");
     }
