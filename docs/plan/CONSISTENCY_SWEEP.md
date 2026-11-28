@@ -300,6 +300,15 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
 | C46 | `du`, `ls`, `find`, `completions`, `list-modules` for a daemon that is not there | a numbered report of several lines with a source location; `rm` and `df` one line (C27) |
 | C47 | a move's `left_at_source` | a kind on this machine and on a push; the daemon's words only on a pull and between daemons (a wire field, with the next raise that touches a move) |
 
+### Met while round three's small fixes were made (2026-11-28)
+
+| # | What | Becomes |
+|---|---|---|
+| F44 | a connection lost while blit is sending, at the start of a transfer, is not retried | `send-side-close-no-kind`, MEDIUM, admitted |
+| F45 | two processes trimming the performance history at once can tear it | `perf-history-shared-temp-name`, LOW, admitted (read) |
+| F41 | (above) a connection cut in the middle of a message | measured again: no structured fact at any layer — the batch's twelfth question |
+| C48 | a `--detach`ed daemon-to-daemon transfer whose connection to the destination is lost | not tried again, on purpose: the destination may be running it |
+
 ## Still to sweep
 
 The second pass is made (Intake 3). Owed before the sweep is called made: Windows and macOS, where a host answers; progress output and the question on a real terminal; `jobs cancel` of a transfer still running; IPv6 daemons.
@@ -319,6 +328,7 @@ In plain words, each with what the program does today and a recommendation. What
 9. **What `-v` shows.** Through a daemon it lists every file; between two local folders it lists none; daemon to daemon almost nothing. *Recommended: list the files on every route.*
 10. **A `move` whose source is the folder you are standing in.** Typed as `.`, the folder is kept, emptied. Typed by its full path or through `..`, it is removed, as `rm -r` would. *Recommended: keep `rm`'s behaviour and say it in the manual.*
 11. **One report for every route.** The closing lines and the `--json` names differ by route (bytes are `total_bytes` locally and `bytes_transferred` through a daemon; a `mirror` through a daemon calls itself `push`; "nothing to do" reads four ways; a dry run says "Copied: 3 file(s)" for files it did not copy). You asked for one way; this changes names that scripts may read. Go ahead before 1.0? *Recommended: yes — one set of names, "would copy" for a dry run.*
+12. **A connection cut in the middle of a message.** `--retry` runs a transfer again after a lost connection — but not when the connection was cut in the middle of a message: the network libraries then report an error of no kind, and only its wording says what happened, which blit does not decide from. Cut between two messages, the same loss is retried. Three ways: retry on any no-kind network error from that layer (wider than this case); have blit watch its own connections for it (exact, more code); or leave it and say so in the manual. *Recommended: the first.*
 
 Said, not asked — each follows from a rule you have already given: `copy link dst/` will carry the link itself; a FAT destination has the files whose times it rounded copied again each run (`--size-only` avoids it); on macOS a local `--resume` within one volume stays slower than starting over; `check A B` will read its two paths exactly as `copy A B` does; a command whose output is closed will end quietly, as the system's tools do; `df -h -k` will follow the last option given, as the system's does; the question before a deletion will go to the screen, not into the output.
 
