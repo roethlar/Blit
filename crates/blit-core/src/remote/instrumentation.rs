@@ -18,7 +18,7 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 /// CLI-installed diagnostics counter file path. Set once at startup
@@ -53,8 +53,18 @@ fn record(event: &str, value: u64) {
     let Some(path) = COUNTER_PATH.get() else {
         return;
     };
+    append_counter(path, event, value);
+}
+
+/// One `<event> <value>` line appended to the counter file at `path`, in
+/// ONE write of the whole line with its newline (perf-history-append-two-
+/// writes: `writeln!` wrote the event, the space, the value and the newline
+/// apart, and the data plane's streams record at once, with no lock between
+/// them — one line could take another's pieces). What one appending write
+/// promises: `perf_history::append_record_line`.
+fn append_counter(path: &Path, event: &str, value: u64) {
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{event} {value}");
+        let _ = file.write_all(format!("{event} {value}\n").as_bytes());
     }
 }
 
@@ -81,5 +91,55 @@ pub fn record_transfer_retry(attempt: u64) {
 pub(crate) fn record_cli_data_plane_outbound_bytes(bytes: u64) {
     if bytes > 0 {
         record("cli_data_plane_outbound_bytes", bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// perf-history-append-two-writes: the data plane's streams record at
+    /// once. Eight writers on handles of their own, thousands of lines each:
+    /// afterwards every line is one writer's whole `<event> <value>`, and
+    /// none is lost. Through `writeln!` the event, the space, the value and
+    /// the newline went out apart, and the pieces of two lines mixed.
+    #[test]
+    fn counters_at_once_never_tear_a_line() {
+        const WRITERS: usize = 8;
+        const LINES: usize = 4000;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("counters");
+        std::thread::scope(|scope| {
+            for w in 0..WRITERS {
+                let path = &path;
+                scope.spawn(move || {
+                    let event = format!("writer_{w}");
+                    for value in 0..LINES {
+                        append_counter(path, &event, value as u64);
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut seen = vec![vec![false; LINES]; WRITERS];
+        let mut torn = Vec::new();
+        for line in text.lines() {
+            let parsed = line.split_once(' ').and_then(|(event, value)| {
+                let writer = event.strip_prefix("writer_")?.parse::<usize>().ok()?;
+                Some((writer, value.parse::<usize>().ok()?))
+            });
+            match parsed {
+                Some((w, v)) if w < WRITERS && v < LINES && !seen[w][v] => seen[w][v] = true,
+                _ => torn.push(line),
+            }
+        }
+        assert!(
+            torn.is_empty(),
+            "{} lines are not one whole line, the first: {:?}",
+            torn.len(),
+            torn[0]
+        );
+        let lost = seen.iter().flatten().filter(|seen| !**seen).count();
+        assert_eq!(lost, 0, "lines lost");
     }
 }

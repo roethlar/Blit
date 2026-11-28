@@ -672,7 +672,8 @@ holding one entry.
 
 ### Fixes
 
-- Two commands trimming the performance history at once could tear it.
+- Two commands trimming the performance history at once could tear it, and
+  two finishing at once could tear each other's records.
 - `--retry` did not run a transfer again when the connection was closed
   while blit was still sending — at the very start of a push or a pull.
   It does now.

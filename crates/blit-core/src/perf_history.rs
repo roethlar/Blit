@@ -341,12 +341,54 @@ impl PerformanceRecord {
 /// so concurrent session completions (the daemon spawns served
 /// transfers independently) cannot interleave an append with a
 /// rotation and lose a record. Across processes nothing is locked: an
-/// append is an O_APPEND write, each rewrite is staged in a file of its
-/// own and renamed into place whole (perf-history-shared-temp-name), and
-/// a rotation is skipped when it sees the file grow while it trimmed. An
+/// append is one appending write ([`append_record_line`]), each rewrite
+/// is staged in a file of its own and renamed into place whole
+/// (perf-history-shared-temp-name), and a rotation is skipped when it
+/// sees the file grow while it trimmed. An
 /// append another process makes after that check, or into the file the
 /// rename has just replaced, is lost with it.
 static WRITER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Append `record` to the history at `path` as one line, in ONE write of
+/// the whole line with its newline, on a handle opened for appending.
+///
+/// perf-history-append-two-writes: the record went out as `writeln!` — the
+/// line, then its newline, two writes — and nothing serialises the writes
+/// of two processes (two `blit` commands sharing the user's store): another
+/// record landed between a line and its newline, and the two came out as
+/// one line no reader can parse, both records lost, and an empty line.
+///
+/// What one write promises, and what it does not:
+/// - Appending positions every write at the end of the file, whoever else
+///   appends (the standard library's own guarantee for `append`).
+/// - On Linux (`O_APPEND`) one `write(2)` of a record this small to a
+///   local file goes in whole, and another appending writer's bytes land
+///   before it or after it, never inside it: the kernel writes it at the
+///   end under the file's own lock. Measured on tmpfs and Btrfs by
+///   `appenders_at_once_never_tear_a_record` below. macOS takes the same
+///   `O_APPEND` path; it is not run here.
+/// - On Windows the standard library opens an appending handle with
+///   `FILE_APPEND_DATA` and without `FILE_WRITE_DATA`, and writes with no
+///   offset (`NtWriteFile`); that writes go to the end of the file, one
+///   after another, is the system's documented behaviour, not something run
+///   here.
+/// - Nowhere is the whole line promised to go in one write: a full disk, or
+///   a file system that takes less, writes part, and `write_all` writes the
+///   rest after it, where another writer may come between. A network file
+///   system may not keep appends from two machines apart at all. A reader
+///   passes over a line that is not a whole record
+///   ([`read_records_from_path`]).
+fn append_record_line(path: &Path, record: &PerformanceRecord) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("failed to open performance history file {}", path.display()))?;
+    let mut line = serde_json::to_string(record).context("serialize performance record")?;
+    line.push('\n');
+    file.write_all(line.as_bytes())
+        .context("write performance record")
+}
 
 /// One performance-history store rooted at a directory (ph-1).
 ///
@@ -435,19 +477,7 @@ impl HistoryStore {
         }
 
         let _writer = WRITER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .with_context(|| {
-                format!("failed to open performance history file {}", path.display())
-            })?;
-
-        let line = serde_json::to_string(record).context("serialize performance record")?;
-        writeln!(file, "{line}").context("write performance record")?;
-        drop(file);
-
+        append_record_line(&path, record)?;
         enforce_size_cap(&path, DEFAULT_MAX_BYTES)?;
         Ok(())
     }
@@ -1595,6 +1625,78 @@ mod tests {
             !history_len_unchanged(&path, observed),
             "an append while trimming must abort rotation"
         );
+    }
+
+    /// perf-history-append-two-writes: many appenders at once on handles of
+    /// their own, as two `blit` commands sharing the user's store are —
+    /// threads stand in for them here, for none takes this process's lock.
+    /// Thousands of records each: afterwards every line is one whole record,
+    /// and none is lost. Through `writeln!` the line and its newline went out
+    /// apart: another record landed between them, the two came out as one
+    /// line no reader can parse, and an empty line followed.
+    #[test]
+    fn appenders_at_once_never_tear_a_record() {
+        const WRITERS: usize = 8;
+        const RECORDS: usize = 2000;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("perf_local.jsonl");
+        std::thread::scope(|scope| {
+            for w in 0..WRITERS {
+                let path = &path;
+                scope.spawn(move || {
+                    for i in 0..RECORDS {
+                        append_record_line(path, &sample_record(w * 100_000 + i)).expect("append");
+                    }
+                });
+            }
+        });
+        let text = fs::read_to_string(&path).expect("read back");
+        let mut appended = Vec::new();
+        let mut torn = Vec::new();
+        for line in text.lines() {
+            match serde_json::from_str::<PerformanceRecord>(line) {
+                Ok(record) => appended.push(record.file_count),
+                Err(_) => torn.push(line),
+            }
+        }
+        assert!(
+            torn.is_empty(),
+            "{} lines are not one whole record, the first: {:?}",
+            torn.len(),
+            torn[0]
+        );
+        appended.sort_unstable();
+        let every: Vec<usize> = (0..WRITERS)
+            .flat_map(|w| (0..RECORDS).map(move |i| w * 100_000 + i))
+            .collect();
+        assert_eq!(appended, every, "every record is there, once");
+    }
+
+    /// perf-history-append-two-writes: a line that is not a whole record —
+    /// two records run together into one, as the two-write append left them,
+    /// or the start of one, as a writer stopped in mid-write leaves it at the
+    /// end — is passed over, and every whole record around it is read.
+    #[test]
+    fn a_line_that_is_not_a_whole_record_is_passed_over() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("perf_local.jsonl");
+        let line = |n: usize| serde_json::to_string(&sample_record(n)).expect("serialize");
+        let cut = line(5);
+        let text = format!(
+            "{}\n{}{}\n\n{}\n{}",
+            line(1),
+            line(2),
+            line(3),
+            line(4),
+            &cut[..cut.len() / 2]
+        );
+        fs::write(&path, text).expect("write");
+        let read: Vec<usize> = read_records_from_path(&path, 0)
+            .expect("read")
+            .iter()
+            .map(|record| record.file_count)
+            .collect();
+        assert_eq!(read, [1, 4]);
     }
 
     /// The names in `dir`, sorted.

@@ -320,7 +320,7 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
 | F47 | the walk at the source goes by path: a directory exchanged for a link while it is walked can list an outside tree's names and sizes (their bytes are refused by the rooted read) | the rest of `TREE_FIDELITY` slice 2 |
 | F48 | a run with a clash ends "re-run the same command to converge", which never settles a clash; a retry that sends nothing says "Source is empty" | `clash-rerun-words` and `tr-t2f`, fixed 2026-11-28 |
 | F49 | the whole summary message with every bounded list full came to 3.89 MiB of the 4 MiB a message may be, unguarded | `tr-t2e`, fixed 2026-11-28: guarded with 512 KiB to spare |
-| F50 | records appended to the performance history by two commands at once tear each other (a record is written in two writes) | `perf-history-append-two-writes`, LOW, admitted |
+| F50 | records appended to the performance history by two commands at once tear each other (a record is written in two writes) | `perf-history-append-two-writes`, LOW, fixed 2026-11-28 |
 | C52 | a performance record written at the instant another command trims the history can be lost (22 in 20,000 on Btrfs, measured) | said, not asked: left so — a lock between commands is more machinery than a record that only tunes the planner is worth |
 
 ## Still to sweep
