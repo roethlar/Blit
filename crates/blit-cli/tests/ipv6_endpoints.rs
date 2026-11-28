@@ -263,3 +263,144 @@ fn a_daemon_to_daemon_transfer_reaches_a_link_local_source_by_its_interface() {
         "the transfer rode the data plane, dialled at the source's link-local address: {report}"
     );
 }
+
+/// A daemon of this test's, started with `--bind BIND --port PORT` and the
+/// configuration `config` (written beside it), serving `module` as `test`;
+/// waits until something answers at `reach`. Its standard error is kept,
+/// to say why when it does not start.
+fn start_daemon(
+    work: &std::path::Path,
+    name: &str,
+    bind: &str,
+    port: u16,
+    config: &str,
+    reach: std::net::SocketAddr,
+) -> Daemon {
+    ensure_daemon_built();
+    let path = work.join(format!("{name}.toml"));
+    fs::write(&path, config).unwrap();
+    let mut daemon = Daemon(
+        Command::new(daemon_bin())
+            .arg("--config")
+            .arg(&path)
+            .args(["--bind", bind, "--port", &port.to_string()])
+            .env("STATE_DIRECTORY", work.join(format!("{name}-state")))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the daemon"),
+    );
+    let started = Instant::now();
+    while TcpStream::connect(reach).is_err() {
+        if let Some(status) = daemon.0.try_wait().unwrap() {
+            let mut said = String::new();
+            use std::io::Read as _;
+            daemon
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut said)
+                .ok();
+            panic!("the daemon did not start on {reach} ({status}):\n{said}");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "no daemon on {reach}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    daemon
+}
+
+/// A port nothing on `[::1]` listens on now — or `None`, said, where this
+/// machine has no IPv6 loopback.
+fn free_ipv6_loopback_port() -> Option<u16> {
+    let Ok(probe) = TcpListener::bind("[::1]:0") else {
+        eprintln!("SKIPPED: no IPv6 loopback here");
+        return None;
+    };
+    Some(probe.local_addr().unwrap().port())
+}
+
+/// ipv6-unbracketed-misread: through the real binary, an IPv6 address
+/// written without its brackets is refused before anything is dialled, in
+/// words that say to write it in brackets — the forms that reached a daemon
+/// by luck too, their last group read as the port: `::1:PORT` listed this
+/// daemon's modules and `::1:PORT:/test/in/` wrote into it. Nothing lands.
+/// Written in brackets, the same daemon answers.
+#[test]
+fn an_ipv6_address_without_brackets_is_refused_before_anything_is_dialled() {
+    let Some(port) = free_ipv6_loopback_port() else {
+        return;
+    };
+    let work = tempfile::tempdir().unwrap();
+    let module = work.path().join("module");
+    fs::create_dir_all(&module).unwrap();
+    let config = format!(
+        "[daemon]\nno_mdns = true\n\n[[module]]\nname = \"test\"\npath = {:?}\n",
+        module.display().to_string()
+    );
+    let _daemon = start_daemon(
+        work.path(),
+        "d",
+        "::1",
+        port,
+        &config,
+        (std::net::Ipv6Addr::LOCALHOST, port).into(),
+    );
+    let src = work.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("f"), b"by luck").unwrap();
+
+    let refused = |words: &[String]| {
+        let mut cmd = cli_command();
+        cmd.args(words);
+        let output = run_with_timeout(cmd, Duration::from_secs(60));
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{words:?} ran: {output:?}");
+        assert!(
+            said.contains("is written in brackets: [::1]:/module/path, [::1]:PORT:/module/path"),
+            "{words:?}: {said}"
+        );
+        assert!(!said.contains("connecting to"), "{words:?} dialled: {said}");
+    };
+    let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    refused(&words(&["list-modules", &format!("::1:{port}")]));
+    refused(&words(&["list-modules", "::1"]));
+    refused(&words(&["jobs", "list", &format!("::1:{port}")]));
+    refused(&words(&["ls", &format!("::1:{port}:/test/")]));
+    refused(&words(&[
+        "copy",
+        "--retries",
+        "0",
+        &format!("{}/", src.display()),
+        &format!("::1:{port}:/test/in/"),
+    ]));
+    refused(&words(&[
+        "copy",
+        "--retries",
+        "0",
+        &format!("{}/", src.display()),
+        "::1:/test/in/",
+    ]));
+    assert!(!module.join("in").exists(), "something landed");
+
+    // `HOST:PORT:` with nothing after it: refused for what is missing.
+    let mut cmd = cli_command();
+    cmd.args(["list-modules", &format!("[::1]:{port}:")]);
+    let output = run_with_timeout(cmd, Duration::from_secs(60));
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(
+        said.contains(&format!("'[::1]:{port}:' has nothing after its last ':'")),
+        "{said}"
+    );
+
+    // In brackets, the same daemon answers.
+    let mut cmd = cli_command();
+    cmd.args(["list-modules", &format!("[::1]:{port}")]);
+    let output = run_with_timeout(cmd, Duration::from_secs(60));
+    assert!(output.status.success(), "{output:?}");
+}

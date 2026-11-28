@@ -40,6 +40,56 @@ impl std::fmt::Display for NotRemote {
 
 impl std::error::Error for NotRemote {}
 
+/// Why the daemon's part of an operand — what stands before its path, or
+/// the whole of a bare host — names no address (ipv6-unbracketed-misread).
+/// Carried as a type, so a caller tells the cases apart by it and never by
+/// the error's words (D-2026-11-24-1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressRefusal {
+    /// The host holds a `:` that is not the one before its port: an IPv6
+    /// address written without its brackets. Which of its groups is a port
+    /// nobody can tell (`fd00::1:2`), so no address is ever taken from it.
+    Unbracketed {
+        /// The daemon's part, as typed.
+        typed: String,
+        /// What follows its last `:` is nothing or a port number: the
+        /// text has the shape of `HOST:PORT` or `HOST:`, a daemon's
+        /// address. A bare word of any other shape (`a:b:c`) is a local
+        /// name to a transfer, as it was before an address with brackets
+        /// was required.
+        ends_like_an_address: bool,
+    },
+    /// `HOST:PORT:` — a port, then a `:` with nothing after it.
+    NothingAfterPort {
+        /// The daemon's part, as typed.
+        typed: String,
+    },
+}
+
+impl std::fmt::Display for AddressRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unbracketed { typed, .. } => write!(
+                f,
+                "'{typed}': a host with a ':' in it is an IPv6 address, and an IPv6 \
+                 address is written in brackets: [::1]:/module/path, \
+                 [::1]:PORT:/module/path"
+            ),
+            Self::NothingAfterPort { typed } => {
+                let daemon = typed.strip_suffix(':').unwrap_or(typed);
+                write!(
+                    f,
+                    "'{typed}' has nothing after its last ':': a module is written \
+                     {daemon}:/module/path, the default root {daemon}://path, and the \
+                     daemon alone {daemon}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for AddressRefusal {}
+
 /// Parsed representation of a canonical remote endpoint.
 #[derive(Debug, Clone)]
 pub struct RemoteEndpoint {
@@ -77,7 +127,7 @@ impl RemoteEndpoint {
             // Root export (server://path)
             let host_port = &trimmed[..idx];
             let remainder = &trimmed[idx + 3..];
-            let (host, port) = parse_host_port(host_port)?;
+            let (host, port) = parse_host_port(host_port, Before::Path)?;
             let rel = normalize_relative_path_buf(remainder);
             return Ok(Self {
                 host,
@@ -90,7 +140,7 @@ impl RemoteEndpoint {
             // Module export (server:/module/...)
             let host_port = &trimmed[..idx];
             let remainder = &trimmed[idx + 2..];
-            let (host, port) = parse_host_port(host_port)?;
+            let (host, port) = parse_host_port(host_port, Before::Path)?;
 
             let slash_idx = remainder.find('/').ok_or_else(|| {
                 eyre!(
@@ -116,7 +166,7 @@ impl RemoteEndpoint {
         }
 
         // Discovery (server or server:port)
-        let (host, port) = parse_host_port(trimmed.trim_end())?;
+        let (host, port) = parse_host_port(trimmed.trim_end(), Before::Nothing)?;
         Ok(Self {
             host,
             port,
@@ -262,7 +312,13 @@ pub fn host_of(addr: std::net::SocketAddr) -> String {
     }
 }
 
-fn parse_host_port(authority: &str) -> Result<(String, u16)> {
+/// The daemon's part of an operand — `HOST`, `HOST:PORT`, `[IPV6]`,
+/// `[IPV6]:PORT`, each with a `:` after it or not — as a host and a port.
+/// ipv6-unbracketed-misread: the ONE reading of it, for every command that
+/// takes a daemon. A host holds no `:` unless it is in brackets: the text
+/// was split at its last `:`, so `::1` was the host `:` at port 1, and
+/// `fd00::1:2` the address `fd00::1` at port 2 — addresses nobody typed.
+fn parse_host_port(authority: &str, before: Before) -> Result<(String, u16)> {
     if authority.is_empty() {
         bail!("remote location missing host");
     }
@@ -275,7 +331,7 @@ fn parse_host_port(authority: &str) -> Result<(String, u16)> {
         let host = &stripped[..closing];
         let remainder = &stripped[closing + 1..];
         let port = if let Some(port_str) = remainder.strip_prefix(':') {
-            parse_port(port_str)?
+            parse_port(authority, port_str, before)?
         } else if remainder.is_empty() {
             RemoteEndpoint::DEFAULT_PORT
         } else {
@@ -284,22 +340,66 @@ fn parse_host_port(authority: &str) -> Result<(String, u16)> {
         return Ok((host.to_string(), port));
     }
 
-    if let Some((host, port)) = authority.rsplit_once(':') {
-        if host.is_empty() {
-            bail!("remote location missing host before ':'");
+    match authority.split_once(':') {
+        None => Ok((authority.to_string(), RemoteEndpoint::DEFAULT_PORT)),
+        Some((host, port)) if !port.contains(':') => {
+            if host.is_empty() {
+                bail!("remote location missing host before ':'");
+            }
+            Ok((host.to_string(), parse_port(authority, port, before)?))
         }
-        Ok((host.to_string(), parse_port(port)?))
-    } else {
-        Ok((authority.to_string(), RemoteEndpoint::DEFAULT_PORT))
+        Some(_) => Err(many_colons(authority, before).into()),
     }
 }
 
-fn parse_port(raw: &str) -> Result<u16> {
+/// What follows the daemon's part of an operand.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Before {
+    /// `:/MODULE/…` or `://PATH`: the daemon's part ends at that `:`.
+    Path,
+    /// Nothing: the operand is the daemon's part alone.
+    Nothing,
+}
+
+/// A port as typed after a host's `:` — nothing there is the default port.
+/// A port with a `:` and nothing after it (`[::1]:9031:`) is refused for
+/// what is missing: the port is right.
+fn parse_port(authority: &str, raw: &str, before: Before) -> Result<u16> {
     if raw.is_empty() {
         return Ok(RemoteEndpoint::DEFAULT_PORT);
     }
+    if before == Before::Nothing
+        && raw
+            .strip_suffix(':')
+            .is_some_and(|port| port.parse::<u16>().is_ok())
+    {
+        return Err(AddressRefusal::NothingAfterPort {
+            typed: authority.to_string(),
+        }
+        .into());
+    }
     raw.parse::<u16>()
         .map_err(|_| eyre!("invalid port '{}'", raw))
+}
+
+/// A daemon's part with two or more `:` outside brackets: `HOST:PORT:`
+/// with nothing after it, or else an IPv6 address without its brackets.
+fn many_colons(authority: &str, before: Before) -> AddressRefusal {
+    let typed = authority.to_string();
+    if let Some((host, port)) = authority
+        .strip_suffix(':')
+        .filter(|_| before == Before::Nothing)
+        .and_then(|daemon| daemon.split_once(':'))
+    {
+        if !host.is_empty() && !port.contains(':') && port.parse::<u16>().is_ok() {
+            return AddressRefusal::NothingAfterPort { typed };
+        }
+    }
+    let last = authority.rsplit(':').next().unwrap_or_default();
+    AddressRefusal::Unbracketed {
+        typed,
+        ends_like_an_address: last.is_empty() || last.parse::<u16>().is_ok(),
+    }
 }
 
 fn normalize_relative_path_buf(raw: &str) -> PathBuf {
@@ -522,6 +622,92 @@ mod tests {
                 assert!(rel_path.as_os_str().is_empty());
             }
             _ => panic!("expected module path"),
+        }
+    }
+
+    /// ipv6-unbracketed-misread: a host holds no `:` outside brackets. One
+    /// that does is refused for it, by its type, wherever the daemon's part
+    /// stands — before a path, or alone — and no address is made up from it:
+    /// `::1` was the host `:` at port 1, `::1:47601` the address `::1` at
+    /// port 47601 by luck, `fd00::1:2` the address `fd00::1` at port 2.
+    /// `HOST:PORT:` with nothing after it is refused for what is missing.
+    #[test]
+    fn a_host_with_a_colon_outside_brackets_is_never_read_as_an_address() {
+        let refusal = |raw: &str| match RemoteEndpoint::parse(raw) {
+            Ok(read) => panic!("{raw:?} was read as {read:?}"),
+            Err(error) => error
+                .downcast::<AddressRefusal>()
+                .unwrap_or_else(|other| panic!("{raw:?}: {other:#}")),
+        };
+        for raw in [
+            "::1",
+            "::1:9031",
+            "::",
+            "fd00::1:2",
+            "2001:db8::1",
+            "a:b:",
+            "::1:/m/p/",
+            "::1:47601:/m/p/",
+            "fd00::1:2:/m/",
+            "fe80::1%eth0:/m/",
+            "::1:47601://x",
+            // A stray `:` before the path is no `HOST:PORT:`.
+            "host:47601::/m/",
+        ] {
+            assert!(
+                matches!(refusal(raw), AddressRefusal::Unbracketed { .. }),
+                "{raw:?}"
+            );
+        }
+        for (raw, typed) in [
+            ("[::1]:47601:", "[::1]:47601:"),
+            ("localhost:47601:", "localhost:47601:"),
+            ("  srv:9031:  ", "srv:9031:"),
+        ] {
+            assert_eq!(
+                refusal(raw),
+                AddressRefusal::NothingAfterPort {
+                    typed: typed.into()
+                },
+                "{raw:?}"
+            );
+        }
+        // Whether what follows the last `:` reads as a port: the shape of
+        // a daemon's address, or of no address at all.
+        for (raw, like) in [
+            ("::1", true),
+            ("::1:9031", true),
+            ("a:b:", true),
+            ("a:b:c", false),
+            ("fe80::1%eth0", false),
+            ("2001:db8::abcd", false),
+        ] {
+            assert_eq!(
+                refusal(raw),
+                AddressRefusal::Unbracketed {
+                    typed: raw.into(),
+                    ends_like_an_address: like
+                },
+                "{raw:?}"
+            );
+        }
+        // The forms an address is written in are read as before.
+        for (raw, host, port) in [
+            ("[::1]", "::1", 9031),
+            ("[::1]:", "::1", 9031),
+            ("[::1]:47601", "::1", 47601),
+            ("[::1]:47601:/m/", "::1", 47601),
+            ("[::1]:/m/", "::1", 9031),
+            ("[fe80::1%eth0]:47601:/m/", "fe80::1%eth0", 47601),
+            ("[fe80::1%2]://x", "fe80::1%2", 9031),
+            ("host", "host", 9031),
+            ("host:", "host", 9031),
+            ("host:47601", "host", 47601),
+            ("host:47601:/m/x", "host", 47601),
+            ("10.0.0.1:47601://x", "10.0.0.1", 47601),
+        ] {
+            let read = RemoteEndpoint::parse(raw).unwrap_or_else(|e| panic!("{raw:?}: {e:#}"));
+            assert_eq!((read.host.as_str(), read.port), (host, port), "{raw:?}");
         }
     }
 

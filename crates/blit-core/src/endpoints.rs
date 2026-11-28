@@ -80,11 +80,25 @@ pub fn parse_transfer_endpoint(input: &str) -> Result<Endpoint> {
             ) {
                 return Err(err);
             }
+            // ipv6-unbracketed-misread: a word shaped like a daemon's
+            // address (`::1`, `::1:9031`, `HOST:PORT:`) whose host holds a
+            // `:` is refused, whatever follows it — it was read as an
+            // address nobody typed. A bare word of any other shape with
+            // colons in it (`a:b:c`) stays the local name it always was.
+            let address = err.downcast_ref::<crate::remote::endpoint::AddressRefusal>();
+            let refused_address = matches!(
+                address,
+                Some(crate::remote::endpoint::AddressRefusal::NothingAfterPort { .. })
+                    | Some(crate::remote::endpoint::AddressRefusal::Unbracketed {
+                        ends_like_an_address: true,
+                        ..
+                    })
+            );
             // Anything that looks like a remote URI (scheme or
             // `host:/path`) must parse as remote; treating a typo'd
             // remote as a local path silently was a long-standing
             // footgun.
-            if input.contains("://") || input.contains(":/") {
+            if refused_address || input.contains("://") || input.contains(":/") {
                 Err(err)
             } else {
                 if let Some(msg) = remote_shaped_local_warning(input) {
@@ -288,6 +302,66 @@ mod tests {
                 Ok(Endpoint::Local(p)) => assert_eq!(p, PathBuf::from(input)),
                 other => panic!("{input:?}: expected Local, got {other:?}"),
             }
+        }
+    }
+
+    /// ipv6-unbracketed-misread: a word shaped like a daemon's address whose
+    /// host holds a `:` is refused as a source or a destination — no
+    /// address is made up from it, and it is not taken for a local name
+    /// either: as one, `::1` would quietly be a folder called `::1`. A local
+    /// name with colons in it, of any other shape, is read as it was.
+    #[test]
+    fn an_unbracketed_ipv6_daemon_is_refused_and_a_local_name_stays_local() {
+        use crate::remote::endpoint::AddressRefusal;
+        for local in [
+            "C:\\data",
+            "C:/data",
+            "D:/",
+            "\\\\server\\share",
+            "a:b",
+            "notes:v2",
+            "a:b:c",
+            "2001:db8::abcd",
+            "fe80::1%eth0",
+            "dir/file:12",
+            "dir/::1:9031",
+            "./::1",
+            "./::1:9031",
+            "/abs/::1",
+        ] {
+            match parse_transfer_endpoint(local) {
+                Ok(Endpoint::Local(path)) => assert_eq!(path, PathBuf::from(local)),
+                other => panic!("{local:?}: expected a local path, got {other:?}"),
+            }
+        }
+        for refused in [
+            "::1",
+            "::1:9031",
+            "::",
+            "fd00::1:2",
+            "12:30:45",
+            "a:b:",
+            "localhost:9031:",
+            "[::1]:9031:",
+            "::1:/m/",
+            "::1:9031:/m/x",
+            "fd00::1:2:/m/",
+            "fe80::1%eth0:/m/",
+        ] {
+            match parse_transfer_endpoint(refused) {
+                Err(error) => assert!(
+                    error.downcast_ref::<AddressRefusal>().is_some(),
+                    "{refused:?}: {error:#}"
+                ),
+                Ok(other) => panic!("{refused:?}: read as {other:?}"),
+            }
+        }
+        for remote in ["[::1]", "[::1]:", "[::1]:9031:/m/", "host:/m/", "host:"] {
+            assert!(
+                matches!(parse_transfer_endpoint(remote), Ok(Endpoint::Remote(_))),
+                "{remote:?}: {:?}",
+                parse_transfer_endpoint(remote)
+            );
         }
     }
 

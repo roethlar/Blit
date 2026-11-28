@@ -80,8 +80,15 @@ The rules behind the table:
   The refusal says so when a file or folder of that name is here.
 - `HOST:/MODULE` without the `/` after the module is refused: write
   `HOST:/MODULE/`.
+- A HOST holds no `:` outside brackets. An IPv6 address written without
+  them (`::1:/m/`, `::1:9031:/m/`), or a bare word shaped like one (`::1`,
+  `::1:9031`), is refused before anything is dialled: which part would be
+  the port cannot be told. A bare word of any other shape with colons in
+  it (`a:b:c`) is a local path.
 - A bare HOST, or `HOST:`, names no module and is refused as a source or a
-  destination.
+  destination. `HOST:PORT:` with nothing after it is refused for what it
+  does not name: write `HOST:PORT` for the daemon, `HOST:PORT:/MODULE/`
+  for a module.
 - A remote path uses `/`. `HOST:\module\path` is refused.
 - `HOST:PORT//path` (two slashes, no colon) is a local path. `blit` warns
   that it looks like a daemon address; `HOST:PORT://path` is the root form.

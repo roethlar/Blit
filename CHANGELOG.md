@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- An IPv6 address typed without brackets (`::1:/m/`) was read as some
+  other host and port, and dialled. It is refused, in words that say to
+  write it in brackets.
 - Of two files whose names are not valid UTF-8 and show as the same text,
   one was copied and the other refused as a duplicate. A file is now known
   by its exact name through the whole transfer: both are copied, and one
