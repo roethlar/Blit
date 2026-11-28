@@ -796,6 +796,8 @@ Under a saved job that has a note, the note, on a line of its own after
 `note:`; a line break, a tab, or any other character that would move the
 line or the text around it is shown as `\n`, `\t` or `\u{…}`. `--json`
 gives each saved job's note exactly, as `note` (`null` when it has none).
+A job's source, destination and name, and each line of `blit jobs log`,
+are shown the same way.
 With HOST: the daemon's release, uptime, whether it accepts delegated
 transfers, its modules, its active transfers and its recent ones.
 

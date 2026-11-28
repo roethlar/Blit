@@ -143,7 +143,7 @@ async fn run_jobs_note(args: JobsNoteArgs) -> Result<()> {
             .await
             .context("reading the saved job")??;
         match job.note {
-            Some(note) => outln!("The note of saved job {}: {}", args.name, shown_note(&note)),
+            Some(note) => outln!("The note of saved job {}: {}", args.name, shown_text(&note)),
             None => outln!("Saved job {} has no note.", args.name),
         }
         return Ok(());
@@ -202,7 +202,7 @@ pub(crate) fn saved_note_lines(name: &str, saved: &Saved, given: bool) -> Vec<St
 }
 
 /// What became of saved job `name`'s note, in words — the job named in each
-/// line, and every note shown by [`shown_note`]. Nothing when the job had
+/// line, and every note shown by [`shown_text`]. Nothing when the job had
 /// none, has none, and none was `given`.
 pub(crate) fn note_lines(name: &str, changed: &NoteChanged, given: bool) -> Vec<String> {
     match changed {
@@ -210,33 +210,35 @@ pub(crate) fn note_lines(name: &str, changed: &NoteChanged, given: bool) -> Vec<
         NoteChanged::None => Vec::new(),
         NoteChanged::Set(now) => vec![format!(
             "Set the note of saved job {name}: {}",
-            shown_note(now)
+            shown_text(now)
         )],
         NoteChanged::Replaced { before, now } => vec![
-            format!("Replaced the note of saved job {name}: {}", shown_note(now)),
-            format!("Its note before: {}", shown_note(before)),
+            format!("Replaced the note of saved job {name}: {}", shown_text(now)),
+            format!("Its note before: {}", shown_text(before)),
         ],
         NoteChanged::Kept(note) => vec![format!(
             "Saved job {name} keeps its note: {}",
-            shown_note(note)
+            shown_text(note)
         )],
         NoteChanged::Removed(before) => vec![format!(
             "Removed the note of saved job {name}; it was: {}",
-            shown_note(before)
+            shown_text(before)
         )],
     }
 }
 
-/// A note as people are shown it (LIST_JOBS rule 12): on one line, its
-/// characters as typed but for those that move the terminal or the text —
-/// control characters (a line break, a tab, an escape), the line and
-/// paragraph separators, and the marks that reorder text — each written as
-/// `\n`, `\r`, `\t` or `\u{…}`. So a note cannot begin a line of what is
-/// shown, nor change how the rest is read; its exact text is in the job's
-/// file and in `blit jobs list --json`.
-pub(crate) fn shown_note(note: &str) -> String {
-    let mut shown = String::with_capacity(note.len());
-    for character in note.chars() {
+/// A text of a job as people are shown it — a note (LIST_JOBS rule 12), and
+/// (jobs-list-raw-paths) a source, a destination, a name, what a run's
+/// record or log says of it: on one line, its characters as typed but for
+/// those that move the terminal or the text — control characters (a line
+/// break, a tab, an escape), the line and paragraph separators, and the
+/// marks that reorder text — each written as `\n`, `\r`, `\t` or `\u{…}`.
+/// So such a text cannot begin a line of what `blit jobs list` and `blit
+/// jobs log` show, nor change how the rest is read; its exact text is in
+/// the job's files and in their `--json`.
+pub(crate) fn shown_text(text: &str) -> String {
+    let mut shown = String::with_capacity(text.len());
+    for character in text.chars() {
         match character {
             '\n' => shown.push_str("\\n"),
             '\r' => shown.push_str("\\r"),
@@ -983,7 +985,8 @@ async fn run_jobs_log(args: JobsLogArgs) -> Result<()> {
             .context("reading the log")?
         };
         if let Some(went_on) = went_on {
-            eprintln!("blit: {went_on}");
+            // Its daemon's words and names, on one line.
+            eprintln!("blit: {}", shown_text(&went_on));
         }
         return shown;
     };
@@ -1161,14 +1164,20 @@ fn write_text_log(
         .unfinished
         .map(|why| format!(" — not finished: {why}"))
         .unwrap_or_default();
+    // jobs-list-raw-paths: every line of the log on one line of what is
+    // shown — its names, paths and reasons as a note is shown
+    // (`shown_text`). A source holding a line break made a line of its
+    // own here too. `--json` keeps the exact text.
     writeln!(
         out,
         "== {} log from machine {} (attempt {}){unfinished} ==",
-        heading.role, heading.participant, heading.attempt
+        shown_text(&heading.role),
+        shown_text(&heading.participant),
+        heading.attempt
     )?;
     for line in LogLines::new(lines) {
         match line? {
-            LogLine::Event(event) => writeln!(out, "{}", job_log::text_line(&event))?,
+            LogLine::Event(event) => writeln!(out, "{}", shown_text(&job_log::text_line(&event)))?,
             LogLine::Unreadable { line, torn: true } => {
                 writeln!(out, "(line {line} was cut short)")?
             }
@@ -1330,7 +1339,7 @@ fn write_local_list(
             for (run, note) in runs {
                 write!(out, "  {}", local_row(&run.record))?;
                 match note {
-                    Some(note) => writeln!(out, " — {note}")?,
+                    Some(note) => writeln!(out, " — {}", shown_text(note))?,
                     None => writeln!(out)?,
                 }
             }
@@ -1341,20 +1350,27 @@ fn write_local_list(
             for (name, job) in saved_jobs {
                 match job {
                     Ok(job) => {
+                        // jobs-list-raw-paths: on one line, as a note is.
                         writeln!(
                             out,
-                            "  {name}  {}  {} -> {}",
-                            job.spec.verb,
-                            job.spec.source.as_arg(),
-                            job.spec.destination.as_arg()
+                            "  {}  {}  {} -> {}",
+                            shown_text(name),
+                            shown_text(&job.spec.verb),
+                            shown_text(job.spec.source.as_arg()),
+                            shown_text(job.spec.destination.as_arg())
                         )?;
                         // LIST_JOBS rule 12: under its job, on one line of
                         // its own, set off by its label.
                         if let Some(note) = &job.note {
-                            writeln!(out, "    note: {}", shown_note(note))?;
+                            writeln!(out, "    note: {}", shown_text(note))?;
                         }
                     }
-                    Err(error) => writeln!(out, "  {name}  (unreadable: {error})")?,
+                    Err(error) => writeln!(
+                        out,
+                        "  {}  (unreadable: {})",
+                        shown_text(name),
+                        shown_text(&error.to_string())
+                    )?,
                 }
             }
         }
@@ -1384,9 +1400,16 @@ fn local_row(record: &RunRecord) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| "-".into());
+    // jobs-list-raw-paths: each of the run's own texts on one line
+    // (`shown_text`); a source holding a line break made a line of its own,
+    // which could read as another job.
     let mut status = match &record.state {
         RunState::Running => "running".to_string(),
-        RunState::Waiting { daemon, job_id } => format!("waiting on {daemon} (job {job_id})"),
+        RunState::Waiting { daemon, job_id } => format!(
+            "waiting on {} (job {})",
+            shown_text(daemon),
+            shown_text(job_id)
+        ),
         RunState::Interrupted | RunState::Finished => record
             .outcome
             .map_or(record.state.as_str(), Outcome::as_str)
@@ -1394,7 +1417,7 @@ fn local_row(record: &RunRecord) -> String {
     };
     if !matches!(record.state, RunState::Running | RunState::Waiting { .. }) {
         if let Some(detail) = &record.detail {
-            status.push_str(&format!(": {detail}"));
+            status.push_str(&format!(": {}", shown_text(detail)));
         }
     }
     if record.state == RunState::Finished {
@@ -1405,7 +1428,10 @@ fn local_row(record: &RunRecord) -> String {
     }
     format!(
         "{}  {started}  {}  {} -> {}  {status}",
-        record.run_id, record.verb, record.source, record.destination
+        shown_text(&record.run_id),
+        shown_text(&record.verb),
+        shown_text(&record.source),
+        shown_text(&record.destination)
     )
 }
 
@@ -2198,10 +2224,14 @@ fn print_json(state: &DaemonState) -> Result<()> {
     Ok(())
 }
 
+/// `blit jobs list HOST`. jobs-list-raw-paths: every text the daemon
+/// gives — a path, a peer, a reason, a name — shown on one line
+/// (`shown_text`), so none can make a line that reads as another job.
 fn print_human(remote: &RemoteEndpoint, state: &DaemonState) {
+    let shown = shown_text;
     outln!(
         "Daemon: blit {} on {} — uptime {}",
-        state.version,
+        shown(&state.version),
         remote.display(),
         format_uptime(state.uptime_seconds),
     );
@@ -2216,7 +2246,7 @@ fn print_human(remote: &RemoteEndpoint, state: &DaemonState) {
     if state.modules.is_empty() {
         outln!("Modules: (none)");
     } else {
-        let names: Vec<&str> = state.modules.iter().map(|m| m.name.as_str()).collect();
+        let names: Vec<String> = state.modules.iter().map(|m| shown(&m.name)).collect();
         outln!("Modules: {}", names.join(", "));
     }
 
@@ -2230,10 +2260,10 @@ fn print_human(remote: &RemoteEndpoint, state: &DaemonState) {
             let age_ms = age_ms_since(a.start_unix_ms);
             outln!(
                 "  {}  {}  {}  peer={}  bytes={}  files={}  age={}",
-                a.transfer_id,
+                shown(&a.transfer_id),
                 jobs::kind_label(a.kind),
-                module_path(&a.module, &a.path),
-                a.peer,
+                shown(&module_path(&a.module, &a.path)),
+                shown(&a.peer),
                 format_progress_pair(a.bytes_completed, a.bytes_total),
                 format_progress_pair(a.files_completed, a.files_total),
                 format_ms(age_ms),
@@ -2252,12 +2282,12 @@ fn print_human(remote: &RemoteEndpoint, state: &DaemonState) {
             let status = finished_status(r);
             outln!(
                 "  {}  {}  {}  peer={}  duration={}  {}",
-                r.transfer_id,
+                shown(&r.transfer_id),
                 jobs::kind_label(r.kind),
-                module_path(&r.module, &r.path),
-                r.peer,
+                shown(&module_path(&r.module, &r.path)),
+                shown(&r.peer),
                 format_ms(r.duration_ms),
-                status,
+                shown(&status),
             );
         }
     }
@@ -3777,7 +3807,7 @@ mod tests {
         };
         let mut escaped = 0;
         for c in (0..=0x10ffff).filter_map(char::from_u32) {
-            let shown = super::shown_note(&format!("a{c}b"));
+            let shown = super::shown_text(&format!("a{c}b"));
             if moving(c) {
                 escaped += 1;
                 assert!(
@@ -3792,7 +3822,7 @@ mod tests {
         // C0, DEL, C1, and the 15 that move text.
         assert_eq!(escaped, 32 + 1 + 32 + 15);
         assert_eq!(
-            super::shown_note("D:\\Photos\tto\nthe NAS\r\u{1b}[31m"),
+            super::shown_text("D:\\Photos\tto\nthe NAS\r\u{1b}[31m"),
             "D:\\Photos\\tto\\nthe NAS\\r\\u{1b}[31m"
         );
     }

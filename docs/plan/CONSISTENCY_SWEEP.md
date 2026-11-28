@@ -271,7 +271,7 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
 | # | What | The ways |
 |---|---|---|
 | C40 | the key `note` in `blit jobs list --json` | a run's row: the status of a `--detach` run ("still going on HOST"); a saved job's row: the user's note (`lj-notes`) — with the batch's question on one set of names |
-| F33 | a path holding a line break makes a line of its own in `blit jobs list` | `jobs-list-raw-paths`, LOW, admitted 2026-11-27 |
+| F33 | a path holding a line break makes a line of its own in `blit jobs list` | `jobs-list-raw-paths`, LOW, fixed 2026-11-28 |
 
 ### Met while the night's fixes were made (2026-11-27)
 
