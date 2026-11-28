@@ -54,6 +54,10 @@ pub enum CancelJobOutcome {
         transfer_id: String,
         message: String,
     },
+    /// cancel-refusal-wrong-exit: the transfer is there, and the daemon
+    /// does not let this caller cancel it — only the address that started
+    /// it, or a loopback address, may (`PermissionDenied`).
+    Refused { transfer_id: String },
 }
 
 /// Issue the `CancelJob` RPC against `remote`. Errors only on
@@ -93,8 +97,13 @@ pub async fn cancel(remote: &RemoteEndpoint, transfer_id: &str) -> Result<Cancel
                 transfer_id: transfer_id.to_string(),
                 message: status.message().to_string(),
             }),
+            // cancel-refusal-wrong-exit: by the status's code, never its
+            // words.
+            Code::PermissionDenied => Ok(CancelJobOutcome::Refused {
+                transfer_id: transfer_id.to_string(),
+            }),
             _ => Err(eyre::eyre!(
-                "CancelJob failed ({}): {}",
+                "the daemon did not cancel transfer '{transfer_id}' ({}): {}",
                 status.code(),
                 status.message()
             )),

@@ -933,6 +933,9 @@ names the files that failed.
 `blit jobs cancel [--json] HOST TRANSFER_ID`
 
 Stops an active transfer on a daemon. `--json` prints the outcome as JSON.
+A transfer is cancelled only from the address that started it, or from a
+loopback address (127.0.0.1, ::1) of the daemon's machine; from anywhere
+else the daemon refuses, the command says so, and the status is 2.
 
 The command that was running the transfer says `the transfer was cancelled
 on the daemon`, with what it had done by then, and exits 1. `blit jobs

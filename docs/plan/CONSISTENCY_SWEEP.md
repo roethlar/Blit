@@ -368,7 +368,7 @@ Measured by an agent that ran the release build of `b319a4ac` as a user would an
 | F64 | a pull reported cancelled keeps changing the destination for 13 to 16 s | `cancelled-pull-keeps-writing`, MEDIUM, fixed 2026-11-29 |
 | F65 | an in-stream push under `--resume` that is cut leaves nothing: the manual says the partial stays | `resume-push-cut-leaves-no-partial`, MEDIUM, admitted |
 | F66 | the in-stream carrier has no stall limit at the client: a silent link hangs the command for good | `grpc-carrier-no-stall-limit`, HIGH, admitted |
-| F67 | a refused cancel exits 1 (the manual's "no such ID"), prints no JSON, and the rule is nowhere said | `cancel-refusal-wrong-exit`, MEDIUM, admitted |
+| F67 | a refused cancel exits 1 (the manual's "no such ID"), prints no JSON, and the rule is nowhere said | `cancel-refusal-wrong-exit`, MEDIUM, fixed 2026-11-29 |
 | F68 | the retry wait looks like a hang; its record says "listed above" | `retry-wait-silent`, LOW, admitted |
 | F69 | `jobs list HOST` orders text and `--json` oppositely | `jobs-list-json-order`, LOW, admitted |
 | F70 | `jobs watch` restarts the transfer's counts at zero when it attaches | `jobs-watch-counts-from-watch-start`, LOW, admitted |

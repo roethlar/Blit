@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- `blit jobs cancel` refused by the daemon exited 1 with a wire message
+  and printed nothing under `--json`. It exits 2, says who may cancel a
+  transfer, and prints its outcome as JSON.
 - A cancelled pull went on writing for as long as the link took to carry
   what the daemon had already queued — 13 seconds at 2 MB/s. The cancel
   goes ahead of what is queued.

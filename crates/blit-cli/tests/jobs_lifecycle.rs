@@ -662,6 +662,68 @@ fn a_daemon_on_both_families_takes_127_0_0_1_for_loopback() {
     assert_eq!(cancel.status.code(), Some(0), "{cancel:?}");
 }
 
+/// cancel-refusal-wrong-exit: a cancel the daemon refuses exited 1 — the
+/// status for "no active transfer has that ID" — with nothing on standard
+/// output under `--json`, and words that named the wire's call and a
+/// source location. It exits 2, "the daemon cannot cancel it", and says so
+/// in its own words, and as its outcome under `--json`.
+#[test]
+fn a_cancel_the_daemon_refuses_exits_two_and_says_so() {
+    let fake = spawn_stalling_source();
+    let host = format!("127.0.0.1:{}", fake.port);
+    let run = |args: &[&str]| {
+        let mut cmd = common::cli_command();
+        cmd.args(args);
+        run_with_timeout(cmd, Duration::from_secs(60))
+    };
+    let said = |output: &std::process::Output| {
+        format!(
+            "exit {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let refused = run(&["jobs", "cancel", &host, "t1-0"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", said(&refused));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("did not cancel transfer 't1-0'"),
+        "{}",
+        said(&refused)
+    );
+    for wire in ["CancelJob", "Location:", ".rs:"] {
+        assert!(!stderr.contains(wire), "{wire}: {}", said(&refused));
+    }
+    let refused = run(&["jobs", "cancel", "--json", &host, "t1-0"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", said(&refused));
+    let json: serde_json::Value = serde_json::from_slice(&refused.stdout)
+        .unwrap_or_else(|error| panic!("{error}: {}", said(&refused)));
+    assert_eq!(json["outcome"], "refused", "{json}");
+    assert_eq!(json["transfer_id"], "t1-0", "{json}");
+
+    // names-raw-on-terminal: an ID that holds an escape sequence is shown,
+    // not obeyed.
+    let hostile = run(&["jobs", "cancel", &host, "t1\u{1b}[7m"]);
+    assert_eq!(hostile.status.code(), Some(2), "{}", said(&hostile));
+    let stderr = String::from_utf8_lossy(&hostile.stderr);
+    assert!(
+        !stderr.contains('\u{1b}') && stderr.contains("'t1\\u{1b}[7m'"),
+        "{}",
+        said(&hostile)
+    );
+
+    let empty = run(&["jobs", "cancel", &host, ""]);
+    assert_eq!(empty.status.code(), Some(2), "{}", said(&empty));
+    let stderr = String::from_utf8_lossy(&empty.stderr);
+    assert!(
+        stderr.contains("a transfer ID is needed"),
+        "{}",
+        said(&empty)
+    );
+    assert!(!stderr.contains("CancelJobRequest"), "{}", said(&empty));
+}
+
 // ---------------------------------------------------------------
 // Fake stalling source: a tonic server whose Transfer open never
 // answers. Everything else is unimplemented. Served through the
@@ -799,7 +861,11 @@ impl blit_core::generated::blit_server::Blit for StallingTransferBlit {
         &self,
         _: tonic::Request<blit_core::generated::CancelJobRequest>,
     ) -> Result<tonic::Response<blit_core::generated::CancelJobResponse>, tonic::Status> {
-        Err(tonic::Status::unimplemented("stalling fake source"))
+        // cancel-refusal-wrong-exit: as a daemon refuses a caller that did
+        // not start the transfer.
+        Err(tonic::Status::permission_denied(
+            "transfer may only be cancelled by the peer that started it",
+        ))
     }
 
     async fn clear_recent(

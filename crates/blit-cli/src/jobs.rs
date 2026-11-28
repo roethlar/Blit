@@ -1646,6 +1646,12 @@ fn local_row(record: &RunRecord) -> String {
 }
 
 async fn run_jobs_cancel(args: JobsCancelArgs) -> Result<ExitCode> {
+    // cancel-refusal-wrong-exit: an empty ID is a value the command does
+    // not take; the daemon refused it in its wire's own names.
+    if args.transfer_id.trim().is_empty() {
+        eprintln!("blit: jobs cancel: a transfer ID is needed");
+        return Ok(ExitCode::from(2));
+    }
     let remote = RemoteEndpoint::parse(&args.remote)
         .with_context(|| format!("parsing remote endpoint '{}'", args.remote))?;
     let outcome = jobs::cancel(&remote, &args.transfer_id).await?;
@@ -1664,7 +1670,9 @@ pub(crate) fn cancel_exit_code(outcome: &CancelJobOutcome) -> ExitCode {
     match outcome {
         CancelJobOutcome::Cancelled { .. } => ExitCode::SUCCESS,
         CancelJobOutcome::NotFound { .. } => ExitCode::from(1),
-        CancelJobOutcome::Unsupported { .. } => ExitCode::from(2),
+        CancelJobOutcome::Unsupported { .. } | CancelJobOutcome::Refused { .. } => {
+            ExitCode::from(2)
+        }
     }
 }
 
@@ -2361,6 +2369,11 @@ fn print_cancel_json(outcome: &CancelJobOutcome) {
             "transfer_id": transfer_id,
             "message": message,
         }),
+        CancelJobOutcome::Refused { transfer_id } => json!({
+            "outcome": "refused",
+            "transfer_id": transfer_id,
+            "message": CANCEL_REFUSED,
+        }),
     };
     outln!(
         "{}",
@@ -2385,8 +2398,21 @@ fn print_cancel_human(remote: &RemoteEndpoint, outcome: &CancelJobOutcome) {
         } => {
             eprintln!("blit: cannot cancel transfer '{transfer_id}': {message}");
         }
+        CancelJobOutcome::Refused { transfer_id } => {
+            // names-raw-on-terminal: the host and the ID as every text for
+            // people is shown.
+            eprintln!(
+                "blit: {} did not cancel transfer '{}': {CANCEL_REFUSED}",
+                shown_text(&remote.display()),
+                shown_text(transfer_id)
+            );
+        }
     }
 }
+
+/// cancel-refusal-wrong-exit: why a daemon refuses a cancel, in words.
+const CANCEL_REFUSED: &str = "a transfer is cancelled only from the address that started it, or \
+                              from a loopback address (127.0.0.1, ::1) of the daemon's machine";
 
 fn print_json(state: &DaemonState) -> Result<()> {
     use serde_json::json;
@@ -4392,6 +4418,15 @@ mod tests {
             transfer_id: "t3".to_string(),
             message: "kind not cancellable".to_string(),
         };
+        // cancel-refusal-wrong-exit: "the daemon cannot cancel it".
+        let refused = CancelJobOutcome::Refused {
+            transfer_id: "t4".to_string(),
+        };
+        assert_eq!(
+            exit_code_repr(cancel_exit_code(&refused)),
+            exit_code_repr(ExitCode::from(2)),
+            "Refused must exit 2",
+        );
 
         assert_eq!(
             exit_code_repr(cancel_exit_code(&cancelled)),
