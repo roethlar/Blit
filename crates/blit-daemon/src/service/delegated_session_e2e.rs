@@ -99,7 +99,9 @@ impl Daemon {
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server = tokio::spawn(async move {
             blit_core::remote::grpc_server::production_server_builder()
-                .add_service(blit_core::generated::blit_server::BlitServer::new(service))
+                .add_service(blit_core::remote::grpc_server::watched(
+                    blit_core::generated::blit_server::BlitServer::new(service),
+                ))
                 .serve_with_incoming_shutdown(
                     tokio_stream::wrappers::TcpListenerStream::new(listener),
                     async {

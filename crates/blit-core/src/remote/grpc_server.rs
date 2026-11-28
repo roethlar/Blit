@@ -9,9 +9,16 @@
 //! server shaped differently from every deployed daemon). Clients take
 //! their half of the window policy through [`crate::client::endpoint`].
 
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use tonic::body::Body;
+use tonic::codegen::{http, Bytes, Service};
+use tonic::server::NamedService;
 use tonic::transport::Server;
+
+use crate::transfer_session::transport::InboundProgress;
 
 /// HTTP/2 keepalive PING interval for Blit gRPC servers.
 ///
@@ -29,6 +36,26 @@ pub const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 /// periods), so this reclaims leaked resources without the reconnect
 /// churn an app-level "no events for N seconds" close would cause.
 pub const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// grpc-carrier-no-stall-limit: how long an unanswered keep-alive PING of
+/// a CLIENT may hang before its connection is given up — what tells a
+/// client that its peer, or the link, has gone silent while its call owes
+/// nothing, or while it is the end SENDING the payload of an in-stream
+/// session, where no limit counted on its own sends can tell a link that
+/// stopped from a destination that is busy (D-2026-11-27-1).
+///
+/// Longer than the server's on purpose: a PING waits behind what the
+/// sender has in flight, and a client sending a push has up to one
+/// server stream window ([`HTTP2_SERVER_STREAM_WINDOW`], 1 MiB) ahead of
+/// it. Ninety seconds lets that window drain over any link carrying more
+/// than about 11.6 KB/s; a link slower than that is the slowest one the
+/// window's own updates come over within the stall limit, three updates
+/// a window. A dead link is told in at most the interval and this.
+pub const HTTP2_CLIENT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// grpc-carrier-no-stall-limit: the path of the `Transfer` RPC, whose
+/// requests a served Blit service watches ([`watched`]).
+pub const TRANSFER_PATH: &str = "/blit.v2.Blit/Transfer";
 
 /// The HTTP/2 CONNECTION window of every Blit gRPC connection, on both
 /// ends: the largest the protocol allows (h2-small-frames, 2026-11-20).
@@ -109,6 +136,79 @@ pub fn production_server_builder() -> Server {
         .initial_stream_window_size(Some(HTTP2_SERVER_STREAM_WINDOW))
         .initial_connection_window_size(Some(HTTP2_CONNECTION_WINDOW))
         .max_concurrent_streams(Some(HTTP2_MAX_CONCURRENT_STREAMS))
+}
+
+/// grpc-carrier-no-stall-limit: `service` as every Blit gRPC server
+/// serves it — the daemon and every in-process test server alike, added
+/// to [`production_server_builder`] as `watched(BlitServer::new(..))`.
+/// Each `Transfer` request carries in its extensions an
+/// [`InboundProgress`] told of every DATA frame of its body as it
+/// arrives: the in-stream carrier's byte-level clock at the server end,
+/// which the handler hands to the session's transport.
+pub fn watched<S>(service: S) -> Watched<S> {
+    Watched(service)
+}
+
+/// See [`watched`].
+#[derive(Clone, Debug)]
+pub struct Watched<S>(S);
+
+impl<S: NamedService> NamedService for Watched<S> {
+    const NAME: &'static str = S::NAME;
+}
+
+impl<S> Service<http::Request<Body>> for Watched<S>
+where
+    S: Service<http::Request<Body>>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, mut request: http::Request<Body>) -> Self::Future {
+        if request.uri().path() == TRANSFER_PATH {
+            let progress = InboundProgress::new();
+            request.extensions_mut().insert(progress.clone());
+            request = request.map(|body| Body::new(Noted { body, progress }));
+        }
+        self.0.call(request)
+    }
+}
+
+/// A request body whose DATA frames tell its call's clock as they arrive.
+struct Noted {
+    body: Body,
+    progress: InboundProgress,
+}
+
+impl http_body::Body for Noted {
+    type Data = Bytes;
+    type Error = tonic::Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+        let polled = Pin::new(&mut self.body).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(frame))) = &polled {
+            if frame.data_ref().is_some_and(|data| !data.is_empty()) {
+                self.progress.note();
+            }
+        }
+        polled
+    }
+
+    fn is_end_stream(&self) -> bool {
+        http_body::Body::is_end_stream(&self.body)
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::Body::size_hint(&self.body)
+    }
 }
 
 #[cfg(test)]

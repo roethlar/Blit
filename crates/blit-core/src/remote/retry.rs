@@ -42,7 +42,8 @@ pub fn is_retryable(err: &eyre::Report) -> bool {
 ///   retried);
 /// - the kind a frame that could not be sent carries ([`PeerClosed`]): the
 ///   one beneath the status that ended its call;
-/// - what the HTTP/2 client says in its own types: a request cancelled
+/// - what the HTTP/2 client says in its own types: a connection given up
+///   because its keep-alive went unanswered is a timeout; a request cancelled
 ///   because its connection closed, or the connection closed, is an
 ///   aborted connection; a message the connection ended before it was
 ///   whole is an early end; a stream over a broken connection carries the
@@ -76,6 +77,12 @@ fn kind_of(cause: &(dyn std::error::Error + 'static)) -> Option<io::ErrorKind> {
         return closed.io_kind();
     }
     if let Some(http) = cause.downcast_ref::<hyper::Error>() {
+        // grpc-carrier-no-stall-limit: a connection the HTTP/2 client gave
+        // up because its keep-alive went unanswered — the peer, or the
+        // link, gone silent — is a timeout, as the stall limit's is.
+        if http.is_timeout() {
+            return Some(io::ErrorKind::TimedOut);
+        }
         if http.is_canceled() || http.is_closed() {
             return Some(io::ErrorKind::ConnectionAborted);
         }

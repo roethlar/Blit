@@ -3,6 +3,8 @@ mod core;
 pub(crate) mod delegated_pull;
 #[cfg(test)]
 mod delegated_session_e2e;
+#[cfg(test)]
+mod stall_e2e;
 mod transfer;
 #[cfg(test)]
 mod transfer_session_e2e;

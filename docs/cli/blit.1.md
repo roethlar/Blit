@@ -736,6 +736,12 @@ contents match.
   STATUS.
 - `--retry N` — run the whole transfer again, up to N times, after a
   network failure such as a dropped connection or a stall (default 0).
+  A stall is a connection on which `blit` is owed data and none arrives
+  for 30 seconds — on either way of carrying the data, at either end; the
+  start of a transfer is owed at once, and a slow link is not a stall. A
+  connection that goes silent where nothing is owed (the other end busy
+  deleting, say, or a push whose daemon has stopped reading) is given up
+  when the other end stops answering, after about two minutes.
   Each run compares again, so files already complete are not sent again;
   with `--resume`, partial files continue. A daemon that refuses the
   connection, resets or closes it, or cannot be reached is tried again

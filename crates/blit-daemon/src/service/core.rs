@@ -98,6 +98,10 @@ pub struct BlitService {
     /// logs — unresolvable at startup, or a test that opted out; a job
     /// runs the same either way.
     pub(crate) job_logs: Option<crate::job_logs::JobLogs>,
+    /// grpc-carrier-no-stall-limit: the stall limit of every session this
+    /// daemon serves — the program's own number; a test of this crate
+    /// shortens it ([`Self::with_stall_limit`]).
+    stall_limit: std::time::Duration,
 }
 
 impl BlitService {
@@ -123,7 +127,17 @@ impl BlitService {
             started_at: std::time::Instant::now(),
             perf_store,
             job_logs: None,
+            stall_limit: blit_core::remote::transfer::stall_guard::TRANSFER_STALL_TIMEOUT,
         }
+    }
+
+    /// grpc-carrier-no-stall-limit: this daemon's sessions with a stall
+    /// limit of `limit`, so a guard crosses it without waiting for the
+    /// program's own.
+    #[cfg(test)]
+    pub(crate) fn with_stall_limit(mut self, limit: std::time::Duration) -> Self {
+        self.stall_limit = limit;
+        self
     }
 
     pub(crate) fn with_job_logs(mut self, job_logs: Option<crate::job_logs::JobLogs>) -> Self {
@@ -468,6 +482,14 @@ impl Blit for BlitService {
         // what `--bind` lets it serve on — never on every address. The
         // transport carries it to the session (cr-r47-5).
         let local_addr = request.local_addr();
+        // grpc-carrier-no-stall-limit: when the request's bytes arrive, as
+        // the served service tells it (`grpc_server::watched`), for the
+        // session's in-stream stall limit.
+        let progress = request
+            .extensions()
+            .get::<blit_core::transfer_session::transport::InboundProgress>()
+            .cloned();
+        let stall_limit = self.stall_limit;
         let (tx, rx) = mpsc::channel(32);
         // cancelled-pull-keeps-writing: the cancel overtakes what the
         // session had queued for its peer.
@@ -544,6 +566,8 @@ impl Blit for BlitService {
                     default_root,
                     inbound,
                     local_addr,
+                    progress,
+                    stall_limit,
                     tx.clone(),
                     policy,
                     byte_progress,

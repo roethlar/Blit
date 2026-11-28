@@ -904,7 +904,9 @@ where
             let listener =
                 tokio::net::TcpListener::from_std(listener).expect("tokio fake listener");
             blit_core::remote::grpc_server::production_server_builder()
-                .add_service(BlitServer::new(svc))
+                .add_service(blit_core::remote::grpc_server::watched(BlitServer::new(
+                    svc,
+                )))
                 .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
                     let _ = shutdown_rx.await;
                 })

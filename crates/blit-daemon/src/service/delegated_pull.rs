@@ -538,6 +538,7 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
                 )),
             },
         }),
+        stall_limit: None,
     };
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
     let mut options = options;

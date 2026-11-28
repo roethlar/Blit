@@ -36,11 +36,44 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// library's 5 MiB connection window, and with it a limit on unread small
 /// frames that a listing read slowly, or a pull of many small files,
 /// runs into — the connection is closed under it.
+///
+/// grpc-carrier-no-stall-limit: and with HTTP/2 keep-alive
+/// ([`crate::remote::grpc_server::HTTP2_KEEPALIVE_INTERVAL`],
+/// [`crate::remote::grpc_server::HTTP2_CLIENT_KEEPALIVE_TIMEOUT`]), so
+/// that a peer, or a link, gone silent while the call owes nothing is told
+/// — the connection is closed, and the call ends with a timeout `--retry`
+/// acts on. A client without it waited for ever on a link that stopped
+/// forwarding without closing.
 pub fn endpoint(uri: String) -> std::result::Result<Endpoint, tonic::transport::Error> {
-    use crate::remote::grpc_server::{HTTP2_CLIENT_STREAM_WINDOW, HTTP2_CONNECTION_WINDOW};
+    use crate::remote::grpc_server::{
+        HTTP2_CLIENT_KEEPALIVE_TIMEOUT, HTTP2_CLIENT_STREAM_WINDOW, HTTP2_CONNECTION_WINDOW,
+        HTTP2_KEEPALIVE_INTERVAL,
+    };
+    let (interval, timeout) =
+        client_keepalive(HTTP2_KEEPALIVE_INTERVAL, HTTP2_CLIENT_KEEPALIVE_TIMEOUT);
     Ok(Endpoint::from_shared(uri)?
         .initial_stream_window_size(HTTP2_CLIENT_STREAM_WINDOW)
-        .initial_connection_window_size(HTTP2_CONNECTION_WINDOW))
+        .initial_connection_window_size(HTTP2_CONNECTION_WINDOW)
+        .http2_keep_alive_interval(interval)
+        .keep_alive_timeout(timeout))
+}
+
+/// The client's keep-alive interval and timeout: the policy's, or — in a
+/// test of this crate, on its own thread — shorter ones it set, so that a
+/// guard of the keep-alive need not wait the real numbers.
+fn client_keepalive(interval: Duration, timeout: Duration) -> (Duration, Duration) {
+    #[cfg(test)]
+    if let Some(shortened) = TEST_CLIENT_KEEPALIVE.with(std::cell::Cell::get) {
+        return shortened;
+    }
+    (interval, timeout)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test seam: the keep-alive a client endpoint made on this thread uses.
+    pub(crate) static TEST_CLIENT_KEEPALIVE: std::cell::Cell<Option<(Duration, Duration)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// What a Blit client talks through: the channel, behind the bound on
@@ -109,6 +142,12 @@ where
         let ready = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, ready);
         let places = Arc::clone(&self.places);
+        // grpc-carrier-no-stall-limit: a call that asks to be told when its
+        // response's bytes arrive carries the clock in its extensions.
+        let progress = request
+            .extensions()
+            .get::<crate::transfer_session::transport::InboundProgress>()
+            .cloned();
         Box::pin(async move {
             let place = places
                 .acquire_owned()
@@ -119,6 +158,7 @@ where
                 Body::new(Held {
                     body,
                     place: Some(place),
+                    progress,
                 })
             }))
         })
@@ -129,6 +169,9 @@ where
 struct Held {
     body: Body,
     place: Option<OwnedSemaphorePermit>,
+    /// grpc-carrier-no-stall-limit: told of every DATA frame of the body
+    /// as it arrives, for a call that asked.
+    progress: Option<crate::transfer_session::transport::InboundProgress>,
 }
 
 impl http_body::Body for Held {
@@ -140,6 +183,11 @@ impl http_body::Body for Held {
         cx: &mut TaskContext<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
         let polled = Pin::new(&mut self.body).poll_frame(cx);
+        if let (Some(progress), Poll::Ready(Some(Ok(frame)))) = (&self.progress, &polled) {
+            if frame.data_ref().is_some_and(|data| !data.is_empty()) {
+                progress.note();
+            }
+        }
         // Read to its end: nothing of it is left in the connection.
         if matches!(polled, Poll::Ready(None))
             || (polled.is_ready() && http_body::Body::is_end_stream(&self.body))
@@ -543,5 +591,45 @@ mod tests {
             msg.contains("invalid daemon endpoint"),
             "unexpected error: {msg}"
         );
+    }
+
+    /// grpc-carrier-no-stall-limit: a client whose link accepts the
+    /// connection and then forwards nothing, never closing it — a relay
+    /// frozen, a peer stopped — gives the connection up by its keep-alive,
+    /// and the call ends with a timeout `--retry` acts on (read from its
+    /// types, never its words). Without keep-alive it waited for ever.
+    #[tokio::test]
+    async fn a_call_over_a_link_gone_silent_ends_by_keep_alive_as_a_timeout() {
+        TEST_CLIENT_KEEPALIVE.with(|keepalive| {
+            keepalive.set(Some((
+                Duration::from_millis(200),
+                Duration::from_millis(300),
+            )))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Takes the connection, and never says a word on it.
+        let silent = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            drop(socket);
+        });
+        let mut client = connect_with_timeout(format!("http://{addr}"))
+            .await
+            .expect("the connection is made");
+        let asked = client.list_modules(crate::generated::ListModulesRequest::default());
+        let status = tokio::time::timeout(Duration::from_secs(20), asked)
+            .await
+            .expect("the keep-alive ends the call")
+            .expect_err("nothing answered");
+        assert_eq!(
+            crate::remote::retry::io_kind_in(&status),
+            Some(std::io::ErrorKind::TimedOut),
+            "{status:?}"
+        );
+        assert!(crate::remote::retry::is_retryable(&eyre::Report::new(
+            status
+        )));
+        silent.abort();
     }
 }

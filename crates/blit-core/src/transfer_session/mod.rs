@@ -1607,9 +1607,11 @@ async fn establish_traced(
 }
 
 /// Receive one frame during establish; peer errors and closes become
-/// terminal faults.
+/// terminal faults. grpc-carrier-no-stall-limit: the frame is owed — a
+/// peer answers the opening at once — so a link silent past the stall
+/// limit ends the session as stalled.
 async fn expect_frame(transport: &mut FrameTransport) -> Result<Frame> {
-    match transport.recv().await? {
+    match transport.recv_owed().await? {
         Some(TransferFrame {
             frame: Some(Frame::Error(err)),
         }) => Err(eyre::Report::new(SessionFault::from_wire(err))),
@@ -6040,7 +6042,8 @@ async fn destination_session_inner(
                 .expect("need ledger lock poisoned")
                 .owed_bytes(),
         ),
-        limit: TRANSFER_STALL_TIMEOUT,
+        // TRANSFER_STALL_TIMEOUT, unless a test shortened the session's.
+        limit: transport.stall_limit(),
     };
     #[cfg(test)]
     let receive_stall = data_plane::ReceiveStall {
@@ -6241,6 +6244,21 @@ async fn destination_session_inner(
     let worker_failed = data_plane_recv
         .as_ref()
         .map(data_plane::DestRecvPlane::worker_failed);
+    // grpc-carrier-no-stall-limit (D-2026-11-27-1): on the in-stream
+    // carrier the payload rides the control lane, so a wait on it counts
+    // toward the stall limit while the ledger says the lane is owed bytes —
+    // a record open on it, or a need asked for and not begun. A source gone
+    // silent then ends the session as stalled, as a data-plane socket's
+    // guard ends it; with nothing owed, the lane waits without a limit.
+    let in_stream_carrier = data_plane_recv.is_none() && local_apply.is_none();
+    if in_stream_carrier {
+        let account = Arc::clone(&ledger);
+        transport.count_stalls(Some(Arc::new(move || {
+            account
+                .lock()
+                .map_or(true, |ledger| ledger.control_lane_owed())
+        })));
+    }
     // Whether the source has said `SourceDone`: it then frames no reason
     // of its own, so a worker failing as the plane finishes is reported at
     // once, as `prefer_peer_error` rules.
@@ -7454,6 +7472,9 @@ async fn destination_session_inner(
             )),
         }),
     };
+    if in_stream_carrier {
+        transport.count_stalls(None);
+    }
 
     if result.is_err() {
         let data_plane_was_live = data_plane_recv.is_some();

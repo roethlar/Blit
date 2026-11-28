@@ -186,7 +186,9 @@ async fn main() -> Result<ExitCode> {
     // in-process test servers also start from, so test/prod server
     // config cannot drift (w9-3).
     blit_core::remote::grpc_server::production_server_builder()
-        .add_service(BlitServer::new(service))
+        .add_service(blit_core::remote::grpc_server::watched(BlitServer::new(
+            service,
+        )))
         .serve_with_incoming(incoming)
         .await?;
 

@@ -551,6 +551,10 @@ pub(crate) async fn run_transfer_session(
     // The local address of the connection the request arrived on, where
     // the session's data plane opens (cr-r47-5); `None` grants none.
     local_addr: Option<std::net::SocketAddr>,
+    // grpc-carrier-no-stall-limit: when the request's bytes arrive, and the
+    // session's stall limit.
+    progress: Option<blit_core::transfer_session::transport::InboundProgress>,
+    stall_limit: std::time::Duration,
     tx: mpsc::Sender<Result<TransferFrame, Status>>,
     // Operator policy from the daemon runtime config: `--force-grpc-data`
     // (review otp-10a F3) and `--no-server-checksums` (otp-10b-1) apply
@@ -568,7 +572,8 @@ pub(crate) async fn run_transfer_session(
     // and the relays feed it.
     job_log: JobLog,
 ) -> Result<(), Status> {
-    let transport = grpc_daemon_transport(tx, inbound, local_addr);
+    let transport =
+        grpc_daemon_transport(tx, inbound, local_addr, progress).with_stall_limit(stall_limit);
     let (source_progress_tx, mut source_progress_rx) = mpsc::unbounded_channel();
     let source_job_progress = job_progress.clone();
     let relay_source_bytes = async move {

@@ -37,9 +37,12 @@
 //!   two-slice contract because message-granular timeouts can't be
 //!   reused from `StallGuard`'s byte-level model. **Slice 1 shipped**
 //!   (structural frame cap + unified receive helper at
-//!   `crates/blit-core/src/remote/transfer/grpc_fallback.rs`); **slice
-//!   2 pending** (dynamic progress watchdog + retryable `TimedOut`
-//!   error). See that module for details.
+//!   `crates/blit-core/src/remote/transfer/grpc_fallback.rs`). Slice 2
+//!   — the in-stream carrier's own stall limit — is
+//!   `grpc-carrier-no-stall-limit`: a wait on the control lane counts
+//!   while the lane is owed bytes, by when the call's bytes last arrived
+//!   (`transfer_session::transport::FrameTransport::recv_owed`), and ends
+//!   with the same `TimedOut` in the same words.
 //!
 //! D-2026-11-27-1 (`checksum-idle-stall`): on a session's receiving
 //! sockets the limit counts **only while bytes are owed**
@@ -81,8 +84,9 @@ use tokio::time::{Instant, Sleep};
 ///   the shared `DATA_PLANE_ACCEPT_TIMEOUT` / `DATA_PLANE_TOKEN_TIMEOUT`
 ///   pair (`remote::transfer::socket`, w1-4).
 ///
-/// The gRPC-fallback paths sit below `tonic::Streaming<T>` rather than
-/// `AsyncRead` / `AsyncWrite` and are covered separately (audit-h3c).
+/// The in-stream carrier rides below `tonic::Streaming<T>` rather than
+/// `AsyncRead` / `AsyncWrite`; its receive is counted by the session's
+/// transport against this same limit (`grpc-carrier-no-stall-limit`).
 pub const TRANSFER_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// D-2026-11-27-1: whether a record is in flight on ONE receiving socket —

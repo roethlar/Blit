@@ -775,6 +775,16 @@ ends a session is a defect.
   reads past it, and no version was raised for it. A serving daemon
   sends its cancel on a lane read before the frames it has queued for
   the peer, and sends none of those after it.
+- On the in-stream carrier the DESTINATION's wait on the control lane
+  counts toward the stall limit while the lane is owed bytes — a record
+  open on it, or a need asked for and not begun, from `ManifestComplete`
+  to `SourceDone` — measured from the call's last HTTP/2 DATA frame, so a
+  slow link is never a stall; it ends as the data plane's does
+  (`TimedOut`). The opening (the call's answer, `SessionHello`,
+  `SessionOpen`, `SessionAccept`) is owed at both ends. An in-stream
+  SOURCE has no limit on its own sends: it, and every wait where nothing
+  is owed, ends by HTTP/2 keep-alive (a client: 30 s, 90 s to answer; a
+  daemon: 30 s, 20 s).
 - StallGuard, byte-accounting, and progress events (w6-1/rel-5 contract)
   attach at the same boundaries they do today. Each accepted need contributes
   its declared primary plus Windows-stream payload bytes and one file to the

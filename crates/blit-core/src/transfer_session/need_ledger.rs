@@ -124,6 +124,9 @@ pub(super) struct NeedLedger {
     manifest_complete: bool,
     /// The source's `SourceDone` has arrived: every socket owes its END.
     source_done: bool,
+    /// grpc-carrier-no-stall-limit: needs with a record open on the
+    /// in-stream control lane (`Active { lane: Control }`).
+    active_on_control: usize,
     /// Whether the data plane is owed bytes no record has begun to carry,
     /// as last published to the receiving sockets' stall guards.
     owed: watch::Sender<bool>,
@@ -139,6 +142,7 @@ impl Default for NeedLedger {
             unannounced: 0,
             manifest_complete: false,
             source_done: false,
+            active_on_control: 0,
             owed: watch::channel(false).0,
             published: false,
         }
@@ -161,6 +165,17 @@ fn unannounced(state: Option<&NeedState>) -> bool {
     matches!(state, Some(NeedState::Granted { asked: true, .. }))
 }
 
+/// A need whose record is open on the in-stream control lane.
+fn active_on_control(state: Option<&NeedState>) -> bool {
+    matches!(
+        state,
+        Some(NeedState::Active {
+            lane: Lane::Control,
+            ..
+        })
+    )
+}
+
 impl NeedLedger {
     /// D-2026-11-27-1: the session's account of whether its data plane is
     /// owed bytes that no record has begun to carry — true from the
@@ -175,6 +190,18 @@ impl NeedLedger {
     /// The account [`Self::owed_bytes`] publishes, computed now.
     pub(super) fn owed(&self) -> bool {
         self.source_done || (self.manifest_complete && self.unannounced > 0)
+    }
+
+    /// grpc-carrier-no-stall-limit (D-2026-11-27-1): whether the in-stream
+    /// carrier's control lane is owed bytes now — a record open on it, or
+    /// (from the source's `ManifestComplete` until its `SourceDone`) a need
+    /// asked for in full that no record has begun to carry. After
+    /// `SourceDone` the lane owes nothing: the destination is the end
+    /// working then (its delete pass, its summary), and a read it races
+    /// against that work waits without a limit.
+    pub(super) fn control_lane_owed(&self) -> bool {
+        self.active_on_control > 0
+            || (self.manifest_complete && !self.source_done && self.unannounced > 0)
     }
 
     /// The source's `ManifestComplete` has arrived: from now on it owes
@@ -246,6 +273,8 @@ impl NeedLedger {
     fn replace(&mut self, path: &[u8], state: NeedState) {
         let was = unannounced(self.entries.get(path));
         let is = unannounced(Some(&state));
+        let was_on_control = active_on_control(self.entries.get(path));
+        let is_on_control = active_on_control(Some(&state));
         match self.entries.get_mut(path) {
             Some(slot) => *slot = state,
             None => {
@@ -263,6 +292,11 @@ impl NeedLedger {
         match (was, is) {
             (false, true) => self.unannounced += 1,
             (true, false) => self.unannounced = self.unannounced.saturating_sub(1),
+            _ => {}
+        }
+        match (was_on_control, is_on_control) {
+            (false, true) => self.active_on_control += 1,
+            (true, false) => self.active_on_control = self.active_on_control.saturating_sub(1),
             _ => {}
         }
         self.publish();
@@ -815,6 +849,56 @@ mod tests {
         ledger.source_done();
         assert!(ledger.owed(), "after SourceDone every socket owes its END");
         assert!(*watch.borrow());
+    }
+
+    /// grpc-carrier-no-stall-limit: the in-stream control lane is owed
+    /// bytes while a record is open on it (a file, a resume, a shard), and
+    /// — from `ManifestComplete` until `SourceDone` — while a need asked for
+    /// is announced by no record (between files). Before the manifest is
+    /// whole nothing is owed (the source may be scanning), nor after
+    /// `SourceDone` (the destination is the end at work: its delete pass,
+    /// its summary), nor for a record on a data-plane socket.
+    #[test]
+    fn the_control_lane_is_owed_while_a_record_is_open_on_it_or_a_need_waits() {
+        let mut ledger = NeedLedger::default();
+        for path in ["a", "b", "s1", "s2"] {
+            ledger.grant(header(path), false);
+        }
+        ledger.grant(header("r"), true);
+        ledger.needs_sent(["a", "b", "s1", "s2"]);
+        assert!(!ledger.control_lane_owed(), "the source may be scanning");
+        ledger.manifest_complete();
+        assert!(ledger.control_lane_owed(), "between files: needs wait");
+        ledger.activate_file("a", CONTROL).unwrap();
+        assert!(ledger.control_lane_owed(), "a record open on the lane");
+        ledger.settle_file("a", CONTROL, false).unwrap();
+        ledger.activate_file("b", SOCK0).unwrap();
+        ledger
+            .reserve_shard_members(&[header("s1"), header("s2")], CONTROL)
+            .unwrap();
+        assert!(ledger.control_lane_owed(), "a shard open on the lane");
+        ledger
+            .settle_shard_members(&[header("s1"), header("s2")], CONTROL, |_| false)
+            .unwrap();
+        assert!(
+            !ledger.control_lane_owed(),
+            "the only open record rides a socket, and the resume grant is not \
+             asked for until its hashes go out"
+        );
+        ledger.hashes_sent("r");
+        assert!(ledger.control_lane_owed());
+        ledger.activate_resume("r", CONTROL).unwrap();
+        assert!(ledger.control_lane_owed(), "a resume record on the lane");
+        ledger.settle_resume("r", CONTROL, false).unwrap();
+        ledger.settle_file("b", SOCK0, false).unwrap();
+        assert!(!ledger.control_lane_owed());
+        // A need left waiting at SourceDone is the session's violation to
+        // name; the lane itself owes nothing from SourceDone on.
+        ledger.grant(header("late"), false);
+        ledger.needs_sent(["late"]);
+        assert!(ledger.control_lane_owed());
+        ledger.source_done();
+        assert!(!ledger.control_lane_owed(), "the destination is at work");
     }
 
     /// cr-r46-2: a grant is a reservation until the request asking for it

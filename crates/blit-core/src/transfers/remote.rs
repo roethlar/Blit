@@ -420,6 +420,7 @@ pub async fn run_remote_pull(
                 })
             })
             .flatten(),
+        stall_limit: None,
     };
     // win-1: boxed so the verb's caller holds a pointer to the session.
     let outcome = Box::pin(run_pull_session(
@@ -722,6 +723,44 @@ pub fn destination_spec_fields(dst: &RemoteEndpoint) -> Result<(String, String)>
     }
 }
 
+/// grpc-carrier-no-stall-limit: open the `DelegatedPull` call. The
+/// destination daemon answers it at once — the transfer runs after — so
+/// one not answered within the stall limit ends as stalled: a status whose
+/// source is an I/O error of kind `TimedOut`, as `--retry` reads it. A link
+/// silent before the first byte waited for the keep-alive.
+async fn open_delegated_pull(
+    client: &mut crate::generated::blit_client::BlitClient<crate::client::BlitChannel>,
+    request: DelegatedPullRequest,
+) -> std::result::Result<
+    tonic::Response<tonic::Streaming<crate::generated::DelegatedPullProgress>>,
+    tonic::Status,
+> {
+    open_delegated_pull_within(
+        client,
+        request,
+        crate::remote::transfer::stall_guard::TRANSFER_STALL_TIMEOUT,
+    )
+    .await
+}
+
+/// [`open_delegated_pull`] with the stall limit `limit`.
+async fn open_delegated_pull_within(
+    client: &mut crate::generated::blit_client::BlitClient<crate::client::BlitChannel>,
+    request: DelegatedPullRequest,
+    limit: std::time::Duration,
+) -> std::result::Result<
+    tonic::Response<tonic::Streaming<crate::generated::DelegatedPullProgress>>,
+    tonic::Status,
+> {
+    match tokio::time::timeout(limit, client.delegated_pull(request)).await {
+        Ok(opened) => opened,
+        Err(_) => Err(tonic::Status::from_error(Box::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("transfer stalled: no data received for {limit:?}"),
+        )))),
+    }
+}
+
 /// Run a delegated remote→remote pull: build the request,
 /// connect to the destination's `BlitClient`, stream the
 /// payload, and return the destination's summary.
@@ -814,7 +853,7 @@ where
     };
 
     lifecycle_trace.record("delegated_rpc_open_begin", None);
-    let response = match client.delegated_pull(request).await {
+    let response = match open_delegated_pull(&mut client, request).await {
         Ok(response) => {
             lifecycle_trace.record(
                 "delegated_rpc_open_end",
@@ -1005,7 +1044,7 @@ pub async fn run_delegated_pull_until_started(
     };
 
     lifecycle_trace.record("delegated_rpc_open_begin", None);
-    let response = match client.delegated_pull(request).await {
+    let response = match open_delegated_pull(&mut client, request).await {
         Ok(response) => {
             lifecycle_trace.record(
                 "delegated_rpc_open_end",
@@ -1130,6 +1169,40 @@ mod tests {
     //! the wire, so there is no list to contain.)
 
     use super::*;
+
+    /// grpc-carrier-no-stall-limit: the command's own connection to a
+    /// destination daemon, silent before the first byte — taken, and never
+    /// answered — ends the opening of the delegated pull at the stall
+    /// limit, a timeout `--retry` acts on. It waited for the keep-alive.
+    #[tokio::test]
+    async fn a_delegated_pull_whose_opening_is_never_answered_ends_as_stalled() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let silent = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            drop(socket);
+        });
+        let mut client = crate::client::connect_with_timeout(format!("http://{addr}"))
+            .await
+            .expect("the connection is made");
+        let limit = std::time::Duration::from_millis(300);
+        let status = tokio::time::timeout(
+            limit * 20,
+            open_delegated_pull_within(&mut client, DelegatedPullRequest::default(), limit),
+        )
+        .await
+        .expect("the opening is bounded")
+        .expect_err("nothing answered");
+        assert_eq!(
+            crate::remote::retry::io_kind_in(&status),
+            Some(std::io::ErrorKind::TimedOut),
+            "{status:?}"
+        );
+        let report = delegated_status_report(&status, status.message().to_string());
+        assert!(crate::remote::retry::is_retryable(&report), "{report:#}");
+        silent.abort();
+    }
 
     #[tokio::test]
     async fn run_delegated_pull_until_started_refuses_non_detach() {

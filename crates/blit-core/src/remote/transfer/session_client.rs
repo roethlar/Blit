@@ -35,12 +35,15 @@ use crate::generated::{
 use crate::perf_history;
 use crate::remote::endpoint::{RemoteEndpoint, RemotePath};
 use crate::remote::transfer::source::TransferSource;
+use crate::remote::transfer::stall_guard::TRANSFER_STALL_TIMEOUT;
 use crate::remote::transfer::{
     ByteProgressSink, RemoteTransferProgress, SessionPhaseRole, TransferLifecycleOutcome,
     TransferLifecycleTrace,
 };
 use crate::transfer_plan::PlanOptions;
-use crate::transfer_session::transport::{grpc_client_transport, GRPC_CHANNEL_FRAMES};
+use crate::transfer_session::transport::{
+    grpc_client_transport, InboundProgress, GRPC_CHANNEL_FRAMES,
+};
 use crate::transfer_session::{
     run_destination, run_source, DestinationInstruments, DestinationOutcome,
     DestinationSessionConfig, DestinationTarget, HelloConfig, SessionEndpoint, SourceInstruments,
@@ -108,6 +111,11 @@ pub struct PushSessionOptions {
     pub perf: Option<perf_history::RecordSink>,
     /// JOB_LOGS jl-2: the run this session belongs to, sent in the open.
     pub run: crate::job_log::RunTag,
+    /// grpc-carrier-no-stall-limit: the stall limit of this end's session
+    /// — `None`, the program's own number ([`TRANSFER_STALL_TIMEOUT`]).
+    /// Only a test sets it, to cross the limit without waiting for it.
+    #[doc(hidden)]
+    pub stall_limit: Option<Duration>,
 }
 
 impl Default for PushSessionOptions {
@@ -130,7 +138,38 @@ impl Default for PushSessionOptions {
             lifecycle_trace: TransferLifecycleTrace::disabled(),
             perf: None,
             run: Default::default(),
+            stall_limit: None,
         }
+    }
+}
+
+/// grpc-carrier-no-stall-limit: open the `Transfer` call of a session
+/// whose request stream is `out_rx`, the request carrying the clock its
+/// response's bytes tell as they arrive (`crate::client::BoundedResponses`),
+/// for the transport. The daemon answers an open at once: one not
+/// answered within the stall limit `limit` ends as stalled — a status
+/// whose source is an I/O error of kind `TimedOut`, as `--retry` reads it.
+async fn open_transfer_call(
+    client: &mut TransferClient,
+    out_rx: mpsc::Receiver<crate::generated::TransferFrame>,
+    limit: Duration,
+) -> std::result::Result<
+    (
+        tonic::Streaming<crate::generated::TransferFrame>,
+        InboundProgress,
+    ),
+    tonic::Status,
+> {
+    let progress = InboundProgress::new();
+    let mut request = tonic::Request::new(ReceiverStream::new(out_rx));
+    request.extensions_mut().insert(progress.clone());
+    match tokio::time::timeout(limit, client.transfer(request)).await {
+        Ok(Ok(response)) => Ok((response.into_inner(), progress)),
+        Ok(Err(status)) => Err(status),
+        Err(_) => Err(tonic::Status::from_error(Box::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("transfer stalled: no data received for {limit:?}"),
+        )))),
     }
 }
 
@@ -198,21 +237,23 @@ pub async fn run_push_session(
     // response stream immediately (it spawns the session), so this
     // await resolves before any frame flows — no deadlock.
     let (out_tx, out_rx) = mpsc::channel(GRPC_CHANNEL_FRAMES);
+    let stall_limit = options.stall_limit.unwrap_or(TRANSFER_STALL_TIMEOUT);
     lifecycle_trace.record("transfer_rpc_open_begin", None);
-    let inbound = match client.transfer(ReceiverStream::new(out_rx)).await {
-        Ok(response) => {
+    let (inbound, progress) = match open_transfer_call(&mut client, out_rx, stall_limit).await {
+        Ok(opened) => {
             lifecycle_trace.record(
                 "transfer_rpc_open_end",
                 Some(TransferLifecycleOutcome::Success),
             );
-            response.into_inner()
+            opened
         }
         Err(status) => {
             lifecycle_trace.record("transfer_rpc_open_end", Some(rpc_status_outcome(&status)));
             return Err(eyre::Report::new(transfer_open_refusal(status)));
         }
     };
-    let transport = grpc_client_transport(out_tx, inbound);
+    let transport =
+        grpc_client_transport(out_tx, inbound, Some(progress)).with_stall_limit(stall_limit);
     let data_plane_host = client.data_plane_host(endpoint);
 
     // ph-5: seed the sender-owned stream dial from what a previous run
@@ -367,6 +408,9 @@ pub struct PullSessionOptions {
     pub perf: Option<perf_history::RecordSink>,
     /// JOB_LOGS jl-2: see [`PushSessionOptions::run`].
     pub run: crate::job_log::RunTag,
+    /// grpc-carrier-no-stall-limit: see [`PushSessionOptions::stall_limit`].
+    #[doc(hidden)]
+    pub stall_limit: Option<Duration>,
 }
 
 impl Default for PullSessionOptions {
@@ -389,6 +433,7 @@ impl Default for PullSessionOptions {
             lifecycle_trace: TransferLifecycleTrace::disabled(),
             perf: None,
             run: Default::default(),
+            stall_limit: None,
         }
     }
 }
@@ -490,21 +535,23 @@ pub async fn run_pull_session_with_client(
     };
 
     let (out_tx, out_rx) = mpsc::channel(GRPC_CHANNEL_FRAMES);
+    let stall_limit = options.stall_limit.unwrap_or(TRANSFER_STALL_TIMEOUT);
     lifecycle_trace.record("transfer_rpc_open_begin", None);
-    let inbound = match client.transfer(ReceiverStream::new(out_rx)).await {
-        Ok(response) => {
+    let (inbound, progress) = match open_transfer_call(&mut client, out_rx, stall_limit).await {
+        Ok(opened) => {
             lifecycle_trace.record(
                 "transfer_rpc_open_end",
                 Some(TransferLifecycleOutcome::Success),
             );
-            response.into_inner()
+            opened
         }
         Err(status) => {
             lifecycle_trace.record("transfer_rpc_open_end", Some(rpc_status_outcome(&status)));
             return Err(eyre::Report::new(transfer_open_refusal(status)));
         }
     };
-    let transport = grpc_client_transport(out_tx, inbound);
+    let transport =
+        grpc_client_transport(out_tx, inbound, Some(progress)).with_stall_limit(stall_limit);
     let data_plane_host = client.data_plane_host(endpoint);
 
     let cfg = DestinationSessionConfig {

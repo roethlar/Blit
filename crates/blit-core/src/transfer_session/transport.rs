@@ -10,15 +10,19 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use eyre::{eyre, Result};
 use tokio::sync::{mpsc, Mutex};
+use tokio::time::Instant;
 use tonic::{Status, Streaming};
 
 use crate::generated::transfer_frame::Frame;
 use crate::generated::TransferFrame;
+use crate::remote::transfer::stall_guard::TRANSFER_STALL_TIMEOUT;
 
 /// Sending half of a frame transport. `send` applies the transport's
 /// own backpressure (bounded channel here, HTTP/2 flow control on the
@@ -34,7 +38,112 @@ pub trait FrameTx: Send {
 #[async_trait]
 pub trait FrameRx: Send {
     async fn recv(&mut self) -> Result<Option<TransferFrame>>;
+
+    /// grpc-carrier-no-stall-limit (D-2026-11-27-1): receive one frame the
+    /// peer OWES — ending as stalled, `TimedOut`, once no byte of the call
+    /// has arrived for `limit` while it waits, as a data-plane socket's
+    /// stall guard does. A receiver that cannot see bytes arrive (the
+    /// in-process pair, which rides no link) waits as [`Self::recv`] does.
+    async fn recv_owed(&mut self, limit: Duration) -> Result<Option<TransferFrame>> {
+        let _ = limit;
+        self.recv().await
+    }
 }
+
+/// grpc-carrier-no-stall-limit: when bytes of one `Transfer` call last
+/// arrived from its peer — every DATA frame of the call's inbound body,
+/// as the HTTP/2 layer hands it on, whatever message it is part of. The
+/// in-stream carrier's byte-level clock: a message of a mebibyte on a
+/// slow link arrives over many such frames, each of them progress, so a
+/// link that is merely slow is never taken for one gone silent.
+///
+/// Made per call where the call's body is read — at the client
+/// (`crate::client::BoundedResponses`, for a request that carries one in
+/// its extensions) and at the server (the layer of
+/// [`crate::remote::grpc_server::production_server_builder`], which puts
+/// one in the extensions of every `Transfer` request).
+#[derive(Clone, Debug)]
+pub struct InboundProgress(Arc<InboundProgressInner>);
+
+#[derive(Debug)]
+struct InboundProgressInner {
+    base: Instant,
+    /// Nanoseconds after `base` at which bytes last arrived, plus one;
+    /// 0: none yet.
+    last: AtomicU64,
+}
+
+impl Default for InboundProgress {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InboundProgress {
+    pub fn new() -> Self {
+        Self(Arc::new(InboundProgressInner {
+            base: Instant::now(),
+            last: AtomicU64::new(0),
+        }))
+    }
+
+    /// Bytes of the call arrived now.
+    pub fn note(&self) {
+        let nanos = Instant::now()
+            .saturating_duration_since(self.0.base)
+            .as_nanos();
+        let nanos = u64::try_from(nanos).unwrap_or(u64::MAX - 1);
+        self.0
+            .last
+            .fetch_max(nanos.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// When bytes of the call last arrived; `None` before any did.
+    fn last(&self) -> Option<Instant> {
+        match self.0.last.load(Ordering::Relaxed) {
+            0 => None,
+            plus_one => Some(self.0.base + Duration::from_nanos(plus_one - 1)),
+        }
+    }
+}
+
+/// grpc-carrier-no-stall-limit: `work` — one receive of bytes the peer
+/// owes — or, once no byte of the call has arrived for `limit` since the
+/// later of this wait's start and the last byte, the stall: an I/O error
+/// of kind `TimedOut` in the data plane's own words, the kind `--retry`
+/// acts on. The clock never counts the time before the wait: what this
+/// end did between two receives is not the peer's silence.
+async fn until_stalled<T>(
+    work: impl std::future::Future<Output = Result<T>>,
+    progress: &InboundProgress,
+    limit: Duration,
+) -> Result<T> {
+    tokio::pin!(work);
+    let waiting_since = Instant::now();
+    let quiet_since = || {
+        progress
+            .last()
+            .map_or(waiting_since, |last| last.max(waiting_since))
+    };
+    loop {
+        tokio::select! {
+            biased;
+            done = &mut work => return done,
+            () = tokio::time::sleep_until(quiet_since() + limit) => {
+                if quiet_since() + limit <= Instant::now() {
+                    return Err(eyre::Report::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("transfer stalled: no data received for {limit:?}"),
+                    )));
+                }
+            }
+        }
+    }
+}
+
+/// grpc-carrier-no-stall-limit: whether the peer owes this end bytes now,
+/// asked before each receive (D-2026-11-27-1).
+pub type OwedAccount = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// One endpoint's bidirectional frame stream, splittable so a driver
 /// can run its send and receive halves concurrently (the source
@@ -48,6 +157,13 @@ pub struct FrameTransport {
     /// plane on this address and on no other; without one it grants none,
     /// and the session's bytes ride these frames.
     local_addr: Option<SocketAddr>,
+    /// grpc-carrier-no-stall-limit: the session's stall limit
+    /// ([`TRANSFER_STALL_TIMEOUT`] unless a test shortens it).
+    stall_limit: Duration,
+    /// grpc-carrier-no-stall-limit: whether the peer owes bytes on these
+    /// frames, as the session keeps that account; while it says so a
+    /// receive ends as stalled at the limit. `None`: nothing is counted.
+    owed: Option<OwedAccount>,
 }
 
 impl FrameTransport {
@@ -58,7 +174,29 @@ impl FrameTransport {
             tx,
             rx,
             local_addr: None,
+            stall_limit: TRANSFER_STALL_TIMEOUT,
+            owed: None,
         }
+    }
+
+    /// This transport, its session's stall limit `limit` — the program's
+    /// own number unless a test shortens it.
+    pub fn with_stall_limit(mut self, limit: Duration) -> Self {
+        self.stall_limit = limit;
+        self
+    }
+
+    /// The stall limit of the session over this transport.
+    pub fn stall_limit(&self) -> Duration {
+        self.stall_limit
+    }
+
+    /// grpc-carrier-no-stall-limit: from now on, a receive ends as stalled
+    /// at the limit whenever `owed` says the peer owes bytes on these
+    /// frames (the in-stream carrier's account, kept by the destination);
+    /// `None` counts nothing.
+    pub fn count_stalls(&mut self, owed: Option<OwedAccount>) {
+        self.owed = owed;
     }
 
     /// This transport, its frames riding a connection whose local address
@@ -80,7 +218,17 @@ impl FrameTransport {
     }
 
     pub async fn recv(&mut self) -> Result<Option<TransferFrame>> {
-        self.rx.recv().await
+        match &self.owed {
+            Some(owed) if owed() => self.rx.recv_owed(self.stall_limit).await,
+            _ => self.rx.recv().await,
+        }
+    }
+
+    /// grpc-carrier-no-stall-limit: receive one frame the peer owes now
+    /// whatever the account says — an answer to the opening, which a peer
+    /// gives at once.
+    pub async fn recv_owed(&mut self) -> Result<Option<TransferFrame>> {
+        self.rx.recv_owed(self.stall_limit).await
     }
 
     pub fn split(self) -> (Box<dyn FrameTx>, Box<dyn FrameRx>) {
@@ -271,6 +419,10 @@ impl std::error::Error for PeerClosed {}
 /// `FrameRx` clean-close / transport-error contract.
 struct GrpcFrameRx {
     inbound: Arc<Mutex<Inbound>>,
+    /// grpc-carrier-no-stall-limit: when bytes of the call last arrived;
+    /// `None` where nobody watches them (a call made without one), and
+    /// then a receive is never counted.
+    progress: Option<InboundProgress>,
 }
 
 #[async_trait]
@@ -286,6 +438,13 @@ impl FrameRx for GrpcFrameRx {
             // frames are the semantic error channel; this Err is a raw
             // transport failure the drivers surface as INTERNAL.
             .map_err(transport_error)
+    }
+
+    async fn recv_owed(&mut self, limit: Duration) -> Result<Option<TransferFrame>> {
+        let Some(progress) = self.progress.clone() else {
+            return self.recv().await;
+        };
+        until_stalled(self.recv(), &progress, limit).await
     }
 }
 
@@ -352,10 +511,13 @@ pub const GRPC_CHANNEL_FRAMES: usize = 32;
 
 /// Assemble the CLIENT end's transport: `out_tx` feeds the request
 /// stream (build it with `ReceiverStream::new(out_rx)` and hand that to
-/// `BlitClient::transfer`), `inbound` is the response stream.
+/// `BlitClient::transfer`), `inbound` is the response stream, and
+/// `progress` (grpc-carrier-no-stall-limit) the clock of when its bytes
+/// arrive — the one the request carried in its extensions.
 pub fn grpc_client_transport(
     out_tx: mpsc::Sender<TransferFrame>,
     inbound: Streaming<TransferFrame>,
+    progress: Option<InboundProgress>,
 ) -> FrameTransport {
     let inbound = Inbound::shared(inbound);
     FrameTransport::new(
@@ -363,19 +525,22 @@ pub fn grpc_client_transport(
             tx: out_tx,
             inbound: Arc::clone(&inbound),
         }),
-        Box::new(GrpcFrameRx { inbound }),
+        Box::new(GrpcFrameRx { inbound, progress }),
     )
 }
 
 /// Assemble the DAEMON end's transport: `out_tx` feeds the RPC response
 /// `ReceiverStream`, `inbound` is the request stream
-/// (`request.into_inner()`), and `local_addr` the local address of the
+/// (`request.into_inner()`), `local_addr` the local address of the
 /// connection the request arrived on (`Request::local_addr()`), where the
-/// session's data plane opens (cr-r47-5).
+/// session's data plane opens (cr-r47-5), and `progress`
+/// (grpc-carrier-no-stall-limit) the clock of when the request's bytes
+/// arrive, from its extensions.
 pub fn grpc_daemon_transport(
     out_tx: mpsc::Sender<Result<TransferFrame, Status>>,
     inbound: Streaming<TransferFrame>,
     local_addr: Option<SocketAddr>,
+    progress: Option<InboundProgress>,
 ) -> FrameTransport {
     let inbound = Inbound::shared(inbound);
     FrameTransport::new(
@@ -383,7 +548,7 @@ pub fn grpc_daemon_transport(
             tx: out_tx,
             inbound: Arc::clone(&inbound),
         }),
-        Box::new(GrpcFrameRx { inbound }),
+        Box::new(GrpcFrameRx { inbound, progress }),
     )
     .with_local_addr(local_addr)
 }
@@ -516,8 +681,11 @@ mod tests {
         let (client_tx, _) = mpsc::channel(GRPC_CHANNEL_FRAMES);
         let (daemon_tx, _) = mpsc::channel(GRPC_CHANNEL_FRAMES);
         [
-            ("client", grpc_client_transport(client_tx, inbound())),
-            ("daemon", grpc_daemon_transport(daemon_tx, inbound(), None)),
+            ("client", grpc_client_transport(client_tx, inbound(), None)),
+            (
+                "daemon",
+                grpc_daemon_transport(daemon_tx, inbound(), None, None),
+            ),
         ]
     }
 
@@ -585,5 +753,218 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// grpc-carrier-no-stall-limit: a call's inbound body whose pieces
+    /// arrive one after another, each `gap` after the last, telling the
+    /// call's clock as each arrives (as `client::BoundedResponses` and
+    /// `grpc_server::watched` do), and then — if `then_silent` — goes
+    /// silent without ending.
+    struct Trickle {
+        pieces: VecDeque<prost::bytes::Bytes>,
+        gap: Duration,
+        next: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+        progress: InboundProgress,
+        then_silent: bool,
+    }
+
+    impl http_body::Body for Trickle {
+        type Data = prost::bytes::Bytes;
+        type Error = Box<dyn std::error::Error + Send + Sync>;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<BodyPiece>> {
+            use std::future::Future as _;
+            use std::task::Poll;
+            if self.pieces.is_empty() {
+                return if self.then_silent {
+                    Poll::Pending
+                } else {
+                    Poll::Ready(None)
+                };
+            }
+            let gap = self.gap;
+            let sleep = self
+                .next
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep(gap)));
+            if sleep.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+            self.next = None;
+            let piece = self.pieces.pop_front().expect("a piece");
+            self.progress.note();
+            Poll::Ready(Some(Ok(http_body::Frame::data(piece))))
+        }
+    }
+
+    /// One `TransferFrame` of `len` bytes of file data, gRPC-framed, cut
+    /// into `pieces` pieces.
+    fn file_data_in_pieces(len: usize, pieces: usize) -> VecDeque<prost::bytes::Bytes> {
+        use prost::Message as _;
+        let frame = TransferFrame {
+            frame: Some(Frame::FileData(crate::generated::FileData {
+                content: vec![7u8; len],
+            })),
+        };
+        let message = frame.encode_to_vec();
+        let mut bytes = vec![0u8];
+        bytes.extend_from_slice(&(message.len() as u32).to_be_bytes());
+        bytes.extend_from_slice(&message);
+        let size = bytes.len().div_ceil(pieces);
+        bytes
+            .chunks(size)
+            .map(prost::bytes::Bytes::copy_from_slice)
+            .collect()
+    }
+
+    fn trickling_transport(
+        pieces: VecDeque<prost::bytes::Bytes>,
+        gap: Duration,
+        then_silent: bool,
+        limit: Duration,
+    ) -> FrameTransport {
+        let progress = InboundProgress::new();
+        let body = Trickle {
+            pieces,
+            gap,
+            next: None,
+            progress: progress.clone(),
+            then_silent,
+        };
+        let inbound = Streaming::new_request(
+            tonic_prost::ProstDecoder::<TransferFrame>::new(Default::default()),
+            body,
+            None,
+            None,
+        );
+        let (tx, _) = mpsc::channel(GRPC_CHANNEL_FRAMES);
+        grpc_client_transport(tx, inbound, Some(progress)).with_stall_limit(limit)
+    }
+
+    /// grpc-carrier-no-stall-limit: a link that is merely SLOW — one frame
+    /// whose bytes take six times the stall limit to arrive, a piece every
+    /// half a limit — is never taken for stalled while the frame is owed.
+    /// The clock is the bytes', not the frames'.
+    #[tokio::test(start_paused = true)]
+    async fn an_owed_frame_arriving_slowly_is_never_taken_for_a_stall() {
+        let limit = Duration::from_secs(30);
+        let mut transport =
+            trickling_transport(file_data_in_pieces(1 << 20, 12), limit / 2, false, limit);
+        let started = Instant::now();
+        let frame = transport.recv_owed().await.expect("not a stall");
+        assert!(matches!(
+            frame.and_then(|f| f.frame),
+            Some(Frame::FileData(_))
+        ));
+        assert!(started.elapsed() >= limit * 6, "{:?}", started.elapsed());
+    }
+
+    /// grpc-carrier-no-stall-limit: an owed frame whose bytes stop arriving
+    /// half way ends as stalled one limit after the last byte — a timeout,
+    /// the kind `--retry` acts on, in the data plane's words — where it
+    /// waited for ever.
+    #[tokio::test(start_paused = true)]
+    async fn an_owed_frame_whose_bytes_stop_ends_as_stalled_at_the_limit() {
+        let limit = Duration::from_secs(30);
+        let mut pieces = file_data_in_pieces(1 << 20, 8);
+        pieces.truncate(4);
+        let gap = Duration::from_secs(1);
+        let mut transport = trickling_transport(pieces, gap, true, limit);
+        let started = Instant::now();
+        let err = tokio::time::timeout(limit * 10, transport.recv_owed())
+            .await
+            .expect("the stall ends the wait")
+            .expect_err("a stall");
+        let waited = started.elapsed();
+        assert!(
+            waited >= gap * 4 + limit && waited < gap * 4 + limit + gap,
+            "{waited:?}"
+        );
+        let io = err
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<std::io::Error>())
+            .expect("an I/O error beneath");
+        assert_eq!(io.kind(), std::io::ErrorKind::TimedOut);
+        assert!(crate::remote::retry::is_retryable(&err), "{err:#}");
+    }
+
+    /// grpc-carrier-no-stall-limit: the clock never counts this end's own
+    /// time — the call's last bytes came two limits ago, while this end
+    /// worked (writing, flushing), and the next come half a limit after it
+    /// begins to wait for them: not a stall. The wait is counted from its
+    /// start, or from the last byte if that is later.
+    #[tokio::test(start_paused = true)]
+    async fn the_time_before_a_wait_is_not_the_peers_silence() {
+        let limit = Duration::from_secs(30);
+        let progress = InboundProgress::new();
+        progress.note();
+        let body = Trickle {
+            pieces: file_data_in_pieces(64 << 10, 1),
+            gap: limit / 2,
+            next: None,
+            progress: progress.clone(),
+            then_silent: false,
+        };
+        let inbound = Streaming::new_request(
+            tonic_prost::ProstDecoder::<TransferFrame>::new(Default::default()),
+            body,
+            None,
+            None,
+        );
+        let (tx, _) = mpsc::channel(GRPC_CHANNEL_FRAMES);
+        let mut transport =
+            grpc_client_transport(tx, inbound, Some(progress)).with_stall_limit(limit);
+        tokio::time::sleep(limit * 2).await;
+        let frame = transport.recv_owed().await.expect("not a stall");
+        assert!(matches!(
+            frame.and_then(|f| f.frame),
+            Some(Frame::FileData(_))
+        ));
+    }
+
+    /// grpc-carrier-no-stall-limit: the same silence where nothing is owed
+    /// — the account says so — is waited out without a limit
+    /// (D-2026-11-27-1); and an account that says bytes are owed ends it.
+    #[tokio::test(start_paused = true)]
+    async fn a_receive_counts_only_while_the_account_says_bytes_are_owed() {
+        let limit = Duration::from_secs(30);
+        let mut transport = trickling_transport(VecDeque::new(), limit, true, limit);
+        let owed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let account = Arc::clone(&owed);
+        transport.count_stalls(Some(Arc::new(move || {
+            account.load(std::sync::atomic::Ordering::Relaxed)
+        })));
+        assert!(
+            tokio::time::timeout(limit * 10, transport.recv())
+                .await
+                .is_err(),
+            "nothing owed: no limit"
+        );
+        owed.store(true, std::sync::atomic::Ordering::Relaxed);
+        let err = tokio::time::timeout(limit * 2, transport.recv())
+            .await
+            .expect("owed: the limit")
+            .expect_err("a stall");
+        assert!(crate::remote::retry::is_retryable(&err), "{err:#}");
+        // No account: nothing is counted.
+        transport.count_stalls(None);
+        assert!(tokio::time::timeout(limit * 10, transport.recv())
+            .await
+            .is_err());
+    }
+
+    /// grpc-carrier-no-stall-limit: a receiver that cannot see bytes arrive
+    /// — the in-process pair, which rides no link — never ends a wait as
+    /// stalled, owed or not.
+    #[tokio::test(start_paused = true)]
+    async fn the_in_process_pair_is_never_stalled() {
+        let (a, _b) = in_process_pair();
+        let mut a = a.with_stall_limit(Duration::from_secs(1));
+        a.count_stalls(Some(Arc::new(|| true)));
+        assert!(tokio::time::timeout(Duration::from_secs(60), a.recv_owed())
+            .await
+            .is_err());
     }
 }

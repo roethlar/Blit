@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- A transfer with `--force-grpc` over a connection that went silent never
+  ended. It ends as stalled after 30 seconds where data is owed — and
+  `--retry` acts on it — and after about two minutes elsewhere.
 - `blit jobs watch`, `blit jobs list HOST` and `blit jobs cancel` printed a
   daemon's words for a failure, and a transfer's ID, as they were; such
   words can hold a file's name. They are shown escaped, as every name is.

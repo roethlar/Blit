@@ -150,7 +150,9 @@ impl Daemon {
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let server = tokio::spawn(async move {
             blit_core::remote::grpc_server::production_server_builder()
-                .add_service(BlitServer::new(service))
+                .add_service(blit_core::remote::grpc_server::watched(BlitServer::new(
+                    service,
+                )))
                 .serve_with_incoming_shutdown(
                     tokio_stream::wrappers::TcpListenerStream::new(listener),
                     async {
@@ -1058,7 +1060,7 @@ async fn a_hand_built_open_that_mirrors_a_list_is_refused_at_open() {
                     .await
                     .expect("the Transfer RPC opens")
                     .into_inner();
-                let mut transport = grpc_client_transport(out_tx, inbound);
+                let mut transport = grpc_client_transport(out_tx, inbound, None);
                 let hello = HelloConfig::default();
                 for frame in [
                     Frame::Hello(SessionHello {
@@ -1134,7 +1136,7 @@ async fn a_frame_sent_after_the_daemon_refused_carries_no_kind() {
         .await
         .expect("the Transfer RPC opens")
         .into_inner();
-    let mut transport = grpc_client_transport(out_tx, inbound);
+    let mut transport = grpc_client_transport(out_tx, inbound, None);
     let hello = HelloConfig::default();
     let hello = TransferFrame {
         frame: Some(Frame::Hello(SessionHello {
