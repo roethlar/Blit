@@ -80,7 +80,12 @@ fn fields_of(event: &serde_json::Value) -> Vec<String> {
     fields
 }
 
-fn assert_events(route: &str, events: &[serde_json::Value], files: Option<&BTreeMap<String, u64>>) {
+fn assert_events(
+    route: &str,
+    events: &[serde_json::Value],
+    files: Option<&BTreeMap<String, u64>>,
+    counted: &str,
+) {
     let shapes: [(&str, &[&str]); 4] = [
         ("manifest", &["event", "total_files"]),
         (
@@ -88,6 +93,7 @@ fn assert_events(route: &str, events: &[serde_json::Value], files: Option<&BTree
             &[
                 "avg_bytes_sec",
                 "bytes_copied",
+                "counted",
                 "current_bytes_sec",
                 "event",
                 "files",
@@ -97,7 +103,13 @@ fn assert_events(route: &str, events: &[serde_json::Value], files: Option<&BTree
         ("file_complete", &["event", "path", "size"]),
         (
             "final",
-            &["avg_bytes_sec", "event", "files_transferred", "total_bytes"],
+            &[
+                "avg_bytes_sec",
+                "counted",
+                "event",
+                "files_transferred",
+                "total_bytes",
+            ],
         ),
     ];
     for event in events {
@@ -118,6 +130,10 @@ fn assert_events(route: &str, events: &[serde_json::Value], files: Option<&BTree
             fields.retain(|field| field != "bytes");
         }
         assert_eq!(fields, shape.1, "{route}: {event}");
+        // remote-progress-counts-sent: what the counts are of.
+        if name == "progress" || name == "final" {
+            assert_eq!(event["counted"], counted, "{route}: {event}");
+        }
     }
     assert!(
         events.iter().any(|event| event["event"] == "final"),
@@ -164,21 +180,21 @@ fn json_progress_is_json_lines_on_every_route() {
         &format!("{}/", src.display()),
         &format!("{}/", ctx.workspace.join("local").display()),
     );
-    assert_events("local", &events("local", &local), Some(&files));
+    assert_events("local", &events("local", &local), Some(&files), "landed");
 
     let push = json_copy(
         &ctx,
         &format!("{}/", src.display()),
         &format!("127.0.0.1:{}:/test/pushed/", ctx.daemon_port),
     );
-    assert_events("push", &events("push", &push), Some(&files));
+    assert_events("push", &events("push", &push), Some(&files), "sent");
 
     let pull = json_copy(
         &ctx,
         &format!("127.0.0.1:{}:/test/pushed/", ctx.daemon_port),
         &format!("{}/", ctx.workspace.join("pulled").display()),
     );
-    assert_events("pull", &events("pull", &pull), Some(&files));
+    assert_events("pull", &events("pull", &pull), Some(&files), "landed");
 
     // Daemon to daemon: the same events — but no file_complete, for the
     // destination daemon tells this machine no file.
@@ -195,5 +211,5 @@ fn json_progress_is_json_lines_on_every_route() {
         &format!("127.0.0.1:{}:/test/d2d/", second.port),
     );
     let delegated = events("daemon to daemon", &delegated);
-    assert_events("daemon to daemon", &delegated, None);
+    assert_events("daemon to daemon", &delegated, None, "landed");
 }

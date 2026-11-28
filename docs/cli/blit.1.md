@@ -450,18 +450,21 @@ describes are named here and described there.
   a terminal it is one line on standard error, redrawn in place, fitted to
   the terminal's width and gone when the run ends; where standard error
   is not a terminal, or under `TERM=dumb`, it is plain lines, at most one
-  a second. A copy in which nothing has moved for five seconds says once
-  that it has stalled, and once more when it moves again.
+  a second. A push says `sending` and counts what it has sent; every
+  other route says `copying` and counts what has landed. A copy in which
+  nothing has moved for five seconds says once that it has stalled, and
+  once more when it moves again.
 - `-y`, `--yes` — do not ask before deleting (`mirror`) or before moving
   (`move`).
 - `--json` — print the summary on standard output as one JSON object. With
   `-p`, progress goes to standard error as JSON lines, each one event:
   `manifest` (`total_files`) before the first file moves; `progress`
   (`files`, `total_files`, `bytes_copied`, `avg_bytes_sec`,
-  `current_bytes_sec`) each second; `file_complete` (`path`, and `size`,
+  `current_bytes_sec`, and `counted`: `sent` on a push, `landed`
+  elsewhere) each second; `file_complete` (`path`, and `size`,
   the file's own) as a file lands — none between two daemons; `final`
-  (`files_transferred`, `total_bytes`, `avg_bytes_sec`) once for each
-  pass, never for a `move`. In `failures`, `clashes` and `file_complete`,
+  (`files_transferred`, `total_bytes`, `avg_bytes_sec`, `counted`) once
+  for each pass, never for a `move`. In `failures`, `clashes` and `file_complete`,
   a name that is not valid UTF-8 has its bytes (`bytes`, an array) beside
   its text.
 - `--detach` — hand a transfer between two daemons to the destination

@@ -148,8 +148,9 @@ fn remote_push_with_progress_keeps_the_enumeration_liveness() {
     );
 
     let stderr = String::from_utf8_lossy(&output.stderr);
+    // remote-progress-counts-sent: a push's lines say what it sent.
     assert!(
-        stderr.contains(LIVENESS) && !stderr.contains(ENUMERATION_HEARTBEAT),
+        stderr.contains("sending • ") && !stderr.contains(ENUMERATION_HEARTBEAT),
         "a remote push with -p (and no -v) must keep the liveness, in the display's lines:\n{stderr}"
     );
 }

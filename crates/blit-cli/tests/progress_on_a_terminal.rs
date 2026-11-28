@@ -269,10 +269,11 @@ fn slow_link(port: u16, rate: usize) -> u16 {
 }
 
 /// The words a row says, never left on the screen when the run is over.
-const ROW_WORDS: [&str; 6] = [
+const ROW_WORDS: [&str; 7] = [
     "enumerating •",
     "comparing •",
     "copying •",
+    "sending •",
     "up to date •",
     "Copying ",
     "[progress]",
@@ -405,8 +406,14 @@ fn a_dumb_terminal_gets_plain_lines() {
             !text.replace("\r\n", "\n").contains('\r'),
             "{route}: a line redrawn\n{text:?}"
         );
+        // remote-progress-counts-sent: a push says what it sent.
+        let says = if route == "push" {
+            "sending • "
+        } else {
+            "copying • "
+        };
         assert!(
-            text.contains("copying • "),
+            text.contains(says),
             "{route}: the plain lines say the copy\n{text:?}"
         );
     }

@@ -155,6 +155,8 @@ async fn run_remote_to_remote_direct_inner(
         ),
         move_verb, // R53-F1: no final event on move
         super::one_file_name(&Endpoint::Remote(src.clone())),
+        // The destination's counts are of what landed on its disk.
+        super::local::Counted::Landed,
     );
 
     let dst_label = format_remote_endpoint(&dst);

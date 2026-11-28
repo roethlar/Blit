@@ -217,6 +217,7 @@ async fn run_local_transfer_inner(
         ),
         move_verb,
         super::one_file_name(&Endpoint::Local(src_path.to_path_buf())),
+        Counted::Landed,
     );
     options.progress_events = sink;
     // JOB_LOGS jl-2: the run's log reads the same facts on its own bounded
@@ -336,6 +337,37 @@ struct LiveRowState {
     /// Nothing has moved for [`STALL_AFTER`] while files are still to come
     /// ([`Pace`]): the copy row says "stalled" in place of a rate.
     stalled: bool,
+    /// remote-progress-counts-sent: what the counts are of.
+    counted: Counted,
+}
+
+/// What a display's counts are of (remote-progress-counts-sent): what the
+/// destination took — locally, on a pull, between two daemons, whose
+/// destination says what landed — or what this end has handed over, on a
+/// push, whose destination says what it took only in its closing summary.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Counted {
+    #[default]
+    Landed,
+    Sent,
+}
+
+impl Counted {
+    /// The copy row's phase word.
+    fn verb(self) -> &'static str {
+        match self {
+            Counted::Landed => "copying",
+            Counted::Sent => "sending",
+        }
+    }
+
+    /// The JSON events' `counted`.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Counted::Landed => "landed",
+            Counted::Sent => "sent",
+        }
+    }
 }
 
 impl LiveRowState {
@@ -429,7 +461,8 @@ fn row_parts(state: &LiveRowState) -> (String, Option<&str>, LivePhase) {
             format_bytes(totals.bytes)
         ),
         None => format!(
-            "copying • {}/{} files • {}{pace}",
+            "{} • {}/{} files • {}{pace}",
+            state.counted.verb(),
             totals.files,
             totals.manifest_files,
             format_bytes(totals.bytes)
@@ -881,7 +914,17 @@ async fn drain_progress_lane(
     verbose: bool,
     palette: Palette,
 ) {
-    drain_progress_lane_with(rx, output, verbose, palette, None, None, RowMode::Live).await
+    drain_progress_lane_with(
+        rx,
+        output,
+        verbose,
+        palette,
+        None,
+        None,
+        RowMode::Live,
+        Counted::Landed,
+    )
+    .await
 }
 
 /// ssc-6: the drainer with the retry-pass label the row shows while an
@@ -896,9 +939,11 @@ async fn drain_progress_lane_with(
     retry_pass: Option<(u32, u32, usize)>,
     one_file: Option<String>,
     mode: RowMode,
+    counted: Counted,
 ) {
     let mut state = LiveRowState {
         retry_pass,
+        counted,
         ..LiveRowState::default()
     };
     let mut pending_repaint = false;
@@ -1027,6 +1072,7 @@ impl LiveProgressRow {
         starting: String,
         retry_pass: Option<(u32, u32, usize)>,
         one_file: Option<String>,
+        counted: Counted,
     ) -> Option<(RemoteTransferProgress, Self)> {
         if !requested {
             // Probe nothing: constructing a bar on a terminal and
@@ -1045,8 +1091,10 @@ impl LiveProgressRow {
         }
         match mode {
             None => None,
-            Some(RowMode::Plain) => Some(Self::plain(verbose, retry_pass, one_file)),
-            Some(RowMode::Live) => Some(Self::live(bar, verbose, starting, retry_pass, one_file)),
+            Some(RowMode::Plain) => Some(Self::plain(verbose, retry_pass, one_file, counted)),
+            Some(RowMode::Live) => Some(Self::live(
+                bar, verbose, starting, retry_pass, one_file, counted,
+            )),
         }
     }
 
@@ -1055,6 +1103,7 @@ impl LiveProgressRow {
         verbose: bool,
         retry_pass: Option<(u32, u32, usize)>,
         one_file: Option<String>,
+        counted: Counted,
     ) -> (RemoteTransferProgress, Self) {
         let (write_tx, write_rx) = std::sync::mpsc::channel::<RowWrite>();
         let (done_tx, writer_done) = tokio::sync::oneshot::channel::<()>();
@@ -1068,6 +1117,7 @@ impl LiveProgressRow {
             retry_pass,
             one_file,
             RowMode::Plain,
+            counted,
         ));
         (
             RemoteTransferProgress::new(tx),
@@ -1086,6 +1136,7 @@ impl LiveProgressRow {
         starting: String,
         retry_pass: Option<(u32, u32, usize)>,
         one_file: Option<String>,
+        counted: Counted,
     ) -> (RemoteTransferProgress, Self) {
         bar.set_style(
             // `{wide_msg}` truncates the message to the live terminal
@@ -1140,6 +1191,7 @@ impl LiveProgressRow {
             retry_pass,
             one_file,
             RowMode::Live,
+            counted,
         ));
 
         (
@@ -2481,6 +2533,12 @@ mod live_row_tests {
             render_live_row(&state, 80),
             "copying • 0/2 files • 4 B • stalled"
         );
+        // remote-progress-counts-sent: a push's counts are what it sent.
+        state.counted = Counted::Sent;
+        assert_eq!(
+            render_live_row(&state, 80),
+            "sending • 0/2 files • 4 B • stalled"
+        );
     }
 }
 
@@ -2649,6 +2707,7 @@ mod live_row_loop_tests {
             None,
             None,
             RowMode::Plain,
+            Counted::Landed,
         ));
         tx.send(ProgressEvent::ManifestBatch {
             files: 3,
@@ -2875,6 +2934,7 @@ mod live_row_loop_tests {
             None,
             Some("a.txt".into()),
             RowMode::Live,
+            Counted::Landed,
         )
         .await;
         assert_eq!(recorder.lines(), vec!["a.txt"]);
@@ -3047,6 +3107,15 @@ mod live_row_loop_tests {
     /// constructed and no sink is handed to the session.
     #[test]
     fn no_row_is_built_when_progress_was_not_requested() {
-        assert!(LiveProgressRow::start(false, true, false, "Copying".into(), None, None).is_none());
+        assert!(LiveProgressRow::start(
+            false,
+            true,
+            false,
+            "Copying".into(),
+            None,
+            None,
+            Counted::Landed
+        )
+        .is_none());
     }
 }

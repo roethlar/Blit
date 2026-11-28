@@ -174,10 +174,19 @@ const MIB: f64 = 1024.0 * 1024.0;
 /// window (start → last byte-carrying event) rather than by total wall
 /// time, so a run with a post-payload tail reports the rate the payload
 /// actually moved at.
-fn progress_json_line(totals: &ProgressTotals, sample: &RateSample) -> String {
+fn progress_json_line(
+    totals: &ProgressTotals,
+    sample: &RateSample,
+    counted: super::local::Counted,
+) -> String {
     format!(
-        "{{\"event\":\"progress\",\"files\":{},\"total_files\":{},\"bytes_copied\":{},\"avg_bytes_sec\":{:.0},\"current_bytes_sec\":{:.0}}}",
-        totals.files, totals.manifest_files, totals.bytes, sample.avg_bps, sample.current_bps
+        "{{\"event\":\"progress\",\"files\":{},\"total_files\":{},\"bytes_copied\":{},\"avg_bytes_sec\":{:.0},\"current_bytes_sec\":{:.0},\"counted\":\"{}\"}}",
+        totals.files,
+        totals.manifest_files,
+        totals.bytes,
+        sample.avg_bps,
+        sample.current_bps,
+        counted.word()
     )
 }
 
@@ -204,10 +213,17 @@ fn file_complete_line(
 
 /// Same three fields as before. `avg_bytes_sec` is the payload-window
 /// average (see [`progress_json_line`]).
-fn final_json_line(totals: &ProgressTotals, avg_bps: f64) -> String {
+fn final_json_line(
+    totals: &ProgressTotals,
+    avg_bps: f64,
+    counted: super::local::Counted,
+) -> String {
     format!(
-        "{{\"event\":\"final\",\"files_transferred\":{},\"total_bytes\":{},\"avg_bytes_sec\":{:.0}}}",
-        totals.files, totals.bytes, avg_bps
+        "{{\"event\":\"final\",\"files_transferred\":{},\"total_bytes\":{},\"avg_bytes_sec\":{:.0},\"counted\":\"{}\"}}",
+        totals.files,
+        totals.bytes,
+        avg_bps,
+        counted.word()
     )
 }
 
@@ -227,16 +243,19 @@ pub(crate) struct ProgressDisplay {
 impl ProgressDisplay {
     /// Start what `args` asks for — `-p`, the interactive default, or `-v`
     /// — and the sink the route reports into.
-    /// `move_verb`: a move says no `final` event (R53-F1).
+    /// `move_verb`: a move says no `final` event (R53-F1). `counted`: what
+    /// the counts are of — what this end sent, on a push, else what landed
+    /// (remote-progress-counts-sent).
     pub(crate) fn start(
         args: &TransferArgs,
         starting: String,
         move_verb: bool,
         one_file: Option<String>,
+        counted: super::local::Counted,
     ) -> (Option<RemoteTransferProgress>, Self) {
         let requested = args.effective_progress() || args.verbose;
         if args.json {
-            let (handle, task) = spawn_progress_monitor_with_options(requested, move_verb);
+            let (handle, task) = spawn_progress_monitor_with_options(requested, move_verb, counted);
             return (
                 handle,
                 Self {
@@ -252,6 +271,7 @@ impl ProgressDisplay {
             starting,
             args.retry_pass,
             one_file,
+            counted,
         ) {
             Some((handle, row)) => (
                 Some(handle),
@@ -289,21 +309,26 @@ impl ProgressDisplay {
 /// - `manifest` — `total_files`: each second before the first file moves,
 ///   once the destination has said how many files it needs so far;
 /// - `progress` — `files`, `total_files`, `bytes_copied`, `avg_bytes_sec`,
-///   `current_bytes_sec`: each second while the copy moves, and each second
-///   in which nothing moved while files are still to come (a stall, with
-///   `current_bytes_sec` 0);
+///   `current_bytes_sec`, `counted`: each second while the copy moves, and
+///   each second in which nothing moved while files are still to come (a
+///   stall, with `current_bytes_sec` 0). `counted` says what the counts are
+///   of (remote-progress-counts-sent): `"landed"`, what the destination
+///   took, or `"sent"`, on a push, what this end handed over — a push's
+///   destination says what it took only in its closing summary;
 /// - `file_complete` — `path`, exactly, and `size`, the file's own size
 ///   (`null` where it is not known), with `bytes` — the name's bytes, an
 ///   array, as the summary's `failures` and `clashes` give them — for a
 ///   name that is not UTF-8: each file as it lands, or, on a push, as it is
 ///   sent. A transfer between two daemons tells this machine
 ///   no file, so it has none;
-/// - `final` — `files_transferred`, `total_bytes`, `avg_bytes_sec`: once,
+/// - `final` — `files_transferred`, `total_bytes`, `avg_bytes_sec`,
+///   `counted`: once,
 ///   when the pass ends — but for a move (`suppress_final_line`, R53-F1: no
 ///   success may show before its source removal runs, and possibly fails).
 fn spawn_progress_monitor_with_options(
     enabled: bool,
     suppress_final_line: bool,
+    counted: super::local::Counted,
 ) -> (Option<RemoteTransferProgress>, Option<JoinHandle<()>>) {
     if !enabled {
         return (None, None);
@@ -371,7 +396,7 @@ fn spawn_progress_monitor_with_options(
                         // A mid-payload idle tick returns a `stalled`
                         // sample instead, so the user sees the hang.
                         if let Some(sample) = window.tick(&totals, Instant::now()) {
-                            eprintln!("{}", progress_json_line(&totals, &sample));
+                            eprintln!("{}", progress_json_line(&totals, &sample, counted));
                         }
                     } else if totals.manifest_files > 0 {
                         eprintln!(
@@ -387,7 +412,7 @@ fn spawn_progress_monitor_with_options(
             // Payload window, not total wall: a post-payload purge is
             // not transfer time and must not dilute the average.
             let avg_bps = window.avg_bps(totals.bytes, Instant::now());
-            eprintln!("{}", final_json_line(&totals, avg_bps));
+            eprintln!("{}", final_json_line(&totals, avg_bps, counted));
         } else if !totals.started() && totals.manifest_files > 0 {
             eprintln!(
                 "{{\"event\":\"manifest\",\"total_files\":{}}}",
@@ -537,6 +562,9 @@ async fn run_remote_push_transfer_inner(
         ),
         move_verb, // R53-F1: no final event on move
         super::one_file_name(&Endpoint::Local(source.clone())),
+        // remote-progress-counts-sent: the destination says what it took
+        // only in its closing summary.
+        super::local::Counted::Sent,
     );
     // JOB_LOGS jl-2: the run's log reads the files sent on its own lane.
     let progress_handle = match &args.run {
@@ -726,6 +754,7 @@ async fn run_remote_pull_transfer_inner(
         ),
         move_verb, // R53-F1: no final event on move
         super::one_file_name(&Endpoint::Remote(remote.clone())),
+        super::local::Counted::Landed,
     );
     // JOB_LOGS jl-2: the run's log reads each file landed, failed or deleted
     // on its own lane.
@@ -979,6 +1008,7 @@ pub fn describe_push_result(summary: &blit_core::generated::TransferSummary, des
 
 #[cfg(test)]
 mod rate_window_tests {
+    use super::super::local::Counted;
     use super::{carries_payload, final_json_line, progress_json_line, RateWindow, MIB};
     use blit_core::remote::transfer::{ProgressEvent, ProgressTotals};
     use std::time::{Duration, Instant};
@@ -1027,8 +1057,8 @@ mod rate_window_tests {
                 Step::Tick => {
                     if totals.started() {
                         if let Some(sample) = window.tick(&totals, at(*ms)) {
-                            lines.push(progress_json_line(&totals, &sample));
-                            json.push(progress_json_line(&totals, &sample));
+                            lines.push(progress_json_line(&totals, &sample, Counted::Landed));
+                            json.push(progress_json_line(&totals, &sample, Counted::Landed));
                         }
                     }
                 }
@@ -1038,7 +1068,7 @@ mod rate_window_tests {
         Replayed {
             lines,
             json,
-            final_text: final_json_line(&totals, avg),
+            final_text: final_json_line(&totals, avg, Counted::Landed),
         }
     }
 
@@ -1099,7 +1129,7 @@ mod rate_window_tests {
         assert!(
             lines
                 .iter()
-                .all(|l| !l.contains("\"current_bytes_sec\":0}")),
+                .all(|l| !l.contains("\"current_bytes_sec\":0,")),
             "no tick may report a fabricated zero current rate, nor a stall: {lines:#?}"
         );
         assert!(
@@ -1181,7 +1211,7 @@ mod rate_window_tests {
             "a mid-payload stall is reported, not swallowed: {lines:#?}"
         );
         assert!(
-            !lines[0].contains("\"current_bytes_sec\":0}"),
+            !lines[0].contains("\"current_bytes_sec\":0,"),
             "the moving second is measured: {}",
             lines[0]
         );
@@ -1241,7 +1271,7 @@ mod rate_window_tests {
         assert!(
             lines
                 .iter()
-                .all(|l| !l.contains("\"current_bytes_sec\":0}")),
+                .all(|l| !l.contains("\"current_bytes_sec\":0,")),
             "no stall may be reported once every manifest file is placed: {lines:#?}"
         );
         assert!(
@@ -1281,8 +1311,8 @@ mod rate_window_tests {
             "two live seconds bracketing two stalled ones: {lines:#?}"
         );
         assert!(
-            lines[1].ends_with("\"current_bytes_sec\":0}")
-                && lines[2].ends_with("\"current_bytes_sec\":0}"),
+            lines[1].contains("\"current_bytes_sec\":0,")
+                && lines[2].contains("\"current_bytes_sec\":0,"),
             "the idle stretch is reported as stalled: {lines:#?}"
         );
         assert!(

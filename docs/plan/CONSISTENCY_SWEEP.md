@@ -374,7 +374,7 @@ Measured by an agent that ran the release build of `b319a4ac` as a user would an
 | F70 | `jobs watch` restarts the transfer's counts at zero when it attaches | `jobs-watch-counts-from-watch-start`, LOW, admitted |
 | F71 | names with control characters reach the terminal raw from listings, `-v` lists and remote warnings; one name is shown three ways | `names-raw-on-terminal`, HIGH, fixed 2026-11-29 (what blit says for people; the listing verbs wait for the owner) |
 | F72 | `-p` draws two different displays, and the remote one overruns 80 columns | `remote-progress-not-fitted`, MEDIUM, fixed 2026-11-29 |
-| F73 | a push's progress counts what was sent, not what landed | `remote-progress-counts-sent`, LOW, admitted |
+| F73 | a push's progress counts what was sent, not what landed | `remote-progress-counts-sent`, LOW, fixed 2026-11-29 |
 | F74 | `--json -p` prints text locally, zero bytes for every file, and different events by route | `json-progress-not-json`, MEDIUM, fixed 2026-11-29 |
 | F75 | `NO_COLOR` does not reach the error report; an empty `NO_COLOR` counts as set | `color-rules-two`, LOW, admitted |
 | F76 | the question's end-of-input words are wrong at a terminal | `question-eof-words`, LOW, admitted |
