@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- A daemon started on an address already in use said it was listening and
+  then failed. It now says so only once it is, and otherwise prints one
+  line: `blitd: cannot listen on ADDR: REASON`.
 - A command whose output was piped into something that stopped reading
   (`blit copy … | head -1`) crashed, printed `Broken pipe`, or carried on,
   depending on the command, and a local transfer that ended so was missing

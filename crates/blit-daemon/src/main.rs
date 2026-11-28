@@ -13,10 +13,13 @@ use crate::service::{spawn_progress_ticker, BlitServer, BlitService};
 use blit_core::mdns::{self, AdvertiseOptions, MdnsAdvertiser};
 use clap::Parser;
 use eyre::Result;
+use std::io::Write as _;
 use std::net::SocketAddr;
+use std::process::ExitCode;
+use tonic::transport::server::TcpIncoming;
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> Result<ExitCode> {
     // w5-1: without a backend every log::warn!/error! in blit-core is
     // silently discarded. Stderr, warn level, `blitd: <level>: <msg>`.
     blit_core::stderr_log::init("blitd");
@@ -40,8 +43,22 @@ async fn main() -> Result<()> {
     }
 
     let addr = listen_address(&bind_host, port)?;
+    // daemon-listening-then-fails: the address is taken first, before
+    // anything is announced — on the network (mDNS) or to the operator.
+    // A daemon that cannot have it says so in one plain line, naming the
+    // address and why, and exits 1; it used to say it was listening and
+    // then fail with `Error: transport error … Address already in use`.
+    let incoming = match TcpIncoming::bind(addr) {
+        // `Server::serve(addr)`'s own socket options: TCP_NODELAY on, no
+        // TCP keepalive (the server's HTTP/2 keepalive is unchanged).
+        Ok(incoming) => incoming.with_nodelay(Some(true)),
+        Err(error) => {
+            eprintln!("blitd: cannot listen on {addr}: {error}");
+            return Ok(ExitCode::from(1));
+        }
+    };
     if let Some(motd) = motd {
-        println!("motd: {motd}");
+        say(&format!("motd: {motd}"));
     }
     if let Some(root) = &default_root {
         eprintln!(
@@ -159,7 +176,8 @@ async fn main() -> Result<()> {
     // surfacing.
     let _recents_writer = active_jobs::spawn_recents_writer(service.active_jobs.arm_persistence()?);
 
-    println!("blitd v2 listening on {}", addr);
+    // The address is bound (above): the daemon is listening.
+    say(&format!("blitd v2 listening on {addr}"));
 
     // audit-1: HTTP/2 keepalive reaps subscribers that vanish
     // mid-stream while leaving healthy idle ones untouched. The values
@@ -169,12 +187,19 @@ async fn main() -> Result<()> {
     // config cannot drift (w9-3).
     blit_core::remote::grpc_server::production_server_builder()
         .add_service(BlitServer::new(service))
-        .serve(addr)
+        .serve_with_incoming(incoming)
         .await?;
 
     drop(mdns_guard);
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
+}
+
+/// A line on standard output — the daemon's own announcements. One that
+/// cannot be written (nobody reads it any more) is no reason to stop
+/// serving: `println!` would end the daemon with a crash report.
+fn say(line: &str) {
+    let _ = writeln!(std::io::stdout(), "{line}");
 }
 
 /// Where the daemon listens: `bind_host` (an IPv4 or IPv6 address, the
