@@ -947,6 +947,187 @@ pub(crate) fn resolve_beneath(
     })())
 }
 
+/// TREE_FIDELITY D12 (slice 2): where a listing's start leads beneath a
+/// root held ([`lead_beneath`]): a directory, held, or an entry that is no
+/// directory — or nothing — by its name in the directory held.
+#[cfg(unix)]
+pub(crate) enum Led {
+    /// A directory, held to be searched; `is_root` when it is the root.
+    Directory {
+        directory: std::os::unix::io::OwnedFd,
+        is_root: bool,
+    },
+    /// The entry called `name` in `directory`: no link, and no directory
+    /// when it was looked at — or nothing there.
+    Entry {
+        directory: std::sync::Arc<std::os::unix::io::OwnedFd>,
+        name: std::ffi::CString,
+    },
+}
+
+/// TREE_FIDELITY D12 (slice 2): where `at` leads beneath the root `within`
+/// holds — for a listing's start, reached once and held where it is
+/// reached, so that no path is judged that is not the place then read.
+/// Every link on the way is followed, and with `follow` the one at the last
+/// name too (a start read through a link); the last name itself is not
+/// followed otherwise, and is had by its name in the directory reached.
+///
+/// The walk is the copy's ([`resolve_beneath`]'s: one directory held at a
+/// time, `..` gone back only into the directory it came down through, an
+/// absolute link walked from the root where it names a place beneath it,
+/// by either of its names or as an alias known by its identity), held to
+/// the listing's rule as it has always been: where the start leads, through
+/// every link, must lie in the root. So a `..` that climbs above the root
+/// is taken by name — it and the `..` that follow it at once, from the
+/// root's own parent, known by its names alone, the root's path having no
+/// link in it — and what comes after is WALKED, from the root where it
+/// comes back beneath it (`../module/x` from the root `module`; and
+/// `../module/hop/..` is above where the link `hop` points, as the kernel
+/// has it, never the root its names say); the copy's walk refuses it, a
+/// writer never leaving its destination. Anything that does lead out is
+/// [`crate::path_safety::LeadsOutOfTheRoot`]. On Linux the kernel's own
+/// walk, in one call, where it can. `None` where the root holds no
+/// directory, or `at` lies beneath neither of its names.
+#[cfg(unix)]
+pub(crate) fn lead_beneath(
+    within: &super::Within,
+    at: &Path,
+    follow: bool,
+) -> Option<std::io::Result<Led>> {
+    use std::os::unix::io::AsRawFd as _;
+    let held = within.held.as_ref()?;
+    let place = within.place(at)?;
+    Some((|| {
+        let led_to = |directory: std::os::unix::io::OwnedFd| -> std::io::Result<Led> {
+            let is_root = identity_of(directory.as_raw_fd())? == identity_of(held.as_raw_fd())?;
+            Ok(Led::Directory { directory, is_root })
+        };
+        let mut names = Walk::names(&place);
+        // The kernel's walk, in one call, where it can: a way it will not
+        // take beneath the root — an absolute link, a `..` above it — or no
+        // such walk, and the walk below goes a name at a time.
+        if follow && !names.is_empty() {
+            if let Ok(directory) =
+                within.kernel_open(&place, crate::held::TO_SEARCH | libc::O_DIRECTORY, 0)
+            {
+                return led_to(directory);
+            }
+        }
+        if !follow && names.iter().all(|name| name != "..") {
+            if let Some(last) = names.back().cloned() {
+                let parent: std::path::PathBuf = names.iter().take(names.len() - 1).collect();
+                let direct = if parent.as_os_str().is_empty() {
+                    Ok(std::sync::Arc::clone(held))
+                } else {
+                    within
+                        .kernel_open(&parent, crate::held::TO_SEARCH | libc::O_DIRECTORY, 0)
+                        .map(std::sync::Arc::new)
+                };
+                if let Ok(directory) = direct {
+                    return Ok(Led::Entry {
+                        directory,
+                        name: name_of(&last)?,
+                    });
+                }
+            }
+        }
+        let mut walk = Walk::new(within, held.as_raw_fd(), at);
+        loop {
+            let Some(name) = names.pop_front() else {
+                return led_to(walk.into_directory()?);
+            };
+            // Nothing but `.` after it: its last name, typed as a directory
+            // when a `.` follows.
+            let last = names.iter().all(|rest| rest == ".");
+            let typed_as_a_directory = last && !names.is_empty();
+            if name == "." || name.is_empty() {
+                continue;
+            }
+            if name == ".." {
+                if walk.names.is_empty() {
+                    // Above the root a name is what it says, so the `..`
+                    // that follow at once are taken by name. What comes
+                    // after a NAME is walked: `hop/..` is above where the
+                    // link `hop` points. And a way typed as a directory
+                    // stays one — the `.` a path's names do not keep.
+                    let mut beyond = within
+                        .path()
+                        .parent()
+                        .unwrap_or(within.path())
+                        .to_path_buf();
+                    let typed = names.back().is_some_and(|last| last == ".");
+                    while let Some(next) = names.front() {
+                        if next == ".." {
+                            beyond.pop();
+                        } else if next != "." {
+                            break;
+                        }
+                        names.pop_front();
+                    }
+                    beyond.extend(names.drain(..));
+                    names = walk.splice(&beyond)?;
+                    if typed {
+                        names.push_back(".".into());
+                    }
+                } else {
+                    walk.up()?;
+                }
+                continue;
+            }
+            let c_name = name_of(&name)?;
+            if last && !follow {
+                return Ok(Led::Entry {
+                    directory: std::sync::Arc::new(walk.into_directory()?),
+                    name: c_name,
+                });
+            }
+            let kind = match stat_at(walk.here(), &c_name) {
+                Ok(found) => found.st_mode & libc::S_IFMT,
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(error) => return Err(error),
+            };
+            match kind {
+                libc::S_IFLNK => {
+                    walk.count_link()?;
+                    if last {
+                        may_follow(walk.here(), &c_name)?;
+                    }
+                    let target = read_link_at(walk.here(), &c_name)?;
+                    let mut more = if target.is_absolute() {
+                        walk.splice(&target)?
+                    } else {
+                        Walk::names(&target)
+                    };
+                    if typed_as_directory(&target) {
+                        more.push_back(".".into());
+                    }
+                    more.extend(names.drain(..));
+                    names = more;
+                }
+                libc::S_IFDIR if last => {
+                    return led_to(open_directory_at(walk.here(), &c_name)?);
+                }
+                libc::S_IFDIR => walk.enter([name].into(), false)?,
+                // Missing: not there, said by the system's own look.
+                0 if last && !typed_as_a_directory => {
+                    return Ok(Led::Entry {
+                        directory: std::sync::Arc::new(walk.into_directory()?),
+                        name: c_name,
+                    });
+                }
+                0 => return Err(std::io::Error::from_raw_os_error(libc::ENOENT)),
+                _ if last && !typed_as_a_directory => {
+                    return Ok(Led::Entry {
+                        directory: std::sync::Arc::new(walk.into_directory()?),
+                        name: c_name,
+                    });
+                }
+                _ => return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR)),
+            }
+        }
+    })())
+}
+
 /// TREE_FIDELITY D5 (slice 2): the directory `dst` is in and its name there,
 /// the directory had as the run holds it ([`held_parent`]) and the name not
 /// followed — for an open, a look or a removal made by the name in it.
@@ -1198,11 +1379,13 @@ impl<'a> Walk<'a> {
         self.here.as_ref().map_or(self.root, HeldDir::raw)
     }
 
+    /// TREE_FIDELITY D12 (slice 2): told by its type
+    /// ([`crate::path_safety::LeadsOutOfTheRoot`]), in its own words.
     fn leads_out(&self) -> std::io::Error {
-        std::io::Error::other(format!(
-            "{} leads out of the destination",
-            self.shown.display()
-        ))
+        crate::path_safety::LeadsOutOfTheRoot::error(
+            std::io::ErrorKind::Other,
+            format!("{} leads out of the destination", self.shown.display()),
+        )
     }
 
     /// A relative path's names, `..` kept as a name.

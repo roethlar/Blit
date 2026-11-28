@@ -151,11 +151,25 @@ mod imp {
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
     }
 
+    /// The refusal of a start, or anything it leads to, that lies out of
+    /// the root it is read in — told by its type
+    /// ([`crate::path_safety::LeadsOutOfTheRoot`]), in this walk's own words.
     fn leaves_the_root() -> io::Error {
-        io::Error::new(
+        crate::path_safety::LeadsOutOfTheRoot::error(
             io::ErrorKind::PermissionDenied,
             "it leads out of the directory it is read in",
         )
+    }
+
+    /// TREE_FIDELITY D12 (slice 2): an error of the walk a start is reached
+    /// by beneath the root held: a way out of it, told by its type, is this
+    /// walk's refusal ([`leaves_the_root`]); anything else, as it is.
+    fn the_walks(error: io::Error) -> io::Error {
+        if crate::path_safety::leads_out_of_the_root(&error) {
+            leaves_the_root()
+        } else {
+            error
+        }
     }
 
     fn kind_of_mode(mode: libc::mode_t) -> Kind {
@@ -532,7 +546,7 @@ mod imp {
     /// Where a start's own entry is.
     enum Place {
         /// In this directory, held to be searched, by this name.
-        In(OwnedFd, CString),
+        In(std::sync::Arc<OwnedFd>, CString),
         /// A directory read whole — the root, or a path with no last name
         /// (`/`, `.`): its canonical path.
         Whole(PathBuf),
@@ -546,30 +560,73 @@ mod imp {
         through: bool,
         root: Option<PathBuf>,
         place: Place,
+        /// TREE_FIDELITY D12 (slice 2): with a root, the root held — opened
+        /// from `/` one name at a time, never through a link — that the
+        /// start is reached beneath, by one walk that judges each name as it
+        /// reaches it; nothing for the root itself read as typed (a module
+        /// may be one file), and without a root.
+        within: Option<crate::copy::Within>,
+        /// Where the start leads, every link followed beneath the root held
+        /// ([`crate::copy::lead_beneath`]): reached once, the first time it
+        /// is asked, and that place read from then on.
+        led: std::cell::OnceCell<crate::copy::Led>,
     }
 
     impl Start {
         /// `start` as typed, read in `root` and never out of it — the
         /// directory its entry is in held, reached from `root` one name at
         /// a time. An error is the start's own: it cannot be looked up.
+        ///
+        /// TREE_FIDELITY D12 (slice 2): with a root, the start is RESOLVED
+        /// beneath the root held — by the copy's walk, held to the
+        /// listing's own rule for links ([`crate::copy::lead_beneath`]):
+        /// every link on the way followed there and never out of it, the
+        /// start's own last name not — so no path is judged that is not
+        /// the place then read. The start's directory was found by its path
+        /// (`canonicalize`) and that path then reached from the root a name
+        /// at a time: an exchange in between was an error; a start read
+        /// through a link was found by its path again each time it was
+        /// looked at or entered, and what stood there then was read.
         pub(crate) fn at(start: &Path, root: Option<&Path>) -> io::Result<Self> {
             let named: PathBuf = start.components().collect();
             let through = typed_through(start);
-            // Where it lies is judged by the one way in: `open_canonical`,
-            // from the root down, refuses a path that is not below it.
+            let within = match root {
+                Some(root) if named != root || through => Some(crate::copy::Within::held(
+                    root,
+                    open_unlinked(root, TO_SEARCH | libc::O_DIRECTORY | libc::O_CLOEXEC)?,
+                )),
+                _ => None,
+            };
+            // Where it lies is judged by the one way in: from the root
+            // down, a path that is not below it is refused.
             let place = match (named.parent(), named.file_name()) {
                 _ if root.is_some_and(|root| named == root) => {
                     Place::Whole(root.expect("checked").to_path_buf())
                 }
-                (Some(parent), Some(name)) => {
-                    let parent = if parent.as_os_str().is_empty() {
-                        Path::new(".")
-                    } else {
-                        parent
-                    };
-                    let canonical = std::fs::canonicalize(parent)?;
-                    Place::In(open_canonical(&canonical, root, false)?, c_name(name)?)
-                }
+                (Some(parent), Some(name)) => match &within {
+                    Some(within) => match crate::copy::lead_beneath(within, &named, false)
+                        .unwrap_or_else(|| Err(leaves_the_root()))
+                        .map_err(the_walks)?
+                    {
+                        crate::copy::Led::Entry { directory, name } => Place::In(directory, name),
+                        // A last name that is a name is had by it.
+                        crate::copy::Led::Directory { .. } => {
+                            return Err(io::Error::from(io::ErrorKind::InvalidInput))
+                        }
+                    },
+                    None => {
+                        let parent = if parent.as_os_str().is_empty() {
+                            Path::new(".")
+                        } else {
+                            parent
+                        };
+                        let canonical = std::fs::canonicalize(parent)?;
+                        Place::In(
+                            std::sync::Arc::new(open_canonical(&canonical, root, false)?),
+                            c_name(name)?,
+                        )
+                    }
+                },
                 _ => Place::Whole(std::fs::canonicalize(&named)?),
             };
             Ok(Self {
@@ -577,7 +634,21 @@ mod imp {
                 through,
                 root: root.map(Path::to_path_buf),
                 place,
+                within,
+                led: std::cell::OnceCell::new(),
             })
+        }
+
+        /// Where the start leads beneath the root held — reached the first
+        /// time it is asked, and that place from then on.
+        fn led(&self, within: &crate::copy::Within) -> io::Result<&crate::copy::Led> {
+            if let Some(led) = self.led.get() {
+                return Ok(led);
+            }
+            let led = crate::copy::lead_beneath(within, &self.named, true)
+                .unwrap_or_else(|| Err(leaves_the_root()))
+                .map_err(the_walks)?;
+            Ok(self.led.get_or_init(|| led))
         }
 
         /// Where what the start names lies, through every link — judged
@@ -605,6 +676,21 @@ mod imp {
         /// directory is `Not a directory`).
         pub(crate) fn look(&self) -> io::Result<Looked> {
             if self.through {
+                if let Some(within) = &self.within {
+                    return match self.led(within)? {
+                        crate::copy::Led::Directory { directory, .. } => {
+                            look_held(directory.as_raw_fd())
+                        }
+                        crate::copy::Led::Entry { directory, name } => {
+                            let looked = look_at(directory.as_raw_fd(), name, false)?;
+                            if looked.is_dir() {
+                                Ok(looked)
+                            } else {
+                                Err(io::Error::from_raw_os_error(libc::ENOTDIR))
+                            }
+                        }
+                    };
+                }
                 let held = open_canonical(&self.canonical()?, self.root.as_deref(), false)?;
                 return look_held(held.as_raw_fd());
             }
@@ -616,6 +702,16 @@ mod imp {
 
         /// What a link at the start leads to.
         pub(crate) fn look_through(&self) -> io::Result<Looked> {
+            if let Some(within) = &self.within {
+                return match self.led(within)? {
+                    crate::copy::Led::Directory { directory, .. } => {
+                        look_held(directory.as_raw_fd())
+                    }
+                    crate::copy::Led::Entry { directory, name } => {
+                        look_at(directory.as_raw_fd(), name, false)
+                    }
+                };
+            }
             let canonical = self.canonical()?;
             if self.root.as_deref() == Some(canonical.as_path()) {
                 return self.look_whole(&canonical);
@@ -643,6 +739,20 @@ mod imp {
 
         /// The directory a link at the start leads to.
         pub(crate) fn enter_through(&self) -> io::Result<Directory> {
+            if let Some(within) = &self.within {
+                let led = self.led(within)?;
+                before_entering(&self.named);
+                let (fd, is_root) = match led {
+                    crate::copy::Led::Directory { directory, is_root } => {
+                        (open_at(directory.as_raw_fd(), c".", TO_LIST)?, *is_root)
+                    }
+                    crate::copy::Led::Entry { directory, name } => (
+                        open_at(directory.as_raw_fd(), name, TO_LIST | libc::O_NOFOLLOW)?,
+                        false,
+                    ),
+                };
+                return Directory::listing(fd, self.named.clone(), is_root);
+            }
             let canonical = match &self.place {
                 Place::Whole(path) if !self.through => path.clone(),
                 _ => self.canonical()?,
@@ -814,6 +924,278 @@ mod imp {
 
         pub(crate) fn seen(&self, _looked: &Looked) -> Option<((u64, u64), (u64, u64))> {
             None
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod start_tests {
+    //! TREE_FIDELITY D12 (slice 2): a start read in a root is reached beneath
+    //! the root held, by the copy's walk — each way a place is reached, by
+    //! the kernel's walk and a name at a time.
+    use super::Start;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    fn names_in(mut directory: super::Directory) -> Vec<String> {
+        let mut names = Vec::new();
+        while let Some(entry) = directory.next_entry() {
+            names.push(
+                entry
+                    .expect("an entry")
+                    .name()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        names.sort();
+        names
+    }
+
+    /// A module `top/module` with `real/inside`, `link -> real`, and a tree
+    /// outside it, `top/outside/leaked`.
+    fn module() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let top = tmp.path().canonicalize().expect("canonical tempdir");
+        let (root, outside) = (top.join("module"), top.join("outside"));
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(root.join("real/inside"), b"").unwrap();
+        fs::write(outside.join("leaked"), b"").unwrap();
+        std::os::unix::fs::symlink("real", root.join("link")).unwrap();
+        (tmp, root, outside)
+    }
+
+    /// A start read through a link — typed `link/`, or named plainly and
+    /// followed (`ls link`, `find -H link`) — is reached ONCE beneath the
+    /// root held, and that place is what is read: what the link points to
+    /// exchanged, once the start was looked at, for another directory or
+    /// for a link out of the root, the directory looked at is the one
+    /// listed, and nothing outside is read. Found by its path again to be
+    /// entered, the other directory was listed — and the link out refused.
+    #[test]
+    fn a_start_read_through_a_link_lists_the_place_it_was_reached_at() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            for (typed, a_link) in [
+                ("link/", false),
+                ("link/", true),
+                ("link", false),
+                ("link", true),
+            ] {
+                let case = format!("{way}, {typed}, a link {a_link}");
+                let (_tmp, root, outside) = module();
+                let _switched = crate::copy::kernel_walk_switched(&root, off);
+                let start = Start::at(&root.join(typed), Some(&root)).expect("reached");
+                let through = !typed.ends_with('/');
+                let looked = if through {
+                    assert_eq!(
+                        start.look().expect("looked at").kind,
+                        crate::listing::Kind::Link
+                    );
+                    start.look_through().expect("followed")
+                } else {
+                    start.look().expect("looked at")
+                };
+                assert!(looked.is_dir(), "{case}");
+                let real = root.join("real");
+                fs::rename(&real, root.join("real-was-here")).unwrap();
+                if a_link {
+                    std::os::unix::fs::symlink(&outside, &real).unwrap();
+                } else {
+                    fs::create_dir(&real).unwrap();
+                    fs::write(real.join("other"), b"").unwrap();
+                }
+                let entered = if through {
+                    start.enter_through()
+                } else {
+                    start.enter()
+                };
+                assert_eq!(
+                    names_in(entered.unwrap_or_else(|e| panic!("{case}: entered: {e}"))),
+                    ["inside"],
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// A start's directory is reached by ONE walk beneath the root held, as
+    /// it is judged — never found by its path first and reached after: a
+    /// directory on the way exchanged for another, at the moment the old way
+    /// came to reach the place its path had named, is not where the start
+    /// is looked at. Found by its path and then reached, the start was
+    /// looked at in the directory put there.
+    #[test]
+    fn a_start_is_reached_by_one_walk_never_judged_by_its_path_first() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            let (_tmp, root, _outside) = module();
+            let _switched = crate::copy::kernel_walk_switched(&root, off);
+            fs::write(root.join("real/inside"), b"the one judged").unwrap();
+            let (real, moved) = (root.join("real"), root.join("real-was-here"));
+            let hook = super::before_each_entering(move |path| {
+                if path == real.as_path() && !moved.exists() {
+                    fs::rename(&real, &moved).unwrap();
+                    fs::create_dir(&real).unwrap();
+                    fs::write(real.join("inside"), b"x").unwrap();
+                }
+            });
+            let start = Start::at(&root.join("real/inside"), Some(&root)).expect("reached");
+            let looked = start.look().expect("looked at");
+            drop(hook);
+            assert_eq!(looked.len, b"the one judged".len() as u64, "{way}");
+        }
+    }
+
+    /// A link whose way climbs above the root and comes back into it by
+    /// name — `alias -> ../module/real`, from the root `module` — is
+    /// followed, on the way to a start and at the start, as the listing has
+    /// always followed it (where it leads, through every link, lies in the
+    /// root); one that climbs out and stays out is refused. The copy's walk
+    /// refuses the first too: a writer never leaves its destination.
+    #[test]
+    fn a_link_that_climbs_out_and_back_in_by_name_is_followed() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            let (_tmp, root, _outside) = module();
+            let _switched = crate::copy::kernel_walk_switched(&root, off);
+            std::os::unix::fs::symlink("../module/real", root.join("alias")).unwrap();
+            std::os::unix::fs::symlink("../outside", root.join("away")).unwrap();
+            let on_the_way = Start::at(&root.join("alias/inside"), Some(&root))
+                .unwrap_or_else(|e| panic!("{way}: on the way: {e}"));
+            assert_eq!(
+                on_the_way.look().expect("looked at").kind,
+                crate::listing::Kind::File,
+                "{way}"
+            );
+            for typed in ["alias/", "alias"] {
+                let start = Start::at(&root.join(typed), Some(&root)).expect("reached");
+                let entered = if typed.ends_with('/') {
+                    start.look().expect("looked at");
+                    start.enter()
+                } else {
+                    start.look_through().expect("followed");
+                    start.enter_through()
+                };
+                assert_eq!(
+                    names_in(entered.unwrap_or_else(|e| panic!("{way}, {typed}: {e}"))),
+                    ["inside"],
+                    "{way}, {typed}"
+                );
+            }
+            let refused = Start::at(&root.join("away/"), Some(&root))
+                .and_then(|start| start.look())
+                .expect_err(way);
+            assert!(
+                crate::path_safety::leads_out_of_the_root(&refused),
+                "{way}: {refused:?}"
+            );
+        }
+    }
+
+    /// TREE_FIDELITY D12 (slice 2): a way that climbs above the root and
+    /// comes back in is WALKED from there, as the kernel walks it — never
+    /// read by its names. `back -> ../module/hop/../marker`, where `hop` is
+    /// a link to `far/place`, is `far/marker`: the directory above where
+    /// `hop` POINTS, not the root's own `marker`, which is what the names
+    /// say. And a target typed as a directory stays one after the climb:
+    /// `../module/real/inside/` is no directory, as `real/inside/` is none.
+    /// Read by its names once it had climbed, the first was the root's
+    /// `marker` — a directory, for a file — `above/` listed the root, and
+    /// the second was read as the file.
+    #[test]
+    fn a_way_that_climbs_and_comes_back_is_walked_not_read_by_its_names() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            let (_tmp, root, _outside) = module();
+            let _switched = crate::copy::kernel_walk_switched(&root, off);
+            fs::create_dir_all(root.join("far/place")).unwrap();
+            fs::write(root.join("far/marker"), b"").unwrap();
+            fs::create_dir(root.join("marker")).unwrap();
+            for (target, name) in [
+                ("far/place", "hop"),
+                ("../module/hop/../marker", "back"),
+                ("../module/hop/..", "above"),
+                ("../module/real/inside/", "typed"),
+                ("real/inside/", "plain"),
+            ] {
+                std::os::unix::fs::symlink(target, root.join(name)).unwrap();
+            }
+            let reached = |start: &str| {
+                Start::at(&root.join(start), Some(&root))
+                    .unwrap_or_else(|e| panic!("{way}, {start}: {e}"))
+            };
+            assert_eq!(
+                reached("back").look_through().expect("followed").kind,
+                crate::listing::Kind::File,
+                "{way}: back"
+            );
+            assert_eq!(
+                reached("above/marker").look().expect("looked at").kind,
+                crate::listing::Kind::File,
+                "{way}: above/marker"
+            );
+            let above = reached("above/");
+            above.look().expect("looked at");
+            assert_eq!(
+                names_in(above.enter().unwrap_or_else(|e| panic!("{way}: {e}"))),
+                ["marker", "place"],
+                "{way}: above/"
+            );
+            for name in ["typed", "plain"] {
+                let case = format!("{way}, {name}");
+                let refused = match Start::at(&root.join(name), Some(&root)) {
+                    Err(error) => error,
+                    Ok(start) => start.look_through().expect_err(&case),
+                };
+                assert_eq!(
+                    refused.raw_os_error(),
+                    Some(libc::ENOTDIR),
+                    "{case}: {refused:?}"
+                );
+            }
+        }
+    }
+
+    /// A start whose way leads out of the root — a link on the way to a tree
+    /// outside it, or a `..` above it — is refused as the listing has always
+    /// refused one, `Permission denied` in its own words, and the refusal is
+    /// told by its TYPE ([`crate::path_safety::leads_out_of_the_root`]). One
+    /// whose way stays inside is read, as before. Found by its path, the
+    /// refusal was a `Permission denied` of no type: told by its words alone.
+    #[test]
+    fn a_start_whose_way_leads_out_is_refused_by_a_type() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            let (_tmp, root, outside) = module();
+            let _switched = crate::copy::kernel_walk_switched(&root, off);
+            std::os::unix::fs::symlink(&outside, root.join("out")).unwrap();
+            std::os::unix::fs::symlink("..", root.join("up")).unwrap();
+            for start in ["out/leaked", "out/", "up/outside/leaked", "up/outside/"] {
+                let case = format!("{way}, {start}");
+                let at = root.join(start);
+                let refused = match Start::at(&at, Some(&root)) {
+                    Err(error) => error,
+                    Ok(start) => start.look().expect_err(&case),
+                };
+                assert!(
+                    crate::path_safety::leads_out_of_the_root(&refused),
+                    "{case}: {refused:?}"
+                );
+                assert_eq!(
+                    refused.kind(),
+                    std::io::ErrorKind::PermissionDenied,
+                    "{case}"
+                );
+                assert_eq!(
+                    refused.to_string(),
+                    "it leads out of the directory it is read in",
+                    "{case}"
+                );
+            }
+            let inside = Start::at(&root.join("link/inside"), Some(&root)).expect("reached");
+            assert_eq!(
+                inside.look().expect("looked at").kind,
+                crate::listing::Kind::File,
+                "{way}"
+            );
+            assert!(Path::new(&root.join("real/inside")).exists());
         }
     }
 }

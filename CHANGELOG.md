@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- `ls`, `find` and `du` of a path on a daemon that is read through a
+  symbolic link found the link's target twice, once to look at it and
+  once to list it: exchanged in between, another directory of the module
+  was listed. The path is reached once, and what was reached is listed.
 - `mirror`'s deleting began from the destination's path, looked up again:
   where that path had been given to another directory since the run
   began, files in that one were deleted — on a daemon, through a link put

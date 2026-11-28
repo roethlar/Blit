@@ -592,6 +592,45 @@ impl std::fmt::Display for Uncontained {
 // an I/O condition a retry of the connection could read in the chain.
 impl std::error::Error for Uncontained {}
 
+/// TREE_FIDELITY D12 (slice 2): the refusal of a way that leads out of the
+/// root a walk by descriptor is made beneath — a link, or a `..`, that would
+/// take the walk out of it — as a type of its own (D-2026-11-24-1), so that
+/// a caller tells it from any other error by what it is, never by its
+/// words: a listing gives its own refusal for the copy's walk's
+/// ([`crate::held`]), and `rm` and `find -delete` know theirs
+/// ([`crate::deletion::leads_out_of_the_root`]). Its words are each walk's
+/// own, as each has always said it; its kind, each walk's own too.
+#[derive(Debug)]
+pub struct LeadsOutOfTheRoot {
+    said: std::borrow::Cow<'static, str>,
+}
+
+impl LeadsOutOfTheRoot {
+    /// The refusal, an error of `kind` that says `said`.
+    pub(crate) fn error(
+        kind: std::io::ErrorKind,
+        said: impl Into<std::borrow::Cow<'static, str>>,
+    ) -> std::io::Error {
+        std::io::Error::new(kind, Self { said: said.into() })
+    }
+}
+
+impl std::fmt::Display for LeadsOutOfTheRoot {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.said)
+    }
+}
+
+impl std::error::Error for LeadsOutOfTheRoot {}
+
+/// Whether `error` is the refusal of a way out of the root a walk is made
+/// beneath ([`LeadsOutOfTheRoot`]) — told by its type alone.
+pub fn leads_out_of_the_root(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<LeadsOutOfTheRoot>())
+}
+
 /// The first part of `deepest` — the deepest part of a target there is,
 /// which resolves outside `root` — that resolves outside it: the link that
 /// leads out, for the operator's words. `deepest` itself where that cannot

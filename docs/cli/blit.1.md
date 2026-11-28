@@ -237,6 +237,9 @@ For all five:
 - Only `ls` takes a path on this machine; the other four refuse one.
 - A symbolic link met below the path is an entry of its own and is never
   followed.
+- On a daemon (Linux and macOS), `ls`, `find` and `du` reach the path
+  once, beneath the module's directory, and read the place they reached:
+  what is put at the path afterwards is not read.
 - A name that is not valid UTF-8 is printed, matched and removed as the
   bytes it is, and what these commands print is a path they take.
 - What could not be read is reported on standard error in the namesake's

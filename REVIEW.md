@@ -894,6 +894,7 @@ Owner goal 2026-11-20: "continue all work until 100% complete. review with codex
 | tf-2g | `TREE_FIDELITY.md` slice 2, a made file's removal (D5): looked at and unlinked in its held parent. **Slice 2 stays open** for the walk at the source and a listing's start, both designed | `[~]` MEDIUM; fixed (looked at and unlinked in its held parent, only while it is the file made); awaiting review | `.review/findings/tf-2g.md` |
 | tf-2h | `TREE_FIDELITY.md` slice 2, a daemon pulling from another daemon (D12): its destination is held where it was judged, and written beneath that hold | `[~]` HIGH; fixed (held where it was judged, and written beneath that hold); awaiting review | `.review/findings/tf-2h.md` |
 | tf-2i | `TREE_FIDELITY.md` slice 2, `mirror`'s delete pass (D10): from the root the run holds, and nothing where that root's path has been given to something else | `[~]` HIGH; fixed (from the root the run holds; nothing where its path names something else); awaiting review | `.review/findings/tf-2i.md` |
+| tf-2j | `TREE_FIDELITY.md` slice 2, a listing's start (D12): reached by one walk beneath the module's held root, and what was reached is what is read. **Slice 2 stays open** for the walk at the source | `[~]` MEDIUM; fixed (one walk beneath the held root; what was reached is what is read); awaiting review | `.review/findings/tf-2j.md` |
 
 ## Found outside a review
 

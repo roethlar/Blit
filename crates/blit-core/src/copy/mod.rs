@@ -22,7 +22,7 @@ pub(crate) use file_copy::resume::lies_within;
 pub(crate) use file_copy::resume::open_resume_partial_claimed;
 #[cfg(unix)]
 pub(crate) use file_copy::resume::{
-    effective_user, is_link, resolve_beneath, resolve_destination, Resolved,
+    effective_user, is_link, lead_beneath, resolve_beneath, resolve_destination, Led, Resolved,
 };
 pub use file_copy::resume::{
     resume_first_window_blocks, resume_next_window_blocks, resume_window_goes_on,

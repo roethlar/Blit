@@ -401,10 +401,14 @@ mod tests {
     }
 
     /// cr-uv9-1: a listing reads what its root holds and nothing outside
-    /// it. A start replaced by a link as it is about to be read, or a
-    /// directory on the way to what a start links to, is an error — by
-    /// its path the listing went wherever the link pointed — and a start
-    /// whose link leads out of the root is one it cannot look up.
+    /// it. A start replaced by a link as it is about to be read is an error
+    /// — by its path the listing went wherever the link pointed — and a
+    /// start whose link leads out of the root is one it cannot look up.
+    /// TREE_FIDELITY D12 (slice 2): a directory on the way to what a start
+    /// links to, replaced by a link out once the start was reached, is not
+    /// gone through: what the start was reached at is what is listed. (It
+    /// was found by its path again to be entered, and the link out
+    /// refused.)
     #[cfg(unix)]
     #[test]
     fn a_listing_reads_nothing_outside_its_root() {
@@ -436,23 +440,25 @@ mod tests {
         drop(hook);
         assert!(names.is_empty() && ended.is_some(), "{names:?} {ended:?}");
 
-        // A directory on the way to what a start links to, replaced once
-        // the link has been followed and the listing goes there.
-        let (real, out) = (root.join("real"), outside.clone());
+        // A directory on the way to what a start links to, replaced by a
+        // link out once the link has been followed, as the listing goes in.
+        let (link, real, out) = (root.join("link"), root.join("real"), outside.clone());
         let moved = top.join("real-was-here");
-        let mut seen = 0;
+        let swapped = moved.clone();
         let hook = crate::held::before_each_entering(move |path| {
-            if path == real.as_path() {
-                seen += 1;
-                if seen == 2 {
-                    fs::rename(&real, &moved).unwrap();
-                    std::os::unix::fs::symlink(&out, &real).unwrap();
-                }
+            if path == link.as_path() && !moved.exists() {
+                fs::rename(&real, &moved).unwrap();
+                std::os::unix::fs::symlink(&out, &real).unwrap();
             }
         });
         let (names, ended) = listed_in(&root.join("link/"), &root);
         drop(hook);
-        assert!(names.is_empty() && ended.is_some(), "{names:?} {ended:?}");
+        assert!(swapped.exists(), "the seam ran");
+        assert_eq!(
+            (names, ended),
+            (vec!["inside".to_string()], None),
+            "what the start was reached at is listed, and nothing outside"
+        );
 
         // A link out of the root.
         let (names, ended) = listed_in(&root.join("out/"), &root);

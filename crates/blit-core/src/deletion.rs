@@ -1038,31 +1038,24 @@ fn not_a_directory() -> std::io::Error {
 
 const RM_OPERATION: &str = "rm";
 
-/// Why an operand that leaves the root is not removed.
+/// Why an operand that leaves the root is not removed: the refusal of a
+/// path that leads out of the root it is removed in — a type of its own
+/// (D-2026-11-24-1, [`crate::path_safety::LeadsOutOfTheRoot`]), so that it
+/// is told from any other `Permission denied` by what it is, never by its
+/// words.
 fn leaves_the_root() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::PermissionDenied, LeavesTheRoot)
+    crate::path_safety::LeadsOutOfTheRoot::error(
+        std::io::ErrorKind::PermissionDenied,
+        "the path leaves the module",
+    )
 }
 
-/// The refusal of a path that leads out of the root it is removed in — a
-/// type of its own (D-2026-11-24-1), so that it is told from any other
-/// `Permission denied` by what it is, never by its words.
-#[derive(Debug)]
-struct LeavesTheRoot;
-
-impl fmt::Display for LeavesTheRoot {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("the path leaves the module")
-    }
-}
-
-impl std::error::Error for LeavesTheRoot {}
-
-/// Whether `error` is this module's refusal of a path that leads out of
-/// the root ([`directory_beneath`], [`remove_as_rm`], [`Remover`]).
+/// Whether `error` is the refusal of a path that leads out of the root
+/// ([`directory_beneath`], [`remove_as_rm`], [`Remover`]) — the one refusal
+/// every walk by descriptor gives a way out
+/// ([`crate::path_safety::leads_out_of_the_root`]).
 pub fn leads_out_of_the_root(error: &std::io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<LeavesTheRoot>())
+    crate::path_safety::leads_out_of_the_root(error)
 }
 
 /// D-2026-11-27-5: the directory `below` names in `canonical_root` — a
