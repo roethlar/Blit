@@ -1438,27 +1438,81 @@ pub fn is_partial(path: &Path) -> bool {
 /// daemon's own ID as well as by its run's (JOB_LOGS jl-2). Reads only
 /// each log's first line.
 pub fn run_for_job(dir: &Path, job_id: &str) -> Option<String> {
+    logs_for_job(dir, job_id, None).map(|(run, _)| run)
+}
+
+/// The logs in `dir` a daemon wrote for its job `job_id` — each whose
+/// `run-start` names it (`RunInfo::job_id`), in `role` only when given —
+/// and the run they belong to; `None` when no log names the job. Only the
+/// job's own (jobs-watch-other-pass): a run's other passes are other jobs
+/// of that daemon, and their logs are its run's ([`logs_for_run`]) — a
+/// retry pass's ID gave the main pass's log and failures. Ordered as
+/// [`logs_for_run`] orders. Reads only each log's first line.
+pub fn logs_for_job(
+    dir: &Path,
+    job_id: &str,
+    role: Option<Role>,
+) -> Option<(String, Vec<FoundLog>)> {
     let entries = fs::read_dir(dir).ok()?;
+    let mut run: Option<String> = None;
+    let mut found: Vec<FoundLog> = Vec::new();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !(name.ends_with(FINISHED_SUFFIX) || name.ends_with(PARTIAL_SUFFIX)) {
+        let (stem, finished) = if let Some(stem) = name.strip_suffix(FINISHED_SUFFIX) {
+            (stem, true)
+        } else if let Some(stem) = name.strip_suffix(PARTIAL_SUFFIX) {
+            (stem, false)
+        } else {
+            continue;
+        };
+        let Some(key) = LogKey::from_file_stem(stem) else {
+            continue;
+        };
+        if role.is_some_and(|role| role != key.role) {
             continue;
         }
         let Ok(mut lines) = open_log(&entry.path()) else {
             continue;
         };
-        if let Some(Ok(LogLine::Event(Event {
+        let Some(Ok(LogLine::Event(Event {
             body: EventBody::RunStart(start),
             ..
         }))) = lines.next()
-        {
-            if start.run.job_id.as_deref() == Some(job_id) {
-                return Some(start.run_id);
-            }
+        else {
+            continue;
+        };
+        // The log's own first line, of the run its name says.
+        if start.run.job_id.as_deref() != Some(job_id) || start.run_id != key.run_id {
+            continue;
         }
+        run.get_or_insert_with(|| start.run_id.clone());
+        // A run caught between finishing and removing its partial shows
+        // once, as finished.
+        if let Some(seen) = found.iter_mut().find(|seen| seen.key == key) {
+            if finished {
+                *seen = FoundLog {
+                    key,
+                    path: entry.path(),
+                    finished,
+                };
+            }
+            continue;
+        }
+        found.push(FoundLog {
+            key,
+            path: entry.path(),
+            finished,
+        });
     }
-    None
+    found.sort_by(|a, b| {
+        (a.key.role.as_str(), &a.key.participant, a.key.attempt).cmp(&(
+            b.key.role.as_str(),
+            &b.key.participant,
+            b.key.attempt,
+        ))
+    });
+    run.map(|run| (run, found))
 }
 
 /// One event as a line of text, for `blit jobs log` without `--json`

@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- `blit jobs watch HOST ID` and `blit jobs log HOST ID`, given a retry
+  pass's ID, showed the first pass's failures and log. An ID's failures and
+  log are now that pass's own, and the run's other passes are named.
 - A file the filters leave out could still stop `mirror` from deleting and
   `move` from removing its source, when it vanished during the scan or
   could not be looked at. Only what a run selects can make its scan

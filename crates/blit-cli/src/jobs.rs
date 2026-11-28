@@ -993,7 +993,15 @@ async fn run_jobs_log(args: JobsLogArgs) -> Result<()> {
     let remote = RemoteEndpoint::parse(&args.target)
         .with_context(|| format!("parsing remote endpoint '{}'", args.target))?;
     let mut first = true;
+    let asked = job_id.clone();
     jobs::read_job_logs(&remote, &job_id, role, false, move |header, lines| {
+        let (start, mut lines) = opened_with_start(lines)?;
+        if !is_asked_for(start.as_ref(), &asked) {
+            // Another pass's, from a daemon that sends a run's every log
+            // for a job's ID: read past it.
+            std::io::copy(&mut lines, &mut std::io::sink())?;
+            return Ok(());
+        }
         let mut out = crate::output::Stdout;
         if json {
             write_json_log(&mut out, lines)?;
@@ -1007,7 +1015,81 @@ async fn run_jobs_log(args: JobsLogArgs) -> Result<()> {
         out.flush()?;
         Ok(())
     })
-    .await
+    .await?;
+    // jobs-watch-other-pass: and the run's other passes, which it does not
+    // show.
+    if let Ok(state) = jobs::query(&remote, 0).await {
+        if let Some(note) = other_passes_note(&state, &args.target, &job_id) {
+            eprintln!("{note}");
+        }
+    }
+    Ok(())
+}
+
+/// A daemon's log as it arrives, its first line read: the `run-start` it
+/// begins with, when it does, and every line of it still to be read.
+fn opened_with_start(
+    mut lines: Box<dyn BufRead + Send>,
+) -> Result<(Option<job_log::RunStart>, Box<dyn BufRead + Send>)> {
+    let mut first = Vec::new();
+    lines.read_until(b'\n', &mut first)?;
+    let start = match LogLines::new(Box::new(std::io::Cursor::new(first.clone()))).next() {
+        Some(Ok(LogLine::Event(job_log::Event {
+            body: job_log::EventBody::RunStart(start),
+            ..
+        }))) => Some(*start),
+        _ => None,
+    };
+    Ok((
+        start,
+        Box::new(std::io::Read::chain(std::io::Cursor::new(first), lines)),
+    ))
+}
+
+/// jobs-watch-other-pass: whether a log a daemon sent for the ID `asked` is
+/// one asked for — the job's own (its `run-start` names the job) or, asked
+/// by a run's ID, any log of that run. A daemon before this sent every log
+/// of a job's run for its ID: a retry pass's ID gave the main pass's log
+/// and failures. Told by the log's own fields, never its text; a log whose
+/// first line is not its `run-start` cannot be told, and is taken as sent.
+fn is_asked_for(start: Option<&job_log::RunStart>, asked: &str) -> bool {
+    start.is_none_or(|start| start.run.job_id.as_deref() == Some(asked) || start.run_id == asked)
+}
+
+/// jobs-watch-other-pass: what to say of the run the transfer `transfer_id`
+/// is a pass of, when the daemon's recent transfers hold other passes of it
+/// — the run each belongs to is the daemon's own record of it (`run_id`).
+/// `None` when it names no run for the transfer, or no other pass.
+fn other_passes_note(state: &DaemonState, remote_arg: &str, transfer_id: &str) -> Option<String> {
+    let run = state
+        .recent
+        .iter()
+        .find(|record| record.transfer_id == transfer_id)
+        .map(|record| record.run_id.as_str())
+        .filter(|run| !run.is_empty())?;
+    let others: Vec<&str> = state
+        .recent
+        .iter()
+        .filter(|record| record.run_id == run && record.transfer_id != transfer_id)
+        .map(|record| record.transfer_id.as_str())
+        .collect();
+    if others.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "blit: transfer {transfer_id} is one pass of run {run}; its other pass(es) on \
+         {remote_arg}: {}; `blit jobs log {remote_arg} {run}` shows every pass",
+        others.join(", ")
+    ))
+}
+
+/// [`other_passes_note`], printed, from the daemon's state as it is now.
+async fn print_other_passes(remote: &RemoteEndpoint, remote_arg: &str, transfer_id: &str) {
+    if let Ok(state) = jobs::query(remote, 0).await {
+        if let Some(note) = other_passes_note(&state, remote_arg, transfer_id) {
+            eprintln!("{note}");
+        }
+    }
 }
 
 /// For a job run here that went on on a daemon (`--detach`): how it ended
@@ -1624,6 +1706,9 @@ async fn run_jobs_watch(args: JobsWatchArgs) -> Result<ExitCode> {
                 if r.ok && r.files_failed > 0 {
                     print_failed_files(&remote, &args.remote, &r.transfer_id, r.files_failed).await;
                 }
+                if let Some(note) = other_passes_note(&state, &args.remote, &r.transfer_id) {
+                    eprintln!("{note}");
+                }
             }
             return Ok(finished_exit(r.ok, r.files_failed));
         }
@@ -1736,6 +1821,7 @@ async fn run_jobs_watch(args: JobsWatchArgs) -> Result<ExitCode> {
                             )
                             .await;
                         }
+                        print_other_passes(&remote, &args.remote, &c.transfer_id).await;
                     }
                     return Ok(finished_exit(true, c.files_failed));
                 }
@@ -1745,6 +1831,7 @@ async fn run_jobs_watch(args: JobsWatchArgs) -> Result<ExitCode> {
                         print_watch_json(&WatchSnapshot::Finished(merged));
                     } else {
                         eprintln!("blit: transfer '{}' failed: {}", e.transfer_id, e.message);
+                        print_other_passes(&remote, &args.remote, &e.transfer_id).await;
                     }
                     return Ok(ExitCode::from(1));
                 }
@@ -1796,6 +1883,9 @@ async fn reconcile_via_get_state(
                 emit_human_finished(&r);
                 if r.ok && r.files_failed > 0 {
                     print_failed_files(remote, &args.remote, &r.transfer_id, r.files_failed).await;
+                }
+                if let Some(note) = other_passes_note(&state, &args.remote, &r.transfer_id) {
+                    eprintln!("{note}");
                 }
             }
             Ok(finished_exit(r.ok, r.files_failed))
@@ -1889,7 +1979,15 @@ async fn print_failed_files(
     // sends it once; nothing here re-reads it.
     let named = Arc::new(Mutex::new(FailedNames::default()));
     let sink = Arc::clone(&named);
+    let asked = transfer_id.to_string();
     let read = jobs::read_job_logs(remote, transfer_id, None, true, move |header, lines| {
+        // jobs-watch-other-pass: this transfer's own log, never another
+        // pass's of its run.
+        let (start, mut lines) = opened_with_start(lines)?;
+        if !is_asked_for(start.as_ref(), &asked) {
+            std::io::copy(&mut lines, &mut std::io::sink())?;
+            return Ok(());
+        }
         let mut named = sink.lock().unwrap_or_else(|e| e.into_inner());
         named.unfinished |= !header.finished;
         for line in LogLines::new(lines) {
@@ -2351,6 +2449,51 @@ mod retry_name_tests {
     /// EXCLUDE_CASE_MATCHING: a job run again from its spec gets the case
     /// mode the spec holds — `jobs run` and `jobs retry` read every pattern
     /// as the first run did.
+    #[test]
+    fn a_log_another_pass_wrote_is_not_the_one_asked_for() {
+        // jobs-watch-other-pass: a daemon before this sent every log of a
+        // job's run for the job's ID; each is told by its own run-start.
+        let log = |run_id: &str, attempt: u32, job_id: Option<&str>| -> Vec<u8> {
+            let start = job_log::Event {
+                ts_ms: 1,
+                seq: 0,
+                body: job_log::EventBody::RunStart(Box::new(job_log::RunStart {
+                    format: "blit-job-log".into(),
+                    version: 1,
+                    run_id: run_id.into(),
+                    participant: "p".into(),
+                    role: Role::Destination,
+                    attempt,
+                    host: String::new(),
+                    build: String::new(),
+                    run: job_log::RunInfo {
+                        job_id: job_id.map(str::to_string),
+                        ..Default::default()
+                    },
+                    rebuilt_from_name: Some(false),
+                })),
+            };
+            let mut bytes = serde_json::to_vec(&start).unwrap();
+            bytes.extend_from_slice(b"\n{\"ts_ms\":2,\"seq\":1,\"kind\":\"file-failed\",\"path\":\"a\",\"reason\":\"r\"}\n");
+            bytes
+        };
+        let asked = |bytes: Vec<u8>, id: &str| {
+            let (start, mut rest) =
+                opened_with_start(Box::new(std::io::Cursor::new(bytes.clone()))).unwrap();
+            let mut read = Vec::new();
+            std::io::Read::read_to_end(&mut rest, &mut read).unwrap();
+            assert_eq!(read, bytes, "every line is still to be read");
+            is_asked_for(start.as_ref(), id)
+        };
+        assert!(asked(log("r1", 2, Some("t1-1")), "t1-1"), "the pass's own");
+        assert!(!asked(log("r1", 1, Some("t1-0")), "t1-1"), "another pass's");
+        assert!(asked(log("r1", 1, Some("t1-0")), "r1"), "asked by its run");
+        assert!(
+            asked(b"not a log line\n".to_vec(), "t1-1"),
+            "cannot be told"
+        );
+    }
+
     #[test]
     fn a_spec_run_again_keeps_its_case_mode() {
         let dir = tempfile::tempdir().unwrap();

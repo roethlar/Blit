@@ -750,3 +750,119 @@ fn settled_local_job(ctx: &DelegationContext, count: usize) -> serde_json::Value
         std::thread::sleep(Duration::from_millis(200));
     }
 }
+
+/// The run-start event of each log `jobs log --json` printed: its pass
+/// (`attempt`) and the daemon's ID for that pass (`run.job_id`).
+fn logged_passes(json_lines: &[u8]) -> Vec<(u64, String)> {
+    let mut passes: Vec<(u64, String)> = String::from_utf8_lossy(json_lines)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["kind"] == "run-start")
+        .map(|start| {
+            (
+                start["attempt"].as_u64().expect("attempt"),
+                start["run"]["job_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        })
+        .collect();
+    passes.sort();
+    passes
+}
+
+/// jobs-watch-other-pass: a run that took two passes through the same
+/// destination daemon — the main pass, two files failed; the retry pass,
+/// one of them landed. `jobs watch` and `jobs log` of the retry pass's
+/// transfer ID show what that pass did, and say that the run has another
+/// pass and how to see it. They showed the run's every pass: `jobs watch`
+/// named the file the retry had landed ("the job's log names 2 of the 1
+/// failed file(s)"), and `jobs log` printed the main pass's log.
+#[test]
+fn a_pass_shows_its_own_failures_and_log_and_names_its_runs_other_passes() {
+    let ctx = DelegationContext::with_real_source();
+    let src = ctx.module_src_dir.clone().expect("a real source");
+    fs::write(src.join("freed.txt"), b"lands on the retry").expect("write");
+    fs::write(src.join("kept.txt"), b"never lands").expect("write");
+    // A directory where each file goes: the destination cannot write it.
+    for blocked in ["freed.txt", "kept.txt"] {
+        fs::create_dir_all(ctx.module_dst_dir.join(blocked)).expect("block");
+    }
+    let counters = ctx.module_dst_dir.with_file_name("counters.txt");
+    let child = Command::new(&ctx.cli_bin)
+        .arg("--config-dir")
+        .arg(&ctx.config_dir)
+        .arg("--diagnostics-counter-file")
+        .arg(&counters)
+        .args(["copy", "--yes", "--retries", "1", "--retry-wait", "4"])
+        .arg(ctx.source_remote())
+        .arg(ctx.dest_remote())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn blit");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !fs::read_to_string(&counters)
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line.starts_with("retry_wait_seconds "))
+    {
+        assert!(std::time::Instant::now() < deadline, "no retry wait began");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    fs::remove_dir_all(ctx.module_dst_dir.join("freed.txt")).expect("free one");
+    let copied = child.wait_with_output().expect("wait for blit");
+    assert_eq!(copied.status.code(), Some(2), "{}", text(&copied.stderr));
+
+    // The destination's two passes, one run.
+    let listed = ctx.run_blit(&["jobs", "list", &ctx.dest_host(), "--json"]);
+    assert!(listed.status.success(), "{}", text(&listed.stderr));
+    let listing: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("JSON");
+    let recent = listing["recent"].as_array().expect("recent");
+    assert_eq!(recent.len(), 2, "{listing}");
+    let run_id = recent[0]["run_id"].as_str().expect("run_id").to_string();
+    assert!(!run_id.is_empty() && recent[1]["run_id"] == run_id.as_str());
+    let pass = |failed: u64| {
+        recent
+            .iter()
+            .find(|record| record["files_failed"] == failed)
+            .and_then(|record| record["transfer_id"].as_str())
+            .unwrap_or_else(|| panic!("a pass that failed {failed}: {listing}"))
+            .to_string()
+    };
+    let (main, retry) = (pass(2), pass(1));
+
+    // `jobs watch` of the retry pass: its one failure, not the main pass's.
+    let watched = ctx.run_blit(&["jobs", "watch", &ctx.dest_host(), &retry]);
+    let said = text(&watched.stderr);
+    assert_eq!(watched.status.code(), Some(1), "{said}");
+    assert!(said.contains("kept.txt"), "{said}");
+    assert!(!said.contains("freed.txt"), "the retry landed it:\n{said}");
+    assert!(!said.contains("the job's log names"), "{said}");
+    assert!(
+        said.contains(&main) && said.contains(&format!("jobs log {} {run_id}", ctx.dest_host())),
+        "names the other pass and how to see every one:\n{said}"
+    );
+    // ... and of the main pass: both of its failures.
+    let watched = ctx.run_blit(&["jobs", "watch", &ctx.dest_host(), &main]);
+    let said = text(&watched.stderr);
+    assert!(
+        said.contains("kept.txt") && said.contains("freed.txt"),
+        "{said}"
+    );
+    assert!(!said.contains("the job's log names"), "{said}");
+
+    // `jobs log` of the retry pass: its log alone; of the run: every pass.
+    let logged = ctx.run_blit(&["jobs", "log", &ctx.dest_host(), &retry, "--json"]);
+    assert!(logged.status.success(), "{}", text(&logged.stderr));
+    assert_eq!(logged_passes(&logged.stdout), [(2, retry.clone())]);
+    let said = text(&logged.stderr);
+    assert!(
+        said.contains(&main) && said.contains(&format!("jobs log {} {run_id}", ctx.dest_host())),
+        "names the other pass and how to see every one:\n{said}"
+    );
+    let logged = ctx.run_blit(&["jobs", "log", &ctx.dest_host(), &run_id, "--json"]);
+    assert!(logged.status.success(), "{}", text(&logged.stderr));
+    assert_eq!(logged_passes(&logged.stdout), [(1, main), (2, retry)]);
+}

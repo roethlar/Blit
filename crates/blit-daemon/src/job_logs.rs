@@ -284,29 +284,24 @@ pub(crate) async fn serve(
         return Err(Status::not_found("this daemon keeps no job logs"));
     };
     let dir = logs.dir.clone();
-    let list = |run: String| {
-        let dir = dir.clone();
-        async move {
-            tokio::task::spawn_blocking(move || job_log::logs_for_run(&dir, &run, role))
-                .await
-                .map_err(|error| Status::internal(format!("listing job logs: {error}")))?
-                .map_err(|error| Status::internal(format!("listing job logs: {error:#}")))
-        }
-    };
-    // The run whose logs are sent: the ID asked for, or — JOB_LOGS jl-2 — the
-    // run this daemon's own job ID belongs to (what `blit jobs list` and
-    // `--detach` show), since a daemon keeps its log under the run's ID.
-    let mut run = id.clone();
-    let mut found = list(run.clone()).await?;
+    // What is sent (jobs-watch-other-pass): asked by a run's ID, every log
+    // of that run — each pass, each role; asked by this daemon's own ID for
+    // a job (what `blit jobs list` and `--detach` show), that job's logs
+    // alone, found by the job ID their `run-start` records. A job ID gave
+    // every log of the run the job belonged to: a retry pass's ID, the main
+    // pass's log and failures too.
+    let mut found = relist(&dir, &id, None, role).await?;
+    let mut job_logs: Option<Vec<job_log::LogKey>> = None;
     if found.is_empty() {
         let scan_dir = dir.clone();
         let job = id.clone();
-        let owner = tokio::task::spawn_blocking(move || job_log::run_for_job(&scan_dir, &job))
-            .await
-            .map_err(|error| Status::internal(format!("finding a job's run: {error}")))?;
-        if let Some(owner) = owner {
-            run = owner;
-            found = list(run.clone()).await?;
+        let owned =
+            tokio::task::spawn_blocking(move || job_log::logs_for_job(&scan_dir, &job, role))
+                .await
+                .map_err(|error| Status::internal(format!("finding a job's logs: {error}")))?;
+        if let Some((_run, logs)) = owned {
+            job_logs = Some(logs.iter().map(|log| log.key.clone()).collect());
+            found = logs;
         }
     }
     if request.wait_finished {
@@ -318,7 +313,7 @@ pub(crate) async fn serve(
             let notified = logs.finished.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            found = list(run.clone()).await?;
+            found = relist(&dir, &id, job_logs.as_deref(), role).await?;
             if found.iter().all(|log| log.finished) {
                 break;
             }
@@ -333,7 +328,7 @@ pub(crate) async fn serve(
                 notified,
             )
             .await;
-            found = list(run.clone()).await?;
+            found = relist(&dir, &id, job_logs.as_deref(), role).await?;
         }
     }
     if found.is_empty() {
@@ -357,6 +352,30 @@ pub(crate) async fn serve(
         }
     });
     Ok(Response::new(ReceiverStream::new(rx)))
+}
+
+/// The logs asked for, as they stand now (each finishes as it is waited
+/// for): those of the run `run` in `role` — or, `job` given, those logs of
+/// one job, each found again by its key.
+async fn relist(
+    dir: &Path,
+    run: &str,
+    job: Option<&[job_log::LogKey]>,
+    role: Option<Role>,
+) -> Result<Vec<FoundLog>, Status> {
+    let dir = dir.to_path_buf();
+    let run = run.to_string();
+    let job = job.map(<[job_log::LogKey]>::to_vec);
+    tokio::task::spawn_blocking(move || match job {
+        Some(keys) => Ok(keys
+            .iter()
+            .filter_map(|key| job_log::find_log(&dir, key))
+            .collect()),
+        None => job_log::logs_for_run(&dir, &run, role),
+    })
+    .await
+    .map_err(|error| Status::internal(format!("listing job logs: {error}")))?
+    .map_err(|error| Status::internal(format!("listing job logs: {error:#}")))
 }
 
 /// Send one log; `Ok(false)` when the caller has gone.
@@ -473,6 +492,44 @@ mod tests {
                 other => panic!("unreadable: {other:?}"),
             })
             .collect()
+    }
+
+    /// jobs-watch-other-pass: a run's two passes through this daemon are
+    /// two jobs. Asked by a job's own ID, the daemon sends that job's log
+    /// alone; asked by the run's, every pass. A retry pass's ID gave the
+    /// main pass's log too, and `jobs watch` counted its failures.
+    #[tokio::test]
+    async fn a_job_id_is_served_its_own_log_and_a_run_id_every_pass() {
+        let state = tempfile::tempdir().unwrap();
+        let logs = JobLogs::open(state.path(), job_log::DEFAULT_KEEP).unwrap();
+        for (attempt, job) in [(1, "t9-0"), (2, "t9-1")] {
+            let log = logs
+                .start(
+                    "r9",
+                    attempt,
+                    Role::Destination,
+                    RunInfo {
+                        job_id: Some(job.into()),
+                        ..run_info()
+                    },
+                )
+                .unwrap();
+            log.finish(Outcome::Ok, None);
+        }
+        let passes = |fetched: Vec<(JobLogHeader, Vec<u8>)>| -> Vec<u32> {
+            fetched.iter().map(|(header, _)| header.attempt).collect()
+        };
+        assert_eq!(passes(fetch(Some(&logs), "t9-1", "").await.unwrap()), [2]);
+        assert_eq!(passes(fetch(Some(&logs), "t9-0", "").await.unwrap()), [1]);
+        assert_eq!(passes(fetch(Some(&logs), "r9", "").await.unwrap()), [1, 2]);
+        assert_eq!(
+            fetch(Some(&logs), "t9-1", "source")
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::NotFound,
+            "the job played no other role"
+        );
     }
 
     #[tokio::test]
