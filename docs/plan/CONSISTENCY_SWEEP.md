@@ -333,6 +333,15 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
 | F54 | a record appended after a cut-off last line is joined to it and lost | `perf-append-after-cut-line`, LOW, made to happen and fixed 2026-11-28 |
 | F55 | one byte that is not text empties the daemon's recent-transfers list | `recents-load-one-bad-byte`, LOW, made to happen and fixed 2026-11-28 |
 
+### Met while the program's own files were mended (2026-11-28)
+
+| # | What | Becomes |
+|---|---|---|
+| C53 | a settings file that cannot be read gets three different answers | the batch's seventeenth question |
+| C54 | of two commands finishing at once, one's update of the planner's seeds is lost (measured), as a history record written at the instant of a trim is | said, not asked: left so — the seeds are hints measured before they are used; one lock between commands would close both and is more machinery than they are worth |
+| C55 | a temporary file left by a command killed in the middle of a rewrite (seeds, settings, history, recent transfers) is never swept | noted: a few bytes each, named apart from the files they were for |
+| C56 | the daemon's own settings file has no command that sets it | with the seventeenth question |
+
 ## Still to sweep
 
 The second pass is made (Intake 3). Owed before the sweep is called made: Windows and macOS, where a host answers; progress output and the question on a real terminal; `jobs cancel` of a transfer still running; IPv6 daemons.
@@ -357,6 +366,7 @@ In plain words, each with what the program does today and a recommendation. What
 14. **Retrying a run that an earlier blit recorded.** A run now records what stood at each failed file's place, and `blit jobs retry` keeps to it. A run recorded before this build has no such record, so its retry copies the files whose names are still empty and leaves alone any failed file whose name already holds a file — including one that run left half written — saying so; running the transfer itself again replaces them. The other way is to write over what stands there as before, at the risk of writing one name over another name's file. *Recommended: leave it as built — it only touches runs made before this build.*
 15. **Retrying after the destination disk was mounted again.** A retry writes a failed file only while the file at its name is the very same file the run left, known by the disk's and the file's numbers. On some systems the disk's number changes when it is mounted again (often at a restart); a retry made after that leaves those files failed, and says to run the transfer itself again. Accept that, or know the file by its own number alone (which two disks can share)? *Recommended: accept it.*
 16. **A file that turned up where a retry expected nothing.** When a failed file's name was empty as the run ended and holds a file when the retry runs, the retry reports it not copied — even when that file is in fact up to date (copied by another run, say). It is so that a `move`'s retry never removes a source file whose bytes it did not put there itself. *Recommended: keep it.*
+17. **A settings file that cannot be read.** The file that says whether blit keeps its performance history can be left empty or damaged (only by an older blit stopped in the middle of writing it, or by hand). blit then cannot tell whether you had turned the history off, and today its parts answer differently: an empty file means ON; a damaged one means no history is kept, the planner still learns and uses its hints, and `blit profile` refuses to run. One rule: a file that cannot be read means OFF everywhere, said once, until `blit diagnostics perf --enable` or `--disable` writes it again? *Recommended: yes — nobody is opted back in by a damaged file.*
 
 Said, not asked — each follows from a rule you have already given: `copy link dst/` will carry the link itself; a FAT destination has the files whose times it rounded copied again each run (`--size-only` avoids it); on macOS a local `--resume` within one volume stays slower than starting over; `check A B` will read its two paths exactly as `copy A B` does; a command whose output is closed will end quietly, as the system's tools do; `df -h -k` will follow the last option given, as the system's does; the question before a deletion will go to the screen, not into the output.
 
