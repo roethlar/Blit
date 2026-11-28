@@ -738,8 +738,7 @@ At the source:
   by the run's own patterns, sizes and ages: what they leave out stays out,
   and what in it still cannot be read is a failure of its own. `move` keeps
   its whole source while any of it is still unread when the retries are
-  done. A `move` from a daemon copies
-  nothing over such a scan: it is refused, and keeps its source.
+  done — on every route, a `move` from a daemon among them.
 - An entry that is listed and cannot be looked at — in a directory that can
   be listed and not entered — is a failure of the run in the same way: it
   is named, everything else is copied, the exit status is 2, and a retry

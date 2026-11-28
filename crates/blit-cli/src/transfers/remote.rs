@@ -676,11 +676,15 @@ async fn run_remote_pull_transfer_inner(
         mirror_kind,
         force_grpc: args.force_grpc,
         trace_data_plane: args.trace_data_plane,
-        // R49-F2 / otp-9b F1: move refuses a partial source scan
-        // (ScanIncomplete, before any deletion decision) — the remote
-        // source is deleted after this returns. Mirror needs no flag:
-        // the session refuses an incomplete-scan mirror on its own.
-        require_complete_scan: move_verb,
+        // pull-move-unread-dir-copies-nothing: a move asks for no complete
+        // scan, as neither a push nor a local move does. What the source could
+        // not read is a failure of the run, named, tried again in the
+        // retry pass, and the move's gate keeps the whole source while
+        // anything is still failed (D-2026-07-30-1) — the removal takes
+        // only what the sessions sent besides. Asked for (R49-F2), it
+        // made one directory that could not be read stop the whole move:
+        // nothing copied, nothing tried again.
+        require_complete_scan: false,
         // cr-uv3-6: and says that the source will be removed.
         source_removed_after: move_verb,
         drop_windows_metadata: args.drop_windows_metadata,

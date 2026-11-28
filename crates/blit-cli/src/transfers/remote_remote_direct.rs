@@ -56,7 +56,11 @@ pub async fn run_remote_to_remote_direct_deferred(
 /// SizeMtime default: a same-size changed destination file was
 /// skipped and the source-delete destroyed the only copy — the exact
 /// otp-10a F1 hazard on the one route the cutover slice missed.
-/// `require_complete_scan` rides the same flag (R49-F2).
+/// pull-move-unread-dir-copies-nothing: a move asks for no complete scan
+/// (it rode the same flag, R49-F2), as neither a push nor a local move does:
+/// what the source could not read is a named failure, tried again in the
+/// retry pass, and the move's gate keeps the whole source while anything
+/// is still failed.
 fn delegated_pull_options(
     args: &TransferArgs,
     filter_spec: blit_core::generated::FilterSpec,
@@ -75,7 +79,7 @@ fn delegated_pull_options(
         checksum: args.checksum,
         resume: args.resume,
         block_size: 0,
-        require_complete_scan: move_verb,
+        require_complete_scan: false,
         // cr-uv3-6: and says that the source will be removed.
         source_removed_after: move_verb,
         drop_windows_metadata: args.drop_windows_metadata,
@@ -427,7 +431,12 @@ mod delegated_options_tests {
     fn delegated_move_transfers_unconditionally_on_the_wire() {
         let opts = delegated_pull_options(&args(false, false), FilterSpec::default(), false, true);
         assert!(opts.ignore_times, "move must force ignore_times");
-        assert!(opts.require_complete_scan, "move refuses partial scans");
+        // pull-move-unread-dir-copies-nothing: a move copies what it can
+        // read; its gate, not the session, keeps the source.
+        assert!(
+            !opts.require_complete_scan,
+            "move asks for no complete scan"
+        );
         assert!(opts.source_removed_after, "and says its source is removed");
         assert_eq!(wire_compare(&opts), ComparisonMode::IgnoreTimes as i32);
 

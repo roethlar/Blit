@@ -383,10 +383,14 @@ fn a_directory_freed_during_the_wait_lands_whole_on_the_retry() {
 /// confirmed. A local move kept its whole source and exited 1 over its
 /// first pass's list of what it could not read ("scan was incomplete"), the
 /// retry's landing notwithstanding; a push moved it all.
+///
+/// pull-move-unread-dir-copies-nothing: and so on every route. A move
+/// from a daemon asked for a complete scan: over the directory it copied
+/// nothing, was refused, and never ran its retry pass.
 #[test]
 fn a_move_whose_retry_reads_what_its_first_pass_could_not_moves_it_all() {
     let routes = Routes::new();
-    for route in ["local", "push"] {
+    for route in ROUTES {
         let (src, src_named, dst, dst_named) = routes.ends(route, "move-retry");
         let Some(_unlock) = tree_with_a_locked_directory(&src) else {
             return;
@@ -418,6 +422,59 @@ fn a_move_whose_retry_reads_what_its_first_pass_could_not_moves_it_all() {
             "{route}: the source went whole\n{}",
             said(&output)
         );
+    }
+}
+
+/// pull-move-unread-dir-copies-nothing: a move over a directory that stays
+/// locked through its retry lands the rest at the destination, keeps its
+/// whole source and names the directory — on every route, one rule. A move
+/// from a daemon copied nothing, and its retry pass never ran.
+#[test]
+fn a_move_over_a_directory_still_locked_lands_the_rest_and_keeps_its_source() {
+    let routes = Routes::new();
+    for route in ROUTES {
+        let (src, src_named, dst, dst_named) = routes.ends(route, "move-locked");
+        let Some(unlock) = tree_with_a_locked_directory(&src) else {
+            return;
+        };
+        let counters = routes
+            .ctx
+            .workspace
+            .join(format!("{route}-locked-counters"));
+        let mut cmd = cli_command();
+        cmd.arg("--diagnostics-counter-file").arg(&counters);
+        cmd.args(["move", "--yes", "--retries", "1", "--retry-wait", "0"]);
+        cmd.arg(&src_named).arg(&dst_named);
+        let output = run_with_timeout(cmd, Duration::from_secs(120));
+        assert!(!output.status.success(), "{route}: {}", said(&output));
+        assert!(
+            counter_seen(&counters, "retry_pass"),
+            "{route}: the directory was tried again\n{}",
+            said(&output)
+        );
+        for (name, body) in [("ok/a", &b"a"[..]), ("top", b"top")] {
+            assert_eq!(
+                fs::read(dst.join(name)).unwrap(),
+                body,
+                "{route}: {name} landed\n{}",
+                said(&output)
+            );
+        }
+        assert!(!dst.join("locked/b").exists(), "{route}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("locked: "),
+            "{route}: the directory is named\n{}",
+            said(&output)
+        );
+        drop(unlock);
+        for kept in ["ok/a", "top", "locked/b", "locked/deeper/d"] {
+            assert!(
+                src.join(kept).exists(),
+                "{route}: {kept} kept\n{}",
+                said(&output)
+            );
+        }
     }
 }
 

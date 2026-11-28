@@ -1262,11 +1262,12 @@ async fn run_move_inner(
             dst: dst_path,
             ..
         } => {
-            // move_verb=true: the session refuses partial source
-            // scans (R49-F2 / otp-9b F1) before we delete the remote
-            // source via delete_remote_path below, and the move
-            // compare mapping transfers unconditionally (review
-            // otp-10a F1, mirrored on pull at otp-10b-2).
+            // move_verb=true: the move compare mapping transfers
+            // unconditionally (review otp-10a F1, mirrored on pull at
+            // otp-10b-2). pull-move-unread-dir-copies-nothing: what the
+            // source could not read is a failure of the run, as on a
+            // push — tried again below, and the gate keeps the source
+            // while it is still failed.
             // R51-F4: defer output so a failure during the
             // remote-source delete doesn't leave a success-looking
             // transfer summary on stdout.
@@ -1446,9 +1447,11 @@ async fn run_move_inner(
             Ok(ExitCode::SUCCESS)
         }
         TransferRoute::RemoteToRemoteDelegated { src, dst, .. } => {
-            // R49-F2: require_complete_scan=true so the source
-            // daemon refuses partial scans before delete_remote_path
-            // below.
+            // pull-move-unread-dir-copies-nothing: what the source could
+            // not read is a failure of the run, tried again below; the
+            // gate before delete_remote_path keeps the source while it is
+            // still failed (it was a complete scan asked for, R49-F2, and
+            // the move copied nothing).
             // R51-F4: defer output so a remote-source delete
             // failure doesn't leave a success-looking delegated
             // summary on stdout.
