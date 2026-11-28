@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- A file a failed write had made was looked at and then removed by its
+  path: a link put on the way between the two had another file of that
+  name removed. It is removed in the folder that holds it.
 - A daemon checked the path a destination named and then wrote by that
   path. It holds the folder the check judged and writes beneath it.
 - Where the system has no way to open a file beneath a folder in one step

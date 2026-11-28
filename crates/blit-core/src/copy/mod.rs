@@ -21,7 +21,9 @@ pub(crate) use file_copy::resume::finish_steps_of;
 pub(crate) use file_copy::resume::lies_within;
 pub(crate) use file_copy::resume::open_resume_partial_claimed;
 #[cfg(unix)]
-pub(crate) use file_copy::resume::{effective_user, is_link, resolve_destination, Resolved};
+pub(crate) use file_copy::resume::{
+    effective_user, is_link, resolve_beneath, resolve_destination, Resolved,
+};
 pub use file_copy::resume::{
     resume_first_window_blocks, resume_next_window_blocks, resume_window_goes_on,
     RESUME_FIRST_WINDOW_BLOCKS, RESUME_KEEP_SHARE, RESUME_MAX_WINDOW_BLOCKS,

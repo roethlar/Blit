@@ -408,7 +408,7 @@ fn create_regular_with(
     let checked = looked.and_then(|_| file.set_len(0));
     if let Err(error) = checked {
         if let Some(at) = made {
-            let removed = at.remove_if_mine(mine);
+            let removed = at.remove_if_mine(mine, within);
             drop(file);
             if let Err(unremoved) = removed {
                 return Err(std::io::Error::other(
@@ -505,9 +505,27 @@ enum MadeAt {
 
 #[cfg(unix)]
 impl MadeAt {
-    fn remove_if_mine(&self, mine: Option<(u64, u64)>) -> std::io::Result<()> {
+    /// TREE_FIDELITY slice 2: with a root, by its name in the directory
+    /// that holds it — that directory reached beneath the root, never
+    /// through a link — and only while it is still `mine` there. By its
+    /// path, a directory on the way exchanged since led the look and the
+    /// removal wherever it pointed.
+    fn remove_if_mine(
+        &self,
+        mine: Option<(u64, u64)>,
+        within: Option<&Within>,
+    ) -> std::io::Result<()> {
         match self {
-            MadeAt::Name(dst) => remove_if_mine(dst, mine),
+            MadeAt::Name(dst) => {
+                match within.and_then(|within| resume::resolve_beneath(within, dst, false)) {
+                    Some(resolved) => {
+                        let resolved = resolved?;
+                        before_a_made_file_is_removed(dst);
+                        resolved.remove_if(mine)
+                    }
+                    None => remove_if_mine(dst, mine),
+                }
+            }
             MadeAt::Held(resolved) => resolved.remove_if(mine),
         }
     }
@@ -3407,6 +3425,99 @@ mod held_parent_tests {
             assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "{way}");
             let out = Within::reach_within(&module.join("d"), &module).unwrap_err();
             assert_eq!(out.kind(), std::io::ErrorKind::PermissionDenied, "{way}");
+        });
+    }
+
+    /// A file made and then refused is removed by its name in the directory
+    /// that holds it — reached beneath the root before the look — and only
+    /// while it is the file made. The seam exchanges that directory for a
+    /// link out of the destination, where a file of the same name stands,
+    /// between the refusal and the removal: the file made is removed where
+    /// it was made, and the one outside is untouched. By its path, the look
+    /// went through the link, found another file, and left the one made.
+    #[test]
+    fn a_file_made_and_refused_is_removed_in_its_held_parent() {
+        fn exchange(dst: &Path) {
+            let d = dst.parent().unwrap();
+            let root = d.parent().unwrap();
+            std::fs::rename(d, root.join("d.saved")).unwrap();
+            symlink(root.parent().unwrap().join("outside"), d).unwrap();
+        }
+        each_way(|way| {
+            let (_dir, root, outside) = tree();
+            std::fs::create_dir(root.join("d")).unwrap();
+            std::fs::write(outside.join("f.bin"), b"theirs").unwrap();
+            let within = Within::hold(&root);
+            let at = root.join("d/f.bin");
+            CREATE_LOOK_FAULTS.lock().unwrap().push(at.clone());
+            BEFORE_A_MADE_FILE_IS_REMOVED
+                .lock()
+                .unwrap()
+                .push((at.clone(), exchange));
+            let refused = create_regular_within(&at, Some(&within));
+            CREATE_LOOK_FAULTS
+                .lock()
+                .unwrap()
+                .retain(|fault| fault != &at);
+            BEFORE_A_MADE_FILE_IS_REMOVED
+                .lock()
+                .unwrap()
+                .retain(|(hooked, _)| hooked != &at);
+            assert!(refused.is_err(), "{way}: its look refused");
+            assert!(
+                std::fs::symlink_metadata(root.join("d")).is_ok_and(|d| d.is_symlink()),
+                "{way}: the seam ran"
+            );
+            assert!(
+                !root.join("d.saved/f.bin").exists(),
+                "{way}: the file made is removed where it was made"
+            );
+            assert_eq!(
+                std::fs::read(outside.join("f.bin")).unwrap(),
+                b"theirs",
+                "{way}: and nothing outside is touched"
+            );
+        });
+    }
+
+    /// …and only while it is the file made. Another file put at the name
+    /// since — in the same directory, the one made gone — is somebody's, and
+    /// stays. (tf-2g, found by the working agent's mutation: a removal, in
+    /// the held parent, of whatever stood at the name passed every guard.)
+    /// The other file is made beside the first and moved over it, so that
+    /// the two are never one file number.
+    #[test]
+    fn a_file_put_where_the_made_one_stood_is_not_removed() {
+        fn replace(dst: &Path) {
+            let beside = dst.with_extension("theirs");
+            std::fs::write(&beside, b"someone else's").unwrap();
+            std::fs::rename(&beside, dst).unwrap();
+        }
+        each_way(|way| {
+            let (_dir, root, _outside) = tree();
+            std::fs::create_dir(root.join("d")).unwrap();
+            let within = Within::hold(&root);
+            let at = root.join("d/f.bin");
+            CREATE_LOOK_FAULTS.lock().unwrap().push(at.clone());
+            BEFORE_A_MADE_FILE_IS_REMOVED
+                .lock()
+                .unwrap()
+                .push((at.clone(), replace));
+            let refused = create_regular_within(&at, Some(&within));
+            CREATE_LOOK_FAULTS
+                .lock()
+                .unwrap()
+                .retain(|fault| fault != &at);
+            BEFORE_A_MADE_FILE_IS_REMOVED
+                .lock()
+                .unwrap()
+                .retain(|(hooked, _)| hooked != &at);
+            assert!(refused.is_err(), "{way}: its look refused");
+            assert_eq!(
+                std::fs::read(&at).ok().as_deref(),
+                Some(&b"someone else's"[..]),
+                "{way}: a file put at the name since is not the one made, and stays"
+            );
         });
     }
 }

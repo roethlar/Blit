@@ -2129,6 +2129,7 @@ impl FsTransferSink {
                     let made = Made {
                         file: Some(file),
                         dst,
+                        within,
                         identity,
                         source_size,
                     };
@@ -2246,6 +2247,7 @@ impl FsTransferSink {
         let windows_bytes = stamped.map_err(|error| {
             let settled = settle_failed_target(
                 dst,
+                self.within.as_deref(),
                 Some(std_file),
                 total_size,
                 OnFailure::KeepUnfinished { created: false },
@@ -2665,6 +2667,7 @@ impl TransferSink for FsTransferSink {
                             {
                                 let _ = settle_failed_target(
                                     &dst,
+                                    self.within.as_deref(),
                                     Some(held.file),
                                     total_size,
                                     OnFailure::KeepUnfinished { created: false },
@@ -2678,6 +2681,7 @@ impl TransferSink for FsTransferSink {
                             if std::fs::metadata(&dst).is_ok_and(|meta| meta.len() == total_size) {
                                 let _ = settle_failed_target(
                                     &dst,
+                                    self.within.as_deref(),
                                     None,
                                     total_size,
                                     OnFailure::KeepUnfinished { created: false },
@@ -3008,7 +3012,13 @@ impl<'a> FsRecordWriter<'a> {
             FsRecordMode::Real { file } => file.take().and_then(|file| file.try_into_std().ok()),
             _ => None,
         };
-        let settled = settle_own_target(&self.dst, handle, self.header.size, self.own);
+        let settled = settle_own_target(
+            &self.dst,
+            self.sink.within.as_deref(),
+            handle,
+            self.header.size,
+            self.own,
+        );
         if let Some(note) = &settled.note {
             log::warn!("{}: {note}", self.dst.display());
         }
@@ -3283,7 +3293,13 @@ impl RecordWriter for FsRecordWriter<'_> {
         let stamped = stamped.map_err(|error| {
             FailedWrite::settled(
                 error,
-                settle_own_target(&dst, Some(std_file), header.size, own),
+                settle_own_target(
+                    &dst,
+                    sink.within.as_deref(),
+                    Some(std_file),
+                    header.size,
+                    own,
+                ),
             )
         });
         match stamped {
@@ -3708,6 +3724,88 @@ fn identity_at(path: &Path) -> Option<(u64, u64)> {
         .and_then(file_identity)
 }
 
+/// TREE_FIDELITY slice 2: where a failed write's target is settled — on
+/// Unix, with a root, the directory that holds it, reached beneath the root
+/// and held, and its name there; else (no root, or off Unix) its path. A
+/// name whose directory can no longer be reached beneath the root — a
+/// directory on the way become a link out — is looked at and removed by
+/// nothing: nothing of this write's is there to reach.
+enum HeldName {
+    ByPath,
+    #[cfg(unix)]
+    Held(crate::copy::Resolved),
+    #[cfg(unix)]
+    Unreachable(std::io::ErrorKind),
+}
+
+impl HeldName {
+    fn of(dst: &Path, within: Option<&crate::copy::Within>) -> Self {
+        #[cfg(unix)]
+        match within.and_then(|within| crate::copy::resolve_beneath(within, dst, false)) {
+            Some(Ok(held)) => return Self::Held(held),
+            Some(Err(error)) => return Self::Unreachable(error.kind()),
+            None => {}
+        }
+        let _ = (dst, within);
+        Self::ByPath
+    }
+
+    /// Which file stands at the name — itself, a link being a link.
+    fn identity(&self, dst: &Path) -> Option<(u64, u64)> {
+        match self {
+            Self::ByPath => identity_at(dst),
+            #[cfg(unix)]
+            Self::Held(held) => held.look().ok().flatten().map(|entry| entry.identity),
+            #[cfg(unix)]
+            Self::Unreachable(_) => None,
+        }
+    }
+
+    /// Which file the name leads to, through a link standing there.
+    fn followed(&self, dst: &Path) -> Option<(u64, u64)> {
+        match self {
+            Self::ByPath => std::fs::metadata(dst).ok().as_ref().and_then(file_identity),
+            #[cfg(unix)]
+            Self::Held(held) => held.identity_followed(),
+            #[cfg(unix)]
+            Self::Unreachable(_) => None,
+        }
+    }
+
+    /// What stands at the name removed — gone already, nothing.
+    fn remove(&self, dst: &Path) -> std::io::Result<()> {
+        match self {
+            Self::ByPath => match std::fs::remove_file(dst) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+            #[cfg(unix)]
+            Self::Held(held) => held.unlink(),
+            #[cfg(unix)]
+            Self::Unreachable(kind) => Err(std::io::Error::from(*kind)),
+        }
+    }
+
+    /// The file at the name opened to be marked unfinished — beneath the
+    /// root, as every write is.
+    fn open_to_mark(
+        &self,
+        dst: &Path,
+        within: Option<&crate::copy::Within>,
+    ) -> std::io::Result<std::fs::File> {
+        match self {
+            Self::ByPath => {
+                let _ = within;
+                std::fs::OpenOptions::new().write(true).open(dst)
+            }
+            #[cfg(unix)]
+            Self::Held(_) => crate::copy::open_to_write(dst, within, false),
+            #[cfg(unix)]
+            Self::Unreachable(kind) => Err(std::io::Error::from(*kind)),
+        }
+    }
+}
+
 /// cr-ecm16-2, cr-ecm19-2: what this write wrote still stands at `dst` —
 /// the file it made, `own` — or nothing says which file it made. Another
 /// file there now is somebody's: the write has not landed. In a run that
@@ -3744,13 +3842,14 @@ pub const REPLACED_WHILE_WRITTEN: &str = "another file was put at the destinatio
 /// write's is at the name.
 fn settle_own_target(
     dst: &Path,
+    within: Option<&crate::copy::Within>,
     handle: Option<std::fs::File>,
     source_size: u64,
     made: Option<(u64, u64)>,
 ) -> Settled {
     // cr-ecm18-1: by the file noted, when the handle is gone — the same
     // three cases as with it (cr-ecm17-2: a link to it is reported left).
-    settle_failed_target_known(dst, handle, source_size, OnFailure::Remove, made)
+    settle_failed_target_known(dst, within, handle, source_size, OnFailure::Remove, made)
 }
 
 /// cr-ecm18-1: a file a record made, from inside the step that made it,
@@ -3760,6 +3859,8 @@ fn settle_own_target(
 struct Made {
     file: Option<std::fs::File>,
     dst: PathBuf,
+    /// The root it was made beneath, to be settled beneath.
+    within: Option<Arc<crate::copy::Within>>,
     identity: Option<(u64, u64)>,
     /// cr-ecm19-3: the size of the file the record is: one that cannot be
     /// removed is left one byte longer than THAT, so that no comparison
@@ -3780,6 +3881,7 @@ impl Drop for Made {
         if let Some(file) = self.file.take() {
             let _ = settle_failed_target_known(
                 &self.dst,
+                self.within.as_deref(),
                 Some(file),
                 self.source_size,
                 OnFailure::Remove,
@@ -3860,6 +3962,33 @@ fn before_the_second_removal(dst: &Path) {
 #[cfg(not(test))]
 #[inline]
 fn before_the_second_removal(_dst: &Path) {}
+
+/// Test seam (TREE_FIDELITY slice 2): runs just before a failed write's
+/// target is removed — after the look that found it the write's own. Keyed
+/// by exact path. Production never sets it.
+#[cfg(test)]
+pub(super) static BEFORE_A_SETTLED_TARGET_IS_REMOVED: std::sync::Mutex<
+    Vec<(std::path::PathBuf, AfterSourceOpenHook)>,
+> = std::sync::Mutex::new(Vec::new());
+
+fn before_a_settled_target_is_removed(_dst: &Path) {
+    #[cfg(test)]
+    {
+        let hooks: Vec<AfterSourceOpenHook> = BEFORE_A_SETTLED_TARGET_IS_REMOVED
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(at, _)| at == _dst)
+                    .map(|(_, hook)| Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(_dst);
+        }
+    }
+}
 
 /// Test seam (cr-ecm15-1): runs once a run that keeps what exists has
 /// made a destination's name and before it writes — where another hand
@@ -4511,33 +4640,43 @@ const REMOVED: Settled = Settled {
 
 fn settle_failed_target(
     dst: &Path,
+    within: Option<&crate::copy::Within>,
     handle: Option<std::fs::File>,
     source_size: u64,
     on_failure: OnFailure,
 ) -> Settled {
-    settle_failed_target_known(dst, handle, source_size, on_failure, None)
+    settle_failed_target_known(dst, within, handle, source_size, on_failure, None)
 }
 
 /// [`settle_failed_target`] for a write that knows which file it made,
 /// `known`, though it may hold no handle to it any more (cr-ecm18-1).
+///
+/// TREE_FIDELITY slice 2: with a root, `within`, what stands at `dst` is
+/// looked at and removed by its name in the directory that holds it — that
+/// directory reached beneath the root once, before the first look, and
+/// held to the last removal; never through a link. By its path, a
+/// directory on the way exchanged between the look and the removal led
+/// both wherever it pointed.
 fn settle_failed_target_known(
     dst: &Path,
+    within: Option<&crate::copy::Within>,
     handle: Option<std::fs::File>,
     source_size: u64,
     on_failure: OnFailure,
     known: Option<(u64, u64)>,
 ) -> Settled {
+    let place = HeldName::of(dst, within);
     let mark = |handle: Option<&std::fs::File>| match handle {
         Some(file) => mark_unfinished(file, source_size),
-        None => std::fs::OpenOptions::new()
-            .write(true)
-            .open(dst)
+        None => place
+            .open_to_mark(dst, within)
             .and_then(|file| mark_unfinished(&file, source_size)),
     };
-    let remove = || match std::fs::remove_file(dst) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        other => other,
+    let remove = || {
+        before_a_settled_target_is_removed(dst);
+        place.remove(dst)
     };
+    let identity_at = |dst: &Path| place.identity(dst);
     match on_failure {
         OnFailure::Remove => {
             // cr-ecm15-1: a write that still holds its file removes the
@@ -4560,11 +4699,7 @@ fn settle_failed_target_known(
                 .as_ref()
                 .and_then(file_identity)
                 .or(known);
-            let followed_to_held = || {
-                held.is_some_and(|held| {
-                    std::fs::metadata(dst).ok().as_ref().and_then(file_identity) == Some(held)
-                })
-            };
+            let followed_to_held = || held.is_some_and(|held| place.followed(dst) == Some(held));
             let not_its_own = || held.is_some_and(|held| identity_at(dst) != Some(held));
             let left_through_a_link = |marked: std::io::Result<()>| {
                 let note = match marked {
@@ -4729,6 +4864,8 @@ fn with_settle_note(error: eyre::Report, note: Option<String>, left: bool) -> ey
 /// (cr-win-1). `settle` reports what stayed behind; `Drop` covers a panic.
 struct PartialTarget<'a> {
     dst: &'a Path,
+    /// The root it is written beneath, to be settled beneath.
+    within: Option<&'a crate::copy::Within>,
     source_size: u64,
     armed: Option<OnFailure>,
     /// cr-ecm15-1: the file this write MADE at `dst`, where the system
@@ -4745,9 +4882,10 @@ struct PartialTarget<'a> {
 }
 
 impl<'a> PartialTarget<'a> {
-    fn new(dst: &'a Path, source_size: u64) -> Self {
+    fn new(dst: &'a Path, source_size: u64, within: Option<&'a crate::copy::Within>) -> Self {
         Self {
             dst,
+            within,
             source_size,
             armed: None,
             made: None,
@@ -4819,15 +4957,14 @@ impl<'a> PartialTarget<'a> {
     /// The file this write made no longer stands at its name: what does
     /// is not this write's to touch. cr-ecm33-1: for a write whose open
     /// followed a link, the name may be a link that leads to it.
+    ///
+    /// TREE_FIDELITY slice 2: looked at by its name in the directory that
+    /// holds it, beneath the root, as the settling that follows is.
     fn no_longer_its_own(&self) -> bool {
         self.made.is_some_and(|made| {
-            identity_at(self.dst) != Some(made)
-                && !(self.follows
-                    && std::fs::metadata(self.dst)
-                        .ok()
-                        .as_ref()
-                        .and_then(file_identity)
-                        == Some(made))
+            let place = HeldName::of(self.dst, self.within);
+            place.identity(self.dst) != Some(made)
+                && !(self.follows && place.followed(self.dst) == Some(made))
         })
     }
 
@@ -4845,7 +4982,13 @@ impl<'a> PartialTarget<'a> {
         match self.armed.take() {
             Some(on_failure) => FailedWrite::settled(
                 error,
-                settle_failed_target(self.dst, self.held.take(), self.source_size, on_failure),
+                settle_failed_target(
+                    self.dst,
+                    self.within,
+                    self.held.take(),
+                    self.source_size,
+                    on_failure,
+                ),
             ),
             None => FailedWrite::from(error),
         }
@@ -4858,7 +5001,13 @@ impl Drop for PartialTarget<'_> {
             if self.no_longer_its_own() {
                 return;
             }
-            let _ = settle_failed_target(self.dst, self.held.take(), self.source_size, on_failure);
+            let _ = settle_failed_target(
+                self.dst,
+                self.within,
+                self.held.take(),
+                self.source_size,
+                on_failure,
+            );
         }
     }
 }
@@ -4948,7 +5097,7 @@ fn copy_resolved_file_payload(
         config.ignore_existing || config.claimer(header).must_make(),
     )?;
 
-    let mut partial = PartialTarget::new(dst, header.size);
+    let mut partial = PartialTarget::new(dst, header.size, within);
     let landed = copy_and_stamp_opened(
         &mut src_file,
         &src_meta,
@@ -5539,8 +5688,8 @@ fn write_tar_shard_payload(
                     .and_then(|()| stamp_shard_member_metadata(&f, held.as_ref()))
                     .and_then(|bytes| still_its_own(&f.dest_path, own, new_only).map(|()| bytes));
                 let metadata = metadata_started.elapsed();
-                let windows_bytes =
-                    landed.map_err(|error| discard_failed_member(&f, error, held.take(), own))?;
+                let windows_bytes = landed
+                    .map_err(|error| discard_failed_member(&f, within, error, held.take(), own))?;
                 let close_started = std::time::Instant::now();
                 drop(held);
                 let close = closing + close_started.elapsed();
@@ -5626,7 +5775,7 @@ fn write_shard_member(
         .and_then(|()| stamp_shard_member_metadata(file, held.as_ref()))
         .and_then(|bytes| still_its_own(&file.dest_path, own, new_only).map(|()| bytes))
         .map(|windows_bytes| file.size.saturating_add(windows_bytes))
-        .map_err(|error| discard_failed_member(file, error, held, own))
+        .map_err(|error| discard_failed_member(file, within, error, held, own))
 }
 
 /// Settle a shard member that failed after its target was created
@@ -5634,13 +5783,14 @@ fn write_shard_member(
 /// (cr-ecm16-2).
 fn discard_failed_member(
     file: &super::tar_safety::ExtractedFile,
+    within: Option<&crate::copy::Within>,
     error: eyre::Report,
     held: Option<std::fs::File>,
     made: Option<(u64, u64)>,
 ) -> FailedWrite {
     FailedWrite::settled(
         error,
-        settle_own_target(&file.dest_path, held, file.size, made),
+        settle_own_target(&file.dest_path, within, held, file.size, made),
     )
 }
 
@@ -13158,6 +13308,69 @@ mod cr_win_1_tests {
         );
     }
 
+    /// TREE_FIDELITY slice 2: a failed write's target is removed by its name
+    /// in the directory that holds it — reached beneath the root before the
+    /// look that found it the write's own — never through a link. The seam
+    /// exchanges that directory for a link out of the destination, where a
+    /// file of the same name stands, between the look and the removal: the
+    /// write's own file goes, where it was, and the one outside is untouched.
+    /// Removed by its path, the file outside was removed, and the write's own
+    /// left. Each way a destination reaches a place.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_targets_removal_is_never_made_through_a_link() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let _switched = crate::copy::kernel_walk_switched(&base, off);
+            let (root, outside) = (base.join("dst"), base.join("outside"));
+            std::fs::create_dir_all(root.join("d")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("f.bin"), b"theirs").unwrap();
+            let dest = root.join("d/f.bin");
+            let held = std::fs::File::create(&dest).unwrap();
+            let within = crate::copy::Within::hold(&root);
+            let _hooked = {
+                let (d, saved, outside) = (root.join("d"), root.join("d.saved"), outside.clone());
+                BEFORE_A_SETTLED_TARGET_IS_REMOVED.lock().unwrap().push((
+                    dest.clone(),
+                    Arc::new(move |_: &Path| {
+                        if std::fs::symlink_metadata(&d).is_ok_and(|d| d.is_dir()) {
+                            std::fs::rename(&d, &saved).unwrap();
+                            std::os::unix::fs::symlink(&outside, &d).unwrap();
+                        }
+                    }),
+                ));
+                struct Unhooked(PathBuf);
+                impl Drop for Unhooked {
+                    fn drop(&mut self) {
+                        BEFORE_A_SETTLED_TARGET_IS_REMOVED
+                            .lock()
+                            .unwrap()
+                            .retain(|(at, _)| at != &self.0);
+                    }
+                }
+                Unhooked(dest.clone())
+            };
+            let settled =
+                settle_failed_target(&dest, Some(&within), Some(held), 10, OnFailure::Remove);
+            assert!(
+                std::fs::symlink_metadata(root.join("d")).is_ok_and(|d| d.is_symlink()),
+                "{way}: the seam ran"
+            );
+            assert_eq!(
+                std::fs::read(outside.join("f.bin")).unwrap(),
+                b"theirs",
+                "{way}: nothing outside is removed"
+            );
+            assert!(
+                !root.join("d.saved/f.bin").exists(),
+                "{way}: the write's own file is removed where it was: {settled:?}"
+            );
+            assert!(settled.removed, "{way}: {settled:?}");
+        }
+    }
+
     /// cr-ecm17-2: a cleanup whose first removal failed asks again whose
     /// file stands at the name before its second: another file moved
     /// there between the two is left whole.
@@ -13213,7 +13426,7 @@ mod cr_win_1_tests {
                 ));
                 Hooked(dest.clone(), folder.clone())
             };
-            let settled = settle_failed_target(&dest, Some(held), 10, OnFailure::Remove);
+            let settled = settle_failed_target(&dest, None, Some(held), 10, OnFailure::Remove);
             if link_to_it {
                 assert!(!settled.removed, "the partial is reachable at the name");
                 assert!(settled.left, "{settled:?}");
@@ -13390,7 +13603,7 @@ mod cr_win_1_tests {
         let theirs = tmp.path().join("theirs");
         std::fs::write(&theirs, b"somebody's").unwrap();
         std::fs::rename(&theirs, &dest).unwrap();
-        let settled = settle_own_target(&dest, None, 10, noted);
+        let settled = settle_own_target(&dest, None, None, 10, noted);
         assert!(settled.removed, "nothing of the write's is at the name");
         assert_eq!(std::fs::read(&dest).unwrap(), b"somebody's");
 
@@ -13399,7 +13612,7 @@ mod cr_win_1_tests {
         let made = std::fs::File::create(&own).unwrap();
         let noted = made.metadata().ok().as_ref().and_then(file_identity);
         drop(made);
-        assert!(settle_own_target(&own, None, 10, noted).removed);
+        assert!(settle_own_target(&own, None, None, 10, noted).removed);
         assert!(!own.exists());
     }
 
@@ -13812,8 +14025,8 @@ mod cr_win_1_tests {
         // Root unlinks through a read-only directory; nothing to prove there.
         let probe = dir.join("probe");
         let privileged = std::fs::write(&probe, b"").is_ok();
-        let note =
-            (!privileged).then(|| settle_failed_target(&dst, Some(handle), 5, OnFailure::Remove));
+        let note = (!privileged)
+            .then(|| settle_failed_target(&dst, None, Some(handle), 5, OnFailure::Remove));
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let Some(note) = note else {
             eprintln!("skipped: privileged user unlinks through a read-only directory");

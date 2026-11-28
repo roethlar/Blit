@@ -767,8 +767,11 @@ At the destination:
   every copy, still write a file by its path: a link that comes onto the
   way while it is being written is followed there.)
 - A write that fails removes the file it was writing; no half-written file
-  is left (except under `--resume`, above). Under `--ignore-existing` a
-  write that fails removes the partial file it made, with `--resume` too:
+  is left (except under `--resume`, above). It is removed by its name in
+  the folder that holds it, and only while it is still the file that
+  write made — never through a link that came onto the way since (on
+  Windows, by its path). Under `--ignore-existing` a write that fails
+  removes the partial file it made, with `--resume` too:
   a retry starts that file again. Where the partial could not be removed,
   it is kept and the file is reported as not copied (`an incomplete copy
   was left at the destination`); a retry keeps what stands there, and

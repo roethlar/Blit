@@ -1926,6 +1926,42 @@ impl Resolved {
         }
     }
 
+    /// TREE_FIDELITY slice 2: which file the name leads to in the held
+    /// directory — through a link standing there — or nothing.
+    pub(crate) fn identity_followed(&self) -> Option<(u64, u64)> {
+        use std::os::unix::io::AsRawFd as _;
+        // SAFETY: `stat` is plain integers, filled by the call.
+        let mut found: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: the held directory is open for the call; the name is
+        // NUL-terminated and `found` a properly sized `stat`, both
+        // outliving it.
+        let looked = unsafe {
+            libc::fstatat(
+                self.directory.as_raw_fd(),
+                self.name.as_ptr(),
+                &mut found,
+                0,
+            )
+        };
+        #[allow(clippy::unnecessary_cast)]
+        (looked == 0).then_some((found.st_dev as u64, found.st_ino as u64))
+    }
+
+    /// TREE_FIDELITY slice 2: what stands at the name removed, by its name
+    /// in the held directory — never through a link; gone already, nothing.
+    pub(crate) fn unlink(&self) -> std::io::Result<()> {
+        use std::os::unix::io::AsRawFd as _;
+        // SAFETY: the held directory is open for the call, and the name is a
+        // NUL-terminated string that outlives it.
+        if unsafe { libc::unlinkat(self.directory.as_raw_fd(), self.name.as_ptr(), 0) } == 0 {
+            return Ok(());
+        }
+        match std::io::Error::last_os_error() {
+            error if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            error => Err(error),
+        }
+    }
+
     /// What stands at the name in the held directory, itself — its mode
     /// (type bits included), its owner, and which it is — or nothing.
     pub(crate) fn look(&self) -> std::io::Result<Option<Entry>> {
