@@ -6,6 +6,33 @@ mod remote;
 mod remote_remote_direct;
 pub(crate) mod retry;
 
+/// pull-v-single-file-empty-name: the name a source that is one file is
+/// listed under by `-v` — its own, the one a destination ending in `/`
+/// puts it under (a module that is one file: the module's). Such a source
+/// is recorded under no name: below the source, its path is empty.
+pub(crate) fn one_file_name(source: &Endpoint) -> Option<String> {
+    blit_core::transfers::resolution::source_basename(source)
+        .map(|name| name.to_string_lossy().into_owned())
+        .or_else(|| match source {
+            Endpoint::Remote(remote) => match &remote.path {
+                blit_core::remote::RemotePath::Module { module, .. } => Some(module.clone()),
+                _ => None,
+            },
+            Endpoint::Local(_) => None,
+        })
+}
+
+/// What `-v` lists for a file that landed at `path` below the source: the
+/// path, or — for a source that is one file, whose path is empty — the
+/// file's own name ([`one_file_name`]). An empty line was printed where it
+/// goes.
+pub(crate) fn listed_name<'a>(path: &'a str, one_file: Option<&'a str>) -> &'a str {
+    match one_file {
+        Some(name) if path.is_empty() => name,
+        _ => path,
+    }
+}
+
 /// cr-ssc6-2: fold the retry passes into a local summary. Files and bytes
 /// the retries landed are added once, the failure report becomes the
 /// final state, a file that landed on a retry makes the outcome a

@@ -10,7 +10,7 @@ use blit_core::transfers::remote::{
 };
 
 use super::remote::spawn_progress_monitor_with_options;
-use blit_core::endpoints::format_remote_endpoint;
+use blit_core::endpoints::{format_remote_endpoint, Endpoint};
 
 /// CLI-facing alias for the library's delegated-pull outcome.
 /// Field shape unchanged across the A.0 move; preserves the
@@ -151,6 +151,7 @@ async fn run_remote_to_remote_direct_inner(
         args.verbose,
         args.json,
         defer_output, // R53-F1: suppress final progress line on move
+        super::one_file_name(&Endpoint::Remote(src.clone())),
     );
 
     let dst_label = format_remote_endpoint(&dst);

@@ -441,8 +441,9 @@ describes are named here and described there.
   stands yet it cannot see that two names will be one file: when it would
   make two names that differ only in case, it says once that only a run
   finds such a clash.
-- `-v`, `--verbose` — say more: the run ID first (see JOBS), then
-  planning detail.
+- `-v`, `--verbose` — say more: the run ID first (see JOBS), then each
+  file as it lands on a transfer to or from a daemon (a source that is one
+  file by its own name), then planning detail.
 - `-p`, `--progress` — show progress while the transfer runs. It is on by
   itself when standard output is a terminal and `--json` is not given.
 - `-y`, `--yes` — do not ask before deleting (`mirror`) or before moving

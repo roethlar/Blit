@@ -2,6 +2,7 @@ use crate::cli::TransferArgs;
 use crate::context::AppContext;
 use crate::style::{Palette, Role};
 use blit_core::display::{format_bps, format_bytes};
+use blit_core::endpoints::Endpoint;
 use blit_core::remote::transfer::{
     ProgressEvent, ProgressTotals, RemoteTransferProgress, TransferLifecycleTrace,
 };
@@ -664,17 +665,20 @@ async fn drain_progress_lane(
     verbose: bool,
     palette: Palette,
 ) {
-    drain_progress_lane_with(rx, output, verbose, palette, None).await
+    drain_progress_lane_with(rx, output, verbose, palette, None, None).await
 }
 
 /// ssc-6: the drainer with the retry-pass label the row shows while an
-/// end-of-run retry pass runs (`None` for the main pass).
+/// end-of-run retry pass runs (`None` for the main pass). `one_file` is the
+/// name a source that is one file is listed and shown under
+/// ([`super::one_file_name`]).
 async fn drain_progress_lane_with(
     mut rx: mpsc::UnboundedReceiver<ProgressEvent>,
     output: impl RowOutput,
     verbose: bool,
     palette: Palette,
     retry_pass: Option<(u32, u32, usize)>,
+    one_file: Option<String>,
 ) {
     let mut state = LiveRowState {
         retry_pass,
@@ -690,6 +694,16 @@ async fn drain_progress_lane_with(
         tokio::select! {
             event = rx.recv() => match event {
                 Some(event) => {
+                    // pull-v-single-file-empty-name: a source that is one
+                    // file lands under no name; it is listed, and shown on
+                    // the row, by its own.
+                    let event = match event {
+                        ProgressEvent::FileComplete { path, raw } => ProgressEvent::FileComplete {
+                            path: super::listed_name(&path, one_file.as_deref()).to_string(),
+                            raw,
+                        },
+                        other => other,
+                    };
                     if verbose {
                         if let ProgressEvent::FileComplete { path, .. } = &event {
                             // Through the row's handle, never raw
@@ -820,8 +834,9 @@ impl LiveProgressRow {
         // bar returns None above — so the terminal question is settled and
         // `detect` only adds the colour-specific conventions.
         let palette = Palette::detect(console::Term::stderr().features().colors_supported());
+        let one_file = super::one_file_name(&Endpoint::Local(src_path.to_path_buf()));
         let consumer = tokio::spawn(drain_progress_lane_with(
-            rx, threaded, verbose, palette, retry_pass,
+            rx, threaded, verbose, palette, retry_pass, one_file,
         ));
 
         Some((
@@ -2396,6 +2411,60 @@ mod live_row_loop_tests {
             recorder.last_message(),
             "copying • 2/2 files • 0 B • dir/two.txt"
         );
+    }
+
+    /// pull-v-single-file-empty-name: a source that is one file lands
+    /// under no name (its path below the source is empty); `-v` lists it,
+    /// and the row shows it, by its own name. An empty line was printed.
+    /// A file with a path is listed by it.
+    #[tokio::test]
+    async fn verbose_lists_a_source_that_is_one_file_by_its_own_name() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let recorder = Recorder::default();
+        for event in [
+            ProgressEvent::ManifestBatch { files: 1, bytes: 6 },
+            ProgressEvent::FileComplete {
+                path: "".into(),
+                raw: None,
+            },
+        ] {
+            tx.send(event).expect("the consumer is alive");
+        }
+        drop(tx);
+        drain_progress_lane_with(
+            rx,
+            recorder.clone(),
+            true,
+            Palette::disabled(),
+            None,
+            Some("a.txt".into()),
+        )
+        .await;
+        assert_eq!(recorder.lines(), vec!["a.txt"]);
+        assert_eq!(recorder.last_message(), "copying • 1/1 files • 0 B • a.txt");
+    }
+
+    /// The name a source that is one file is listed under is its own —
+    /// local or remote, the module's for a module that is one file — and
+    /// stands for the empty path alone.
+    #[test]
+    fn a_source_that_is_one_file_is_listed_by_its_own_name() {
+        use super::super::{listed_name, one_file_name};
+        use blit_core::endpoints::parse_transfer_endpoint;
+        for (source, name) in [
+            ("./src/a.txt", Some("a.txt")),
+            ("/abs/dir/b.bin", Some("b.bin")),
+            ("srv:/m/p1/a.txt", Some("a.txt")),
+            ("[::1]:9031:/m/p1/a.txt", Some("a.txt")),
+            ("srv:/m/", Some("m")),
+            ("srv://", None),
+        ] {
+            let source = parse_transfer_endpoint(source).unwrap();
+            assert_eq!(one_file_name(&source).as_deref(), name, "{source:?}");
+        }
+        assert_eq!(listed_name("", Some("a.txt")), "a.txt");
+        assert_eq!(listed_name("sub/b.txt", Some("a.txt")), "sub/b.txt");
+        assert_eq!(listed_name("", None), "");
     }
 
     /// The mirror-delete phase survives the whole loop, not just the

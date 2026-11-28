@@ -15,7 +15,7 @@ use blit_core::transfers::remote::{
     run_remote_pull, run_remote_push, PullExecution, PullVerbOutcome, PushExecution,
 };
 
-use blit_core::endpoints::format_remote_endpoint;
+use blit_core::endpoints::{format_remote_endpoint, Endpoint};
 use blit_core::run_log::End;
 
 /// CLI-facing alias for the library's pull-outcome struct — since
@@ -231,12 +231,14 @@ fn final_json_line(totals: &ProgressTotals, avg_bps: f64) -> String {
 /// stdout before source-delete runs (and possibly fails). The
 /// per-file / per-second progress lines still emit because the
 /// user wants liveness signal during the transfer; only the
-/// post-transfer "final:" line is gated (R53-F1).
+/// post-transfer "final:" line is gated (R53-F1). `one_file` is the name
+/// `-v` lists a source that is one file under ([`super::one_file_name`]).
 pub(crate) fn spawn_progress_monitor_with_options(
     enabled: bool,
     verbose: bool,
     json: bool,
     suppress_final_line: bool,
+    one_file: Option<String>,
 ) -> (Option<RemoteTransferProgress>, Option<JoinHandle<()>>) {
     if !enabled {
         return (None, None);
@@ -281,7 +283,7 @@ pub(crate) fn spawn_progress_monitor_with_options(
                                         path.replace('\\', "\\\\").replace('"', "\\\""),
                                     );
                                 } else if verbose {
-                                    outln!("{}", path);
+                                    outln!("{}", super::listed_name(path, one_file.as_deref()));
                                 }
                             }
                         }
@@ -481,6 +483,7 @@ async fn run_remote_push_transfer_inner(
         args.verbose,
         args.json,
         defer_output, // R53-F1: suppress the final progress line on move
+        super::one_file_name(&Endpoint::Local(source.clone())),
     );
     // JOB_LOGS jl-2: the run's log reads the files sent on its own lane.
     let progress_handle = match &args.run {
@@ -668,6 +671,7 @@ async fn run_remote_pull_transfer_inner(
         args.verbose,
         args.json,
         defer_output, // R53-F1: suppress final progress line on move
+        super::one_file_name(&Endpoint::Remote(remote.clone())),
     );
     // JOB_LOGS jl-2: the run's log reads each file landed, failed or deleted
     // on its own lane.
