@@ -21,7 +21,7 @@ cr-ssc2-2): `PreparedPayload::TarShard` gained `skipped` and
 `files_from_unnamed`; `client::connect_with_timeout` and
 `connect_transfer_client` return a `BlitClient<client::BlitChannel>`
 (the channel behind `client::BoundedResponses`). The wire
-protocol is contract 41: a peer on any other contract version (every 0.1.x
+protocol is contract 42: a peer on any other contract version (every 0.1.x
 release) is refused at session open, by design; two 1.0.0 builds from any
 channel talk to each other.
 
@@ -825,6 +825,51 @@ with exit status 2.
   directory is 1 as `true` was, a link 2); `links_made` on the summaries,
   `TransferRecord`, `TransferComplete`, `RunTotals`, `RunRecord` and
   `job_log::Summary`; `EntryKind::Link`; `TransferSink::make_links`.
+
+### A source that is itself a link is the link
+
+**What a typed command does changed.** `blit copy link dst/` — a symbolic
+link named as the source with nothing after it — made a copy of what the
+link points to; it now makes the link.
+
+- `copy link dst/` makes the link itself at the destination, holding the
+  source's target byte for byte — a link to a file, to a directory, out of
+  the tree, or to nothing — never followed: nothing it points to is read. It
+  is named as a single file is (`dst/` makes `dst/link`; a name not there is
+  the link) and counted as a link made. Copied again, there is nothing to
+  do. What stands at its name is replaced or kept as for any link: another
+  link or a file is replaced, a directory is not (exit status 2, kept with
+  what it holds).
+- From a daemon, `HOST:/module/link` is the link, read by its name in the
+  directory that holds it — also where it points out of the module, which is
+  no longer refused: nothing it points to is looked at. `HOST:/module/link/`
+  is gone through only while it stays in the module, as before.
+- `copy link/ dst/` is what it was: what the link points to.
+- `move link dst/` moves the link itself — the link at the destination,
+  nothing at the source, taken only while it holds the target that was sent;
+  it was refused. `move link/ dst/` is refused on every route before
+  anything is copied, whatever the link points to, in one set of words (`is
+  a symbolic link typed with a '/' after it`).
+- `mirror link dst/` is as `mirror` of one file: the link is made, and
+  nothing is removed through it.
+- A saved job and `blit jobs retry` of `copy link dst/` make the link again.
+- **On macOS, and to a Windows destination, links are not made yet**: there
+  `copy link dst/` now fails — a link that did not land, exit status 2, and
+  a move keeps its source — where it copied what the link points to. Name
+  what it points to instead. A Windows source does not send links yet: there
+  the operand is what it points to, as before, and `move link` is refused as
+  before.
+- **Both ends must be this build or later.** The wire contract is 42 and
+  the daemon-to-daemon request is version 22 (no new field: what a source
+  path typed without a `/` after it means changed): an older or newer peer
+  is refused before anything changes.
+- For a program built on `blit-core`: `rooted::RootLink`,
+  `SourceRoot::hold_as_typed`, `SourceRoot::reach_within_as`,
+  `FsTransferSource::of_operand`, `FileFilter::allows_root_link`;
+  `transfers::local::run` and `run_remote_push` read their source as the
+  operand was typed (a source path naming a link with nothing after it is
+  the link), and `resolution::validate_local_transfer_roots` checks a link
+  typed as itself by its own place.
 
 ### Fixes
 

@@ -337,10 +337,13 @@ fn status_to_fault(status: Status) -> SessionFault {
 /// A source that is not there is not this function's: the scan says so,
 /// as it does for any path.
 ///
-/// cr-r46-6: and a source to be removed that is itself a link, typed
-/// without the `/` — `alias` — is refused before anything is copied too:
-/// no transfer carries a link, and the removal never goes through one, so
-/// what it pointed to was copied and the link then refused. So is a
+/// cr-r46-6: a source to be removed that is itself a link, typed without
+/// the `/` — `alias` — was refused before anything was copied too, while no
+/// transfer carried a link. TREE_FIDELITY D3 (`tf-5e`): on Unix it is the
+/// link itself, which a move carries and removes as itself; only where a
+/// source carries no links (Windows) is it refused still. And `alias/` is
+/// refused whatever it points to — a directory, a file, nothing — in the
+/// words every route refuses it in, before anything is copied. So is a
 /// module's root that is one file: a move of a module's root moves what is
 /// in it, and a file has nothing in it.
 async fn refuse_source_not_as_typed(
@@ -359,7 +362,11 @@ async fn refuse_source_not_as_typed(
     // it arrives as `./`, and as the empty path when nothing was said. A
     // module can itself be one file.
     if !operand::names_a_directory(typed) {
-        if removed_after && is_a_link().await {
+        if removed_after
+            && blit_core::rooted::RootLink::of_wire(wire_path)
+                != blit_core::rooted::RootLink::Itself
+            && is_a_link().await
+        {
             return Err(SessionFault::refusal(
                 Code::ProtocolViolation,
                 blit_core::moved::a_link_as_the_source(wire_path),
@@ -381,6 +388,15 @@ async fn refuse_source_not_as_typed(
         }
         return Ok(());
     }
+    // TREE_FIDELITY D3 (`tf-5e`): a move's link typed as a directory first,
+    // whatever it points to — the same refusal, in the same words, as every
+    // route gives it.
+    if removed_after && is_a_link().await {
+        return Err(SessionFault::refusal(
+            Code::ProtocolViolation,
+            blit_core::moved::a_link_typed_as_a_directory(wire_path),
+        ));
+    }
     let Ok(found) = tokio::fs::metadata(root).await else {
         return Ok(());
     };
@@ -388,12 +404,6 @@ async fn refuse_source_not_as_typed(
         return Err(SessionFault::refusal(
             Code::ProtocolViolation,
             format!("source '{wire_path}': Not a directory"),
-        ));
-    }
-    if removed_after && is_a_link().await {
-        return Err(SessionFault::refusal(
-            Code::ProtocolViolation,
-            blit_core::moved::a_link_typed_as_a_directory(wire_path),
         ));
     }
     Ok(())
@@ -405,13 +415,20 @@ async fn refuse_source_not_as_typed(
 /// is not there (the scan says so) or the system cannot hold it so (off
 /// Unix, read by its path as before). One that leads out of the module is
 /// refused as the containment check refuses it.
+///
+/// TREE_FIDELITY D3, D12 (`tf-5e`): as the operand was typed (`link`): the
+/// source that is the operand itself has the directory that holds its last
+/// name reached so and held, and that name looked at and read in it as
+/// itself, never followed — a link there that leads out of the module is a
+/// link, and nothing it points to is looked at.
 fn hold_the_source(
     root: &std::path::Path,
     module_root: &std::path::Path,
+    link: blit_core::rooted::RootLink,
 ) -> Result<Option<Arc<blit_core::rooted::SourceRoot>>, SessionFault> {
     #[cfg(unix)]
     {
-        blit_core::rooted::SourceRoot::reach_within(root, module_root)
+        blit_core::rooted::SourceRoot::reach_within_as(root, module_root, link)
             .map(|held| held.map(Arc::new))
             .map_err(|error| {
                 SessionFault::refusal(
@@ -422,7 +439,7 @@ fn hold_the_source(
     }
     #[cfg(not(unix))]
     {
-        let _ = (root, module_root);
+        let _ = (root, module_root, link);
         Ok(None)
     }
 }
@@ -496,15 +513,34 @@ pub(crate) fn make_open_resolver(
                     blit_core::moved::a_move_from_a_read_only_module(&config.name),
                 ));
             }
+            // TREE_FIDELITY D3 (`tf-5e`): a source read as the operand was
+            // typed — `link`, the link itself; `link/`, what it points to.
+            // The one fact, read here from the path's `/` (cr-uv2-1), and
+            // carried as this value from here on.
+            let link = if read_from {
+                blit_core::rooted::RootLink::of_wire(&wire_path)
+            } else {
+                blit_core::rooted::RootLink::Followed
+            };
             // Empty path targets the module root; a non-empty path is
             // validated and contained against the module's canonical
             // root (F2 symlink-escape protection — the same chokepoint
-            // the per-file write path uses).
+            // the per-file write path uses). TREE_FIDELITY D3, D12
+            // (`tf-5e`): for the operand itself, the directory that holds
+            // its last name — that name is never followed, wherever a link
+            // there leads.
             let root = if wire_path.is_empty() {
                 config.path.clone()
             } else {
                 let rel = resolve_relative_path(&wire_path).map_err(status_to_fault)?;
-                resolve_contained_path(&config, &rel).map_err(status_to_fault)?
+                match (link, rel.parent(), rel.file_name()) {
+                    (blit_core::rooted::RootLink::Itself, Some(parent), Some(name)) => {
+                        resolve_contained_path(&config, parent)
+                            .map_err(status_to_fault)?
+                            .join(name)
+                    }
+                    _ => resolve_contained_path(&config, &rel).map_err(status_to_fault)?,
+                }
             };
             if read_from {
                 refuse_source_not_as_typed(&wire_path, &root, removed_after).await?;
@@ -513,7 +549,7 @@ pub(crate) fn make_open_resolver(
             // by descriptor and held now — where the check judged it, never
             // what its path names by the time it is read.
             let source_root = if read_from {
-                hold_the_source(&root, &config.canonical_root)?
+                hold_the_source(&root, &config.canonical_root, link)?
             } else {
                 None
             };
@@ -825,14 +861,87 @@ mod tests {
             .unwrap();
         assert_eq!(bytes, b"inside");
 
-        // And a root that leads out of the module is refused at the open.
+        // And a root that leads out of the module is refused at the open —
+        // typed to be gone through (`d/`). TREE_FIDELITY D3 (`tf-5e`): typed
+        // as itself (`d`) it is the link, held by its name in the directory
+        // that holds it, and nothing it points to is reached: not refused,
+        // and never read through.
         let escaping = SessionOpen {
             module: "m".into(),
-            path: "d".into(),
+            path: "d/".into(),
             initiator_role: TransferRole::Destination as i32,
             ..Default::default()
         };
         assert!(resolver(&escaping).await.is_err());
+        let itself = SessionOpen {
+            path: "d".into(),
+            ..escaping
+        };
+        let resolved = resolver(&itself).await.expect("the link itself resolves");
+        let held = resolved.source_root.expect("held");
+        assert!(
+            held.open_regular(std::path::Path::new("f.txt")).is_err(),
+            "nothing is read through it"
+        );
+        use blit_core::remote::transfer::source::{FsTransferSource, TransferSource as _};
+        let source = FsTransferSource::rooted(resolved.root.clone(), held);
+        let (mut headers, mut scan) = source.scan(None, Arc::default());
+        let mut listed = Vec::new();
+        while let Some(header) = headers.recv().await {
+            listed.push(header);
+        }
+        scan.finish().await.expect("the scan completes");
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(blit_core::entry_kind::is_link(&listed[0]), "{listed:?}");
+        assert_eq!(listed[0].relative_path, "");
+        assert_eq!(
+            blit_core::link::target_of(&listed[0]).map(|link| link.target.clone()),
+            Some(outside.as_os_str().as_encoded_bytes().to_vec()),
+            "what the link holds, read where it stands"
+        );
+    }
+
+    /// TREE_FIDELITY D3, D12 (`tf-5e`): a source typed as itself is judged by
+    /// the directory that holds its last name, which must lie in the module:
+    /// one reached through a link on the way that leads out is refused by
+    /// the resolver's own containment check — the name in it never followed,
+    /// nothing there looked at.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_source_typed_as_itself_in_a_directory_out_of_the_module_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (module, outside) = (base.join("module"), base.join("outside"));
+        std::fs::create_dir_all(&module).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink("x", outside.join("link")).unwrap();
+        std::os::unix::fs::symlink(&outside, module.join("away")).unwrap();
+        let modules = Arc::new(Mutex::new(HashMap::from([(
+            "m".to_string(),
+            ModuleConfig {
+                name: "m".into(),
+                path: module.clone(),
+                canonical_root: module.clone(),
+                read_only: false,
+                _comment: None,
+                delegation_allowed: true,
+            },
+        )])));
+        let resolver = make_open_resolver(modules, None);
+        let open = SessionOpen {
+            module: "m".into(),
+            path: "away/link".into(),
+            initiator_role: TransferRole::Destination as i32,
+            ..Default::default()
+        };
+        let Err(refused) = resolver(&open).await else {
+            panic!("a directory out of the module is no source's");
+        };
+        assert!(
+            refused.message.contains("escapes module root"),
+            "the resolver's own check: {}",
+            refused.message
+        );
     }
 
     /// TREE_FIDELITY D2 (slice 2): a pull's source is WALKED beneath the

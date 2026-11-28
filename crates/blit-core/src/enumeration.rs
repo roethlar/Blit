@@ -998,6 +998,13 @@ impl FileEnumerator {
         // path, as the walk by path looks at it.
         let root_fd = match rooted.held_directory() {
             Ok(fd) => fd,
+            // TREE_FIDELITY D3 (`tf-5e`): the operand itself, no directory —
+            // looked at, and a link's target read, by its name in the
+            // directory that holds it, never followed.
+            Err(_) if rooted.look_at_itself().is_some() => {
+                self.walk_the_operand_itself(root, rooted, &mut walk)?;
+                return Ok(walk.outcome);
+            }
             Err(not_held) => {
                 if !root.exists() {
                     bail!("enumeration root does not exist: {}", root.display());
@@ -1292,6 +1299,66 @@ impl FileEnumerator {
         }
 
         Ok(walk.outcome)
+    }
+
+    /// TREE_FIDELITY D3 (`tf-5e`): the walk of a root that is the operand
+    /// itself and no directory ([`crate::rooted::RootLink::Itself`]) — what
+    /// stands at its name, looked at in the directory that holds it and never
+    /// followed. A file is the root's one entry, read later by its name there
+    /// and never through a link; a link, where links are given, is the root's
+    /// one entry, carried as the link it is: what it holds read there
+    /// (`readlinkat`), what it points to never looked at — so one that leads
+    /// out of the tree, or to nothing, is as much a link as any. Nothing there
+    /// is a root that does not exist, as of any path; a directory come there
+    /// since the root was held is a root that could not be read; anything
+    /// else is passed over, as a root of no file always was.
+    #[cfg(unix)]
+    fn walk_the_operand_itself<F>(
+        &self,
+        root: &Path,
+        rooted: &SourceRoot,
+        walk: &mut Walk<'_, F>,
+    ) -> Result<()>
+    where
+        F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+    {
+        let Some(looked) = rooted.look_at_itself() else {
+            return Ok(());
+        };
+        let looked = match looked {
+            Ok(found) => found,
+            Err(missing) if missing.kind() == io::ErrorKind::NotFound => {
+                bail!("enumeration root does not exist: {}", root.display())
+            }
+            Err(error) => return Err(RootUnread::at(root, error).into()),
+        };
+        let metadata = EntryMetadata::of_stat(&looked);
+        match metadata.looked_kind() {
+            LookedKind::File => walk.root_file(root, metadata, &EntryOpener::root(rooted)),
+            LookedKind::Symlink if self.gives_links() => {
+                match rooted.read_itself_as_a_link() {
+                    Some(Ok(target)) => {
+                        walk.root_link(root, metadata, target, &EntryOpener::root(rooted))
+                    }
+                    // What stands there is no link by the time it is read: the
+                    // root's own failure, said as any entry's look that failed;
+                    // nothing of it is read.
+                    Some(Err(error)) => {
+                        walk.look_failed(Path::new(""), root, Unlooked::from(error));
+                        Ok(())
+                    }
+                    None => Ok(()),
+                }
+            }
+            LookedKind::Directory => Err(RootUnread::at(
+                root,
+                io::Error::other(
+                    "a directory came to stand at the source's name after it was held",
+                ),
+            )
+            .into()),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -1778,6 +1845,45 @@ where
                     relative_path: PathBuf::new(),
                     metadata,
                     kind: EntryKind::File { size },
+                },
+                opener,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// TREE_FIDELITY D3 (`tf-5e`): the root, which is one link — the operand
+    /// itself — looked at as `metadata` and holding `target`: given as the
+    /// link it is, under the empty name as a root file is, taken or left by
+    /// its own name (or the name it answers to) as a root file is, by no size
+    /// or age. What it points to is not known, and not asked: nothing lies
+    /// beneath a link.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    fn root_link(
+        &mut self,
+        path: &Path,
+        metadata: EntryMetadata,
+        target: Vec<u8>,
+        opener: &EntryOpener<'_>,
+    ) -> Result<()> {
+        let rel = PathBuf::new();
+        let renamed = self
+            .enumerator
+            .root_file_name
+            .as_deref()
+            .map(|name| path.with_file_name(name));
+        let asked = renamed.as_deref().unwrap_or(path);
+        let named = asked.file_name().map(Path::new).unwrap_or(&rel);
+        if self.filter.allows_root_link(Some(named), asked) {
+            (self.visit)(
+                EnumeratedEntry {
+                    absolute_path: path.to_path_buf(),
+                    relative_path: PathBuf::new(),
+                    metadata,
+                    kind: EntryKind::Link {
+                        target,
+                        points_to: crate::generated::LinkPointsTo::NotKnown,
+                    },
                 },
                 opener,
             )?;

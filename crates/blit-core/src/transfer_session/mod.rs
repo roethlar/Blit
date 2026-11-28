@@ -403,7 +403,21 @@ use transport::{FrameRx, FrameTransport, FrameTx};
 /// peer of contract 40 would take a link's entry for an entry of no kind it
 /// carries and end the session, or, as a source, send a link as what is not
 /// carried, so the two are refused each other before anything is written.
-pub const CONTRACT_VERSION: u32 = 41;
+/// v42: no new field — what a source path typed without a `/` after it means
+/// changed (TREE_FIDELITY D3, `tf-5e`): `SessionOpen.path` `link` names the
+/// link itself — the source's one entry, a link's entry under the empty name,
+/// read by its name in the directory that holds it and never followed, also
+/// where it leads out of the module — and `link/` what it points to, as
+/// before (cr-uv2-1's `/` is the one fact, read once by the end that holds the
+/// source). The destination makes such an entry AS its root, by the root's
+/// own name in the directory that holds it, and a mirror of it plans and
+/// removes nothing. A source to be removed typed `link/` is refused whatever
+/// the link points to. A peer of contract 41 would follow `link` and send
+/// what it points to where the link was asked for (or, as a move's source,
+/// refuse it), and, as a destination, take the root link's entry for a
+/// directory to hold it and make the root a directory; so the two are
+/// refused each other before anything is written.
+pub const CONTRACT_VERSION: u32 = 42;
 
 /// cr-g3fix6-2: ceiling on one `ManifestPruned` frame's encoded paths. The
 /// pruned set scales with the excluded entries, so it rides as many frames
@@ -6813,8 +6827,10 @@ async fn destination_session_inner(
                     named_beyond_root = true;
                 }
                 // tf-5e-mirror-one-file: by the entry's kind, never its name's
-                // shape.
-                if the_root && crate::entry_kind::has_payload(&header) {
+                // shape. TREE_FIDELITY D3 (`tf-5e`): and a source that is one
+                // link — the destination's root is that link, and nothing is
+                // planned or removed through it, whatever it points to there.
+                if the_root && (crate::entry_kind::has_payload(&header) || a_link) {
                     source_is_one_entry = true;
                 }
                 // otp-6b: retain the full source path set for the mirror

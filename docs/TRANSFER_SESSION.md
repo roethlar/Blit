@@ -2,7 +2,12 @@
 
 **Status**: Active (contract; the session is the ONLY remote transfer
 path since cutover, otp-10c-2)
-**Contract version**: 41 (v41 = links are carried as links: a link below a
+**Contract version**: 42 (v42 = a source typed as a link is the link itself:
+no new field — `SessionOpen.path` naming a link with no `/` after it is the
+link, the session's one entry under the empty name, read by its name in the
+directory that holds it and never followed, and the destination makes it as
+its root; a peer of 41 would follow it;
+v41 = links are carried as links: a link below a
 Unix source is a manifest entry of kind `MANIFEST_ENTRY_KIND_LINK` that
 holds its target's bytes (`FileHeader.link`) and has no payload; the
 destination makes each once every payload has landed, in the directory
@@ -623,6 +628,42 @@ size.
   directories, links }`, from the summary's exact failed-path set; absent
   where that set was cut.
 - Spec version 21 carries the same to a daemon-to-daemon request.
+
+### The source that is one link (contract v42)
+
+- No new field. `SessionOpen.path` of a SOURCE responder, and a
+  daemon-to-daemon request's source path, say by their `/` how the operand
+  was typed (cr-uv2-1): with nothing after its last name it is the entry
+  itself — where a link stands there, the session's one manifest entry is
+  that link, of kind `MANIFEST_ENTRY_KIND_LINK` under the empty name,
+  `points_to` `NOT_KNOWN`; with a `/` after it, what it points to, as
+  before. The module's own root (the empty path, `./`) is the daemon's,
+  followed as configured. The end that holds the source reads the fact once
+  (`rooted::RootLink`) and holds the operand by the directory that holds its
+  last name: that name is opened as a directory never through a link
+  (`O_NOFOLLOW`); anything else there is looked at (`fstatat`,
+  `AT_SYMLINK_NOFOLLOW`) and read (`readlinkat`; a file opened `O_NOFOLLOW`)
+  in that held directory. On a daemon the directory that holds the last name
+  must lie in the module (checked by the resolver and by the hold); the name
+  itself is never followed, so a link there that leads out of the module is
+  carried as the link.
+- The DESTINATION makes a link's entry under the empty name AS its root: by
+  the root's own name in the directory that holds it — the root's place held
+  when the session began; where a link stood at the root's name then, the
+  directory that held that name, held then (a destination typed as a link to
+  a directory is still written through, for every other kind of source).
+  What stands there is compared and replaced as at any link's name (v41).
+- A mirror whose source is one entry — its manifest names the empty name as
+  a file or a link — runs no delete pass: nothing lies below a file or a
+  link.
+- A source to be removed that was typed with a `/` after it and is a link is
+  refused at the open, whatever the link points to (`PROTOCOL_VIOLATION`);
+  typed with nothing after it, it is the link a move carries (refused only
+  by a Windows daemon, whose source carries no links).
+- A peer of contract 41 follows `link` and sends what it points to (or
+  refuses it as a move's source), and as a destination takes the root link's
+  entry for a directory to hold it: the two are refused each other at HELLO.
+  Spec version 22 says the same of a daemon-to-daemon request.
 
 ### `TransferSummary` per-file failure report (contract v6)
 

@@ -40,6 +40,11 @@ fn place_escape_symlink(ctx: &TestContext) -> std::path::PathBuf {
     outside
 }
 
+/// TREE_FIDELITY D3, D12 (`tf-5e`): the escape vector is the link typed to
+/// be gone through — `escape/` — and that is refused. It was `escape`, which
+/// is now the link itself: carried as the link, holding where it points, and
+/// nothing it points to read (below). Before, `escape` was followed, and
+/// refused for leading out.
 #[cfg(unix)]
 #[test]
 fn f2_pull_through_symlink_rejected() {
@@ -49,7 +54,7 @@ fn f2_pull_through_symlink_rejected() {
     let dest_dir = ctx.workspace.join("dest");
     fs::create_dir_all(&dest_dir).expect("dest dir");
 
-    let remote_src = format!("127.0.0.1:{}:/test/escape", ctx.daemon_port);
+    let remote_src = format!("127.0.0.1:{}:/test/escape/", ctx.daemon_port);
     let mut cli_cmd = Command::new(&ctx.cli_bin);
     cli_cmd
         .arg("--config-dir")
@@ -94,6 +99,55 @@ fn f2_pull_through_symlink_rejected() {
         "victim.txt must not have been copied via the symlink escape"
     );
     // And of course the original outside file is untouched.
+    assert!(outside.join("victim.txt").exists());
+}
+
+/// TREE_FIDELITY D3, D12 (`tf-5e`): the module's link named as itself —
+/// `escape` — is the link: it arrives holding where it points, and nothing
+/// outside the module is read — no byte of what it points to lands anywhere
+/// at the destination.
+#[cfg(target_os = "linux")]
+#[test]
+fn f2_pull_of_the_link_itself_reads_nothing_outside() {
+    let ctx = TestContext::new();
+    let outside = place_escape_symlink(&ctx);
+    let dest_dir = ctx.workspace.join("dest");
+    fs::create_dir_all(&dest_dir).expect("dest dir");
+    let remote_src = format!("127.0.0.1:{}:/test/escape", ctx.daemon_port);
+    let mut cli_cmd = Command::new(&ctx.cli_bin);
+    cli_cmd
+        .arg("--config-dir")
+        .arg(&ctx.config_dir)
+        .arg("copy")
+        .arg("--yes")
+        .arg(&remote_src)
+        .arg(format!("{}/", dest_dir.display()));
+    let output = run_with_timeout(cli_cmd, Duration::from_secs(60));
+    assert!(
+        output.status.success(),
+        "the link itself is carried: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        fs::read_link(dest_dir.join("escape")).expect("the link arrives"),
+        outside,
+        "holding where it points"
+    );
+    let mut found = vec![dest_dir.clone()];
+    while let Some(at) = found.pop() {
+        for entry in fs::read_dir(&at).expect("listed").flatten() {
+            let kind = entry.file_type().expect("its kind");
+            if kind.is_dir() {
+                found.push(entry.path());
+            } else if kind.is_file() {
+                assert_ne!(
+                    fs::read(entry.path()).expect("read"),
+                    b"SENSITIVE",
+                    "nothing outside the module is read"
+                );
+            }
+        }
+    }
     assert!(outside.join("victim.txt").exists());
 }
 

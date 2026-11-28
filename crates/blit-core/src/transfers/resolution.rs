@@ -248,8 +248,28 @@ pub fn validate_local_transfer_roots(
     dst_root: &Path,
     is_move: bool,
 ) -> Result<Option<PathBuf>> {
-    let canon_src = crate::path_safety::canonical_target_path(src_root)?;
-    let canon_dst = crate::path_safety::canonical_target_path(dst_root)?;
+    // TREE_FIDELITY D3 (`tf-5e`): a source that is one link typed as itself
+    // is that link — its place is its name in the directory that holds it,
+    // never where it leads — and so is the link it is made as at the
+    // destination. Followed, a link to `..` was a move into a subdirectory of
+    // itself.
+    let one_link = crate::rooted::RootLink::as_typed(src_root) == crate::rooted::RootLink::Itself
+        && std::fs::symlink_metadata(src_root).is_ok_and(|found| found.file_type().is_symlink());
+    let canonical = |path: &Path| -> Result<PathBuf> {
+        match (one_link, path.parent(), path.file_name()) {
+            (true, Some(parent), Some(name)) => {
+                let parent = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                Ok(crate::path_safety::canonical_target_path(parent)?.join(name))
+            }
+            _ => crate::path_safety::canonical_target_path(path),
+        }
+    };
+    let canon_src = canonical(src_root)?;
+    let canon_dst = canonical(dst_root)?;
 
     let src_comps: Vec<Component<'_>> = canon_src.components().collect();
     let dst_comps: Vec<Component<'_>> = canon_dst.components().collect();

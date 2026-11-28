@@ -364,7 +364,11 @@ fn a_local_move_dry_run_removes_nothing() {
 /// (`remove_file` of what `is_file` said, through the link, was a file).
 /// Now it stays with the file it points to, as from a daemon, and the
 /// move says so and does not end well — refused before anything is
-/// copied (cr-r46-6), as every source that is a link is.
+/// copied (cr-r46-6), as every source that is a link was. TREE_FIDELITY D3
+/// (`tf-5e`): where a source carries links (Unix) the link typed as itself
+/// is what is moved — the link arrives, holding its target, and goes from
+/// the source; the file it points to stays. Windows' source carries none:
+/// refused there, as before.
 #[test]
 fn a_local_move_of_one_file_takes_that_file_and_nothing_else() {
     let tmp = tempdir().expect("tempdir");
@@ -395,6 +399,20 @@ fn a_local_move_of_one_file_takes_that_file_and_nothing_else() {
         &format!("{}/", dst.display()),
     );
     let what = said(&output);
+    if cfg!(unix) {
+        assert_eq!(output.status.code(), Some(0), "{what}");
+        assert_eq!(
+            fs::read_link(dst.join("link.txt")).unwrap(),
+            Path::new("beside.txt"),
+            "the link itself arrives\n{what}"
+        );
+        assert!(
+            fs::symlink_metadata(&link).is_err(),
+            "and goes from the source\n{what}"
+        );
+        assert_eq!(fs::read(src.join("beside.txt")).unwrap(), b"not moved");
+        return;
+    }
     assert_eq!(output.status.code(), Some(1), "{what}");
     assert!(
         String::from_utf8_lossy(&output.stderr).contains(&format!(
@@ -411,7 +429,7 @@ fn a_local_move_of_one_file_takes_that_file_and_nothing_else() {
     assert_eq!(fs::read(src.join("beside.txt")).unwrap(), b"not moved");
     assert!(
         fs::symlink_metadata(dst.join("link.txt")).is_err(),
-        "no transfer carries a link, at the root or below it\n{what}"
+        "no transfer from Windows carries a link, at the root or below it\n{what}"
     );
 }
 
@@ -435,9 +453,11 @@ fn a_local_move_through_a_link_typed_as_a_directory_is_refused_before_copying() 
     let output = run_move(&[], &typed, &format!("{}/", dst.display()));
     let what = said(&output);
     assert_ne!(output.status.code(), Some(0), "{what}");
+    // TREE_FIDELITY D3 (`tf-5e`): one refusal's words, whatever the link
+    // points to ("is a symbolic link to a directory" before).
     assert!(
         String::from_utf8_lossy(&output.stderr).contains(&format!(
-            "source '{typed}' is a symbolic link to a directory"
+            "source '{typed}' is a symbolic link typed with a '/' after it"
         )),
         "{what}"
     );
@@ -499,28 +519,50 @@ fn a_local_move_of_a_source_it_cannot_remove_is_refused_before_copying() {
             typed.push(".\\alias".to_string());
             as_a_directory.extend([".\\alias\\".to_string(), ".\\alias\\.".to_string()]);
         }
-        for typed in &typed {
+        // TREE_FIDELITY D3 (`tf-5e`): typed as itself, the link is what a
+        // move carries where a source carries links (Unix: the guards of
+        // `links_operand.rs`); refused only where it carries none (Windows).
+        if !cfg!(unix) {
+            for typed in &typed {
+                let output = run_move_in(tmp.path(), typed, &to);
+                refused(
+                    typed,
+                    &output,
+                    "is a symbolic link, which a move does not carry",
+                );
+            }
+        }
+        // Typed through it: one refusal, in these words, on every system
+        // ("is a symbolic link to a directory" before).
+        for typed in &as_a_directory {
             let output = run_move_in(tmp.path(), typed, &to);
             refused(
                 typed,
                 &output,
-                "is a symbolic link, which a move does not carry",
+                "is a symbolic link typed with a '/' after it",
             );
-        }
-        for typed in &as_a_directory {
-            let output = run_move_in(tmp.path(), typed, &to);
-            refused(typed, &output, "is a symbolic link to a directory");
         }
         assert!(fs::symlink_metadata(tmp.path().join("alias"))
             .is_ok_and(|entry| entry.file_type().is_symlink()));
     }
     if symlink("file.txt", &tmp.path().join("flink"), false) {
-        let output = run_move_in(tmp.path(), "./flink", &to);
+        // TREE_FIDELITY D3 (`tf-5e`): a link to a file typed through it is
+        // refused in the same words as one to a directory (it was refused as
+        // a link a move does not carry); typed as itself, as `alias` above.
+        let output = run_move_in(tmp.path(), "./flink/", &to);
         refused(
-            "./flink",
+            "./flink/",
             &output,
-            "is a symbolic link, which a move does not carry",
+            "is a symbolic link typed with a '/' after it",
         );
+        if !cfg!(unix) {
+            let output = run_move_in(tmp.path(), "./flink", &to);
+            refused(
+                "./flink",
+                &output,
+                "is a symbolic link, which a move does not carry",
+            );
+        }
         assert_eq!(fs::read(tmp.path().join("file.txt")).unwrap(), b"a file");
     }
 
@@ -1094,7 +1136,10 @@ fn a_move_from_a_directory_it_may_not_write_is_refused_before_the_question() {
 /// move-refusal-late: a source a move refuses for what it is — a link —
 /// is refused before a job is saved, before a run is recorded and before
 /// the question: `move -y --save NAME LINK DST` printed `saved job NAME`
-/// and then refused, and the job it saved could never run.
+/// and then refused, and the job it saved could never run. TREE_FIDELITY D3
+/// (`tf-5e`): the link typed through it (`./alias/`) — typed as itself, it
+/// is the link a move carries (it was `./alias` here, in the words for a
+/// link a move did not carry).
 #[test]
 fn a_move_of_a_source_it_cannot_remove_saves_no_job_and_asks_nothing() {
     let tmp = tempdir().expect("tempdir");
@@ -1118,15 +1163,15 @@ fn a_move_of_a_source_it_cannot_remove_saves_no_job_and_asks_nothing() {
     };
     let before = listing();
     for args in [
-        &["-y", "--save", "f21job", "./alias", "./dst/"][..],
-        &["--save", "f21job", "./alias", "./dst/"],
+        &["-y", "--save", "f21job", "./alias/", "./dst/"][..],
+        &["--save", "f21job", "./alias/", "./dst/"],
     ] {
         let output = move_answering_yes(tmp.path(), Some(&config), args);
         let what = format!("move {args:?}\n{}", said(&output));
         assert_ne!(output.status.code(), Some(0), "{what}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("source './alias' is a symbolic link, which a move does not carry"),
+            stderr.contains("source './alias/' is a symbolic link typed with a '/' after it"),
             "{what}"
         );
         assert!(!stderr.contains("saved job"), "no job is saved\n{what}");

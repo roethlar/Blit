@@ -109,6 +109,8 @@ end of each argument, on every pair of local and remote ends:
 | `blit copy ./src ./dst`, no `dst` | `dst` becomes the copy of `src` |
 | `blit copy ./file.txt ./dst/` | `dst/file.txt` |
 | `blit copy ./file.txt ./new.txt`, no `new.txt` | `new.txt` |
+| `blit copy ./link ./dst/`, `link` a symbolic link | `dst/link`, the link itself |
+| `blit copy ./link/ ./dst/` | what `link` points to, as `./src/` |
 
 A `/` (or `/.`, or the source `.` alone) at the end of SOURCE means its
 contents. Without one, the source's name is added to DESTINATION when
@@ -120,11 +122,27 @@ counts: the daemon is not asked whether a directory is there. On Windows
 
 `move` removes what it carried from SOURCE as typed — the directory itself
 included, also when SOURCE ends in `/`. A SOURCE that is itself a symbolic
-link, with or without a `/` after it, is refused before it asks, saves a
-job or copies anything, and so are `..`, a filesystem's root and — on
+link, typed with nothing after it, is that link: it is moved as the link
+(from a Windows source, which sends no links yet, it is refused). Typed
+with a `/` after it, it is refused before it asks, saves a job or copies
+anything — whatever the link points to, on every route — and so are `..`,
+a filesystem's root and — on
 Linux — a SOURCE on this machine in a directory you may not write, whose
 name the move could never remove. `.` — and a module's own
 root, `HOST:/module/` — moves what is in it and leaves the directory.
+
+A SOURCE that is itself a symbolic link, with nothing after it, is the link
+itself — dangling or not, wherever it points, out of the tree too: it is
+carried as a link (WHAT A TRANSFER CARRIES) and named at DESTINATION as a
+file is. Nothing it points to is read. From a daemon it is read by its name
+in the directory that holds it, never followed, also where it points out of
+the module. With a `/` after it, SOURCE is what the link points to, as `cp`
+and `rsync` read it — from a daemon only while that stays in the module.
+Links are made on Linux only for now: on macOS, and to a Windows
+destination, a SOURCE that is a link with nothing after it fails as a link
+that did not land, exit status 2 — name what it points to instead. (From a
+Windows source, which sends no links yet, SOURCE is what the link points to
+either way.)
 
 A source and destination that are the same path are refused, and so is a
 destination that holds the source. `copy` and `mirror` into a directory
@@ -140,7 +158,8 @@ blit mirror [OPTIONS] SOURCE DESTINATION
 blit move   [OPTIONS] SOURCE DESTINATION
 ```
 
-SOURCE is a file or a directory. The options are listed under TRANSFER
+SOURCE is a file, a directory, or a symbolic link (The trailing slash). The
+options are listed under TRANSFER
 OPTIONS. What is sent is decided as HOW A FILE IS JUDGED UP TO DATE says,
 limited by FILTERS; WHAT A TRANSFER CARRIES says what arrives.
 
@@ -704,8 +723,9 @@ could not, and exits 2. It never deletes a file that was not sent because
 of a failure, nor a directory that holds one; and when more files failed
 than the run can name, it deletes nothing.
 
-A SOURCE that is one file has nothing below it: `mirror` copies that one
-file and removes nothing.
+A SOURCE that is one file, or one symbolic link, has nothing below it:
+`mirror` makes that one entry and removes nothing — and nothing through a
+link standing at the destination's name.
 
 ## HOW A FILE IS JUDGED UP TO DATE
 A source file is sent when the destination has no file of its name. When
@@ -870,8 +890,10 @@ Between two local paths, to a daemon and from one:
   filesystem that makes no links: each is a link that did not land — named,
   with `(link)` after its name — everything else is copied, and the exit
   status is 2. A Windows source does not send its links yet: there a link is
-  not carried, as the next entry says. (A source that is itself a link is
-  read as before: what it points to is copied.)
+  not carried, as the next entry says. A source that is itself a link, named
+  with nothing after it, is carried so too — the link itself, the run's one
+  entry, made at the destination's name for it; named with a `/` after it,
+  what it points to is the source (The trailing slash).
 - What is neither a file, a directory nor a link that is carried is not
   carried: a FIFO, a socket, a device — and, from a Windows source, a
   symbolic link (neither the link nor what it points to) or a junction,

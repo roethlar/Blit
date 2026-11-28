@@ -688,8 +688,10 @@ fn a_complete_scan_is_not_a_promise_to_remove_the_source() {
     let Err(refused) = through_the_link(&moved, true) else {
         panic!("a source that will be removed cannot be a link typed as a directory");
     };
+    // TREE_FIDELITY D3 (`tf-5e`): one refusal's words, whatever the link
+    // points to ("symbolic link to a directory" before).
     assert!(
-        format!("{refused:#}").contains("symbolic link to a directory"),
+        format!("{refused:#}").contains("is a symbolic link typed with a '/' after it"),
         "{refused:#}"
     );
     assert!(!moved.join("inner.txt").exists(), "nothing was copied");

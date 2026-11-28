@@ -1246,6 +1246,13 @@ impl FileFilter {
         self.allows_root(name, abs_path, Some(size), mtime)
     }
 
+    /// TREE_FIDELITY D3 (`tf-5e`): [`Self::allows_root_file`] for a root that
+    /// is one link — taken or left by its name as a root file is; sizes and
+    /// ages take no link (D4).
+    pub fn allows_root_link(&self, name: Option<&Path>, abs_path: &Path) -> bool {
+        self.allows_root(name, abs_path, None, None)
+    }
+
     /// [`Self::allows_root_file`], with no size test when `size` is `None`.
     fn allows_root(
         &self,

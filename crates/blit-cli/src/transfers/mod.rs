@@ -956,7 +956,9 @@ async fn run_transfer_inner(
 
     match route {
         TransferRoute::LocalToLocal { src, dst, mirror } => {
-            if !src.exists() {
+            // TREE_FIDELITY D3 (`tf-5e`): a link typed as itself is there,
+            // wherever it leads.
+            if !blit_core::rooted::RootLink::as_typed(&src).there(&src) {
                 bail!("source path does not exist: {}", src.display());
             }
             // ssc-6: the main pass defers its output so the retry passes
@@ -1035,7 +1037,7 @@ async fn run_transfer_inner(
             ))
         }
         TransferRoute::LocalToRemote { src, dst, mirror } => {
-            if !src.exists() {
+            if !blit_core::rooted::RootLink::as_typed(&src).there(&src) {
                 bail!("source path does not exist: {}", src.display());
             }
             let mut state = remote::run_remote_push_transfer_deferred(
@@ -1334,16 +1336,17 @@ async fn run_move_inner(
             dst: dst_path,
             ..
         } => {
-            if !src_path.exists() {
+            if !blit_core::rooted::RootLink::as_typed(&src_path).there(&src_path) {
                 bail!("source path does not exist: {}", src_path.display());
             }
-            // cr-uv2-1, as a move from a daemon refuses it: `link/` is the
-            // directory to the transfer and a link to the removal, which
-            // never goes through one. cr-r46-6: and so is every source the
-            // removal cannot take — a link however typed, `..`, a root —
-            // refused before anything is copied. `.` is moved by what is
-            // in it. move-refusal-late: asked before the question
-            // (`refuse_a_local_move_source`).
+            // cr-uv2-1, as a move from a daemon refuses it: `link/` is what
+            // the link points to to the transfer and a link to the removal,
+            // which never goes through one. cr-r46-6: and so is every source
+            // the removal cannot take — `..`, a root — refused before
+            // anything is copied. TREE_FIDELITY D3 (`tf-5e`): `link`, typed
+            // as itself, is the link the move carries and removes. `.` is
+            // moved by what is in it. move-refusal-late: asked before the
+            // question (`refuse_a_local_move_source`).
             // R46-F1 (data-loss): pass `mirror=false` here. `move`
             // means "copy + delete source," NOT "purge unrelated
             // destination entries."
@@ -1591,7 +1594,7 @@ async fn run_move_inner(
             dst: remote,
             ..
         } => {
-            if !src_path.exists() {
+            if !blit_core::rooted::RootLink::as_typed(&src_path).there(&src_path) {
                 bail!("source path does not exist: {}", src_path.display());
             }
             // cr-uv2-1, cr-r46-6, as on every route: a source the removal
@@ -2295,7 +2298,10 @@ mod tests {
     /// never take before the question, as `run_command` does before a job
     /// is saved. `yes: true` first, so a refusal that comes too late fails
     /// at once rather than waiting on a question; then `yes: false`, so the
-    /// refusal is shown to come before it.
+    /// refusal is shown to come before it. TREE_FIDELITY D3 (`tf-5e`): the
+    /// link typed through (`alias/`) — typed as itself, `alias` is the link a
+    /// move carries and removes, and was this guard's source until links were
+    /// carried.
     #[cfg(unix)]
     #[test]
     fn the_move_dispatch_refuses_a_source_it_cannot_remove_before_its_question() {
@@ -2307,7 +2313,7 @@ mod tests {
         let dst = tmp.path().join("dst");
         for yes in [true, false] {
             let args = gate_args(
-                link.to_str().unwrap(),
+                &format!("{}/", link.display()),
                 &format!("{}/", dst.display()),
                 false,
                 yes,
@@ -2320,7 +2326,7 @@ mod tests {
                 ))
                 .expect_err("a link source must be refused");
             assert!(
-                format!("{err:#}").contains("is a symbolic link, which a move does not carry"),
+                format!("{err:#}").contains("is a symbolic link typed with a '/' after it"),
                 "refused for the wrong reason (yes={yes}): {err:#}"
             );
             assert!(!dst.exists(), "nothing was copied (yes={yes})");

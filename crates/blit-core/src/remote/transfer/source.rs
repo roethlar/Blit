@@ -531,6 +531,16 @@ impl FsTransferSource {
         Self::rooted(root, rooted)
     }
 
+    /// TREE_FIDELITY D3 (`tf-5e`): the source a command's operand on this
+    /// machine names, as it was typed ([`crate::rooted::RootLink::as_typed`],
+    /// read once, here): `link` — the link itself, the transfer's one entry,
+    /// never followed; `link/` — what it points to, as always.
+    pub fn of_operand(root: PathBuf) -> Self {
+        let link = crate::rooted::RootLink::as_typed(&root);
+        let rooted = Arc::new(crate::rooted::SourceRoot::hold_as_typed(&root, link));
+        Self::rooted(root, rooted)
+    }
+
     /// A source whose root is held already — a daemon's, reached from its
     /// module's root by descriptor (TREE_FIDELITY D12). `root` is its path,
     /// for the walk and for what is said.
@@ -3779,6 +3789,142 @@ mod link_entry_tests {
         assert!(
             scan.take_passed_over().0.is_empty(),
             "no link is not carried"
+        );
+    }
+}
+
+/// TREE_FIDELITY D3 (`tf-5e`): what a source's scan puts on its manifest of
+/// an operand that is itself a link, typed with nothing after it.
+#[cfg(all(test, unix))]
+mod operand_link_tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// Every entry a scan of `source` sends, and what it could not read.
+    async fn scanned(
+        source: &FsTransferSource,
+    ) -> (Vec<FileHeader>, Vec<Unreadable>, eyre::Result<u64>) {
+        let unreadable = Arc::new(Mutex::new(Vec::new()));
+        let (mut rx, mut scan) = source.scan(None, Arc::clone(&unreadable));
+        let mut headers = Vec::new();
+        while let Some(header) = rx.recv().await {
+            headers.push(header);
+        }
+        let finished = scan.finish().await;
+        let unreadable = std::mem::take(&mut *unreadable.lock().unwrap());
+        (headers, unreadable, finished)
+    }
+
+    /// The link itself is the scan's one entry — under the empty name, a
+    /// link's entry holding the target byte for byte and nothing of a file's,
+    /// what it points to not known and not asked — for a link to a file, to
+    /// a directory out of the tree, and to nothing; nothing it points to is
+    /// listed or opened. Typed through it (`link/`), the directory it points
+    /// to is the source, as ever.
+    #[tokio::test]
+    async fn a_source_typed_as_one_link_sends_that_link_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"SECRET").unwrap();
+        std::fs::write(outside.join("deep/more.txt"), b"MORE").unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        symlink(outside.join("secret.txt"), src.join("to-file")).unwrap();
+        symlink(&outside, src.join("to-dir")).unwrap();
+        symlink("nothing/here", src.join("dangling")).unwrap();
+        for name in ["to-file", "to-dir", "dangling"] {
+            let target = std::fs::read_link(src.join(name)).unwrap();
+            let source = FsTransferSource::of_operand(src.join(name));
+            let (headers, unreadable, finished) = scanned(&source).await;
+            assert_eq!(finished.unwrap(), 0, "{name}: no file found");
+            assert!(unreadable.is_empty(), "{name}: {unreadable:?}");
+            assert_eq!(headers.len(), 1, "{name}: {headers:?}");
+            let link = &headers[0];
+            assert!(crate::entry_kind::is_link(link), "{name}: {link:?}");
+            assert_eq!(
+                (link.relative_path.as_str(), link.raw_relative_path.as_ref()),
+                ("", None),
+                "{name}: the source itself"
+            );
+            assert_eq!(crate::link::breach(link), None, "{name}");
+            let held = crate::link::target_of(link).unwrap();
+            assert_eq!(held.target, target.as_os_str().as_encoded_bytes(), "{name}");
+            assert_eq!(
+                held.points_to,
+                crate::generated::LinkPointsTo::NotKnown as i32,
+                "{name}: what it points to is not asked"
+            );
+        }
+        let through = FsTransferSource::of_operand(PathBuf::from(format!(
+            "{}/",
+            src.join("to-dir").display()
+        )));
+        let (headers, _, finished) = scanned(&through).await;
+        assert_eq!(finished.unwrap(), 2, "{headers:?}");
+        let mut names: Vec<String> = headers.into_iter().map(|h| h.relative_path).collect();
+        names.sort();
+        assert_eq!(names, ["", "deep", "deep/more.txt", "secret.txt"]);
+    }
+
+    /// A name exchanged between the scan's look at the operand and the read
+    /// of its bytes is not followed: a file when it was looked at, a link out
+    /// of the tree by the read — the read is refused as a link met, and
+    /// nothing outside is read. (A push reads so; a daemon's served source is
+    /// held the same way.)
+    #[tokio::test]
+    async fn a_file_operand_become_a_link_out_before_its_read_is_not_read_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("secret.txt");
+        std::fs::write(&outside, b"SECRET").unwrap();
+        let one = dir.path().join("one.txt");
+        std::fs::write(&one, b"inside").unwrap();
+        let source = FsTransferSource::of_operand(one.clone());
+        let (headers, unreadable, finished) = scanned(&source).await;
+        assert_eq!(finished.unwrap(), 1);
+        assert!(unreadable.is_empty(), "{unreadable:?}");
+        assert_eq!(headers.len(), 1, "{headers:?}");
+        let (at, to) = (one.clone(), outside.clone());
+        let _seam = crate::rooted::before_each_rooted_read(&one, move |_| {
+            if std::fs::symlink_metadata(&at).is_ok_and(|found| found.is_file()) {
+                std::fs::remove_file(&at).unwrap();
+                symlink(&to, &at).unwrap();
+            }
+        });
+        let refused = match source.open_file(&headers[0]).await {
+            Ok(_) => panic!("read through a link"),
+            Err(refused) => refused,
+        };
+        assert!(
+            refused
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(crate::rooted::is_through_a_link),
+            "{refused:#}"
+        );
+    }
+
+    /// A name exchanged between the scan's look at the operand and its read
+    /// of what the link holds is not followed: a link when it was looked at,
+    /// a file by the read — nothing of the file is sent or opened, and the
+    /// source itself is said not read.
+    #[tokio::test]
+    async fn a_link_operand_become_a_file_before_its_read_sends_nothing_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        symlink("anywhere", &link).unwrap();
+        let source = FsTransferSource::of_operand(link.clone());
+        let at = link.clone();
+        let _seam = crate::rooted::before_each_rooted_read(&link, move |_| {
+            if std::fs::symlink_metadata(&at).is_ok_and(|found| found.file_type().is_symlink()) {
+                std::fs::remove_file(&at).unwrap();
+                std::fs::write(&at, b"a file now").unwrap();
+            }
+        });
+        let (headers, unreadable, finished) = scanned(&source).await;
+        assert!(headers.is_empty(), "{headers:?}");
+        assert!(
+            !unreadable.is_empty() || finished.is_err(),
+            "the source is said not read: {unreadable:?} {finished:?}"
         );
     }
 }

@@ -208,7 +208,20 @@ use crate::generated::{
 ///     as of a kind it does not carry, or send links as not carried; the
 ///     request names the version it expects, and each refuses the other's
 ///     number.
-pub const SUPPORTED_SPEC_VERSION: u32 = 21;
+///   - 22: no new field — what a source path typed without a `/` after it
+///     means changed (TREE_FIDELITY D3, `tf-5e`): on the daemon-to-daemon
+///     route too, `HOST:/module/link` is the link itself, the transfer's
+///     one entry, carried as a link — read by its name in the directory
+///     that holds it, never followed, also where it leads out of the module
+///     — and `HOST:/module/link/` what it points to, as before; a move of
+///     the first moves the link, and of the second is refused whatever the
+///     link points to. A version-21 daemon, asked by a newer CLI, would
+///     follow the link and copy what it points to where the link was meant
+///     (or refuse the move), and a version-21 destination would take the
+///     source's one link for a directory to hold it; the request names the
+///     version of the reading it expects, and each refuses the other's
+///     number.
+pub const SUPPORTED_SPEC_VERSION: u32 = 22;
 
 /// Normalized, internal-friendly view of a transfer operation. Folds
 /// proto-`Unspecified` into concrete defaults, converts `FilterSpec`
@@ -1514,6 +1527,32 @@ mod tests {
             "links are carried as links since version 21, not {version}"
         );
         for other in [20, version + 1] {
+            let mut spec = empty_spec();
+            spec.spec_version = other;
+            let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();
+            let said = error.to_string();
+            assert!(
+                said.contains(&format!("spec_version {other}"))
+                    && said.contains(&format!("expected {version}")),
+                "{said}"
+            );
+        }
+    }
+
+    /// TREE_FIDELITY D3 (`tf-5e`), AC-8: since version 22 a source path
+    /// typed without a `/` after it names the link itself. A daemon of
+    /// version 21 — which follows that link and copies what it points to, or
+    /// refuses its move — is not asked by this build, and does not answer
+    /// it; nor does one of a later version: each refuses the other's number,
+    /// naming both, before anything is read or written.
+    #[test]
+    fn a_daemon_that_follows_a_link_typed_as_itself_is_not_asked() {
+        let version = std::hint::black_box(SUPPORTED_SPEC_VERSION);
+        assert!(
+            version >= 22,
+            "a link typed as the source is the link itself since version 22, not {version}"
+        );
+        for other in [21, version + 1] {
             let mut spec = empty_spec();
             spec.spec_version = other;
             let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();

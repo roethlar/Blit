@@ -223,7 +223,9 @@ async fn run_local_transfer_inner(
     move_verb: bool,
     lifecycle_trace: Option<&TransferLifecycleTrace>,
 ) -> Result<LocalMirrorSummary> {
-    if !src_path.exists() {
+    // TREE_FIDELITY D3 (`tf-5e`): a link typed as itself is there, wherever
+    // it leads.
+    if !blit_core::rooted::RootLink::as_typed(src_path).there(src_path) {
         bail!("source path does not exist: {}", src_path.display());
     }
 

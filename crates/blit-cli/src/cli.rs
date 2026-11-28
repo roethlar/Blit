@@ -13,7 +13,12 @@ PATHS (rsync-style trailing-slash semantics):
 
 A trailing slash on SRC means \"copy the contents\". Without one, the basename is
 appended when DEST is (or ends in) a directory; otherwise DEST is the exact
-target path. See blit(1) for the full table.";
+target path. See blit(1) for the full table.
+
+A SRC that is a symbolic link, with nothing after it, is the link itself - dangling
+or not, wherever it points: it is carried as a link, named at DEST as a file is.
+With a trailing slash, SRC is what the link points to, and move refuses it. (A
+Windows source does not send links yet: there SRC is what the link points to.)";
 
 /// TRANSFER_RULINGS T5 (AC-7): which files a transfer sends, in the `--help`
 /// of `copy` and `mirror` — the default comparison and what a destination of
@@ -1291,6 +1296,23 @@ mod tests {
             );
         }
         assert!(!rendered_help("move", true).contains("WHICH FILES ARE SENT"));
+    }
+
+    /// TREE_FIDELITY D3 (`tf-5e`): the `--help` of `copy`, `mirror` and
+    /// `move` says what a SRC that is a link is, by how it is typed — the
+    /// link itself, or with a `/` what it points to, which `move` refuses.
+    #[test]
+    fn the_help_says_what_a_source_that_is_a_link_is() {
+        for verb in ["copy", "mirror", "move"] {
+            let help = rendered_help(verb, true);
+            for said in [
+                "A SRC that is a symbolic link, with nothing after it, is the link itself",
+                "it is carried as a link, named at DEST as a file is",
+                "With a trailing slash, SRC is what the link points to, and move refuses it",
+            ] {
+                assert!(help.contains(said), "{verb} --help lacks {said:?}:\n{help}");
+            }
+        }
     }
 
     /// TREE_FIDELITY D11 (slice 5): `check --help` says links are compared by

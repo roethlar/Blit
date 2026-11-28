@@ -13,9 +13,12 @@
 //! the walk and the read is not followed — the read fails, as THAT file's
 //! failure, and the rest is read.
 //!
-//! The root itself is the operand as it was typed: a link at it is
-//! followed, as it always was (TREE_FIDELITY D3 changes that in a later
-//! slice), once, when it is held.
+//! The root itself is the operand as it was typed ([`RootLink`],
+//! TREE_FIDELITY D3, `tf-5e`): typed with a `/` after it, a link at it is
+//! followed, once, when it is held, as it always was; typed with nothing
+//! after its last name, the operand is the entry itself — its directory is
+//! held, and its own name is looked at and read there, never followed: a
+//! link standing there is the transfer's one entry, carried as a link.
 //!
 //! Off Unix a file is opened by its path, as before: nothing here has been
 //! run on Windows to promise more.
@@ -25,6 +28,67 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::generated::FileHeader;
+
+/// TREE_FIDELITY D3 (slice 5, `tf-5e`): what a link standing at a
+/// transfer's source operand is to the transfer — one fact, read once from
+/// how the operand was typed, where the operand becomes the source this
+/// transfer holds, and carried from there as this value (D-2026-11-24-1: no
+/// later look at a path's spelling decides it). The fact travels to that
+/// point as the operand itself: the path the command line was given, its
+/// `/` kept; on the wire the source path's `/` after it (cr-uv2-1,
+/// [`crate::path_posix::source_path_to_posix`]); a saved job and a run's
+/// record keep the operand as typed (`SpecEndpoint`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootLink {
+    /// Typed with nothing after its last name (`link`): the entry itself —
+    /// a link there is the transfer's one entry, carried as a link, dangling
+    /// or not, whatever it points to; never followed.
+    Itself,
+    /// Typed as a directory (`link/`, `link/.`), or with no last name of
+    /// its own (`..`, a root), or — on Windows, whose source carries no
+    /// links yet — any way at all: a link there is followed, once, as it
+    /// always was.
+    Followed,
+}
+
+impl RootLink {
+    /// What `operand`, a path on this machine as it was typed, says.
+    pub fn as_typed(operand: &Path) -> Self {
+        let has_a_name = matches!(
+            operand.components().next_back(),
+            Some(std::path::Component::Normal(_))
+        );
+        if cfg!(unix) && has_a_name && !crate::path_posix::typed_as_directory(operand) {
+            Self::Itself
+        } else {
+            Self::Followed
+        }
+    }
+
+    /// Whether something stands at `operand` as this says it is taken: the
+    /// entry itself (a link to nothing is there), or what it points to.
+    pub fn there(self, operand: &Path) -> bool {
+        match self {
+            Self::Itself => std::fs::symlink_metadata(operand).is_ok(),
+            Self::Followed => operand.exists(),
+        }
+    }
+
+    /// What a source path a peer sent says (`HOST:/module/path`, as the wire
+    /// carries it — a `/` after it when it was typed as a directory). The
+    /// module's own root — the empty path, or `.` — is the daemon's, and is
+    /// followed as its configuration names it.
+    pub fn of_wire(path: &str) -> Self {
+        let typed = path.as_bytes();
+        if crate::admin::operand::names_a_directory(typed)
+            || crate::admin::operand::is_the_root(typed)
+        {
+            Self::Followed
+        } else {
+            Self::as_typed(Path::new(path))
+        }
+    }
+}
 
 /// A transfer's source root, held (Unix) — see the module.
 pub struct SourceRoot {
@@ -36,6 +100,11 @@ pub struct SourceRoot {
     /// A root that is one file: its name in the directory held.
     #[cfg(unix)]
     leaf: Option<std::ffi::CString>,
+    /// TREE_FIDELITY D3 (`tf-5e`): `leaf` is the operand itself
+    /// ([`RootLink::Itself`]) — what stands at that name is the entry, a
+    /// link among them, looked at and read in the directory held.
+    #[cfg(unix)]
+    itself: bool,
 }
 
 impl std::fmt::Debug for SourceRoot {
@@ -86,10 +155,83 @@ impl SourceRoot {
             held: std::sync::OnceLock::new(),
             #[cfg(unix)]
             leaf: None,
+            #[cfg(unix)]
+            itself: false,
         };
         #[cfg(unix)]
         let _ = root.directory();
         root
+    }
+
+    /// TREE_FIDELITY D3 (`tf-5e`): the root at `path` as the operand was
+    /// typed ([`RootLink`]). [`RootLink::Followed`]: [`Self::hold`]. Itself
+    /// (Unix): the directory that holds its last name is held — reached by
+    /// its path, a link on the way to it followed as the operand's way always
+    /// was — and the last name is opened in it as a directory, never through
+    /// a link (`O_NOFOLLOW`): a directory there is held and walked; anything
+    /// else — a file, a link, nothing — is the root's one entry, looked at
+    /// and read in the directory held, by its name, never followed.
+    pub fn hold_as_typed(path: impl Into<PathBuf>, link: RootLink) -> Self {
+        let path = path.into();
+        #[cfg(unix)]
+        if link == RootLink::Itself {
+            if let Some(root) = Self::hold_itself(&path) {
+                return root;
+            }
+        }
+        let _ = link;
+        Self::hold(path)
+    }
+
+    /// [`Self::hold_as_typed`] for [`RootLink::Itself`]: `None` where the
+    /// directory that holds it cannot be held (it is not there: nor is the
+    /// root, which the walk then says).
+    #[cfg(unix)]
+    fn hold_itself(path: &Path) -> Option<Self> {
+        let name = path.file_name()?;
+        let parent = match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        };
+        let holding = unix::open_path(parent, unix::TO_SEARCH | libc::O_DIRECTORY).ok()?;
+        Some(Self::itself_in(path, holding, name))
+    }
+
+    /// The root at `path` whose last name `name` stands in the directory
+    /// `holding`, as itself: a directory there, entered by its name and
+    /// never through a link, is the root held; anything else — or nothing —
+    /// is the root's one entry, by its name in `holding`.
+    #[cfg(unix)]
+    fn itself_in(path: &Path, holding: std::os::unix::io::OwnedFd, name: &std::ffi::OsStr) -> Self {
+        use std::os::unix::io::AsRawFd as _;
+        let held = std::sync::OnceLock::new();
+        match crate::held::search_in(holding.as_raw_fd(), name) {
+            Ok(directory) => {
+                let _ = held.set(directory);
+                Self {
+                    path: path.to_path_buf(),
+                    held,
+                    leaf: None,
+                    itself: true,
+                }
+            }
+            // A link there (`ELOOP`, `ENOTDIR` for a link opened as a
+            // directory), a file, nothing at all: the one entry, by its
+            // name in the directory that holds it. A name that holds a NUL
+            // cannot be one; the root as before.
+            Err(_) => match unix::c_name(name) {
+                Ok(leaf) => {
+                    let _ = held.set(holding);
+                    Self {
+                        path: path.to_path_buf(),
+                        held,
+                        leaf: Some(leaf),
+                        itself: true,
+                    }
+                }
+                Err(_) => Self::hold(path),
+            },
+        }
     }
 
     /// The root at `path` as `directory` holds it — reached by whoever
@@ -102,6 +244,7 @@ impl SourceRoot {
             path: path.into(),
             held,
             leaf: None,
+            itself: false,
         }
     }
 
@@ -139,6 +282,46 @@ impl SourceRoot {
     /// `within`: an error of kind `PermissionDenied`.
     #[cfg(unix)]
     pub fn reach_within(path: &Path, within: &Path) -> io::Result<Option<Self>> {
+        Self::reach_within_as(path, within, RootLink::Followed)
+    }
+
+    /// TREE_FIDELITY D3, D12 (`tf-5e`): [`Self::reach_within`] as the operand
+    /// was typed ([`RootLink`]). Itself: the directory that holds its last
+    /// name — every link on the way to it resolved — must lie in `within`,
+    /// and is opened from `/` one name at a time, never through a link, and
+    /// held; the last name is then had in it as itself ([`Self::hold_as_typed`]),
+    /// never followed: a link there that leads out of `within` is a link,
+    /// read where it stands, and nothing it points to is looked at. The root
+    /// of `within` itself is followed, as `within` names it. Not there:
+    /// `None`, as [`Self::reach_within`].
+    #[cfg(unix)]
+    pub fn reach_within_as(path: &Path, within: &Path, link: RootLink) -> io::Result<Option<Self>> {
+        if link == RootLink::Itself {
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                let parent = match std::fs::canonicalize(parent) {
+                    Ok(parent) => parent,
+                    Err(missing) if missing.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(error) => return Err(error),
+                };
+                if parent.starts_with(within) {
+                    let holding = crate::held::directory_unlinked(&parent)?;
+                    let root = Self::itself_in(path, holding, name);
+                    // Nothing at its name: nothing to hold, as of any path.
+                    if root.leaf.is_some()
+                        && root.look_at_itself().is_some_and(|looked| {
+                            looked.is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                        })
+                    {
+                        return Ok(None);
+                    }
+                    return Ok(Some(root));
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("{} leads out of the module", path.display()),
+                ));
+            }
+        }
         let canonical = match std::fs::canonicalize(path) {
             Ok(canonical) => canonical,
             Err(missing) if missing.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -165,6 +348,7 @@ impl SourceRoot {
                     path: path.to_path_buf(),
                     held,
                     leaf: Some(unix::c_name(name)?),
+                    itself: false,
                 }))
             }
             Err(error) => Err(error),
@@ -174,6 +358,56 @@ impl SourceRoot {
     /// The root's path, as the transfer names it.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// TREE_FIDELITY D3 (`tf-5e`): what stands at the root's own name, looked
+    /// at as itself in the directory that holds it (`fstatat`,
+    /// `AT_SYMLINK_NOFOLLOW`) — where the root is the operand itself and no
+    /// directory ([`RootLink::Itself`]); `None` otherwise.
+    #[cfg(unix)]
+    pub(crate) fn look_at_itself(&self) -> Option<io::Result<crate::held::Stat>> {
+        use std::os::unix::ffi::OsStrExt as _;
+        let leaf = self.leaf.as_ref().filter(|_| self.itself)?;
+        let directory = match self.directory() {
+            Ok(directory) => directory,
+            Err(error) => return Some(Err(error)),
+        };
+        Some(crate::held::stat_in(
+            directory,
+            std::ffi::OsStr::from_bytes(leaf.to_bytes()),
+        ))
+    }
+
+    /// TREE_FIDELITY D3 (`tf-5e`): what the link at the root's own name
+    /// holds, as bytes — read in the directory that holds it (`readlinkat`),
+    /// never through it — where the root is the operand itself and no
+    /// directory; `None` otherwise. What stands there by then and is no
+    /// link is the system's `EINVAL`: nothing of it is read.
+    #[cfg(unix)]
+    pub(crate) fn read_itself_as_a_link(&self) -> Option<io::Result<Vec<u8>>> {
+        let leaf = self.leaf.as_ref().filter(|_| self.itself)?;
+        before_the_root_link_is_read(&self.path);
+        let directory = match self.directory() {
+            Ok(directory) => directory,
+            Err(error) => return Some(Err(error)),
+        };
+        let mut held = vec![0u8; libc::PATH_MAX as usize + 1];
+        // SAFETY: the directory is open for the call, the name is a
+        // NUL-terminated string and `held` a buffer of the length given, each
+        // outliving it.
+        let read = unsafe {
+            libc::readlinkat(
+                directory,
+                leaf.as_ptr(),
+                held.as_mut_ptr().cast(),
+                held.len(),
+            )
+        };
+        if read < 0 {
+            return Some(Err(io::Error::last_os_error()));
+        }
+        held.truncate(read as usize);
+        Some(Ok(held))
     }
 
     /// Where the file `header` names lies below the root: its raw name
@@ -526,6 +760,15 @@ type BeforeARootedRead = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
 #[cfg(test)]
 static BEFORE_A_ROOTED_READ: std::sync::Mutex<Vec<(PathBuf, BeforeARootedRead)>> =
     std::sync::Mutex::new(Vec::new());
+
+/// TREE_FIDELITY D3 (`tf-5e`): the moment between the walk's look at a root
+/// that is the operand itself and the read of what the link there holds —
+/// the rooted read's own seam ([`before_each_rooted_read`]), so a guard that
+/// exchanges what stands at the root's name for that read meets this one.
+#[cfg(unix)]
+fn before_the_root_link_is_read(path: &Path) {
+    before_a_rooted_read(path);
+}
 
 fn before_a_rooted_read(_path: &Path) {
     #[cfg(test)]
@@ -987,6 +1230,206 @@ mod tests {
             .unwrap()
             .is_none());
         drop(tmp);
+    }
+
+    /// TREE_FIDELITY D3 (`tf-5e`): which way the operand was typed is read
+    /// from the operand alone — a `/` or `/.` after its last name, or no
+    /// last name of its own, is gone through; anything else is the entry
+    /// itself (on Unix, whose source carries links). On the wire, the same,
+    /// and a module's own root is gone through.
+    #[test]
+    fn how_the_operand_was_typed_says_whether_its_link_is_followed() {
+        for (typed, link) in [
+            ("link", RootLink::Itself),
+            ("a/b/link", RootLink::Itself),
+            ("/abs/link", RootLink::Itself),
+            ("link/", RootLink::Followed),
+            ("link//", RootLink::Followed),
+            ("link/.", RootLink::Followed),
+            (".", RootLink::Followed),
+            ("..", RootLink::Followed),
+            ("a/..", RootLink::Followed),
+            ("/", RootLink::Followed),
+        ] {
+            assert_eq!(RootLink::as_typed(Path::new(typed)), link, "{typed:?}");
+        }
+        for (wire, link) in [
+            ("", RootLink::Followed),
+            ("./", RootLink::Followed),
+            ("link", RootLink::Itself),
+            ("d/link", RootLink::Itself),
+            ("d/link/", RootLink::Followed),
+        ] {
+            assert_eq!(RootLink::of_wire(wire), link, "{wire:?}");
+        }
+    }
+
+    /// TREE_FIDELITY D3 (`tf-5e`): a root typed as itself is what stands at
+    /// its name, looked at and read in the directory that holds it, never
+    /// followed — a link to a file outside, to a directory outside, to
+    /// nothing: each is a link, holding its target, and nothing it points to
+    /// is opened or walked. A directory at the name is the root held and
+    /// read beneath, as ever; typed through (`Followed`), a link is followed
+    /// as it always was.
+    #[test]
+    fn a_root_typed_as_itself_is_the_entry_at_its_name_and_never_followed() {
+        let (tmp, src, outside) = tree();
+        let to_file = outside.join("f.txt");
+        symlink(&to_file, tmp.path().join("to-file")).unwrap();
+        symlink(&outside, tmp.path().join("to-dir")).unwrap();
+        symlink("nothing/here", tmp.path().join("dangling")).unwrap();
+        for (name, target) in [
+            ("to-file", to_file.as_os_str().as_encoded_bytes().to_vec()),
+            ("to-dir", outside.as_os_str().as_encoded_bytes().to_vec()),
+            ("dangling", b"nothing/here".to_vec()),
+        ] {
+            let root = SourceRoot::hold_as_typed(tmp.path().join(name), RootLink::Itself);
+            let looked = root.look_at_itself().expect("the operand itself").unwrap();
+            assert_eq!(looked.st_mode & libc::S_IFMT, libc::S_IFLNK, "{name}");
+            assert_eq!(
+                root.read_itself_as_a_link().unwrap().unwrap(),
+                target,
+                "{name}: what it holds"
+            );
+            assert!(root.held_directory().is_err(), "{name}: nothing beneath it");
+            let read = read(root.open_regular(Path::new("")));
+            assert!(
+                read.as_ref().is_err_and(is_through_a_link),
+                "{name}: nothing is read through it: {read:?}"
+            );
+        }
+        let directory = SourceRoot::hold_as_typed(&src, RootLink::Itself);
+        assert!(directory.look_at_itself().is_none());
+        assert_eq!(
+            read(directory.open_regular(Path::new("d/f.txt"))).unwrap(),
+            b"inside"
+        );
+        let through = SourceRoot::hold_as_typed(tmp.path().join("to-dir"), RootLink::Followed);
+        assert!(through.look_at_itself().is_none());
+        assert_eq!(
+            read(through.open_regular(Path::new("f.txt"))).unwrap(),
+            b"SECRET",
+            "typed through it, followed"
+        );
+    }
+
+    /// TREE_FIDELITY D3 (`tf-5e`): a name exchanged between the look at the
+    /// operand itself and its read is not followed — a file when it was
+    /// looked at, a link out of the tree by the read: refused as a link met,
+    /// nothing outside read; a link when it was looked at, a file by the
+    /// read: what the link held cannot be read (`EINVAL`), and nothing of
+    /// the file is.
+    #[test]
+    fn a_root_typed_as_itself_exchanged_between_its_look_and_its_read_is_not_followed() {
+        let (tmp, _src, outside) = tree();
+        let one = tmp.path().join("one");
+        std::fs::write(&one, b"inside").unwrap();
+        let root = SourceRoot::hold_as_typed(&one, RootLink::Itself);
+        let looked = root.look_at_itself().unwrap().unwrap();
+        assert_eq!(looked.st_mode & libc::S_IFMT, libc::S_IFREG);
+        let (at, target) = (one.clone(), outside.join("f.txt"));
+        let _seam = before_each_rooted_read(&one, move |_| {
+            if std::fs::symlink_metadata(&at).is_ok_and(|found| found.is_file()) {
+                std::fs::remove_file(&at).unwrap();
+                symlink(&target, &at).unwrap();
+            }
+        });
+        let refused = read(root.open_regular(Path::new(""))).unwrap_err();
+        assert!(is_through_a_link(&refused), "{refused}");
+        drop(_seam);
+
+        let link = tmp.path().join("link");
+        symlink(outside.join("f.txt"), &link).unwrap();
+        let root = SourceRoot::hold_as_typed(&link, RootLink::Itself);
+        let looked = root.look_at_itself().unwrap().unwrap();
+        assert_eq!(looked.st_mode & libc::S_IFMT, libc::S_IFLNK);
+        let at = link.clone();
+        let _seam = before_each_rooted_read(&link, move |_| {
+            if std::fs::symlink_metadata(&at).is_ok_and(|found| found.file_type().is_symlink()) {
+                std::fs::remove_file(&at).unwrap();
+                std::fs::write(&at, b"a file now").unwrap();
+            }
+        });
+        let unread = root.read_itself_as_a_link().unwrap().unwrap_err();
+        assert_eq!(unread.raw_os_error(), Some(libc::EINVAL), "{unread}");
+    }
+
+    /// TREE_FIDELITY D3 (`tf-5e`): a root typed as itself is looked at and
+    /// read in the directory that held its name when the root was held, by
+    /// descriptor — that directory moved away and another put at its path,
+    /// holding a link of the same name to elsewhere, the look and the read
+    /// are of the link the root was. By the path again, they were of the
+    /// other.
+    #[test]
+    fn a_root_typed_as_itself_is_looked_at_and_read_in_the_directory_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (here, saved) = (tmp.path().join("here"), tmp.path().join("here.saved"));
+        std::fs::create_dir_all(&here).unwrap();
+        symlink("first", here.join("link")).unwrap();
+        let within = std::fs::canonicalize(tmp.path()).unwrap();
+        let held = [
+            SourceRoot::hold_as_typed(here.join("link"), RootLink::Itself),
+            SourceRoot::reach_within_as(&within.join("here/link"), &within, RootLink::Itself)
+                .unwrap()
+                .expect("there"),
+        ];
+        std::fs::rename(&here, &saved).unwrap();
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::write(here.join("link"), b"another entry").unwrap();
+        for root in &held {
+            let looked = root.look_at_itself().unwrap().unwrap();
+            assert_eq!(looked.st_mode & libc::S_IFMT, libc::S_IFLNK);
+            assert_eq!(root.read_itself_as_a_link().unwrap().unwrap(), b"first");
+        }
+    }
+
+    /// TREE_FIDELITY D3, D12 (`tf-5e`): a root typed as itself, reached
+    /// within a module, is had by its name in the directory that holds it —
+    /// that directory must lie in the module; the name is never followed, so
+    /// a link there that leads out of the module is the link, held, and
+    /// nothing outside is opened through it. Gone through (`Followed`), the
+    /// same link is refused as leading out; a name whose directory lies out
+    /// of the module is refused; one not there is nothing; a directory
+    /// there is held as the directory.
+    #[test]
+    fn a_root_typed_as_itself_within_a_module_is_held_where_it_stands() {
+        let (_tmp, src, outside) = tree();
+        let within = std::fs::canonicalize(&src).unwrap();
+        symlink(&outside, src.join("out")).unwrap();
+        assert_eq!(
+            SourceRoot::reach_within(&src.join("out"), &within)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let link = SourceRoot::reach_within_as(&src.join("out"), &within, RootLink::Itself)
+            .unwrap()
+            .expect("there");
+        assert_eq!(
+            link.read_itself_as_a_link().unwrap().unwrap(),
+            outside.as_os_str().as_encoded_bytes()
+        );
+        assert!(link.open_regular(Path::new("f.txt")).is_err());
+        assert!(read(link.open_regular(Path::new("")))
+            .is_err_and(|refused| is_through_a_link(&refused)));
+        assert_eq!(
+            SourceRoot::reach_within_as(&outside.join("f.txt"), &within, RootLink::Itself)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(
+            SourceRoot::reach_within_as(&src.join("missing"), &within, RootLink::Itself)
+                .unwrap()
+                .is_none()
+        );
+        let directory = SourceRoot::reach_within_as(&src.join("d"), &within, RootLink::Itself)
+            .unwrap()
+            .expect("there");
+        assert_eq!(
+            read(directory.open_regular(Path::new("f.txt"))).unwrap(),
+            b"inside"
+        );
     }
 
     /// What is no regular file is refused, as the opener always refused it.

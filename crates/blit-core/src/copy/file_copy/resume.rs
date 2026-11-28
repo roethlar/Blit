@@ -676,6 +676,17 @@ pub(crate) struct Resolved {
     name: std::ffi::CString,
 }
 
+/// TREE_FIDELITY D3 (`tf-5e`): the name `name` in the directory `directory`
+/// holds, as a place had already — a link made as a destination's root, in
+/// the directory that held its name when the root was held.
+#[cfg(unix)]
+pub(crate) fn resolved_in(
+    directory: std::sync::Arc<std::os::unix::io::OwnedFd>,
+    name: std::ffi::CString,
+) -> Resolved {
+    Resolved { directory, name }
+}
+
 /// cr-ecm36-8: how many links a path's resolution follows before the system
 /// refuses it (`ELOOP`): Linux's 40; elsewhere — macOS and the BSDs,
 /// `MAXSYMLINKS` — 32.

@@ -317,6 +317,9 @@ struct Sent {
     /// cr-r46-1: the directory it is in ([`above`]), which its landing
     /// shows the destination to have.
     above: Option<u128>,
+    /// TREE_FIDELITY D3, D11 (`tf-5e`): a link, held with its target — what
+    /// the source's own path was read as, where it is the source itself.
+    link: bool,
 }
 
 /// One directory as a walk read it ([`directory_sighting`]).
@@ -340,6 +343,8 @@ pub struct DirectorySighting {
 enum RootRead {
     Directory,
     File,
+    /// TREE_FIDELITY D3 (`tf-5e`): the source is one link, typed as itself.
+    Link,
 }
 
 /// One file as a walk saw it ([`sighting`]), for [`Sightings::publish`].
@@ -348,6 +353,8 @@ pub struct Sighting {
     name: u128,
     whole: u128,
     above: Option<u128>,
+    /// A link's ([`link_sighting`]).
+    link: bool,
 }
 
 /// One session's account, as it is written.
@@ -411,6 +418,7 @@ impl Account {
             name: seen.name,
             whole: seen.whole,
             above: seen.above,
+            link: false,
         });
     }
 
@@ -444,8 +452,8 @@ impl Account {
 #[derive(Debug, Default)]
 pub struct Sightings {
     /// By a name's digest: the digest of the name with the file as seen,
-    /// and the directory it is in.
-    seen: Mutex<HashMap<u128, (u128, Option<u128>)>>,
+    /// and the directory it is in — and (`tf-5e`) whether it is a link.
+    seen: Mutex<HashMap<u128, (u128, Option<u128>, bool)>>,
     /// cr-uv7-1: by a name's digest, the digest of the name with what the
     /// file held — for a file with several names.
     contents: Mutex<HashMap<u128, u128>>,
@@ -472,7 +480,7 @@ impl Sightings {
             .lock()
             .unwrap()
             .iter()
-            .map(|(name, seen)| (*name, *seen))
+            .map(|(name, (whole, above, _))| (*name, (*whole, *above)))
             .collect();
         seen.sort();
         let mut contents: Vec<_> = self
@@ -502,7 +510,7 @@ impl Sightings {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extend(
                 seen.into_iter()
-                    .map(|seen| (seen.name, (seen.whole, seen.above))),
+                    .map(|seen| (seen.name, (seen.whole, seen.above, seen.link))),
             );
     }
 
@@ -528,10 +536,11 @@ impl Sightings {
             sent: listed
                 .iter()
                 .filter_map(|name| {
-                    seen.get(name).map(|&(whole, above)| Sent {
+                    seen.get(name).map(|&(whole, above, link)| Sent {
                         name: *name,
                         whole,
                         above,
+                        link,
                     })
                 })
                 .collect(),
@@ -588,6 +597,7 @@ pub fn sighting(path: &[u8], version: &Version) -> Sighting {
         name: path_digest(path),
         whole: digest(path, version),
         above: above(path),
+        link: false,
     }
 }
 
@@ -624,6 +634,7 @@ pub fn link_sighting(path: &[u8], target: &[u8]) -> Sighting {
         name: path_digest(path),
         whole: link_digest(path, &link_target_digest(target)),
         above: above(path),
+        link: true,
     }
 }
 
@@ -843,16 +854,25 @@ pub fn confirm(ticket: &[u8], not_landed: &[Vec<u8>]) {
     let struck: HashSet<u128> = not_landed.iter().map(|path| path_digest(path)).collect();
     // cr-r46-7: what stood at the source's own path, whether or not it
     // landed: the source itself is in no directory of the account's.
+    // TREE_FIDELITY D3 (`tf-5e`): a source that is one link was read as one.
     let root_read = if account
         .directories
         .iter()
         .any(|directory| directory.above.is_none())
     {
         Some(RootRead::Directory)
-    } else if account.sent.iter().any(|sent| sent.above.is_none()) {
-        Some(RootRead::File)
     } else {
-        None
+        account
+            .sent
+            .iter()
+            .find(|sent| sent.above.is_none())
+            .map(|root| {
+                if root.link {
+                    RootRead::Link
+                } else {
+                    RootRead::File
+                }
+            })
     };
     let sorted = |mut kept: Vec<u128>| {
         kept.sort_unstable();
@@ -1102,17 +1122,22 @@ pub fn why_it_stays(
                 .iter()
                 .any(|account| account.root_read == Some(kind))
         };
+        // TREE_FIDELITY D3 (`tf-5e`): and a link read as the source itself
+        // is the source only while a link stands there; a file or a
+        // directory put in its place is not it.
         let replaced = match met.kind {
             MetKind::Directory => {
                 read_as(RootRead::File)
+                    || read_as(RootRead::Link)
                     || (read_as(RootRead::Directory)
                         && !accounts
                             .iter()
                             .any(|account| account.read_directory(b"", &met.version)))
             }
-            MetKind::File => read_as(RootRead::Directory),
-            MetKind::Link | MetKind::Other => {
-                read_as(RootRead::Directory) || read_as(RootRead::File)
+            MetKind::File => read_as(RootRead::Directory) || read_as(RootRead::Link),
+            MetKind::Link => read_as(RootRead::Directory) || read_as(RootRead::File),
+            MetKind::Other => {
+                read_as(RootRead::Directory) || read_as(RootRead::File) || read_as(RootRead::Link)
             }
         };
         if replaced {
@@ -1174,22 +1199,38 @@ pub fn why_it_stays(
 }
 
 /// cr-uv2-1: why a move refuses its source, before anything is copied,
-/// when it was typed as a directory (`link/`) and is a symbolic link to
-/// one. To the transfer it is that directory; to the removal it is a link
+/// when it was typed as a directory (`link/`) and is a symbolic link. To
+/// the transfer it is what the link points to; to the removal it is a link
 /// that is never gone through — everything would be copied and nothing
-/// removed. `mv` refuses the same operand.
+/// removed. `mv` refuses the same operand. TREE_FIDELITY D3 (`tf-5e`): one
+/// refusal, in these words, on every route, whatever the link points to — a
+/// directory, a file, nothing — before anything is copied; typed without the
+/// `/`, the link itself is what a move carries and removes.
 pub fn a_link_typed_as_a_directory(typed: &str) -> String {
+    // The operand without what was typed after its last name: `/`, `/.`.
+    let mut link = typed;
+    loop {
+        let trimmed = link.trim_end_matches('/');
+        let trimmed = trimmed.strip_suffix("/.").unwrap_or(trimmed);
+        if trimmed == link {
+            break;
+        }
+        link = trimmed;
+    }
+    let link = if link.is_empty() { typed } else { link };
     format!(
-        "source '{typed}' is a symbolic link to a directory: a move removes its source, and \
-         nothing is removed through a link. Name the directory itself"
+        "source '{typed}' is a symbolic link typed with a '/' after it: a move removes its \
+         source, and nothing is removed through a link. Name the link as '{link}' to move the \
+         link itself, or name what it points to"
     )
 }
 
 /// cr-r46-6: why a move refuses its source, before anything is copied,
 /// when the source is itself a symbolic link, typed without a `/` after
-/// it. No transfer carries a link yet, and the removal never goes through
-/// one: to a directory, what it points to was copied and the link then
-/// refused; to a file, nothing was copied and the link refused.
+/// it, on a system whose source carries no links (Windows: TREE_FIDELITY
+/// D12, `tf-5e` — a Unix source carries the link itself): the removal never
+/// goes through one, so what it pointed to was copied and the link then
+/// refused.
 pub fn a_link_as_the_source(typed: &str) -> String {
     format!(
         "source '{typed}' is a symbolic link, which a move does not carry: a move removes its \
@@ -1244,11 +1285,13 @@ pub fn is_the_current_directory(path: &Path) -> bool {
 /// before anything is copied — what its removal could not take, so that
 /// everything would be copied and the source then refused:
 ///
-/// - a source that is itself a symbolic link, by any spelling the system's
-///   separators allow: `link`, `link/` and `link/.`, and on Windows `link\`
-///   and `link\.` too ([`crate::path_posix::typed_as_directory`]) —
-///   [`a_link_typed_as_a_directory`] when it was typed as a directory and
-///   leads to one, [`a_link_as_the_source`] otherwise;
+/// - a source that is itself a symbolic link typed as a directory: `link/`
+///   and `link/.`, and on Windows `link\` and `link\.` too
+///   ([`crate::path_posix::typed_as_directory`]) — [`a_link_typed_as_a_directory`],
+///   whatever it points to (TREE_FIDELITY D3, `tf-5e`: a directory, a file,
+///   nothing); typed as itself, `link` is the link a Unix source carries and
+///   the removal takes as itself, and is refused only where a source carries
+///   no links (Windows: [`a_link_as_the_source`]);
 /// - a source whose last name is `..`, or that is a root
 ///   ([`no_name_a_move_removes`]);
 /// - move-refusal-late: a source that stands in a directory this user may
@@ -1276,12 +1319,17 @@ pub fn refuse_a_local_source_a_move_cannot_remove(source: &Path) -> eyre::Result
     let itself: PathBuf = source.components().collect();
     let entry = std::fs::symlink_metadata(&itself);
     if entry.as_ref().is_ok_and(|entry| entry.is_symlink()) {
-        if crate::path_posix::typed_as_directory(source)
-            && std::fs::metadata(source).is_ok_and(|found| found.is_dir())
-        {
+        // TREE_FIDELITY D3 (`tf-5e`): typed as a directory, the move would
+        // copy what the link points to and its cleanup act on a directory
+        // reached through a link — refused, whatever it points to. Typed as
+        // itself, it is the link a move carries, where a source carries
+        // links (`crate::rooted::RootLink`).
+        if crate::path_posix::typed_as_directory(source) {
             eyre::bail!(a_link_typed_as_a_directory(&typed));
         }
-        eyre::bail!(a_link_as_the_source(&typed));
+        if crate::rooted::RootLink::as_typed(source) != crate::rooted::RootLink::Itself {
+            eyre::bail!(a_link_as_the_source(&typed));
+        }
     }
     if entry.is_ok() {
         if let Some(parent) = a_parent_this_user_may_not_write(&itself) {
@@ -1847,6 +1895,52 @@ mod tests {
                 }
             ),
             Some(Stays::NotSent)
+        );
+    }
+
+    /// TREE_FIDELITY D3, D11 (`tf-5e`): a source that is one link, typed as
+    /// itself, is read as one: the removal takes it — itself — while it
+    /// holds the target that was sent; one holding another target since
+    /// stays as a link; a file or a directory put at its path since is not
+    /// the source that was read, and stays as that; and one whose delivery
+    /// failed (struck when the account is confirmed) stays.
+    #[cfg(unix)]
+    #[test]
+    fn a_source_that_is_one_link_goes_only_as_the_link_that_was_sent() {
+        use crate::deletion::{Content, Met, MetKind};
+        let accounts_of = |not_landed: &[Vec<u8>]| {
+            let sightings = Sightings::default();
+            sightings.publish(vec![link_sighting(b"", b"to/a")]);
+            let account = sightings.account(Path::new("/srv/m/link"), &[name_key(b"")]);
+            let ticket = keep(account);
+            confirm(&ticket, not_landed);
+            held(&[ticket]).expect("kept")
+        };
+        let met = |kind: MetKind, target: Option<&[u8]>| Met {
+            kind,
+            version: version(0, 1),
+            links: 1,
+            content: target.map_or(Content::NotAsked, |target| {
+                Content::Digest(link_target_digest(target))
+            }),
+        };
+        let landed = accounts_of(&[]);
+        let accounts: Vec<&Closed> = landed.iter().map(Arc::as_ref).collect();
+        let why = |met: Met| {
+            why_it_stays(&accounts, Path::new(""), &met)
+                .map(|error| Stays::of(&error).expect("a kind of its own"))
+        };
+        assert_eq!(why(met(MetKind::Link, Some(b"to/a"))), None);
+        assert_eq!(why(met(MetKind::Link, Some(b"to/b"))), Some(Stays::Link));
+        assert_eq!(why(met(MetKind::File, None)), Some(Stays::Replaced));
+        assert_eq!(why(met(MetKind::Directory, None)), Some(Stays::Replaced));
+        let failed = accounts_of(&[Vec::new()]);
+        let accounts: Vec<&Closed> = failed.iter().map(Arc::as_ref).collect();
+        assert_eq!(
+            why_it_stays(&accounts, Path::new(""), &met(MetKind::Link, Some(b"to/a")))
+                .map(|error| Stays::of(&error).expect("a kind of its own")),
+            Some(Stays::Link),
+            "a link whose delivery failed stays"
         );
     }
 

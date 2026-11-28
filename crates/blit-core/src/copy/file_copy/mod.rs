@@ -631,6 +631,18 @@ pub struct Within {
     /// TREE_FIDELITY D9 (slice 3): the directories made beneath it so far
     /// ([`create_dirs_within`]): each made once, by this transfer.
     made: std::sync::atomic::AtomicU64,
+    /// TREE_FIDELITY D3, D5 (`tf-5e`): where the root's own last name was a
+    /// link when the root was held — a link a run made AS the root, a source
+    /// that is one link — the directory that holds that name, held then, and
+    /// the name: where a link made as the root replaces the one standing
+    /// there, in that directory and never through it. (The root itself is
+    /// held through the link, as a destination typed as a link to a
+    /// directory always was.)
+    #[cfg(unix)]
+    own_name: Option<(
+        std::sync::Arc<std::os::unix::io::OwnedFd>,
+        std::ffi::CString,
+    )>,
 }
 
 impl Within {
@@ -645,6 +657,8 @@ impl Within {
             path,
             named: None,
             made: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(unix)]
+            own_name: None,
         }
     }
 
@@ -663,6 +677,7 @@ impl Within {
             path: root.into(),
             named: None,
             made: std::sync::atomic::AtomicU64::new(0),
+            own_name: None,
         }
     }
 
@@ -699,6 +714,11 @@ impl Within {
             held,
             parents: parents::Parents::default(),
             path: canonical,
+            own_name: if tail.is_empty() {
+                own_name_held(path, Some(module))
+            } else {
+                None
+            },
             named: Some((path.to_path_buf(), tail.iter().collect())),
             made: std::sync::atomic::AtomicU64::new(0),
         })
@@ -711,8 +731,32 @@ impl Within {
         named: impl Into<std::path::PathBuf>,
         tail: impl Into<std::path::PathBuf>,
     ) -> Self {
-        self.named = Some((named.into(), tail.into()));
+        let (named, tail) = (named.into(), tail.into());
+        // TREE_FIDELITY D3, D5 (`tf-5e`): a root whose own name is a link.
+        #[cfg(unix)]
+        if tail.as_os_str().is_empty() {
+            self.own_name = own_name_held(&named, None);
+        }
+        self.named = Some((named, tail));
         self
+    }
+
+    /// TREE_FIDELITY D3, D5 (`tf-5e`): the root's own name, `at`, in the
+    /// directory held that holds it ([`Self::own_name`]) — where the root's
+    /// own name was a link when it was held, and `at` names the root by the
+    /// transfer's name for it; `None` otherwise.
+    #[cfg(unix)]
+    pub(crate) fn its_own_name(
+        &self,
+        at: &Path,
+    ) -> Option<(
+        std::sync::Arc<std::os::unix::io::OwnedFd>,
+        std::ffi::CString,
+    )> {
+        let (named, tail) = self.named.as_ref()?;
+        (named == at && tail.as_os_str().is_empty())
+            .then(|| self.own_name.clone())
+            .flatten()
     }
 
     /// The canonical root.
@@ -747,6 +791,7 @@ impl Within {
             path: root.into(),
             named: None,
             made: std::sync::atomic::AtomicU64::new(0),
+            own_name: None,
         }
     }
 
@@ -822,6 +867,38 @@ impl Within {
         }
         openat2_beneath(held.as_raw_fd(), place, flags, mode)
     }
+}
+
+/// TREE_FIDELITY D3, D5 (`tf-5e`): where the last name of `path` — a
+/// destination's root — is a link, looked at as itself when the root is
+/// held: the directory that holds that name, its canonical path (lying in
+/// `module`, where one is given) opened from `/` one name at a time and never
+/// through a link, held; and the name. `None` where no link stands there, or
+/// that directory cannot be held so.
+#[cfg(unix)]
+fn own_name_held(
+    path: &Path,
+    module: Option<&Path>,
+) -> Option<(
+    std::sync::Arc<std::os::unix::io::OwnedFd>,
+    std::ffi::CString,
+)> {
+    use std::os::unix::ffi::OsStrExt as _;
+    if !std::fs::symlink_metadata(path).is_ok_and(|found| found.file_type().is_symlink()) {
+        return None;
+    }
+    let name = path.file_name()?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let parent = std::fs::canonicalize(parent).ok()?;
+    if module.is_some_and(|module| !parent.starts_with(module)) {
+        return None;
+    }
+    let held = crate::held::directory_unlinked(&parent).ok()?;
+    let name = std::ffi::CString::new(name.as_bytes()).ok()?;
+    Some((std::sync::Arc::new(held), name))
 }
 
 /// Whether an answer from the kernel's walk says only that there is no such
@@ -1338,11 +1415,18 @@ pub(crate) fn make_link_within(
     let target = std::ffi::CString::new(target)
         .map_err(|_| NotMade::Failed(std::io::Error::from(std::io::ErrorKind::InvalidInput)))?;
     before_a_write_opens(dst);
-    let resolved = match within.and_then(|within| resume::resolve_beneath(within, dst, false)) {
-        Some(resolved) => resolved.map_err(NotMade::Failed)?,
-        None => resume::resolve_by_path(dst, within.map(Within::path), false)
-            .map_err(resume::system_error)
-            .map_err(NotMade::Failed)?,
+    // TREE_FIDELITY D3 (`tf-5e`): a link made AS the root — a source that is
+    // one link — where a link stood at the root's name when it was held: in
+    // the directory that holds that name, held then, never through the link.
+    let own_name = within.and_then(|within| within.its_own_name(dst));
+    let resolved = match own_name {
+        Some((directory, name)) => resume::resolved_in(directory, name),
+        None => match within.and_then(|within| resume::resolve_beneath(within, dst, false)) {
+            Some(resolved) => resolved.map_err(NotMade::Failed)?,
+            None => resume::resolve_by_path(dst, within.map(Within::path), false)
+                .map_err(resume::system_error)
+                .map_err(NotMade::Failed)?,
+        },
     };
     before_a_link_is_made(dst);
     let mut emptied = false;
@@ -1993,6 +2077,40 @@ pub fn copy_opened_into(
         bytes_copied: total_bytes,
         clone_succeeded,
     })
+}
+
+#[cfg(all(test, unix))]
+mod own_name_tests {
+    use super::*;
+
+    /// TREE_FIDELITY D3, D5 (`tf-5e`): a destination root whose own name is
+    /// a link holds the directory that holds that name, where a link made as
+    /// the root is made — on a daemon only where that directory lies in the
+    /// module: one reached through a link on the way that leads out of it is
+    /// not held, though the root it leads back to lies in the module. A root
+    /// whose own name is no link holds none.
+    #[test]
+    fn a_roots_own_name_is_held_only_in_a_directory_of_the_module() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (module, outside) = (base.join("module"), base.join("outside"));
+        std::fs::create_dir_all(module.join("real")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(module.join("real"), module.join("link")).unwrap();
+        std::os::unix::fs::symlink(module.join("real"), outside.join("link")).unwrap();
+        std::os::unix::fs::symlink(&outside, module.join("away")).unwrap();
+        let inside = Within::reach_within(&module.join("link"), &module).unwrap();
+        assert!(inside.its_own_name(&module.join("link")).is_some());
+        let through = Within::reach_within(&module.join("away/link"), &module).unwrap();
+        assert!(
+            through.its_own_name(&module.join("away/link")).is_none(),
+            "a directory out of the module is not held"
+        );
+        let plain = Within::reach_within(&module.join("real"), &module).unwrap();
+        assert!(plain.its_own_name(&module.join("real")).is_none());
+        let local = Within::hold(module.join("real")).named(module.join("link"), "");
+        assert!(local.its_own_name(&module.join("link")).is_some());
+    }
 }
 
 #[cfg(all(test, unix))]

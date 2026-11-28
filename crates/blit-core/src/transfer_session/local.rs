@@ -880,7 +880,9 @@ pub async fn run_local_session(
         }
     }
 
-    if !src_root.exists() {
+    // TREE_FIDELITY D3 (`tf-5e`): a link typed as itself is there, wherever
+    // it leads — to nothing too.
+    if !crate::rooted::RootLink::as_typed(src_root).there(src_root) {
         return Err(eyre!("source path does not exist: {}", src_root.display()));
     }
     let nested_dest_rel =
@@ -933,8 +935,10 @@ pub async fn run_local_session(
     // lines that would fight the caller's live row. `prepare_source`
     // shares this instance and never scans, so the handle is inert
     // there.
+    // TREE_FIDELITY D3 (`tf-5e`): the operand as it was typed — `link`, the
+    // link itself; `link/`, what it points to.
     let fs_source: Arc<dyn TransferSource> = Arc::new(
-        FsTransferSource::new(src_root.to_path_buf())
+        FsTransferSource::of_operand(src_root.to_path_buf())
             .with_excluded_subtree(nested_dest_rel.clone())
             // A handle that only feeds a job log draws nothing, so the
             // source keeps its plain heartbeat (JOB_LOGS jl-2).
@@ -4576,6 +4580,114 @@ mod link_tests {
         );
         assert_eq!(std::fs::read(dst.join("latest/kept")).unwrap(), b"kept");
         assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"a");
+    }
+
+    /// TREE_FIDELITY D3, D12 (`tf-5e`): a source that is one link, typed as
+    /// itself, to a destination links are not carried to yet — a Windows or
+    /// a macOS one, answered through the seam — fails that one entry in the
+    /// kind such a link's fails in, said as a link's: nothing is made at the
+    /// destination's name, and nothing else is copied; a move's caller,
+    /// holding a failed entry, removes nothing of its source (the gate of
+    /// D-2026-07-30-1). And to a destination whose filesystem makes no links
+    /// (the system's `EPERM`), the same, in that kind.
+    #[tokio::test]
+    async fn a_link_typed_as_the_source_to_a_destination_that_makes_none_fails_alone() {
+        let (tmp, src, dst, _outside) = tree();
+        let link = tmp.path().join("operand");
+        symlink("src", &link).unwrap();
+        let place = dst.join("operand");
+        {
+            let _refused = crate::link::links_refused_beneath(&dst);
+            let summary = run_local_session(
+                &link,
+                &place,
+                LocalMirrorOptions {
+                    source_removed_after: true,
+                    perf_history: false,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the run completes");
+            assert_eq!(
+                (
+                    summary.files_failed,
+                    summary.links_made,
+                    summary.copied_files
+                ),
+                (1, 0, 0),
+                "{summary:?}"
+            );
+            let failed = failure_at(&summary, "");
+            assert_eq!(failed.entry_kind, crate::generated::ManifestEntryKind::Link);
+            assert_eq!(
+                failed.link_failure,
+                crate::generated::LinkFailure::NotOnThisSystem
+            );
+            assert!(std::fs::symlink_metadata(&place).is_err(), "nothing made");
+        }
+        let _none = crate::copy::LinkMakingRefused::new("operand", libc::EPERM);
+        let summary = run_local_session(
+            &link,
+            &place,
+            LocalMirrorOptions {
+                perf_history: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the run completes");
+        assert_eq!(
+            (summary.files_failed, summary.links_made),
+            (1, 0),
+            "{summary:?}"
+        );
+        assert_eq!(
+            failure_at(&summary, "").link_failure,
+            crate::generated::LinkFailure::NotOnThisFilesystem
+        );
+        assert!(std::fs::symlink_metadata(&place).is_err(), "nothing made");
+        assert!(std::fs::symlink_metadata(&link).is_ok_and(|l| l.file_type().is_symlink()));
+        let _ = src;
+    }
+
+    /// TREE_FIDELITY D3 (`tf-5e`): a source that is one file typed as itself,
+    /// exchanged for a link out of the tree between the walk's look at it and
+    /// the copy's read, is not read through: that one entry fails, as a file
+    /// that was not read, and nothing outside lands at the destination. Read
+    /// by its path, the copy followed the link and wrote what it points to
+    /// under the file's name.
+    #[tokio::test]
+    async fn a_file_typed_as_the_source_exchanged_for_a_link_before_its_read_is_not_followed() {
+        let (_tmp, src, dst, outside) = tree();
+        let one = src.join("a.txt");
+        // Of the source file's size, so that no length check can tell them
+        // apart: only the read that is not followed can.
+        std::fs::write(outside.join("same.txt"), b"X").unwrap();
+        let (at, to) = (one.clone(), outside.join("same.txt"));
+        let _seam = crate::rooted::before_each_rooted_read(&one, move |_| {
+            if std::fs::symlink_metadata(&at).is_ok_and(|found| found.is_file()) {
+                std::fs::remove_file(&at).unwrap();
+                symlink(&to, &at).unwrap();
+            }
+        });
+        let place = dst.join("a.txt");
+        let summary = run_local_session(
+            &one,
+            &place,
+            LocalMirrorOptions {
+                perf_history: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the run completes");
+        assert_eq!(summary.files_failed, 1, "{summary:?}");
+        assert_ne!(
+            std::fs::read(&place).ok().as_deref(),
+            Some(&b"X"[..]),
+            "nothing outside is read"
+        );
     }
 
     /// TREE_FIDELITY D5, D12: a link entry beneath a destination directory

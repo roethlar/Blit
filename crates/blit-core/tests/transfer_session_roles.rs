@@ -4728,6 +4728,89 @@ async fn a_peer_that_does_not_carry_links_as_this_one_does_is_refused() {
     }
 }
 
+/// TREE_FIDELITY D3 (`tf-5e`), AC-8: since contract 42 a source typed as a
+/// link with nothing after it is the link itself — the session's one entry,
+/// made AS the destination's root. A peer of contract 41 follows that link
+/// (and, as a destination, takes the root's link for a directory to hold
+/// it); one of a contract after 42 sends what this one cannot read. At
+/// either end, both ways, it is refused at HELLO, naming both versions, and
+/// nothing at the destination is touched: the file standing at the link's
+/// name keeps its bytes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_peer_that_follows_a_link_typed_as_itself_is_refused() {
+    let contract = std::hint::black_box(CONTRACT_VERSION);
+    assert!(
+        contract >= 42,
+        "a link typed as the source is the link itself since contract 42, not {contract}"
+    );
+    for other in [41, contract + 1] {
+        for older in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src_dir = tmp.path().join("src");
+            let dst_root = tmp.path().join("dst/latest");
+            write_tree(&src_dir, &[("a.txt", b"source".to_vec(), 1_600_000_000)]);
+            std::os::unix::fs::symlink("a.txt", src_dir.join("latest")).unwrap();
+            std::fs::create_dir_all(tmp.path().join("dst")).unwrap();
+            std::fs::write(&dst_root, b"standing").unwrap();
+            let version_of = |end: TransferRole| if end == older { other } else { contract };
+            let source_cfg = SourceSessionConfig {
+                instruments: Default::default(),
+                hello: HelloConfig {
+                    build_id: HelloConfig::default().build_id,
+                    contract_version: version_of(TransferRole::Source),
+                },
+                endpoint: SessionEndpoint::initiator(basic_open(TransferRole::Source)),
+                plan_options: PlanOptions::default(),
+                data_plane_host: None,
+            };
+            let dest_cfg = DestinationSessionConfig {
+                hello: HelloConfig {
+                    build_id: HelloConfig::default().build_id,
+                    contract_version: version_of(TransferRole::Destination),
+                },
+                endpoint: SessionEndpoint::Responder,
+                data_plane_host: None,
+                receiver_capacity: None,
+                instruments: Default::default(),
+                local_apply: None,
+            };
+            let (a, b) = loopback_pair();
+            let source = Arc::new(FsTransferSource::of_operand(src_dir.join("latest")));
+            let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
+                tokio::join!(
+                    run_source(source_cfg, a, source),
+                    run_destination(dest_cfg, b, DestinationTarget::Fixed(dst_root.clone())),
+                )
+            })
+            .await
+            .unwrap();
+            for (end, err) in [
+                ("source", source_result.unwrap_err()),
+                ("destination", dest_result.err().unwrap()),
+            ] {
+                let fault = fault_of(&err);
+                assert_eq!(
+                    fault.code,
+                    session_error::Code::BuildMismatch,
+                    "{end} refuses a peer of contract {other} (that end {older:?})"
+                );
+                assert!(
+                    fault.message.contains(&format!("v{other}"))
+                        && fault.message.contains(&format!("v{contract}")),
+                    "{end} names both contracts: {}",
+                    fault.message
+                );
+            }
+            let standing = std::fs::symlink_metadata(&dst_root).unwrap();
+            assert!(
+                standing.is_file() && std::fs::read(&dst_root).unwrap() == b"standing",
+                "nothing at the destination is touched on a refused handshake"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn source_filter_limits_manifest_under_both_initiators() {
     // otp-6a: an include filter on the open restricts the source scan to

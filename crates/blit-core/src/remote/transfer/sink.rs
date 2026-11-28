@@ -2005,8 +2005,16 @@ impl FsTransferSink {
                         .named(dst_root.clone(), tail.iter().collect::<PathBuf>()),
                 )
             });
-        let source = (!src_root.as_os_str().is_empty())
-            .then(|| Arc::new(crate::rooted::SourceRoot::hold(&src_root)));
+        // TREE_FIDELITY D3 (`tf-5e`): the local copy's own reader of the
+        // source holds it as the operand was typed, as the walk's does — a
+        // source that is one file, typed as itself, is read by its name in
+        // the directory that holds it and never through a link come there.
+        let source = (!src_root.as_os_str().is_empty()).then(|| {
+            Arc::new(crate::rooted::SourceRoot::hold_as_typed(
+                &src_root,
+                crate::rooted::RootLink::as_typed(&src_root),
+            ))
+        });
         let containment = Arc::new(containment_for(within.as_deref()));
         Self {
             src_root,
@@ -2565,6 +2573,25 @@ impl TransferSink for FsTransferSink {
             before_a_writer_checks(&self.dst_root, &header.relative_path);
             let (parent_text, parent_raw, own) =
                 crate::link::split_name(&header.relative_path, header.raw_relative_path.as_deref());
+            // TREE_FIDELITY D3 (`tf-5e`): the empty name — a source that is
+            // one link: the destination's root IS the link, made by its own
+            // name in the directory that holds it, whose missing directories
+            // are made as a root file's are. Taken for a directory to hold a
+            // link, the root was made a directory and the link then refused.
+            if own.is_empty() {
+                if let Some(above) = self.dst_root.parent() {
+                    if let Err(error) = self.ensure_parent_ready(above).await {
+                        outcome.record_link_failure(
+                            name,
+                            crate::generated::LinkFailure::None,
+                            format!("the link is not made: {error:#}"),
+                        );
+                        continue;
+                    }
+                }
+                places.push((name, self.dst_root.clone(), target, replacing));
+                continue;
+            }
             let parent = match self
                 .resolve_destination_named(&parent_text, parent_raw.as_deref())
                 .await

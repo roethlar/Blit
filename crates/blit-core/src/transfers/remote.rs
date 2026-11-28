@@ -253,8 +253,9 @@ pub async fn run_remote_push(
     // remote-progress-not-fitted: where a display reads the lane, the
     // source walk reports to it, as a local one does — a raw line would
     // scroll the row, and the display says the walk.
+    // TREE_FIDELITY D3 (`tf-5e`): the operand as it was typed.
     let source: Arc<dyn TransferSource> = Arc::new(
-        FsTransferSource::new(execution.source)
+        FsTransferSource::of_operand(execution.source)
             .with_progress(progress.filter(|progress| progress.has_ui()).cloned())
             .with_verbose(execution.verbose || execution.progress),
     );

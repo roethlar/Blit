@@ -446,12 +446,15 @@ fn a_move_through_a_link_typed_as_a_directory_is_refused_before_copying() {
     fs::write(ctx.module_dir.join("file.txt"), "a file").expect("file");
     std::os::unix::fs::symlink("file.txt", ctx.module_dir.join("flink")).expect("link");
     // cr-r46-6: and the link typed without the `/` — to a directory, and
-    // to a file. A move of `link` copied what it points to and then
-    // refused to remove the link; it is refused first, as `link/` is.
+    // to a file — was refused first too, while no transfer carried a link.
+    // TREE_FIDELITY D3 (`tf-5e`): typed so, it is the link a move carries
+    // and removes (`links_operand.rs`); typed through it — to a directory
+    // and to a file alike — it is refused, in one refusal's words ("is a
+    // symbolic link to a directory" for `link/`, "Not a directory" for
+    // `flink/`, before).
     for (typed, why) in [
-        ("link/", "is a symbolic link to a directory"),
-        ("link", "is a symbolic link, which a move does not carry"),
-        ("flink", "is a symbolic link, which a move does not carry"),
+        ("link/", "is a symbolic link typed with a '/' after it"),
+        ("flink/", "is a symbolic link typed with a '/' after it"),
     ] {
         for (to, lands) in [
             (format!("{}/", local.display()), &local),
@@ -714,19 +717,21 @@ fn a_move_of_what_is_never_removed_moves_what_is_in_it() {
         fs::remove_dir_all(&lands).expect("for the next");
     }
 
-    // A source on this machine that is a link: refused before anything
-    // is pushed.
+    // A source on this machine that is a link typed through it: refused
+    // before anything is pushed. TREE_FIDELITY D3 (`tf-5e`): it was the link
+    // typed as itself, refused as a link a move did not carry; typed so, it
+    // is now the link a move carries (`links_operand.rs`).
     let real = ctx.workspace.join("real");
     tree(&real);
     let alias = ctx.workspace.join("alias");
     if symlink("real", &alias, true) {
-        let typed = alias.display().to_string();
+        let typed = format!("{}/", alias.display());
         let (code, said) = blit(&ctx, &["move", "-y", &typed, &format!("{host}/pushed/")]);
         let what = format!("push {typed}\nexit {code:?}\n{said}");
         assert_ne!(code, Some(0), "{what}");
         assert!(
             said.contains(&format!(
-                "source '{typed}' is a symbolic link, which a move does not carry"
+                "source '{typed}' is a symbolic link typed with a '/' after it"
             )),
             "{what}"
         );
