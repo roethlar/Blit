@@ -1107,6 +1107,93 @@ async fn a_hand_built_open_that_mirrors_a_list_is_refused_at_open() {
     daemon.stop().await;
 }
 
+/// send-side-close-no-kind: a daemon that refuses a session on purpose ends
+/// the call, and a client still SENDING finds it over. What it is told
+/// carries no kind — the refusal stays final under `--retry`, however the
+/// end met the frame — and the refusal is still the client's to read, in
+/// its place. The open is a mirror of a list, which the daemon refuses at
+/// OPEN; the client sends on without reading.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frame_sent_after_the_daemon_refused_carries_no_kind() {
+    use blit_core::generated::transfer_frame::Frame;
+    use blit_core::generated::TransferRole;
+    use blit_core::generated::{FilterSpec, MirrorMode, SessionHello, SessionOpen, TransferFrame};
+    use blit_core::transfer_session::transport::{
+        grpc_client_transport, PeerClosed, GRPC_CHANNEL_FRAMES,
+    };
+    use blit_core::transfer_session::HelloConfig;
+
+    let daemon = Daemon::start(false).await;
+    let mut client =
+        connect_transfer_client_with_trace(&daemon.endpoint, &TransferLifecycleTrace::disabled())
+            .await
+            .expect("connect");
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel(GRPC_CHANNEL_FRAMES);
+    let inbound = client
+        .transfer(tokio_stream::wrappers::ReceiverStream::new(out_rx))
+        .await
+        .expect("the Transfer RPC opens")
+        .into_inner();
+    let mut transport = grpc_client_transport(out_tx, inbound);
+    let hello = HelloConfig::default();
+    let hello = TransferFrame {
+        frame: Some(Frame::Hello(SessionHello {
+            build_id: hello.build_id,
+            contract_version: hello.contract_version,
+        })),
+    };
+    transport.send(hello.clone()).await.expect("send HELLO");
+    transport
+        .send(TransferFrame {
+            frame: Some(Frame::Open(SessionOpen {
+                initiator_role: TransferRole::Source as i32,
+                module: "test".into(),
+                mirror_enabled: true,
+                mirror_kind: MirrorMode::All as i32,
+                filter: Some(FilterSpec {
+                    files_from: vec!["a.txt".into()],
+                    files_from_set: true,
+                    ..FilterSpec::default()
+                }),
+                in_stream_bytes: true,
+                ..SessionOpen::default()
+            })),
+        })
+        .await
+        .expect("send OPEN");
+    // On until a frame finds the call over (the bound only keeps a broken
+    // build from hanging the suite).
+    let err = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            if let Err(err) = transport.send(hello.clone()).await {
+                break err;
+            }
+        }
+    })
+    .await
+    .expect("a frame finds the call the daemon ended over");
+    let closed = err.downcast_ref::<PeerClosed>().expect("a PeerClosed");
+    assert_eq!(closed.io_kind(), None);
+    assert!(!blit_core::remote::retry::is_retryable(&err), "{err:#}");
+    // The daemon's HELLO, then its refusal.
+    let mut refusal = None;
+    while let Some(frame) = transport.recv().await.expect("the daemon's answer") {
+        match frame.frame {
+            Some(Frame::Hello(_)) => continue,
+            Some(Frame::Error(error)) => {
+                refusal = Some(error);
+                break;
+            }
+            other => panic!("refused before anything else, not {other:?}"),
+        }
+    }
+    assert_eq!(
+        refusal.expect("the refusal").code,
+        session_error::Code::ProtocolViolation as i32
+    );
+    daemon.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_same_size_destination_of_another_time_is_copied_newer_or_older() {
     // TRANSFER_RULINGS T1 (D-2026-11-27-4, superseding the finding doc's

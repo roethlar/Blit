@@ -304,7 +304,7 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
 
 | # | What | Becomes |
 |---|---|---|
-| F44 | a connection lost while blit is sending, at the start of a transfer, is not retried | `send-side-close-no-kind`, MEDIUM, admitted |
+| F44 | a connection lost while blit is sending, at the start of a transfer, is not retried | `send-side-close-no-kind`, MEDIUM, fixed 2026-11-28 |
 | F45 | two processes trimming the performance history at once can tear it | `perf-history-shared-temp-name`, LOW, admitted (read) |
 | F41 | (above) a connection cut in the middle of a message | measured again: no structured fact at any layer — the batch's twelfth question |
 | C48 | a `--detach`ed daemon-to-daemon transfer whose connection to the destination is lost | not tried again, on purpose: the destination may be running it |

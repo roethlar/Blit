@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- `--retry` did not run a transfer again when the connection was closed
+  while blit was still sending — at the very start of a push or a pull.
+  It does now.
 - `--dry-run` reported two names that are one file at the destination in
   the words of a run that had failed, and said nothing when two names it
   would make differ only in case. It says what would not be copied, and

@@ -40,6 +40,8 @@ pub fn is_retryable(err: &eyre::Report) -> bool {
 ///   refusal of a session's opening (retry-not-on-refused: that refusal
 ///   held the fault out of the chain, and a reset at the opening was never
 ///   retried);
+/// - the kind a frame that could not be sent carries ([`PeerClosed`]): the
+///   one beneath the status that ended its call;
 /// - what the HTTP/2 client says in its own types: a request cancelled
 ///   because its connection closed, or the connection closed, is an
 ///   aborted connection; a message the connection ended before it was
@@ -48,6 +50,7 @@ pub fn is_retryable(err: &eyre::Report) -> bool {
 ///   a stream the peer refused before it began is a refused connection.
 ///
 /// [`SessionFault`]: crate::transfer_session::SessionFault
+/// [`PeerClosed`]: crate::transfer_session::transport::PeerClosed
 fn kind_of(cause: &(dyn std::error::Error + 'static)) -> Option<io::ErrorKind> {
     if let Some(io_err) = cause.downcast_ref::<io::Error>() {
         return Some(io_err.kind());
@@ -66,6 +69,11 @@ fn kind_of(cause: &(dyn std::error::Error + 'static)) -> Option<io::ErrorKind> {
     if let Some(failure) = cause.downcast_ref::<crate::remote::transfer::TransferLifecycleFailure>()
     {
         return failure.io_kind();
+    }
+    // send-side-close-no-kind: a frame that could not be sent carries the
+    // kind of the status that ended its call, as the inbound said it.
+    if let Some(closed) = cause.downcast_ref::<crate::transfer_session::transport::PeerClosed>() {
+        return closed.io_kind();
     }
     if let Some(http) = cause.downcast_ref::<hyper::Error>() {
         if http.is_canceled() || http.is_closed() {

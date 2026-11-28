@@ -548,7 +548,8 @@ fn a_pull_tried_again_after_a_cut_writes_where_its_first_attempt_did() {
 /// follow — and cuts the first connection to carry a DATA frame of a
 /// stream, the first message of a response: once that frame has reached
 /// the command whole, with an RST, as a dropped network or a daemon killed
-/// leaves. Every other connection, and the command's bytes on every
+/// leaves — or, at once, with a plain close ([`Cut`]). Every other
+/// connection, and the command's bytes on every
 /// connection, it relays as they come. The place of the cut is counted in
 /// frames, never in time: it lands inside the transfer every run.
 #[cfg(unix)]
@@ -557,9 +558,26 @@ struct FrameCuttingRelay {
     cuts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// How a [`FrameCuttingRelay`] ends the connection it cuts.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// 300 ms after the message, so the command has read it and is waiting
+    /// for the next: an RST.
+    ResetWhileReceiving,
+    /// As soon as the message is written: a plain close, FIN, no RST. The
+    /// message reaches the command whole, and the next frame it SENDS meets
+    /// the closed connection.
+    CloseAtOnce,
+}
+
 #[cfg(unix)]
 impl FrameCuttingRelay {
     fn to(upstream: u16) -> Self {
+        Self::cutting(upstream, Cut::ResetWhileReceiving)
+    }
+
+    fn cutting(upstream: u16, how: Cut) -> Self {
         use std::net::{TcpListener, TcpStream};
         use std::sync::atomic::{AtomicBool, AtomicUsize};
         use std::sync::Arc;
@@ -576,7 +594,7 @@ impl FrameCuttingRelay {
                     continue;
                 };
                 let (fired, counted) = (Arc::clone(&fired), Arc::clone(&counted));
-                std::thread::spawn(move || Self::relay(client, daemon, &fired, &counted));
+                std::thread::spawn(move || Self::relay(client, daemon, how, &fired, &counted));
             }
         });
         Self { port, cuts }
@@ -590,6 +608,7 @@ impl FrameCuttingRelay {
     fn relay(
         client: std::net::TcpStream,
         mut daemon: std::net::TcpStream,
+        how: Cut,
         fired: &std::sync::atomic::AtomicBool,
         cuts: &std::sync::atomic::AtomicUsize,
     ) {
@@ -645,14 +664,26 @@ impl FrameCuttingRelay {
             if a_message && !fired.swap(true, Ordering::SeqCst) {
                 let _ = to.write_all(&header);
                 let _ = to.write_all(&payload);
-                // The command reads it before the reset, which could
-                // otherwise overtake it.
-                std::thread::sleep(Duration::from_millis(300));
-                stop.store(true, Ordering::SeqCst);
-                let _ = upward.join();
-                // The last descriptor of the command's end, closed with no
-                // lingering: an RST.
-                reset(&to);
+                match how {
+                    Cut::ResetWhileReceiving => {
+                        // The command reads it before the reset, which could
+                        // otherwise overtake it.
+                        std::thread::sleep(Duration::from_millis(300));
+                        stop.store(true, Ordering::SeqCst);
+                        let _ = upward.join();
+                        // The last descriptor of the command's end, closed
+                        // with no lingering: an RST.
+                        reset(&to);
+                    }
+                    Cut::CloseAtOnce => {
+                        // Both ways at once: the command's FIN follows the
+                        // message on the wire; the daemon's end goes too.
+                        let _ = to.shutdown(std::net::Shutdown::Both);
+                        let _ = daemon.shutdown(std::net::Shutdown::Both);
+                        stop.store(true, Ordering::SeqCst);
+                        let _ = upward.join();
+                    }
+                }
                 cuts.fetch_add(1, Ordering::SeqCst);
                 return;
             }
@@ -662,6 +693,141 @@ impl FrameCuttingRelay {
         }
         let _ = to.shutdown(std::net::Shutdown::Write);
     }
+}
+
+/// The three routes on which one end of a session is the command's or a
+/// daemon's CLIENT, and sends.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+enum Route {
+    /// `blit copy ./src H:/test/x/` — the command sends the files.
+    Push,
+    /// `blit copy H:/test/ ./dst` — the command asks for them.
+    Pull,
+    /// `blit copy S:/test/ D:/test/x/` — the destination daemon asks the
+    /// source daemon for them.
+    DaemonToDaemon,
+}
+
+/// What one run through a relay that cuts its first session did.
+#[cfg(unix)]
+struct CutRun {
+    output: Output,
+    cuts: usize,
+    reruns: Vec<u64>,
+    landed: bool,
+}
+
+/// `blit copy --retry 1 --wait 0` on `route`, the session's connection to
+/// the daemon that answers it going through a [`FrameCuttingRelay`] that
+/// closes it as soon as the daemon's first message has reached the
+/// command ([`Cut::CloseAtOnce`]), once; and what landed.
+#[cfg(unix)]
+fn cut_once(route: Route) -> CutRun {
+    let how = Cut::CloseAtOnce;
+    let work = tempfile::tempdir().unwrap();
+    let counters = work.path().join("counters");
+    let files: Vec<(String, String)> = (0..5)
+        .map(|i| (format!("f{i}.txt"), format!("small {i}")))
+        .collect();
+    let write = |root: &Path| {
+        fs::create_dir_all(root).unwrap();
+        for (name, body) in &files {
+            fs::write(root.join(name), body).unwrap();
+        }
+    };
+    let landed = |root: &Path| {
+        files
+            .iter()
+            .all(|(name, body)| fs::read_to_string(root.join(name)).ok().as_ref() == Some(body))
+    };
+    let mut cmd = cli_command();
+    cmd.arg("--diagnostics-counter-file").arg(&counters);
+    cmd.args(["copy", "--retry", "1", "--wait", "0", "--retries", "0"]);
+    let (output, cuts, landed) = match route {
+        Route::Push => {
+            let daemon = TestContext::new();
+            let relay = FrameCuttingRelay::cutting(daemon.daemon_port, how);
+            let src = work.path().join("src");
+            write(&src);
+            cmd.arg(format!("{}/", src.display()))
+                .arg(format!("127.0.0.1:{}:/test/x/", relay.port));
+            let output = run_with_timeout(cmd, Duration::from_secs(120));
+            (output, relay.cuts(), landed(&daemon.module_dir.join("x")))
+        }
+        Route::Pull => {
+            let daemon = TestContext::new();
+            write(&daemon.module_dir);
+            let relay = FrameCuttingRelay::cutting(daemon.daemon_port, how);
+            let dst = work.path().join("dst");
+            cmd.arg(format!("127.0.0.1:{}:/test/", relay.port))
+                .arg(format!("{}/", dst.display()));
+            let output = run_with_timeout(cmd, Duration::from_secs(120));
+            (output, relay.cuts(), landed(&dst))
+        }
+        Route::DaemonToDaemon => {
+            let source = TestContext::new();
+            write(&source.module_dir);
+            let relay = FrameCuttingRelay::cutting(source.daemon_port, how);
+            let dst = TestContext::builder().delegation(true).build();
+            cmd.arg(format!("127.0.0.1:{}:/test/", relay.port))
+                .arg(format!("127.0.0.1:{}:/test/x/", dst.daemon_port));
+            let output = run_with_timeout(cmd, Duration::from_secs(120));
+            (output, relay.cuts(), landed(&dst.module_dir.join("x")))
+        }
+    };
+    CutRun {
+        reruns: reruns(&counters),
+        output,
+        cuts,
+        landed,
+    }
+}
+
+/// [`cut_once`] with the connection closed as soon as the daemon's first
+/// message has reached the command: the transfer is run again, once, and
+/// lands.
+#[cfg(unix)]
+fn closed_at_once_is_tried_again(route: Route) {
+    let run = cut_once(route);
+    let said = said(&run.output);
+    assert_eq!(run.cuts, 1, "{route:?}: the relay cut once\n{said}");
+    assert_eq!(run.output.status.code(), Some(0), "{route:?}\n{said}");
+    assert_eq!(
+        run.reruns,
+        [1],
+        "{route:?}: the close must have made the run try again\n{said}"
+    );
+    assert!(run.landed, "{route:?}: the files landed\n{said}");
+}
+
+/// send-side-close-no-kind: a push whose connection is closed — a plain
+/// close, FIN — as soon as the daemon's HELLO has reached the command: the
+/// command's next frame cannot be sent, and the transfer is run again. It
+/// ended at once, exit 1, "transfer transport peer closed": the frame that
+/// could not be sent was told of no kind (five runs in five), while the same
+/// close met while receiving was tried again.
+#[cfg(unix)]
+#[test]
+fn a_push_closed_as_it_starts_is_tried_again() {
+    closed_at_once_is_tried_again(Route::Push);
+}
+
+/// send-side-close-no-kind: the same, for a pull (five runs in five).
+#[cfg(unix)]
+#[test]
+fn a_pull_closed_as_it_starts_is_tried_again() {
+    closed_at_once_is_tried_again(Route::Pull);
+}
+
+/// send-side-close-no-kind: the same, daemon to daemon — the destination
+/// daemon's connection to the source closed as its pull starts. Its kind
+/// crosses to the command as cr-r49-5's field (four runs in five ended
+/// at once; in the fifth the close was met while receiving).
+#[cfg(unix)]
+#[test]
+fn a_daemon_to_daemon_pull_closed_as_it_starts_is_tried_again() {
+    closed_at_once_is_tried_again(Route::DaemonToDaemon);
 }
 
 /// `cmd`, its standard input given `answer` and then closed — what
