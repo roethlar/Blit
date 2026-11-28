@@ -768,7 +768,11 @@ ends a session is a defect.
 - `CancelJob` interop: the responder registers the session in
   `ActiveJobs` at OPEN (same transfer_id contract as today); the
   cancel token races the session exactly as w4-3 wired, and the
-  peer receives `SessionError{CANCELLED}`.
+  peer receives `SessionError{CANCELLED}` — carrying, where this end is
+  the destination, its account so far (`so_far`: files and bytes copied,
+  entries deleted, files failed), which the command records for the run
+  that ended early. The field is additive: a peer that does not know it
+  reads past it, and no version was raised for it.
 - StallGuard, byte-accounting, and progress events (w6-1/rel-5 contract)
   attach at the same boundaries they do today. Each accepted need contributes
   its declared primary plus Windows-stream payload bytes and one file to the

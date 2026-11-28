@@ -157,6 +157,7 @@ mod tests {
             error_message: String::new(),
             files_failed: 0,
             run_id: String::new(),
+            entries_deleted: 0,
         }
     }
 

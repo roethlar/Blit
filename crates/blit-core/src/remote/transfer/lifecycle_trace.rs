@@ -34,6 +34,10 @@ pub struct TransferLifecycleFailure {
     outcome: TransferLifecycleOutcome,
     message: String,
     io_kind: Option<std::io::ErrorKind>,
+    /// cancelled-record-zero-counts: what the destination daemon had done
+    /// when it ended a delegated transfer before its end
+    /// (`DelegatedPullError.so_far`).
+    so_far: Option<crate::generated::AccountSoFar>,
 }
 
 impl TransferLifecycleFailure {
@@ -42,7 +46,19 @@ impl TransferLifecycleFailure {
             outcome,
             message: message.into(),
             io_kind: None,
+            so_far: None,
         }
+    }
+
+    /// This failure, with what the destination had done so far.
+    pub fn with_so_far(mut self, so_far: Option<crate::generated::AccountSoFar>) -> Self {
+        self.so_far = so_far;
+        self
+    }
+
+    /// What the destination had done when the transfer ended, if it said.
+    pub fn so_far(&self) -> Option<crate::generated::AccountSoFar> {
+        self.so_far
     }
 
     /// This failure, with the kind of the transport failure beneath it.

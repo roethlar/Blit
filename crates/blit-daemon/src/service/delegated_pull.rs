@@ -116,6 +116,7 @@ fn phased_error(phase: i32, message: impl Into<String>) -> DelegatedPullError {
         upstream_message: message.into(),
         phase,
         transport_failure: TransportFailureKind::Unspecified as i32,
+        so_far: None,
     }
 }
 
@@ -256,7 +257,10 @@ pub(crate) async fn handle_delegated_pull(
 
     let (outcome, terminal_outcome) = match result {
         Ok(()) => (Ok(()), TransferLifecycleOutcome::Success),
-        Err(error) => {
+        Err(mut error) => {
+            // cancelled-record-zero-counts: and what this end, the
+            // destination, had done so far, for the initiator's record.
+            error.so_far = Some(job_progress.snapshot().account_so_far());
             let terminal_outcome = delegated_terminal_outcome(&error);
             let reason = error.upstream_message.clone();
             // The log keeps the job's own reason over the dispatcher's.

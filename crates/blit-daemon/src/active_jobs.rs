@@ -260,6 +260,10 @@ pub struct TransferRecord {
     /// The run the job belonged to, the ID its log is kept under (jl-2).
     #[serde(default)]
     pub run_id: String,
+    /// cancelled-record-zero-counts: entries the job deleted as a mirror's
+    /// destination. A record from before this field reads as zero.
+    #[serde(default)]
+    pub entries_deleted: u64,
     /// `true` if the handler reported success (Subscribe-era
     /// `TransferComplete`); `false` if it failed or the
     /// guard drained without a recorded outcome (panic,
@@ -297,6 +301,8 @@ struct JobProgressCounters {
     files_total: AtomicU64,
     tcp_fallback_used: AtomicBool,
     files_failed: AtomicU64,
+    /// cancelled-record-zero-counts: entries the destination deleted.
+    entries_deleted: AtomicU64,
 }
 
 /// Cumulative progress snapshot shared by GetState, daemon events, delegated
@@ -309,6 +315,23 @@ pub struct JobProgressSnapshot {
     pub files_total: u64,
     pub tcp_fallback_used: bool,
     pub files_failed: u64,
+    /// cancelled-record-zero-counts: entries the destination deleted, as
+    /// they were deleted.
+    pub entries_deleted: u64,
+}
+
+impl JobProgressSnapshot {
+    /// cancelled-record-zero-counts: this job's account as the DESTINATION
+    /// of a transfer that ended before its end — what it wrote whole, the
+    /// bytes, what it deleted and what failed — for the initiator's record.
+    pub fn account_so_far(&self) -> blit_core::generated::AccountSoFar {
+        blit_core::generated::AccountSoFar {
+            files_copied: self.files_completed,
+            bytes_copied: self.bytes_completed,
+            entries_deleted: self.entries_deleted,
+            files_failed: self.files_failed,
+        }
+    }
 }
 
 /// Cloneable producer handle for one active job's progress counters.
@@ -375,9 +398,21 @@ impl ActiveJobProgress {
                         .store(*bytes_landed, Ordering::Relaxed);
                 }
             }
+            // cancelled-record-zero-counts: the destination's deletions and
+            // failures as they happen, so a job that ends before its summary
+            // still has its account; the summary's count of failures
+            // replaces this one when it comes (`note_files_failed`). The
+            // source's lane names no file the destination failed or
+            // deleted.
+            ProgressEvent::Deleted { .. } if !report_payload_bytes => {
+                atomic_saturating_add(&self.counters.entries_deleted, 1);
+            }
+            ProgressEvent::FileFailed { .. } if !report_payload_bytes => {
+                atomic_saturating_add(&self.counters.files_failed, 1);
+            }
             // Phase signals (clp-2) carry no counts; a jobs row reports
             // numbers, so they move nothing here. Nor do the names a job
-            // log keeps (jl-1b): the summary owns those counts.
+            // log keeps (jl-1b).
             ProgressEvent::DiffComplete
             | ProgressEvent::DeleteBegin
             | ProgressEvent::FileFailed { .. }
@@ -434,6 +469,7 @@ fn progress_snapshot(counters: &JobProgressCounters) -> JobProgressSnapshot {
         files_total: counters.files_total.load(Ordering::Relaxed),
         tcp_fallback_used: counters.tcp_fallback_used.load(Ordering::Relaxed),
         files_failed: counters.files_failed.load(Ordering::Relaxed),
+        entries_deleted: counters.entries_deleted.load(Ordering::Relaxed),
     }
 }
 
@@ -1124,6 +1160,13 @@ impl ActiveJobGuard {
         progress_snapshot(&self.progress)
     }
 
+    /// The row's kind as it stands — a served session's is known once its
+    /// open resolves. `None` once the row has drained.
+    pub fn kind(&self) -> Option<ActiveJobKind> {
+        let table = self.inner.table.lock().unwrap_or_else(|e| e.into_inner());
+        table.get(&self.transfer_id).map(|entry| entry.job.kind)
+    }
+
     /// Wall-clock duration since registration, in milliseconds.
     /// Used to populate `TransferComplete.duration_ms`. Saturates
     /// at zero on a backwards clock jump, same posture as the
@@ -1275,6 +1318,7 @@ fn build_record(
         error_message,
         files_failed: progress.files_failed,
         run_id: row.run_id,
+        entries_deleted: progress.entries_deleted,
     }
 }
 
@@ -1693,6 +1737,7 @@ mod tests {
             error_message: String::new(),
             files_failed: 0,
             run_id: String::new(),
+            entries_deleted: 0,
         }
     }
 
@@ -2311,6 +2356,62 @@ mod tests {
             snap[0].bytes_completed, 4096,
             "the destination lane's bytes are the byte sink's to correct"
         );
+    }
+
+    /// cancelled-record-zero-counts: the destination's lane counts what it
+    /// deleted and what failed as they happen, so a job that ends before
+    /// its summary has its account; the source's lane names neither.
+    #[tokio::test]
+    async fn the_destination_lane_counts_deletions_and_failures_as_they_happen() {
+        use blit_core::remote::transfer::ProgressEvent;
+
+        let table = ActiveJobs::new();
+        let guard = table.register(
+            ActiveJobKind::Push,
+            "p".to_string(),
+            "m".to_string(),
+            "/".to_string(),
+        );
+        let progress = guard.progress();
+        progress.report_destination_event(&ProgressEvent::FileComplete {
+            path: "f".into(),
+            raw: None,
+        });
+        guard.bytes_counter().report(4096);
+        for path in ["x", "y"] {
+            progress.report_destination_event(&ProgressEvent::Deleted {
+                path: path.into(),
+                raw: None,
+            });
+        }
+        progress.report_destination_event(&ProgressEvent::FileFailed {
+            path: "g".into(),
+            reason: "denied".into(),
+            left_in_place: Some(false),
+            raw: None,
+        });
+        progress.report_source_event(&ProgressEvent::Deleted {
+            path: "z".into(),
+            raw: None,
+        });
+        progress.report_source_event(&ProgressEvent::FileFailed {
+            path: "h".into(),
+            reason: "unreadable".into(),
+            left_in_place: Some(false),
+            raw: None,
+        });
+        assert_eq!(
+            guard.progress_snapshot().account_so_far(),
+            blit_core::generated::AccountSoFar {
+                files_copied: 1,
+                bytes_copied: 4096,
+                entries_deleted: 2,
+                files_failed: 1,
+            }
+        );
+        drop(guard);
+        let recent = table.recent();
+        assert_eq!(recent[0].entries_deleted, 2, "and its record keeps them");
     }
 
     #[tokio::test]

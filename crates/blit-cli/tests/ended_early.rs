@@ -41,6 +41,8 @@ struct Ways {
 struct HoldingRelay {
     port: u16,
     ways: Arc<Ways>,
+    /// Both ends of every connection it carries, for a cut.
+    carried: Arc<std::sync::Mutex<Vec<TcpStream>>>,
 }
 
 impl HoldingRelay {
@@ -57,6 +59,8 @@ impl HoldingRelay {
         let port = listener.local_addr().unwrap().port();
         let ways = Arc::new(Ways::default());
         let shared = Arc::clone(&ways);
+        let carried: Arc<std::sync::Mutex<Vec<TcpStream>>> = Arc::default();
+        let kept = Arc::clone(&carried);
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else { continue };
@@ -65,6 +69,9 @@ impl HoldingRelay {
                 };
                 let _ = client.set_nodelay(true);
                 let _ = daemon.set_nodelay(true);
+                kept.lock()
+                    .unwrap()
+                    .extend([client.try_clone().unwrap(), daemon.try_clone().unwrap()]);
                 pump(
                     client.try_clone().unwrap(),
                     daemon.try_clone().unwrap(),
@@ -74,7 +81,19 @@ impl HoldingRelay {
                 pump(daemon, client, Way::Down, Arc::clone(&shared));
             }
         });
-        Self { port, ways }
+        Self {
+            port,
+            ways,
+            carried,
+        }
+    }
+
+    /// Close every connection carried so far, both ends: the connection is
+    /// lost, as a network that went away or a daemon gone leaves it.
+    fn cut(&self) {
+        for stream in self.carried.lock().unwrap().drain(..) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     /// Hold `way` still once it has passed `bytes` more.
@@ -240,6 +259,31 @@ fn landed_one(ctx: &TestContext) -> String {
     id
 }
 
+/// The state of the daemon at `port`.
+fn state_at(ctx: &TestContext, port: u16) -> serde_json::Value {
+    let host = format!("127.0.0.1:{port}");
+    let listed = blit(ctx, &["jobs", "list", "--json", &host]);
+    assert!(listed.status.success(), "{}", said(&listed));
+    serde_json::from_slice(&listed.stdout).unwrap()
+}
+
+/// The ID of the transfer active on the daemon at `port`, once it has landed
+/// a file.
+fn landed_one_at(ctx: &TestContext, port: u16) -> String {
+    let mut id = String::new();
+    wait_until("the daemon's transfer has landed a file", || {
+        let state = state_at(ctx, port);
+        match state["active"].as_array().and_then(|active| active.first()) {
+            Some(row) if row["files_completed"].as_u64() >= Some(1) => {
+                id = row["transfer_id"].as_str().unwrap().to_string();
+                true
+            }
+            _ => false,
+        }
+    });
+    id
+}
+
 /// The jobs this machine ran, newest first.
 fn jobs(ctx: &TestContext) -> Vec<serde_json::Value> {
     let listed = blit(ctx, &["jobs", "list", "--json"]);
@@ -250,11 +294,18 @@ fn jobs(ctx: &TestContext) -> Vec<serde_json::Value> {
 
 const FILES: usize = 8;
 const FILE_BYTES: usize = 1 << 20;
+/// A pull's source: more than its daemon queues for the pulling command.
+const PULLED_FILES: usize = 96;
 
 /// `FILES` files of `FILE_BYTES`, each its own bytes, under `dir`.
 fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    tree_of(dir, FILES)
+}
+
+/// `count` files of `FILE_BYTES`, each its own bytes, under `dir`.
+fn tree_of(dir: &Path, count: usize) -> Vec<(PathBuf, Vec<u8>)> {
     fs::create_dir_all(dir).unwrap();
-    (0..FILES)
+    (0..count)
         .map(|n| {
             let bytes: Vec<u8> = (0..FILE_BYTES)
                 .map(|i| ((i * 7 + n * 13) % 251) as u8)
@@ -264,6 +315,14 @@ fn tree(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
             (name, bytes)
         })
         .collect()
+}
+
+/// How many of `files` stand whole under `dir`.
+fn landed(dir: &Path, files: &[(PathBuf, Vec<u8>)]) -> u64 {
+    files
+        .iter()
+        .filter(|(name, bytes)| fs::read(dir.join(name)).is_ok_and(|landed| landed == *bytes))
+        .count() as u64
 }
 
 fn all_landed(dir: &Path, files: &[(PathBuf, Vec<u8>)]) -> bool {
@@ -447,5 +506,150 @@ fn the_retry_of_a_run_whose_daemon_was_gone_runs_it_again() {
         all_landed(&ctx.module_dir.join("dst"), &files),
         "{}",
         said(&retried)
+    );
+}
+
+/// cancelled-record-zero-counts: the run's record, and what the command said
+/// as it ended, hold what landed — `landed` files — never "0 copied".
+fn records_what_landed(ctx: &TestContext, output: &Output, landed: u64) {
+    assert!(landed >= 1, "the guard needs a file landed first");
+    let record = &jobs(ctx)[0];
+    assert_eq!(record["files_copied"], landed, "{record}\n{}", said(output));
+    assert_eq!(record["reached_end"], false, "{record}");
+    assert!(record.get("counts_not_known").is_none(), "{record}");
+    assert!(
+        text(&output.stderr).contains(&format!("before it stopped: {landed} copied, 0 deleted")),
+        "{}",
+        said(output)
+    );
+    let listed = blit(ctx, &["jobs", "list"]);
+    assert!(
+        text(&listed.stdout).contains(&format!("({landed} copied, 0 deleted, 0 failed)")),
+        "{}",
+        said(&listed)
+    );
+}
+
+/// cancelled-record-zero-counts: a push cancelled after a file landed was
+/// recorded "(0 copied, 0 deleted, 0 failed)". The daemon, its destination,
+/// says what it had done as it cancels, and the record keeps it.
+#[test]
+fn a_cancelled_push_records_what_landed() {
+    let ctx = TestContext::new();
+    let src = ctx.workspace.join("src");
+    let files = tree(&src);
+    let (pushed, _) = push_cancelled(&ctx, &["copy"], &src, "dst");
+    assert_eq!(pushed.status.code(), Some(1), "{}", said(&pushed));
+    let landed = landed(&ctx.module_dir.join("dst"), &files);
+    records_what_landed(&ctx, &pushed, landed);
+}
+
+/// cancelled-record-zero-counts: a pull cancelled with files written here:
+/// this end, the destination, counts what it wrote.
+#[test]
+fn a_cancelled_pull_records_what_landed() {
+    let ctx = TestContext::new();
+    // More than a daemon holds queued for its peer, so the cancel lands
+    // before the last file whatever it had queued.
+    let files = tree_of(&ctx.module_dir.join("src"), PULLED_FILES);
+    let dst = ctx.workspace.join("dst");
+    let relay = HoldingRelay::to(ctx.daemon_port);
+    relay.hold_after(Way::Down, 3 * FILE_BYTES as u64);
+    let going = start(
+        &ctx,
+        &[
+            "copy",
+            "--force-grpc",
+            &format!("127.0.0.1:{}:/test/src/", relay.port),
+            &format!("{}/", dst.display()),
+        ],
+    );
+    wait_until("the relay holds the pull", || relay.held(Way::Down));
+    wait_until("a file has landed here", || landed(&dst, &files) >= 1);
+    let id = landed_one(&ctx);
+    let host = format!("127.0.0.1:{}", ctx.daemon_port);
+    let cancel = blit(&ctx, &["jobs", "cancel", &host, &id]);
+    assert_eq!(cancel.status.code(), Some(0), "{}", said(&cancel));
+    relay.release();
+    let pulled = going.end();
+    assert_eq!(pulled.status.code(), Some(1), "{}", said(&pulled));
+    let landed = landed(&dst, &files);
+    assert!(landed < PULLED_FILES as u64, "the cancel came too late");
+    records_what_landed(&ctx, &pulled, landed);
+}
+
+/// cancelled-record-zero-counts: a delegated copy, daemon to daemon,
+/// cancelled on its destination daemon: that daemon says what it had done.
+#[test]
+fn a_cancelled_delegated_copy_records_what_landed() {
+    let ctx = TestContext::new();
+    let files = tree(&ctx.module_dir.join("src"));
+    let dst = ctx.spawn_second_daemon(
+        "dst",
+        &common::DaemonOptions {
+            delegation: true,
+            ..Default::default()
+        },
+    );
+    // The destination daemon reaches the source through the relay.
+    let relay = HoldingRelay::to(ctx.daemon_port);
+    relay.hold_after(Way::Down, 3 * FILE_BYTES as u64);
+    let going = start(
+        &ctx,
+        &[
+            "copy",
+            "--force-grpc",
+            &format!("127.0.0.1:{}:/test/src/", relay.port),
+            &format!("127.0.0.1:{}:/test/dst/", dst.port),
+        ],
+    );
+    wait_until("the relay holds the transfer", || relay.held(Way::Down));
+    let id = landed_one_at(&ctx, dst.port);
+    let host = format!("127.0.0.1:{}", dst.port);
+    let cancel = blit(&ctx, &["jobs", "cancel", &host, &id]);
+    assert_eq!(cancel.status.code(), Some(0), "{}", said(&cancel));
+    relay.release();
+    let copied = going.end();
+    assert_eq!(copied.status.code(), Some(1), "{}", said(&copied));
+    let landed = landed(&dst.module_dir.join("dst"), &files);
+    records_what_landed(&ctx, &copied, landed);
+}
+
+/// cancelled-record-zero-counts: a push whose connection was lost after a
+/// file landed knows nothing of what landed — its destination could not say
+/// — and its record and its words say that, never "0 copied".
+#[test]
+fn a_push_whose_connection_was_lost_says_what_landed_is_not_known() {
+    let ctx = TestContext::new();
+    let src = ctx.workspace.join("src");
+    tree(&src);
+    let relay = HoldingRelay::to(ctx.daemon_port);
+    relay.hold_after(Way::Up, 2 * FILE_BYTES as u64);
+    let going = start(
+        &ctx,
+        &[
+            "copy",
+            "--force-grpc",
+            &format!("{}/", src.display()),
+            &format!("127.0.0.1:{}:/test/dst/", relay.port),
+        ],
+    );
+    wait_until("the relay holds the push", || relay.held(Way::Up));
+    landed_one(&ctx);
+    relay.cut();
+    let pushed = going.end();
+    assert_eq!(pushed.status.code(), Some(1), "{}", said(&pushed));
+    let record = &jobs(&ctx)[0];
+    assert_eq!(record["counts_not_known"], true, "{record}");
+    assert!(
+        text(&pushed.stderr).contains("what landed before it stopped is not known"),
+        "{}",
+        said(&pushed)
+    );
+    let listed = blit(&ctx, &["jobs", "list"]);
+    assert!(
+        text(&listed.stdout).contains("(what landed before it stopped is not known)"),
+        "{}",
+        said(&listed)
     );
 }

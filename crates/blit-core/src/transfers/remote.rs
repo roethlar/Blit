@@ -649,9 +649,11 @@ pub fn map_delegated_error(error: &DelegatedPullError) -> eyre::Report {
         DelegatedPullPhase::Unknown => format!("delegated transfer failed: {message}"),
     };
     eyre::Report::new(
-        TransferLifecycleFailure::new(delegated_phase_outcome(phase as i32), display).with_io_kind(
-            crate::remote::retry::io_kind_of_transport_failure(error.transport_failure),
-        ),
+        TransferLifecycleFailure::new(delegated_phase_outcome(phase as i32), display)
+            .with_io_kind(crate::remote::retry::io_kind_of_transport_failure(
+                error.transport_failure,
+            ))
+            .with_so_far(error.so_far),
     )
 }
 

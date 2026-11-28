@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- A cancelled run's record said "0 copied, 0 deleted" whatever had
+  landed. A run that ends early records what it had done by then, and the
+  command says it as it ends.
 - `blit jobs retry` of a run that was cancelled or interrupted said
   "nothing to retry" and exited 0 with files unsent. It runs that run
   again; a `mirror`'s as a copy that deletes nothing, and says how to run

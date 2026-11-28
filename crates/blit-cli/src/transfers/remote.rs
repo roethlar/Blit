@@ -1377,6 +1377,7 @@ mod session_fault_summary_tests {
             peer_notified: true,
             relative_path: Some(path.into()),
             io_kind: None,
+            so_far: None,
         }
     }
 

@@ -1292,6 +1292,23 @@ message DelegatedPullError {
   // carries none and stays final. `upstream_message` is for people only.
   // (3-5 are left free.)
   TransportFailureKind transport_failure = 6;
+  // cancelled-record-zero-counts: what this daemon, the DESTINATION, had
+  // done when the transfer ended before its end, for the initiator's
+  // record. Absent from a daemon of a build before it. (7-9 are left free.)
+  AccountSoFar so_far = 10;
+}
+
+// cancelled-record-zero-counts: what the DESTINATION of a transfer had done
+// when the transfer ended before its end — cancelled, or stopped on an
+// error — counted as that end's own job counters count it: the files it
+// wrote whole, their bytes, the entries it deleted, and the files that
+// failed. The initiator keeps it as the run's account; a run that reached
+// its end keeps its `TransferSummary` instead. (5-7 are left free.)
+message AccountSoFar {
+  uint64 files_copied = 1;
+  uint64 bytes_copied = 2;
+  uint64 entries_deleted = 3;
+  uint64 files_failed = 4;
 }
 
 // cr-r49-5: the kind of an I/O failure of a connection, as it crosses the
@@ -1416,6 +1433,11 @@ message TransferRecord {
   // Contract 7 (JOB_LOGS jl-2): the run the job belonged to, the ID every
   // machine involved logged it under; empty when its initiator made none.
   string run_id = 14;
+  // cancelled-record-zero-counts: entries this daemon deleted as the
+  // DESTINATION of a mirror, as they were deleted — so a job that ended
+  // before its end has its whole account. Zero from a daemon of a build
+  // before it. (15-17 are left free.)
+  uint64 entries_deleted = 18;
 }
 
 message Counters {
@@ -1909,6 +1931,11 @@ message SessionError {
   // it. Lets the reporting end's end-of-operation summary name the
   // affected file structurally instead of string-scraping the message.
   optional string relative_path = 5;
+  // cancelled-record-zero-counts: sent by a DESTINATION that ends the
+  // session before its end (a cancel), what it had done so far, for the
+  // initiator's record. Absent otherwise, and from a peer of a build
+  // before it. (6-8 are left free.)
+  AccountSoFar so_far = 9;
 }
 
 // The single frame type BOTH wire directions carry. Which frames an

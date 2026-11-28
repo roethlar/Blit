@@ -270,6 +270,11 @@ pub struct RunRecord {
     /// [`RunRecord::reached_its_end`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reached_end: Option<bool>,
+    /// cancelled-record-zero-counts: the run stopped before its end and what
+    /// it had done by then is not known — its destination said nothing, a
+    /// daemon whose connection was lost — so its counts are no account.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub counts_not_known: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +367,7 @@ impl RunRecord {
             dispositions_exact: false,
             // Not until it has: a command that dies leaves it so.
             reached_end: Some(false),
+            counts_not_known: false,
         }
     }
 
@@ -1152,6 +1158,11 @@ pub struct LogRead {
     /// TRANSFER_RULINGS T2 (a later retry): what stood at each failed file's
     /// place as its session ended (`file-place`), by identity.
     pub places: Vec<((String, Option<String>), crate::job_log::PlaceAtEnd)>,
+    /// cancelled-record-zero-counts: the files the logs say were copied
+    /// whole, and the entries they say were deleted — a run's account where
+    /// it ended before its summary.
+    pub copied: u64,
+    pub deleted: u64,
 }
 
 impl LogRead {
@@ -1281,6 +1292,7 @@ impl LogRead {
             // clears a leftover (these are destination logs, which record
             // no sends — kept for the principle).
             EventBody::FileCopied { path, raw, .. } => {
+                self.copied += 1;
                 self.places
                     .retain(|(seen, _)| !(seen.0 == path && seen.1 == raw));
                 self.failures
@@ -1297,6 +1309,7 @@ impl LogRead {
             // cr-ecm36-6: a file removed from the destination leaves nothing
             // of the run's there.
             EventBody::FileDeleted { path, raw } => {
+                self.deleted += 1;
                 self.left_in_place
                     .retain(|left| !(left.0 == path && left.1 == raw));
                 self.left_unknown
@@ -1340,6 +1353,12 @@ impl LogRead {
             ended.files_deleted = summary.files_deleted;
             ended.files_failed = summary.files_failed;
             ended.bytes_copied = summary.bytes_copied;
+        } else {
+            // cancelled-record-zero-counts: a run that ended before its
+            // summary did what its log says it did.
+            ended.files_copied = self.copied;
+            ended.files_deleted = self.deleted;
+            ended.files_failed = self.failures.len() as u64;
         }
         ended.failures = self.failures_with_places();
         // cr-ecm36-7: a list the log's file events made names files only.
@@ -1429,6 +1448,7 @@ pub fn settle(
             // stopped before.
             ended.reached_end = Some(job.ok);
             ended.files_copied = job.files;
+            ended.files_deleted = job.entries_deleted;
             ended.bytes_copied = job.bytes;
             ended.files_failed = job.files_failed;
             ended.failures = read.failures_with_places();
@@ -1634,6 +1654,24 @@ mod tests {
                 DaemonAnswer::Going => panic!("the job finished"),
             }
         }
+    }
+
+    /// cancelled-record-zero-counts: a detached run whose daemon's log
+    /// ended before its summary did what the log says it did.
+    #[test]
+    fn a_log_with_no_summary_gives_the_account_its_lines_give() {
+        let read = LogRead {
+            copied: 3,
+            deleted: 2,
+            ended: Some((1, Outcome::Cancelled, None)),
+            ..LogRead::default()
+        };
+        let ended = read.ended_record(&RunRecord::starting(RUN, &spec()), false);
+        assert_eq!(
+            (ended.files_copied, ended.files_deleted, ended.files_failed),
+            (3, 2, 0)
+        );
+        assert!(!ended.reached_its_end());
     }
 
     fn spec() -> JobSpec {

@@ -841,7 +841,11 @@ Every `copy`, `mirror` and `move` is a run, and every run is a job of this
 machine. A run has a **run ID** of 32 hexadecimal digits; `-v` prints it
 first, and `blit jobs list` lists it. For each run `blit` keeps, in the
 configuration directory, what was run, how it went, and its **log**: every
-file copied, deleted and failed, with the times of each phase. The newest
+file copied, deleted and failed, with the times of each phase. A run that
+ends early — cancelled, stopped, its connection lost — records what it
+had done by then, and the command says it as it ends (`before it stopped:
+N copied, M deleted, K failed`); where that cannot be known (a push whose
+connection was lost), the record says so. The newest
 50 are kept; `[jobs] keep = N` in `config.toml` keeps N.
 
 A **saved job** is a command kept under a name, to run again: `--save

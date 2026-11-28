@@ -1625,10 +1625,16 @@ fn local_row(record: &RunRecord) -> String {
         }
     }
     if record.state == RunState::Finished {
-        status.push_str(&format!(
-            " ({} copied, {} deleted, {} failed)",
-            record.files_copied, record.files_deleted, record.files_failed
-        ));
+        // cancelled-record-zero-counts: a run that stopped with no account
+        // of what it did says so, never a count of nothing.
+        if record.counts_not_known {
+            status.push_str(" (what landed before it stopped is not known)");
+        } else {
+            status.push_str(&format!(
+                " ({} copied, {} deleted, {} failed)",
+                record.files_copied, record.files_deleted, record.files_failed
+            ));
+        }
     }
     format!(
         "{}  {started}  {}  {} -> {}  {status}",
@@ -1702,6 +1708,7 @@ impl ActiveSnapshot {
             error_message: String::new(),
             files_failed: c.files_failed,
             run_id: String::new(),
+            ..Default::default()
         }
     }
 
@@ -1733,6 +1740,7 @@ impl ActiveSnapshot {
             error_message: e.message.clone(),
             files_failed: 0,
             run_id: String::new(),
+            ..Default::default()
         }
     }
 }

@@ -1076,6 +1076,10 @@ pub struct AuditReceiver {
 pub struct PlannedTotals {
     files: AtomicU64,
     bytes: AtomicU64,
+    /// cancelled-record-zero-counts: the bytes the lane's producer reported
+    /// moved (`Payload`) — written at the receiving end — so a run that ends
+    /// before its summary knows its bytes. A shared counter, not an event.
+    moved: AtomicU64,
 }
 
 impl PlannedTotals {
@@ -1084,6 +1088,11 @@ impl PlannedTotals {
             self.files.load(Ordering::Relaxed),
             self.bytes.load(Ordering::Relaxed),
         )
+    }
+
+    /// The bytes the lane's producer reported moved so far.
+    pub fn moved(&self) -> u64 {
+        self.moved.load(Ordering::Relaxed)
     }
 }
 
@@ -1197,6 +1206,9 @@ impl RemoteTransferProgress {
     /// the contract; `files` is nonzero only on the aggregate lane
     /// (producers with no per-file visibility — see the enum docs).
     pub fn report_payload(&self, files: usize, bytes: u64) {
+        if let Some(audit) = &self.audit {
+            audit.planned.moved.fetch_add(bytes, Ordering::Relaxed);
+        }
         let _ = self.sender.send(ProgressEvent::Payload { files, bytes });
     }
 

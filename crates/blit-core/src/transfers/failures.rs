@@ -158,6 +158,25 @@ pub fn source_kept(error: &eyre::Report) -> bool {
     error.chain().any(|cause| cause.is::<SourceKept>())
 }
 
+/// cancelled-record-zero-counts: what the destination had done when the
+/// transfer `error` ended it before its end, as that end said it — in its
+/// `SessionError` or its `DelegatedPullError` — and `None` where it said
+/// nothing (a connection lost, a peer of a build before it).
+pub fn account_so_far(error: &eyre::Report) -> Option<crate::generated::AccountSoFar> {
+    use crate::remote::transfer::lifecycle_trace::TransferLifecycleFailure;
+    use crate::transfer_session::SessionFault;
+    error.chain().find_map(|cause| {
+        cause
+            .downcast_ref::<SessionFault>()
+            .and_then(|fault| fault.so_far)
+            .or_else(|| {
+                cause
+                    .downcast_ref::<TransferLifecycleFailure>()
+                    .and_then(TransferLifecycleFailure::so_far)
+            })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

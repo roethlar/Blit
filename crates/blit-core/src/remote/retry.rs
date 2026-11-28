@@ -373,6 +373,7 @@ mod tests {
                 peer_notified: false,
                 relative_path: None,
                 io_kind,
+                so_far: None,
             })
             .wrap_err("pushing to host:/mod/")
         };

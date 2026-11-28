@@ -58,6 +58,20 @@ struct Inner {
     parts: AtomicBool,
     /// Whether the run writes what it moves (review cr-jl2-1).
     disposition: Disposition,
+    /// cancelled-record-zero-counts: the ends this command's lanes watch —
+    /// the one that sends, the one that writes here.
+    sends: AtomicBool,
+    writes_here: AtomicBool,
+}
+
+/// cancelled-record-zero-counts: what a run that ended before its end had
+/// done, for its record and its last words: known — from the destination
+/// that said it, or from this end's own events where this end wrote — or
+/// not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SoFar {
+    Known(RunTotals),
+    NotKnown,
 }
 
 /// Where a run comes from, for its record (JOB_LOGS jl-3b, jl-4).
@@ -251,6 +265,8 @@ impl CommandRun {
                 destination_nested: Mutex::new(None),
                 parts: AtomicBool::new(false),
                 disposition,
+                sends: AtomicBool::new(false),
+                writes_here: AtomicBool::new(false),
             }),
         })
     }
@@ -296,6 +312,8 @@ impl CommandRun {
                 destination_nested: Mutex::new(None),
                 parts: AtomicBool::new(false),
                 disposition: Disposition::Written,
+                sends: AtomicBool::new(false),
+                writes_here: AtomicBool::new(false),
             }),
         }
     }
@@ -386,6 +404,11 @@ impl CommandRun {
         progress: Option<RemoteTransferProgress>,
         end: End,
     ) -> Option<RemoteTransferProgress> {
+        match end {
+            End::Sending => &self.inner.sends,
+            End::Receiving => &self.inner.writes_here,
+        }
+        .store(true, Ordering::Relaxed);
         let Some(audit) = self.inner.log.audit_lane_at(end) else {
             return progress;
         };
@@ -484,9 +507,29 @@ impl CommandRun {
             .log
             .prepare_close(outcome, detail.clone(), None)
             .await;
+        // cancelled-record-zero-counts: a run that ended before its end has
+        // no summary; what it did up to then is its account.
+        let so_far = (!reached_end
+            && !matches!(ending, Some(Ending::Detached { .. }))
+            && lock(&self.inner.totals).is_none())
+        .then(|| self.so_far(result, closing.as_ref()));
         let started = self.settle_start().await;
         for warning in std::mem::take(&mut *lock(&started.warnings)) {
             sayln!("{warning}");
+        }
+        if self.inner.sessions.load(Ordering::Relaxed) > 0 {
+            match &so_far {
+                Some(SoFar::Known(totals)) => sayln!(
+                    "blit: before it stopped: {} copied, {} deleted, {} failed",
+                    totals.files_copied,
+                    totals.files_deleted,
+                    totals.files_failed
+                ),
+                Some(SoFar::NotKnown) => {
+                    sayln!("blit: what landed before it stopped is not known")
+                }
+                None => {}
+            }
         }
         let recorded = lock(&started.record).take();
         // JOB_LOGS jl-5 (FAST): the log and the record finish at once.
@@ -498,7 +541,7 @@ impl CommandRun {
         };
         let (report, ()) = tokio::join!(
             log,
-            self.close_record(recorded, ending, outcome, detail, reached_end)
+            self.close_record(recorded, ending, outcome, detail, reached_end, so_far)
         );
         if let Some(report) = report {
             if !report.complete {
@@ -510,6 +553,50 @@ impl CommandRun {
         }
     }
 
+    /// cancelled-record-zero-counts: what a run that ended before its end
+    /// had done, from the same facts a finished run's account comes from:
+    /// the destination's own — the daemon's, said as the transfer ended
+    /// (`AccountSoFar`), or this end's events where this end wrote. A run
+    /// whose sending end sent nothing landed nothing. Anything else is not
+    /// known.
+    fn so_far(
+        &self,
+        result: &eyre::Result<ExitCode>,
+        closing: Option<&blit_core::run_log::ClosingLog>,
+    ) -> SoFar {
+        if let Some(said) = result
+            .as_ref()
+            .err()
+            .and_then(blit_core::transfers::failures::account_so_far)
+        {
+            return SoFar::Known(RunTotals {
+                files_copied: said.files_copied,
+                files_deleted: said.entries_deleted,
+                files_failed: said.files_failed,
+                bytes_copied: said.bytes_copied,
+                ..RunTotals::default()
+            });
+        }
+        let sends = self.inner.sends.load(Ordering::Relaxed);
+        let writes_here = self.inner.writes_here.load(Ordering::Relaxed);
+        let Some(tally) = closing.and_then(blit_core::run_log::ClosingLog::tally) else {
+            return SoFar::NotKnown;
+        };
+        if writes_here && !sends {
+            return SoFar::Known(RunTotals {
+                files_copied: tally.files_copied,
+                files_deleted: tally.files_deleted,
+                files_failed: tally.files_failed(),
+                bytes_copied: tally.bytes_copied,
+                ..RunTotals::default()
+            });
+        }
+        if sends && !writes_here && !tally.sent_any {
+            return SoFar::Known(RunTotals::default());
+        }
+        SoFar::NotKnown
+    }
+
     /// Finish the run's record, when one is kept, with how it ended.
     async fn close_record(
         &self,
@@ -518,11 +605,16 @@ impl CommandRun {
         outcome: Outcome,
         mut detail: Option<String>,
         reached_end: bool,
+        so_far: Option<SoFar>,
     ) {
         let Some(recorded) = recorded else {
             return;
         };
         let mut totals = lock(&self.inner.totals).take();
+        let counts_not_known = matches!(so_far, Some(SoFar::NotKnown));
+        if let Some(SoFar::Known(so_far)) = so_far {
+            totals.get_or_insert(so_far);
+        }
         // Review cr-jl2-1: a run that wrote nothing copied nothing.
         if let Some(said) = self.inner.disposition.nothing_written() {
             if let Some(totals) = totals.as_mut() {
@@ -550,6 +642,7 @@ impl CommandRun {
                 source_removed,
                 destination_nested,
                 reached_end,
+                counts_not_known,
             )
         })
         .await;
@@ -665,8 +758,10 @@ fn finish_record(
     source_removed: bool,
     destination_nested: Option<bool>,
     reached_end: bool,
+    counts_not_known: bool,
 ) {
     let record = &mut recorded.record;
+    record.counts_not_known = counts_not_known;
     record.ended_ms = Some(now_ms());
     // A run that went on on a daemon has not ended yet: its daemon says.
     record.reached_end = Some(reached_end && ending.is_none());
@@ -1048,6 +1143,7 @@ mod tests {
             false,
             None,
             true,
+            false,
         );
         let record = store.load(&run_id).unwrap().1;
         assert!(!record.failures_truncated);
@@ -1126,6 +1222,7 @@ mod tests {
             false,
             None,
             true,
+            false,
         );
         let record = store.load(&run_id).unwrap().1;
         assert_eq!(
@@ -1210,6 +1307,7 @@ mod tests {
                 false,
                 None,
                 true,
+                false,
             );
             let record = store.load(&run_id).unwrap().1;
             assert_eq!(

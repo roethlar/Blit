@@ -355,6 +355,52 @@ struct RunState {
     unlogged: bool,
     planned: Option<Arc<PlannedTotals>>,
     disposition: Disposition,
+    /// cancelled-record-zero-counts: what the run's events said it did.
+    tally: EventTally,
+    /// cancelled-record-zero-counts: each lane's shared totals with the end
+    /// it watches, for the bytes they moved.
+    lanes_moved: Vec<(Option<End>, Arc<PlannedTotals>)>,
+}
+
+/// cancelled-record-zero-counts: what one run did, as its log recorded it at
+/// the end that wrote (`End::Receiving`) — each file landed, failed or
+/// deleted — and the bytes its lanes reported moved there: the account of a
+/// run that ended before its summary. The end that only sent knows whether
+/// it sent anything, never what landed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventTally {
+    pub files_copied: u64,
+    pub bytes_copied: u64,
+    pub files_deleted: u64,
+    /// Each file that failed and was not written since, by its exact name
+    /// (manifest-key-display-text: two names of one text are two files).
+    failed: HashSet<crate::entry_name::EntryName>,
+    /// Anything was sent from the end that sends: a byte or a file.
+    pub sent_any: bool,
+}
+
+impl EventTally {
+    /// The files that failed and stay failed.
+    pub fn files_failed(&self) -> u64 {
+        self.failed.len() as u64
+    }
+
+    fn observe(&mut self, event: &ProgressEvent, end: End) {
+        use crate::entry_name::EntryName;
+        match (end, event) {
+            (End::Sending, ProgressEvent::FileComplete { .. }) => self.sent_any = true,
+            (End::Sending, _) => {}
+            (End::Receiving, ProgressEvent::FileComplete { path, raw }) => {
+                self.files_copied += 1;
+                self.failed.remove(&EntryName::of(path, raw.as_deref()));
+            }
+            (End::Receiving, ProgressEvent::FileFailed { path, raw, .. }) => {
+                self.failed.insert(EntryName::of(path, raw.as_deref()));
+            }
+            (End::Receiving, ProgressEvent::Deleted { .. }) => self.files_deleted += 1,
+            (End::Receiving, _) => {}
+        }
+    }
 }
 
 impl State {
@@ -578,6 +624,7 @@ impl RunLog {
         let run = state.number;
         let earlier = state.run.relay.as_ref().map(|relay| relay.drained.clone());
         let (drained, watched) = tokio::sync::watch::channel(None);
+        state.run.lanes_moved.push((end, Arc::clone(&planned)));
         state.run.planned = Some(planned);
         let task = tokio::spawn(async move {
             // One lane at a time, in order: an earlier pass's events land
@@ -700,7 +747,17 @@ impl RunLog {
                 }
                 _ => vec![],
             };
-            (active.sender.clone(), bodies)
+            // cancelled-record-zero-counts: and counted, at the end it is
+            // from — a run that writes nothing copies nothing.
+            let at = end.unwrap_or(match active.role {
+                Role::Source => End::Sending,
+                _ => End::Receiving,
+            });
+            let sender = active.sender.clone();
+            if disposition == Disposition::Written {
+                state.run.tally.observe(event, at);
+            }
+            (sender, bodies)
         };
         for body in bodies {
             sender.record_async(body).await;
@@ -854,8 +911,24 @@ impl RunLog {
             planned,
             disposition,
             unlogged,
+            mut tally,
+            lanes_moved,
             ..
         } = run;
+        // cancelled-record-zero-counts: the bytes written here, by every lane
+        // that watched the end that writes.
+        let receiving = |end: Option<End>| match end {
+            Some(end) => end == End::Receiving,
+            None => active.role != Role::Source,
+        };
+        tally.bytes_copied += lanes_moved
+            .iter()
+            .filter(|(end, _)| receiving(*end))
+            .map(|(_, planned)| planned.moved())
+            .sum::<u64>();
+        tally.sent_any |= lanes_moved
+            .iter()
+            .any(|(end, planned)| !receiving(*end) && planned.moved() > 0);
         let totals = totals.or(noted);
         let planned = planned.as_ref().map_or((0, 0), |planned| planned.get());
         // The open phase ends first: what the summary adds below was learned
@@ -1010,6 +1083,8 @@ impl RunLog {
             outcome,
             detail,
             run_id,
+            // Whole only where every event reached the log.
+            tally: (!relay_cut && !unlogged).then_some(tally),
             events_lost: if relay_cut {
                 Some(RELAY_CUT)
             } else if unlogged {
@@ -1049,6 +1124,9 @@ pub struct ClosingLog {
     outcome: Outcome,
     detail: Option<String>,
     run_id: String,
+    /// cancelled-record-zero-counts: what the run's events said it did —
+    /// `None` where events were lost.
+    tally: Option<EventTally>,
     /// cr-ecm41-1: the relay was cut at the close, so events are missing
     /// that the writer never had — and why (log-events-before-start: or
     /// they were handed over before the log was started).
@@ -1056,6 +1134,12 @@ pub struct ClosingLog {
 }
 
 impl ClosingLog {
+    /// cancelled-record-zero-counts: what the run's events said it did,
+    /// every one of them having reached the log; `None` where some did not.
+    pub fn tally(&self) -> Option<&EventTally> {
+        self.tally.as_ref()
+    }
+
     /// Record `run-end`, compress the log into place and prune its folder.
     /// `None` when the log had no place to be kept.
     pub async fn finish(self) -> Option<LogReport> {
@@ -1066,6 +1150,7 @@ impl ClosingLog {
             detail,
             run_id,
             events_lost,
+            ..
         } = self;
         let report = match tokio::task::spawn_blocking(move || writer.finish(outcome, detail)).await
         {
@@ -1211,6 +1296,75 @@ mod tests {
     /// Review cr-jl3afix1-1: two entries whose names collapse to one text
     /// are two files — the log names each failure by its own bytes, not
     /// by the first entry's that its text maps to.
+    /// cancelled-record-zero-counts: a run that ends before its summary has
+    /// the account its events give at the end that writes — each file
+    /// landed, deleted or failed (one that failed and then landed is not
+    /// failed), and the bytes moved there — and an end that only sends knows
+    /// only whether it sent anything.
+    #[tokio::test]
+    async fn a_closing_log_tallies_what_its_run_did() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = RunLog::new(
+            Some(LogPlace {
+                dir: dir.path().to_path_buf(),
+                participant: "m1".into(),
+                keep: DEFAULT_KEEP,
+                finished: None,
+            }),
+            "0123456789abcdef0123456789abcdef",
+        );
+        log.start(Role::Initiator, RunInfo::default(), None);
+        let written = crate::remote::transfer::RemoteTransferProgress::audit_only(
+            log.audit_lane_at(End::Receiving).expect("a lane"),
+        );
+        written.report_payload(0, 300);
+        written.report_file_complete("a").await;
+        written.report_file_failed("b", "denied".into()).await;
+        written.report_file_failed("c", "denied".into()).await;
+        written.report_file_complete("c").await;
+        // manifest-key-display-text: two names of one text are two files —
+        // one landing does not clear the other's failure.
+        written
+            .report_file_failed(
+                crate::entry_name::EntryName::owned("x\u{FFFD}".into(), Some(b"x\x80".to_vec())),
+                "denied".into(),
+            )
+            .await;
+        written
+            .report_file_complete(crate::entry_name::EntryName::owned(
+                "x\u{FFFD}".into(),
+                Some(b"x\x81".to_vec()),
+            ))
+            .await;
+        written.report_deleted("old".into(), None);
+        written.report_deleted("older".into(), None);
+        drop(written);
+        let sent = crate::remote::transfer::RemoteTransferProgress::audit_only(
+            log.audit_lane_at(End::Sending).expect("a lane"),
+        );
+        sent.report_file_complete("d").await;
+        drop(sent);
+        let closing = log
+            .prepare_close(Outcome::Failed, None, None)
+            .await
+            .expect("a log");
+        let tally = closing
+            .tally()
+            .expect("every event reached the log")
+            .clone();
+        assert_eq!(
+            (
+                tally.files_copied,
+                tally.files_deleted,
+                tally.files_failed(),
+                tally.bytes_copied,
+                tally.sent_any
+            ),
+            (3, 2, 2, 300, true)
+        );
+        closing.finish().await;
+    }
+
     #[tokio::test]
     async fn each_failure_is_logged_by_its_own_bytes() {
         use crate::job_log::{open_log, LogLine};

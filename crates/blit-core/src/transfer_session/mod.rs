@@ -735,6 +735,10 @@ pub struct SessionFault {
     /// `--retry`. Local evidence only: faults received from the peer
     /// (`from_wire`) carry `None`.
     pub io_kind: Option<std::io::ErrorKind>,
+    /// cancelled-record-zero-counts: what the DESTINATION had done when it
+    /// ended the session before its end (`SessionError.so_far`) — carried
+    /// on the wire, so the initiator's record keeps it.
+    pub so_far: Option<crate::generated::AccountSoFar>,
 }
 
 impl SessionFault {
@@ -747,6 +751,7 @@ impl SessionFault {
             peer_notified: false,
             relative_path: None,
             io_kind: None,
+            so_far: None,
         }
     }
 
@@ -836,6 +841,7 @@ impl SessionFault {
             // Peer-reported fault: no local I/O evidence (review
             // otp-10a F5 — io_kind is local-transport testimony only).
             io_kind: None,
+            so_far: err.so_far,
         }
     }
 
@@ -846,6 +852,7 @@ impl SessionFault {
             local_build_id: self.local_build_id.clone(),
             peer_build_id: self.peer_build_id.clone(),
             relative_path: self.relative_path.clone(),
+            so_far: self.so_far,
         }
     }
 }
@@ -988,12 +995,23 @@ fn complement(role: TransferRole) -> TransferRole {
 /// owner of the frame grammar. The build-id fields are left empty:
 /// they are only meaningful for `BUILD_MISMATCH`.
 pub fn session_error_frame(code: session_error::Code, message: impl Into<String>) -> TransferFrame {
+    session_error_frame_so_far(code, message, None)
+}
+
+/// [`session_error_frame`] from a DESTINATION that ends the session before
+/// its end, with what it had done so far (cancelled-record-zero-counts).
+pub fn session_error_frame_so_far(
+    code: session_error::Code,
+    message: impl Into<String>,
+    so_far: Option<crate::generated::AccountSoFar>,
+) -> TransferFrame {
     frame(Frame::Error(SessionError {
         code: code as i32,
         message: message.into(),
         local_build_id: String::new(),
         peer_build_id: String::new(),
         relative_path: None,
+        so_far,
     }))
 }
 
@@ -1316,6 +1334,7 @@ async fn exchange_hello(transport: &mut FrameTransport, hello: &HelloConfig) -> 
             peer_notified: false,
             relative_path: None,
             io_kind: None,
+            so_far: None,
         };
         return Err(notify_and_wrap(transport, fault).await);
     }
@@ -14480,6 +14499,7 @@ mod tests {
             peer_notified: true,
             relative_path: None,
             io_kind: None,
+            so_far: None,
         }))
         .expect("send fault");
 
@@ -14520,6 +14540,7 @@ mod tests {
             peer_notified: true,
             relative_path: None,
             io_kind: None,
+            so_far: None,
         }))
         .expect("send fault");
 
@@ -14803,6 +14824,7 @@ mod tests {
             peer_notified: false,
             relative_path: None,
             io_kind: None,
+            so_far: None,
         };
         let wire = fault.to_wire();
         let back = SessionFault::from_wire(wire);
