@@ -6434,6 +6434,11 @@ async fn destination_session_inner(
             crate::fs_enum::FileFilter::default()
         };
     let mut source_files: HashSet<String> = HashSet::new();
+    // tf-5e-mirror-one-file: the source is one entry and no directory — its
+    // manifest names its own root (the empty name) as a file. The
+    // destination's root is then that one entry: nothing lies below it for a
+    // mirror to remove, and its delete pass is not run.
+    let mut source_is_one_entry = false;
     // Contract 8 (cr-g3fix6-2): every entry the source's walk pruned because
     // an exclude named it, as the source spells it, for the deletion scope.
     let mut pruned_paths: Vec<String> = Vec::new();
@@ -6803,8 +6808,14 @@ async fn destination_session_inner(
                     return Err(violation_for(&header.relative_path, breach));
                 }
                 let a_link = crate::entry_kind::is_link(&header);
-                if !(a_directory && header.relative_path.is_empty() && header.raw_relative_path.is_none()) {
+                let the_root = header.relative_path.is_empty() && header.raw_relative_path.is_none();
+                if !(a_directory && the_root) {
                     named_beyond_root = true;
+                }
+                // tf-5e-mirror-one-file: by the entry's kind, never its name's
+                // shape.
+                if the_root && crate::entry_kind::has_payload(&header) {
+                    source_is_one_entry = true;
                 }
                 // otp-6b: retain the full source path set for the mirror
                 // diff (the need list keeps only files needing transfer).
@@ -7737,7 +7748,18 @@ async fn destination_session_inner(
                 // complete source manifest (incomplete scans already refused
                 // above), and a write-failed file is IN that manifest, so it
                 // is never classified extraneous.
-                let entries_deleted: u64 = if mirror_enabled && !deletions_withheld {
+                //
+                // tf-5e-mirror-one-file: a source that is one file has a
+                // destination that is one file: nothing lies below it, and
+                // the pass is not run. Run where nothing stood at the file's
+                // name when the run began, it took the file just made for the
+                // directory to plan beneath and refused it (`Not a
+                // directory`): the file copied, and the run ended INTERNAL,
+                // exit 1, on every route.
+                let entries_deleted: u64 = if mirror_enabled
+                    && !deletions_withheld
+                    && !source_is_one_entry
+                {
                     let dst = dst_root.to_path_buf();
                     let canonical = canonical_dst_root.clone();
                     let files = std::mem::take(&mut source_files);

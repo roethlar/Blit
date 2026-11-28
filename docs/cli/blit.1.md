@@ -704,6 +704,9 @@ could not, and exits 2. It never deletes a file that was not sent because
 of a failure, nor a directory that holds one; and when more files failed
 than the run can name, it deletes nothing.
 
+A SOURCE that is one file has nothing below it: `mirror` copies that one
+file and removes nothing.
+
 ## HOW A FILE IS JUDGED UP TO DATE
 A source file is sent when the destination has no file of its name. When
 it has one, the default is:

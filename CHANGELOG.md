@@ -828,6 +828,11 @@ with exit status 2.
 
 ### Fixes
 
+- `mirror` of one file to a name where nothing stood — `blit mirror a.txt
+  dst/`, or `dst/new` — copied the file and then ended `INTERNAL`, exit 1,
+  on every route (`mirror delete failed: … Not a directory`). A source that
+  is one file has nothing below it at the destination: `mirror` removes
+  nothing for it, and the run ends well.
 - A first copy of many small files takes about a quarter less time on
   Linux and macOS, on every route (500,000 files: 7.2 s to 5.3 s between
   two local folders, 7.9 s to 5.8 s pushed): each small file's place is
