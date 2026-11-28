@@ -740,6 +740,9 @@ it.
   once, as not carried — it was reported as a file "missing at retry", and
   retried; and a file that failed and became one before its retry is not
   carried, no longer "missing".
+- A destination whose directory cannot be made is said as such — `the
+  destination's directory … cannot be made: Not a directory` — where it was
+  `session INTERNAL: writing payload: creating directory …`.
 - **Both ends must be this build or later.** The wire contract is 40 and
   the daemon-to-daemon request is version 20: an older or newer peer is
   refused before anything changes.
@@ -752,7 +755,10 @@ it.
   `TransferRecord`, `LocalMirrorSummary`, `RunTotals`, `RunRecord` and
   `job_log::Summary`; `ProgressEvent::NotCarried` and
   `EventBody::NotCarried` (variants of public enums);
-  `SourceScan::passing_over` and `take_passed_over`.
+  `SourceScan::passing_over` and `take_passed_over`;
+  `job_log::Outcome::of_an_ended_run`, `RunLog::noted_not_carried`,
+  `faulted_path::DestinationNotMade`, the session code
+  `DESTINATION_NOT_MADE`, `TransferComplete.not_carried`.
 
 ### Fixes
 

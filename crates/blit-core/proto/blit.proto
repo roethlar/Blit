@@ -2062,6 +2062,13 @@ message SessionError {
     // session never silently degrades a content-compare request to a
     // weaker mode (contract v3).
     CHECKSUM_DISABLED = 10;
+    // Contract 40 (TREE_FIDELITY slice 4, mend 4): a directory the
+    // DESTINATION must make to write into — its own root, or one on the
+    // way to it — cannot be made (a file stands on the way, the place is not
+    // writable). `message` says which and why, for people; the code is
+    // what a program reads. It was INTERNAL, said "writing payload: creating
+    // directory …".
+    DESTINATION_NOT_MADE = 11;
   }
   Code code = 1;
   string message = 2;

@@ -379,7 +379,10 @@ use transport::{FrameRx, FrameTransport, FrameTx};
 /// directory on the way to it — nor removes a directory the source has for
 /// being empty. A peer of contract 39 would read none of the names and, as
 /// a mirror's destination, delete what they protect, so the two are
-/// refused each other before anything is written.
+/// refused each other before anything is written. Within it: a daemon's
+/// `TransferComplete` says what its job did not carry (`not_carried`, 7),
+/// and a directory the destination cannot make ends the session as
+/// `DESTINATION_NOT_MADE` (11), said as which and why — it was INTERNAL.
 pub const CONTRACT_VERSION: u32 = 40;
 
 /// cr-g3fix6-2: ceiling on one `ManifestPruned` frame's encoded paths. The
@@ -927,7 +930,12 @@ impl SessionFault {
 
 impl fmt::Display for SessionFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "session {}: {}", self.code.as_str_name(), self.message)
+        match self.code {
+            // Mend 4: what happened at the destination, in its own words —
+            // the code is for a program, and is no word for people.
+            session_error::Code::DestinationNotMade => f.write_str(&self.message),
+            code => write!(f, "session {}: {}", code.as_str_name(), self.message),
+        }
     }
 }
 
@@ -997,9 +1005,22 @@ fn fault_from_report(report: eyre::Report) -> SessionFault {
     match report.downcast::<SessionFault>() {
         Ok(fault) => fault,
         Err(other) => {
+            // TREE_FIDELITY slice 4, mend 4: a directory the destination
+            // could not make is said as what happened — which one, and why
+            // — by its type, never as an internal error with the writer's
+            // words around it ("writing payload: creating directory …").
+            let fault = match other
+                .downcast_ref::<crate::remote::transfer::faulted_path::DestinationNotMade>()
+            {
+                Some(not_made) => SessionFault::new(
+                    session_error::Code::DestinationNotMade,
+                    format!("{not_made}: {}", not_made.error),
+                ),
+                None => SessionFault::internal(format!("{other:#}")),
+            };
             // review otp-10a F5: stringifying the chain would strip the
             // io::ErrorKind the retry classifier keys on — carry it.
-            let fault = SessionFault::internal(format!("{other:#}")).with_io_kind_from(&other);
+            let fault = fault.with_io_kind_from(&other);
             match other.downcast_ref::<FaultedPath>() {
                 Some(FaultedPath(path)) => fault.with_path(path.clone()),
                 None => fault,

@@ -2092,7 +2092,12 @@ impl FsTransferSink {
         })
         .await
         .map_err(|joined| eyre::eyre!("creating directory {}: {joined}", parent.display()))?
-        .with_context(|| format!("creating directory {}", parent.display()))
+        // Mend 4: said as what happened, by its type.
+        .map_err(|error| {
+            eyre::Report::new(
+                crate::remote::transfer::faulted_path::DestinationNotMade::new(parent, error),
+            )
+        })
     }
 
     fn parent_readiness(&self, parent: &Path) -> Arc<tokio::sync::OnceCell<()>> {
@@ -5333,8 +5338,12 @@ fn copy_resolved_file_payload(
     run_after_source_open_hook(src);
 
     if let Some(parent) = dst.parent() {
-        crate::copy::create_dirs_within(parent, within)
-            .with_context(|| format!("creating directory {}", parent.display()))?;
+        // Mend 4: said as what happened, by its type.
+        crate::copy::create_dirs_within(parent, within).map_err(|error| {
+            eyre::Report::new(
+                crate::remote::transfer::faulted_path::DestinationNotMade::new(parent, error),
+            )
+        })?;
     }
 
     crate::windows_metadata::validate_payload(header.windows_metadata.as_ref())
@@ -5904,8 +5913,14 @@ fn write_tar_shard_payload(
                 let total_started = std::time::Instant::now();
                 let mkdir_started = std::time::Instant::now();
                 if let Some(parent) = f.dest_path.parent() {
-                    crate::copy::create_dirs_within(parent, within)
-                        .with_context(|| format!("create dir {}", parent.display()))?;
+                    // Mend 4: said as what happened, by its type.
+                    crate::copy::create_dirs_within(parent, within).map_err(|error| {
+                        eyre::Report::new(
+                            crate::remote::transfer::faulted_path::DestinationNotMade::new(
+                                parent, error,
+                            ),
+                        )
+                    })?;
                 }
                 let mkdir = mkdir_started.elapsed();
 
@@ -5996,8 +6011,12 @@ fn write_shard_member(
     // place of empty is made, as under `--ignore-existing`.
     let new_only = new_only || claim.must_make();
     if let Some(parent) = file.dest_path.parent() {
-        crate::copy::create_dirs_within(parent, within)
-            .with_context(|| format!("create dir {}", parent.display()))?;
+        // Mend 4: said as what happened, by its type.
+        crate::copy::create_dirs_within(parent, within).map_err(|error| {
+            eyre::Report::new(
+                crate::remote::transfer::faulted_path::DestinationNotMade::new(parent, error),
+            )
+        })?;
     }
     prepare_to_write(&file.dest_path, file.windows_metadata.as_ref(), new_only)?;
     // cr-ecm14-2: a run that keeps what exists creates, or fails — and a

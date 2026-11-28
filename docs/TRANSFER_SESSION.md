@@ -859,7 +859,10 @@ ends a session is a defect.
   `BUILD_MISMATCH`, `MODULE_UNKNOWN`, `READ_ONLY`,
   `DELEGATION_REFUSED`, `SCAN_INCOMPLETE`, `PROTOCOL_VIOLATION`,
   `DATA_PLANE_FAILED`, `CANCELLED`, `INTERNAL`, `CHECKSUM_DISABLED`
-  (contract v3, below). An end that refuses
+  (contract v3, below), `DESTINATION_NOT_MADE` (contract v40: a directory
+  the DESTINATION must make to write into — its root, or one on the way to
+  it — cannot be made; `message` says which and why, for people, and is
+  said alone, with no code before it). An end that refuses
   or aborts says why before closing; operators never diagnose from a
   bare stream reset. Since contract v2 (otp-7b-2, the D-2026-07-09-1
   Q2 rider) the frame also carries `optional relative_path` — the

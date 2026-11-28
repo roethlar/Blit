@@ -801,7 +801,11 @@ Between two local paths, to a daemon and from one:
   (`Directories made: N`; `directories_made` with `--json`) — the missing
   directories above the destination among them, on every route — a dry
   run how many it would make, and `blit jobs` shows it for a run that made
-  any. A
+  any. A destination whose directory cannot be made — a file stands on
+  the way, or the place is not writable — ends the run, exit 1, and is
+  said as such: `the destination's directory dst/afile/sub cannot be made:
+  Not a directory`, on every route; where one directory below it cannot
+  be made, the files in it fail alone, in the same words. A
   source that is an empty directory makes its destination, and the
   summary says the source is empty.
 - A directory where the destination has a file, or a file where it has a
