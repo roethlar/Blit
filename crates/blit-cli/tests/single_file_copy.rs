@@ -384,3 +384,151 @@ fn a_file_copied_under_another_name_checks_under_the_sources() {
     let (code, said) = run("check", &["--checksum", "--exclude", "*.txt"], &src, &dst);
     assert_eq!(code, Some(0), "left out, as a copy leaves it out\n{said}");
 }
+
+/// check-file-dir-empty-name: `check FILE DIR` compares the file with the
+/// file of its name in DIR — where `copy FILE DIR` puts it, with a slash
+/// after DIR or none — and every list names it; `check FILE FILE` names
+/// the file it compared; `check DIR FILE`, which no copy makes, is refused
+/// before anything is compared, saying what to give. `check FILE DIR` read
+/// DIR as a tree and listed the file as missing under no name (`+ ` and
+/// nothing after it, `"missing_on_dest": [""]`), and a difference between
+/// two files was `*  (size …)`.
+#[test]
+fn check_names_the_file_it_compares_and_refuses_a_directory_against_a_file() {
+    let run = |args: &[&std::ffi::OsStr]| {
+        let mut cmd = cli_command();
+        cmd.args(args).stdin(std::process::Stdio::null());
+        run_with_timeout(cmd, Duration::from_secs(30))
+    };
+    let said = |output: &std::process::Output| {
+        format!(
+            "status {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    // (exit status, matching, differing as path and reason, missing on the
+    // source, missing on the destination) of `check --json SRC DST`.
+    let checked = |src: &std::ffi::OsStr, dst: &std::ffi::OsStr| {
+        let output = run(&["check".as_ref(), "--json".as_ref(), src, dst]);
+        let summary: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|err| panic!("no JSON ({err}): {}", said(&output)));
+        let texts = |key: &str| -> Vec<String> {
+            summary[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|text| text.as_str().unwrap().to_string())
+                .collect()
+        };
+        let differing: Vec<(String, String)> = summary["differing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["path"].as_str().unwrap().to_string(),
+                    entry["reason"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary["errors"],
+            serde_json::json!([]),
+            "{}",
+            said(&output)
+        );
+        (
+            output.status.code(),
+            summary["matching"].as_u64().unwrap(),
+            differing,
+            texts("missing_on_src"),
+            texts("missing_on_dest"),
+        )
+    };
+    let text_of = |src: &std::ffi::OsStr, dst: &std::ffi::OsStr| {
+        let output = run(&["check".as_ref(), src, dst]);
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("Report.txt");
+    let out = tmp.path().join("out");
+    fs::write(&src, "what the report says").unwrap();
+    fs::create_dir_all(&out).unwrap();
+    fs::write(out.join("unrelated.txt"), "not the copy's").unwrap();
+    let copied = run(&["copy".as_ref(), src.as_os_str(), out.as_os_str()]);
+    assert_eq!(copied.status.code(), Some(0), "{}", said(&copied));
+    let slashed = std::ffi::OsString::from(format!("{}/", out.display()));
+    let (src, copy) = (src.as_os_str(), out.join("Report.txt"));
+    let none = Vec::<String>::new;
+    let named = |reason: &str| vec![("Report.txt".to_string(), reason.to_string())];
+
+    // The copy, with a slash after the directory and without: the one file
+    // matches, and what else the directory holds is not asked about.
+    for dir in [slashed.as_os_str(), out.as_os_str()] {
+        assert_eq!(
+            checked(src, dir),
+            (Some(0), 1, vec![], none(), none()),
+            "{dir:?}"
+        );
+        assert!(text_of(src, dir).contains("1 files match"), "{dir:?}");
+    }
+    // Another copy there: a difference, by the file's name.
+    fs::write(&copy, "what the report said before!").unwrap();
+    let size = "size (20 B vs 28 B)";
+    assert_eq!(
+        checked(src, &slashed),
+        (Some(1), 0, named(size), none(), none())
+    );
+    assert!(
+        text_of(src, &slashed).contains(&format!("  * Report.txt ({size})")),
+        "{}",
+        text_of(src, &slashed)
+    );
+    // Two files: the difference by the source's name, whatever the other
+    // is called.
+    let saved = tmp.path().join("Saved.bin");
+    fs::write(&saved, "what the report said before!").unwrap();
+    assert_eq!(
+        checked(src, saved.as_os_str()),
+        (Some(1), 0, named(size), none(), none())
+    );
+    // Not there: missing on the destination, by its name.
+    fs::remove_file(&copy).unwrap();
+    assert_eq!(
+        checked(src, &slashed),
+        (Some(1), 0, vec![], none(), vec!["Report.txt".to_string()])
+    );
+    assert!(
+        text_of(src, &slashed).contains("  + Report.txt"),
+        "{}",
+        text_of(src, &slashed)
+    );
+    // A directory of its name there: a file where the destination has a
+    // directory.
+    fs::create_dir_all(copy.join("inside")).unwrap();
+    fs::write(copy.join("inside/x"), "x").unwrap();
+    assert_eq!(
+        checked(src, &slashed),
+        (Some(1), 0, named("type mismatch"), none(), none())
+    );
+    // A directory against a file: refused, nothing compared, and the words
+    // say what to give.
+    for json in [false, true] {
+        let mut args = vec!["check".as_ref()];
+        if json {
+            args.push("--json".as_ref());
+        }
+        args.extend([slashed.as_os_str(), saved.as_os_str()]);
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(1), "{}", said(&output));
+        assert!(output.stdout.is_empty(), "{}", said(&output));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("is a directory and the destination")
+                && String::from_utf8_lossy(&output.stderr).contains("give a directory"),
+            "{}",
+            said(&output)
+        );
+    }
+}

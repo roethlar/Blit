@@ -26,11 +26,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::checksum::{hash_file, ChecksumType};
-use crate::enumeration::{EntryKind, EnumeratedEntry, FileEnumerator, SuppressedScanError};
+use crate::enumeration::{
+    EntryKind, EnumeratedEntry, EnumerationOutcome, FileEnumerator, SuppressedScanError,
+};
 use crate::fs_enum::FileFilter;
 use crate::manifest::{compare_file, needs_checksums, CompareMode, FileFacts, FileStatus};
 use crate::remote::transfer::source::Unreadable;
-use eyre::{Context, Result};
+use eyre::{bail, Context, Result};
 use serde::Serialize;
 
 use crate::display::format_bytes;
@@ -115,6 +117,11 @@ impl Unread {
 /// Compare two local trees with the supplied filter. Synchronous;
 /// callers that want to keep the async runtime free should drop
 /// this on `spawn_blocking` (the CLI does).
+///
+/// A source that is one file is one entry, by its name: compared with the
+/// destination when that is a file, and with the file of its name in it
+/// when it is a directory. A source that is a directory and a destination
+/// that is not is refused (check-file-dir-empty-name).
 pub fn compare_trees(
     src_root: &Path,
     dst_root: &Path,
@@ -122,14 +129,6 @@ pub fn compare_trees(
     one_way: bool,
     filter: FileFilter,
 ) -> Result<CheckResult> {
-    let enumerator = FileEnumerator::new(filter);
-
-    // check-unread-dir-silent: each walk as a transfer's scan walks, and
-    // what it could not read kept — it was dropped, and `check` vouched for
-    // a directory it had never read.
-    let (src_entries, src_outcome) = enumerator
-        .enumerate_local_capturing(src_root)
-        .with_context(|| format!("enumerate source {}", src_root.display()))?;
     // cr-ecm10-4: a source that is ONE FILE is one entry, named by the
     // source's name whatever the destination file is called — as the
     // copy that made the destination named it. Each side was asked about
@@ -141,11 +140,71 @@ pub fn compare_trees(
         .is_file()
         .then(|| src_root.file_name().map(std::ffi::OsString::from))
         .flatten();
-    let (dst_entries, dst_outcome) = enumerator
-        .answering_to(source_name)
-        .enumerate_local_capturing(dst_root)
-        .with_context(|| format!("enumerate destination {}", dst_root.display()))?;
-    let unread_on = |outcome: &crate::enumeration::EnumerationOutcome, side| -> Vec<Unread> {
+    // check-file-dir-empty-name: a directory is compared with a directory
+    // only — no copy puts one where a file is — and is refused before
+    // anything is read. It was compared with the file as with a tree whose
+    // one entry had no name: missing on the source, `- ` and nothing after.
+    if src_root.is_dir() && !dst_root.is_dir() {
+        bail!(
+            "the source {} is a directory and the destination {} is not: \
+             give a directory to compare it with",
+            src_root.display(),
+            dst_root.display()
+        );
+    }
+    // check-file-dir-empty-name: a file compared with a directory is
+    // compared with the file of its name in it, where `blit copy FILE DIR`
+    // puts it, with a slash after DIR or none. The directory was read as a
+    // tree, and the file listed as missing in it under no name.
+    let in_directory;
+    let dst_root = match &source_name {
+        Some(name) if dst_root.is_dir() => {
+            in_directory = dst_root.join(name);
+            in_directory.as_path()
+        }
+        _ => dst_root,
+    };
+    // The one entry of a file source is shown by the source's name: its
+    // path below the root is empty.
+    let shown = |rel: &Path| -> String {
+        match &source_name {
+            Some(name) if rel.as_os_str().is_empty() => name.to_string_lossy().into_owned(),
+            _ => rel.to_string_lossy().into_owned(),
+        }
+    };
+
+    let enumerator = FileEnumerator::new(filter);
+
+    // check-unread-dir-silent: each walk as a transfer's scan walks, and
+    // what it could not read kept — it was dropped, and `check` vouched for
+    // a directory it had never read.
+    let (src_entries, src_outcome) = enumerator
+        .enumerate_local_capturing(src_root)
+        .with_context(|| format!("enumerate source {}", src_root.display()))?;
+    let looked_at = source_name.as_ref().map(|_| std::fs::metadata(dst_root));
+    let (dst_entries, dst_outcome) = match looked_at {
+        // check-file-dir-empty-name: nothing of the file's name where it
+        // is looked for — the file is missing on the destination.
+        Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            (Vec::new(), EnumerationOutcome::default())
+        }
+        // A directory of the file's name: a file where the destination has
+        // a directory, as in a tree.
+        Some(Ok(found)) if found.is_dir() => (
+            vec![EnumeratedEntry {
+                absolute_path: dst_root.to_path_buf(),
+                relative_path: PathBuf::new(),
+                metadata: found,
+                kind: EntryKind::Directory,
+            }],
+            EnumerationOutcome::default(),
+        ),
+        _ => enumerator
+            .answering_to(source_name.clone())
+            .enumerate_local_capturing(dst_root)
+            .with_context(|| format!("enumerate destination {}", dst_root.display()))?,
+    };
+    let unread_on = |outcome: &EnumerationOutcome, side| -> Vec<Unread> {
         outcome
             .suppressed_errors
             .iter()
@@ -196,9 +255,7 @@ pub fn compare_trees(
                     }
                 }
                 if !hidden {
-                    result
-                        .missing_on_dest
-                        .push(rel.to_string_lossy().into_owned());
+                    result.missing_on_dest.push(shown(rel));
                 }
             }
             Some(dst_entry) => {
@@ -206,7 +263,7 @@ pub fn compare_trees(
                     EntryKind::File { size } => size,
                     _ => {
                         result.differing.push(DiffEntry {
-                            path: rel.to_string_lossy().into_owned(),
+                            path: shown(rel),
                             reason: "type mismatch".into(),
                             src_size,
                             dst_size: 0,
@@ -217,7 +274,7 @@ pub fn compare_trees(
 
                 if src_size != dst_size {
                     result.differing.push(DiffEntry {
-                        path: rel.to_string_lossy().into_owned(),
+                        path: shown(rel),
                         reason: format!(
                             "size ({} vs {})",
                             format_bytes(src_size),
@@ -247,7 +304,7 @@ pub fn compare_trees(
                 let (src_hash, dst_hash) = match hashes {
                     Ok(hashes) => hashes,
                     Err(e) => {
-                        compare_errors.push((rel.to_string_lossy().into_owned(), format!("{e:#}")));
+                        compare_errors.push((shown(rel), format!("{e:#}")));
                         continue;
                     }
                 };
@@ -262,15 +319,14 @@ pub fn compare_trees(
                 ) {
                     Ok(FileStatus::Unchanged) => result.matching += 1,
                     Ok(_) => result.differing.push(DiffEntry {
-                        path: rel.to_string_lossy().into_owned(),
+                        path: shown(rel),
                         reason: reason.into(),
                         src_size,
                         dst_size,
                     }),
-                    Err(uncomparable) => compare_errors.push((
-                        rel.to_string_lossy().into_owned(),
-                        uncomparable.reason().to_string(),
-                    )),
+                    Err(uncomparable) => {
+                        compare_errors.push((shown(rel), uncomparable.reason().to_string()))
+                    }
                 }
             }
         }
@@ -285,9 +341,7 @@ pub fn compare_trees(
             // check-unread-dir-silent: nor is a file missing on a source
             // that could not be read where it would be.
             if !src_map.contains_key(rel) && !src_unread.iter().any(|unread| unread.hides(rel)) {
-                result
-                    .missing_on_src
-                    .push(rel.to_string_lossy().into_owned());
+                result.missing_on_src.push(shown(rel));
             }
         }
     }

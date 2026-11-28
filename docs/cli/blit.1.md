@@ -47,7 +47,8 @@ the destination daemon fetches the files from the source daemon itself.
 - `mirror` does what `copy` does, then deletes what the destination holds
   and the source does not. See FILTERS for what is in reach of the deletion.
 - `move` does what `copy` does, then removes from SOURCE what it carried.
-- `check` compares two trees on this machine and changes nothing.
+- `check` compares two trees, or a file and its copy, on this machine and
+  changes nothing.
 - `scan`, `list-modules`, `ls`, `du`, `df`, `rm` and `find` work on daemons
   and the files they hold.
 - `jobs` lists, shows, keeps and runs again the transfers made here and on
@@ -154,7 +155,11 @@ on `copy` or `move`.
 ### check
 `blit check [OPTIONS] SOURCE DESTINATION`
 
-Compares two directory trees on this machine; a daemon path is not taken.
+Compares two directory trees on this machine, or a file with a file or with
+the directory it was copied into; a daemon path is not taken. A file given
+with a directory is compared with the file of its name in it — where `copy`
+puts it — with a `/` after the directory or none. A directory given with a
+file is refused.
 Nothing is changed and nothing is sent. It looks at regular files only:
 symbolic links, special files and empty directories are passed over, so two
 trees that differ only in those are reported the same. A file at a path
@@ -873,8 +878,8 @@ otherwise — a file did not land, and then nothing is removed from the
 source; or something the move does not carry, or that changed after it was
 read, was left there and is named; `130` as above.
 
-`check`: `0` the trees match; `1` differences were found, or a path does
-not exist; `2` something could not be compared — a file, or a directory or
+`check`: `0` the trees match; `1` differences were found, a path does not
+exist, or a directory was given with a file; `2` something could not be compared — a file, or a directory or
 an entry that could not be read on either side.
 
 `ls`: `0`; `1` an entry could not be read; `2` the path itself could not be

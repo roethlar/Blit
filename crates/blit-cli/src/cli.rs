@@ -1000,9 +1000,9 @@ pub struct ProfileArgs {
 #[derive(Args, Clone, Debug)]
 #[command(after_long_help = format!("{CHECK_SEMANTICS_HELP}\n\n{PATTERN_HELP}"))]
 pub struct CheckArgs {
-    /// Source tree to compare from
+    /// Source tree, or one file, to compare from
     pub source: String,
-    /// Destination tree to compare against
+    /// Destination tree to compare against; for a file, the file or the directory it was copied into
     pub destination: String,
     /// Compare by Blake3 hash instead of size+mtime (slower, more accurate)
     #[arg(long, short = 'c')]

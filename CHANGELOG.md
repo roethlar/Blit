@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- `blit check FILE DIRECTORY` listed a difference with no name. A file given
+  with a directory is compared with the file of its name in it, as `copy`
+  would have put it; a directory given with a file is refused.
 - **`blit check` reported "no differences found", exit 0, for a directory
   it could not read on either side**, and listed the files under one it
   could not read on one side as missing there. What it cannot read is now
