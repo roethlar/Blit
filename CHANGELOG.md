@@ -706,6 +706,14 @@ called two trees that differed in them the same.
 
 ### Fixes
 
+- Through a daemon, the destination checked that each entry's place lies
+  inside it by a walk of its own from the filesystem's root — for every
+  file, and since directories are carried for every directory. It is
+  proven once for a tree and each part of an entry's way is still looked
+  at: a push or pull of many small files takes a quarter to a third less
+  time, and a tree of many directories is no slower than before they
+  were carried (measured on Linux). On Windows the check is renewed at
+  each directory, as before.
 - A transfer whose sending side failed — a file it could not read, a
   connection given up — could end with `data-plane send pipeline handle
   missing after payload queue closed` in place of what had failed, and

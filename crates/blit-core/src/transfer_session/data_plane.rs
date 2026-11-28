@@ -4370,6 +4370,7 @@ mod tests {
             retry_places: None,
             refused: StdMutex::new(Vec::new()),
             folds: None,
+            containment: Default::default(),
         });
         let dir_stats = Arc::default();
         let sink = NullSink::new();

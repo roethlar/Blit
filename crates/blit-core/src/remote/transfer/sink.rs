@@ -1346,6 +1346,18 @@ pub(crate) fn a_link_put_in_place_before_the_writer_checks(
     Cleared(at)
 }
 
+/// diff-resolve-uncached: the containment cache a sink's checks resolve
+/// through, told at the sink's making whether its writes are beneath a root
+/// it holds — the anchored proofs, held for the session — or not (Windows;
+/// a root that holds no directory): sf-3d's, of one parent each.
+fn containment_for(within: Option<&crate::copy::Within>) -> crate::path_safety::ContainedPathCache {
+    if within.is_some_and(crate::copy::Within::holds_a_directory) {
+        crate::path_safety::ContainedPathCache::beneath_a_held_root()
+    } else {
+        crate::path_safety::ContainedPathCache::new()
+    }
+}
+
 /// Classify one file's write error: a recorded [`FileFailure`] the
 /// caller reports while continuing with the next file, or the same error
 /// back when the destination root itself, or the volume under it, is the
@@ -1622,6 +1634,14 @@ pub trait TransferSink: Send + Sync {
         0
     }
 
+    /// diff-resolve-uncached: the containment cache this sink's writers
+    /// resolve through, for the session's comparison to resolve through
+    /// the same — one belief about the destination, proven once. `None`
+    /// for a sink that holds no filesystem.
+    fn containment(&self) -> Option<Arc<crate::path_safety::ContainedPathCache>> {
+        None
+    }
+
     /// Signal that all payloads have been sent. Flushes buffers, sends terminators, etc.
     /// Default implementation is a no-op.
     async fn finish(&self) -> Result<()> {
@@ -1791,8 +1811,9 @@ pub struct FsTransferSink {
     /// sf-3a measured 27–35 failed `readlink` calls per received file.
     /// The cache re-proves the no-follow shape of the path below the root
     /// for every file and refuses reuse the moment it changes, so escapes
-    /// are refused exactly as before.
-    containment: crate::path_safety::ContainedPathCache,
+    /// are refused exactly as before. diff-resolve-uncached: shared with
+    /// the session's comparison ([`TransferSink::containment`]).
+    containment: Arc<crate::path_safety::ContainedPathCache>,
     /// Test-only proxy for the parent-directory syscall cost. Incremented
     /// immediately before each `create_dir_all` attempt so the sf-3b guard
     /// can pin one readiness check per shared parent without depending on
@@ -1839,6 +1860,7 @@ impl FsTransferSink {
             });
         let source = (!src_root.as_os_str().is_empty())
             .then(|| Arc::new(crate::rooted::SourceRoot::hold(&src_root)));
+        let containment = Arc::new(containment_for(within.as_deref()));
         Self {
             src_root,
             dst_root,
@@ -1855,7 +1877,7 @@ impl FsTransferSink {
             resume_files: std::sync::Mutex::new(std::collections::HashMap::new()),
             resume_written: std::sync::Mutex::new(std::collections::HashSet::new()),
             ready_parents: std::sync::Mutex::new(std::collections::HashMap::new()),
-            containment: crate::path_safety::ContainedPathCache::new(),
+            containment,
             #[cfg(test)]
             parent_create_attempts: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -1882,7 +1904,27 @@ impl FsTransferSink {
     /// root.
     pub(crate) fn with_held_root(mut self, within: Arc<crate::copy::Within>) -> Self {
         self.canonical_dst_root = Some(within.path().to_path_buf());
+        // diff-resolve-uncached: what its checks may believe turns on what
+        // this root holds.
+        self.containment = Arc::new(containment_for(Some(&within)));
         self.within = Some(within);
+        self
+    }
+
+    /// Test seam (diff-resolve-uncached): this sink with nothing held — its
+    /// writes by their paths and its checks sf-3d's, as off Unix.
+    #[cfg(all(test, unix))]
+    pub(crate) fn with_nothing_held(mut self) -> Self {
+        let within = crate::path_safety::canonical_ancestor_and_tail(&self.dst_root)
+            .ok()
+            .map(|(canonical, tail)| {
+                Arc::new(
+                    crate::copy::Within::unheld(canonical)
+                        .named(self.dst_root.clone(), tail.iter().collect::<PathBuf>()),
+                )
+            });
+        self.containment = Arc::new(containment_for(within.as_deref()));
+        self.within = within;
         self
     }
 
@@ -2339,6 +2381,10 @@ impl TransferSink for FsTransferSink {
             }
         }
         Ok(outcome)
+    }
+
+    fn containment(&self) -> Option<Arc<crate::path_safety::ContainedPathCache>> {
+        Some(Arc::clone(&self.containment))
     }
 
     fn directories_made(&self) -> u64 {
@@ -7349,49 +7395,141 @@ mod tests {
         }
     }
 
-    /// A cached parent verdict is a cache, not authority over later
-    /// filesystem state. A parent that disappears and comes back is a
-    /// different directory: the cached generation is evicted and the walk
-    /// re-runs before the next file is admitted.
+    /// A cached verdict is a cache, not authority over later filesystem
+    /// state. A parent that disappears and comes back is a different
+    /// directory. Where nothing is held (sf-3d), the cached generation is
+    /// evicted and the walk re-runs before the next file is admitted. Where
+    /// the root is held (diff-resolve-uncached), no part below the root is
+    /// believed from before at all: each is looked at again for each file,
+    /// the one proof is the root's, and the file after it is judged by what
+    /// stands now, with no walk again. Each in its mode — on Windows a sink
+    /// holds nothing.
     #[tokio::test]
     async fn fs_sink_recanonicalizes_a_parent_recreated_mid_session() {
-        let tmp = tempdir().unwrap();
-        let dst = tmp.path().join("dst");
-        std::fs::create_dir_all(dst.join("shared")).unwrap();
-        let sink = FsTransferSink::new(
-            tmp.path().join("src"),
-            dst.clone(),
-            FsSinkConfig {
-                preserve_times: false,
-                dry_run: false,
-                checksum: None,
-                resume: false,
-                compare_mode: ComparisonMode::SizeMtime,
-                ignore_existing: false,
-                claims: None,
-            },
-        );
+        let modes: &[bool] = if cfg!(unix) { &[true, false] } else { &[false] };
+        for &held in modes {
+            let tmp = tempdir().unwrap();
+            let dst = tmp.path().join("dst");
+            std::fs::create_dir_all(dst.join("shared")).unwrap();
+            let sink = FsTransferSink::new(
+                tmp.path().join("src"),
+                dst.clone(),
+                FsSinkConfig {
+                    preserve_times: false,
+                    dry_run: false,
+                    checksum: None,
+                    resume: false,
+                    compare_mode: ComparisonMode::SizeMtime,
+                    ignore_existing: false,
+                    claims: None,
+                },
+            );
+            #[cfg(unix)]
+            let sink = if held { sink } else { sink.with_nothing_held() };
+            assert_eq!(sink.containment.is_beneath_a_held_root(), held);
 
-        let first = make_file_header("shared/first.txt", 1);
-        let mut first_reader: &[u8] = b"a";
-        sink.write_file_stream(&first, &mut first_reader)
-            .await
-            .unwrap();
-        assert_eq!(sink.containment_walks(), 1);
-        std::fs::remove_dir_all(dst.join("shared")).unwrap();
+            let first = make_file_header("shared/first.txt", 1);
+            let mut first_reader: &[u8] = b"a";
+            sink.write_file_stream(&first, &mut first_reader)
+                .await
+                .unwrap();
+            assert_eq!(sink.containment_walks(), 1);
+            std::fs::remove_dir_all(dst.join("shared")).unwrap();
 
-        let second = make_file_header("shared/second.txt", 1);
-        let mut second_reader: &[u8] = b"b";
-        sink.write_file_stream(&second, &mut second_reader)
-            .await
-            .unwrap();
+            let second = make_file_header("shared/second.txt", 1);
+            let mut second_reader: &[u8] = b"b";
+            sink.write_file_stream(&second, &mut second_reader)
+                .await
+                .unwrap();
 
-        assert_eq!(
-            sink.containment_walks(),
-            2,
-            "a vanished parent must be re-proved, not answered from cache"
-        );
-        assert_eq!(std::fs::read(dst.join("shared/second.txt")).unwrap(), b"b");
+            if held {
+                assert_eq!(
+                    sink.containment_walks(),
+                    1,
+                    "a vanished parent is looked at again, and is no part of the root's proof"
+                );
+            } else {
+                assert_eq!(
+                    sink.containment_walks(),
+                    2,
+                    "a vanished parent must be re-proved, not answered from cache"
+                );
+            }
+            assert_eq!(std::fs::read(dst.join("shared/second.txt")).unwrap(), b"b");
+        }
+    }
+
+    /// diff-resolve-uncached, what each mode believes, at the writer: the
+    /// destination root's path given to another directory — its ancestor
+    /// exchanged for a link out — after a first write, then a write into a
+    /// parent not proven yet. Nothing held (as on Windows), the parent's walk
+    /// refuses it, alone, before anything is written. The root held, the
+    /// root's proof answers, and the write is made beneath the hold, in the
+    /// directory held — where its completion, which looks at the file by the
+    /// destination's path, finds another there, removes its copy and fails
+    /// the entry alone. Either way nothing is written outside, nor left —
+    /// each way a destination reaches a place.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fs_sink_writes_into_the_root_it_holds_when_the_roots_path_is_given_away() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            for held in [true, false] {
+                let case = format!("{way}, held {held}");
+                let tmp = tempdir().unwrap();
+                let base = std::fs::canonicalize(tmp.path()).unwrap();
+                let _switched = crate::copy::kernel_walk_switched(&base, off);
+                let dst = base.join("area").join("dst");
+                for dir in ["sub", "newdir"] {
+                    std::fs::create_dir_all(dst.join(dir)).unwrap();
+                    std::fs::create_dir_all(base.join("outside/dst").join(dir)).unwrap();
+                }
+                let sink =
+                    FsTransferSink::new(base.join("src"), dst.clone(), FsSinkConfig::default());
+                let sink = if held { sink } else { sink.with_nothing_held() };
+                assert_eq!(sink.containment.is_beneath_a_held_root(), held, "{case}");
+                let first = make_file_header("sub/first.txt", 1);
+                let mut first_reader: &[u8] = b"a";
+                sink.write_file_stream(&first, &mut first_reader)
+                    .await
+                    .unwrap();
+                std::fs::rename(base.join("area"), base.join("area.old")).unwrap();
+                std::os::unix::fs::symlink(base.join("outside"), base.join("area")).unwrap();
+
+                let second = make_file_header("newdir/second.txt", 1);
+                let mut second_reader: &[u8] = b"b";
+                let outcome = sink
+                    .write_file_stream(&second, &mut second_reader)
+                    .await
+                    .unwrap_or_else(|e| panic!("{case}: one entry's, not the session's: {e:#}"));
+                assert_eq!(
+                    std::fs::read_dir(base.join("outside/dst/newdir"))
+                        .unwrap()
+                        .count(),
+                    0,
+                    "{case}: nothing written outside"
+                );
+                if held {
+                    assert_eq!(outcome.files_written, 0, "{case}: {outcome:?}");
+                    assert_eq!(outcome.failures.len(), 1, "{case}: {outcome:?}");
+                    assert_eq!(outcome.failures[0].relative_path, "newdir/second.txt");
+                    assert!(
+                        outcome
+                            .removed_incomplete()
+                            .contains(&EntryName::of("newdir/second.txt", None)),
+                        "{case}: its copy, made in the directory held, removed: {outcome:?}"
+                    );
+                    assert_eq!(
+                        std::fs::read_dir(base.join("area.old/dst/newdir"))
+                            .unwrap()
+                            .count(),
+                        0,
+                        "{case}: nothing left in the directory held"
+                    );
+                } else {
+                    assert_refused_alone(&outcome, "newdir/second.txt");
+                }
+            }
+        }
     }
 
     /// TREE_FIDELITY D5 (slice 3): a directory the source carries is made

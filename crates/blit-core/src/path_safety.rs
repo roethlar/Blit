@@ -819,8 +819,8 @@ pub fn safe_join_contained_named(
 
 // ─── Session amortization of the containment walk (sf-3d) ─────────
 
-/// One destination-parent component as it looked, WITHOUT following it,
-/// when a containment walk proved that parent contained.
+/// One part of a destination path as it looked, WITHOUT following it,
+/// when a containment walk proved the path it begins contained.
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum ComponentShape {
     /// A real directory. Resolution cannot leave the root through it.
@@ -828,79 +828,151 @@ enum ComponentShape {
     /// A symlink pointing at exactly this target. Repointing it changes
     /// the shape, so a cached verdict stops answering for it.
     Symlink(PathBuf),
+    /// diff-resolve-uncached: nothing stands at this name — a place not
+    /// made yet. Nothing below it is looked at: nothing can stand there.
+    /// Made since, the shape changes, and the verdict is proven again.
+    Missing,
 }
 
-/// A proven parent directory: the verdict of one full [`verify_contained`]
-/// walk plus the no-follow signature that verdict was proven against.
+/// A proof: the verdict of one full [`verify_contained`] walk — of the
+/// anchor where the root is held, of one parent directory where nothing is
+/// ([`ContainedPathCache`]) — that it resolves within `canonical_root`, and
+/// the no-follow signature it was proven against.
 #[derive(Debug)]
-struct ParentProof {
-    /// `None` when the chain could not be signed at proof time — a
-    /// component was missing, or was not a directory. The walk still
-    /// answered the file that triggered it; nothing reusable is left
-    /// behind for the next one.
-    shape: Option<Vec<ComponentShape>>,
+struct AnchorProof {
+    canonical_root: PathBuf,
+    shape: Vec<ComponentShape>,
 }
+
+/// How many anchors a cache keeps at most. Past it the map starts again:
+/// a proof is only ever a walk saved, never a verdict lost.
+const MAX_CACHED_ANCHORS: usize = 4096;
 
 /// Amortizes the [`verify_contained`] canonicalization walk across the
-/// files of one receive session.
+/// entries of one session — the comparison's and the writers' alike.
 ///
 /// `std::fs::canonicalize` resolves from the filesystem root, so a
-/// per-file containment check re-reads every symlink of the absolute
+/// per-entry containment check re-reads every part of the absolute
 /// destination prefix — sf-3a measured 27–35 failed `readlink` calls per
 /// received file, 2.71 M and 3.55 M over a 100,000-file fixture
-/// (`docs/bench/sf3a-per-file-cost-2026-08-13/README.md`, candidate 3).
-/// Siblings of one directory repeat that identical walk.
+/// (`docs/bench/sf3a-per-file-cost-2026-08-13/README.md`, candidate 3);
+/// and, for a place not there yet, once more for each missing part, as
+/// the walk climbs to the deepest part that stands
+/// (diff-resolve-uncached: ~18 µs an entry, most of a fresh push of
+/// 20,000 directories holding a file each).
 ///
-/// ─── What is cached, and what every file re-proves ───────────────
+/// ─── Two modes, told at construction, never guessed ────────────────
 ///
-/// Cached per destination parent, for the life of one cache: that a full
-/// [`verify_contained`] walk found that parent contained, together with
-/// the chain's no-follow signature — one entry per wire component below
-/// the destination root, recording whether it was a real directory or a
-/// symlink and, if a symlink, its exact target.
+/// What a cached verdict may believe depends on what stands behind it, so
+/// the cache is told — by the sink, which knows — whether the session's
+/// writes are made beneath a root it holds ([`Self::beneath_a_held_root`])
+/// or not ([`Self::new`], the default).
 ///
-/// Re-proved for every single file, never cached:
+/// NOTHING HELD (sf-3d, unchanged) — on Windows, where every write is made
+/// by its path, and on any sink whose root holds no directory: the path
+/// check is the whole containment line, so a proof is of ONE PARENT
+/// DIRECTORY — the full walk of that parent, from the filesystem's root,
+/// which re-resolves the destination root's own ancestors and the whole
+/// chain behind every symlink on the way — with the no-follow signature of
+/// the chain below the root it was proven against (each part a real
+/// directory, or a symlink and its exact target). A parent not proven yet
+/// is walked; a chain that cannot be signed (a part missing, or a file)
+/// takes the full walk of the entry. Nothing is believed past the parent
+/// a proof was made for.
 ///
-///   - the lexical wire validation ([`validate_wire_path`]);
-///   - the whole chain's no-follow signature, so a component replaced by
-///     a symlink — or a symlink repointed — mismatches, evicts that
-///     generation, and takes the full walk, which refuses exactly as it
-///     did before the cache existed;
+/// HELD (diff-resolve-uncached) — on Linux and macOS, where the sink holds
+/// its root and makes every write beneath it, refusing a way out there
+/// (TREE_FIDELITY slice 2): a proof is of the ANCHOR — the destination path
+/// down to the deepest symlink on the entry's way, or the destination root
+/// itself where there is none — the full walk of the anchor, with the
+/// canonical root it was made for and the no-follow shape it was made
+/// against (the root's own, then each part to the anchor). Every part below
+/// an anchor is a real directory, or the first that is not there, so
+/// whatever lies below a contained anchor is contained: a real directory
+/// resolves to its parent's place and its own name, and the walk of a place
+/// not there climbs to the deepest part that is. So a whole tree of real
+/// directories is proven by one walk of its root. Held for the session,
+/// such a proof believes two things about the past: the parts ABOVE the
+/// destination root (its ancestors), and that a symlink whose text is
+/// unchanged leads where it led (what its target's own parts became is not
+/// looked at). Every write is made beneath the root the session holds, so a
+/// change after a proof fails the one entry it meets, and nothing is
+/// written outside — the root held is the line, as it is for every write.
+///
+/// ─── What every entry re-proves, in either mode ────────────────────
+///
+///   - the lexical wire validation ([`validate_wire_name`]);
+///   - the no-follow signature of every part below the root on the entry's
+///     way (and, held, of the root itself) — a part replaced by a symlink,
+///     a symlink repointed, a part made since or gone, mismatches, evicts
+///     that generation, and takes the walk again;
 ///   - the leaf: a destination that already exists as a symlink never
-///     answers from its parent's verdict, it takes the full walk, so an
-///     escaping symlink at the final component is refused unchanged.
+///     answers from its parents, it takes the full walk, so an escaping
+///     symlink at the final component is refused unchanged.
 ///
-/// The one thing not re-resolved per file is `canonical_root` itself,
-/// which the caller already canonicalizes once per operation
-/// ([`canonical_dest_root`]) and holds for the whole session.
+/// Refusals are never cached: where a proof's walk refuses, the entry
+/// takes the full walk of its own target, and that verdict — the very
+/// error [`safe_join_contained`] gives — is the answer. So on a destination
+/// nothing changes under, every verdict is the uncached one, error for
+/// error, in either mode.
 ///
-/// Verdicts are therefore identical to per-file [`safe_join_contained`]
-/// on an unchanging destination tree, and never more permissive on a
-/// changing one. Reuse costs one `symlink_metadata` per wire component
-/// below the root instead of a canonicalize walk of the whole absolute
-/// path, so cost stops scaling with how deep the destination root is
-/// mounted.
+/// Reuse costs one `symlink_metadata` for each part below the root on the
+/// entry's way (held, and the root's) with a `read_link` for a symlink, and
+/// the leaf's, instead of a canonicalize walk of the whole absolute path.
+/// Bounded: at most [`MAX_CACHED_ANCHORS`] proofs.
 ///
 /// Concurrency mirrors the sf-3b parent-readiness cache: the map lock
-/// only guards lookup and insertion, each parent carries its own async
-/// once-cell so distinct directories still prove concurrently, and no
-/// lock is ever held across an await.
+/// only guards lookup (read) and insertion (write), each proof carries its
+/// own async once-cell so distinct ones still prove concurrently, and no
+/// lock is ever held across an await. The blocking form
+/// ([`Self::safe_join_contained_named_blocking`], the comparison's, on
+/// the blocking pool) shares the same cells.
 #[derive(Default)]
 pub struct ContainedPathCache {
-    parents: std::sync::Mutex<
-        std::collections::HashMap<PathBuf, Arc<tokio::sync::OnceCell<ParentProof>>>,
+    /// Whether the session's writes are beneath a root it holds — the
+    /// anchored, session-long proofs — or not (sf-3d's, of one parent).
+    held: bool,
+    anchors: std::sync::RwLock<
+        std::collections::HashMap<PathBuf, Arc<tokio::sync::OnceCell<AnchorProof>>>,
     >,
     /// Test-only proxy for the containment syscall cost. Incremented
     /// immediately before each full canonicalization walk, so the sf-3d
-    /// guard can pin one walk per shared parent without depending on an
+    /// guard can pin one walk per shared anchor without depending on an
     /// OS-specific syscall tracer in CI.
     #[cfg(test)]
     walks: std::sync::atomic::AtomicUsize,
 }
 
+impl std::fmt::Debug for ContainedPathCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let anchors = self.anchors.read().map_or(0, |anchors| anchors.len());
+        f.debug_struct("ContainedPathCache")
+            .field("anchors", &anchors)
+            .finish_non_exhaustive()
+    }
+}
+
 impl ContainedPathCache {
+    /// A cache for a session whose writes are made by their paths — nothing
+    /// held (Windows; a sink whose root holds no directory): sf-3d's proofs,
+    /// of one parent directory each.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A cache for a session that makes every write beneath a root it holds
+    /// (TREE_FIDELITY slice 2): proofs of the anchor, held for the session.
+    pub fn beneath_a_held_root() -> Self {
+        Self {
+            held: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether this cache was told its session's writes are beneath a root
+    /// it holds.
+    pub fn is_beneath_a_held_root(&self) -> bool {
+        self.held
     }
 
     /// The amortized form of [`safe_join_contained`]: same inputs, same
@@ -924,92 +996,171 @@ impl ContainedPathCache {
         wire_path: &str,
         raw: Option<&[u8]>,
     ) -> Result<PathBuf> {
-        let validated = validate_wire_name(wire_path, raw)?;
-        if validated.as_os_str().is_empty() {
-            // The single-file destination case: `dest_root` IS the target,
-            // so there is no parent below the root to amortize against.
-            let target = dest_root.to_path_buf();
-            self.walk(canonical_root, &target)?;
-            return Ok(target);
-        }
-
-        let target = dest_root.join(&validated);
-        let mut chain: Vec<&OsStr> = validated.components().map(Component::as_os_str).collect();
-        chain.pop();
-
-        match target.parent() {
-            Some(parent) if leaf_answers_from_parent(&target) => {
-                self.verify_parent(canonical_root, dest_root, &chain, parent)
-                    .await?
+        let (target, anchored) = match self.prepare(canonical_root, dest_root, wire_path, raw)? {
+            Prepared::Walk(target) => {
+                self.walk(canonical_root, &target)?;
+                return Ok(target);
             }
-            _ => self.walk(canonical_root, &target)?,
+            Prepared::Proven(target) => return Ok(target),
+            Prepared::Anchored(target, anchored) => (target, anchored),
+        };
+        let Anchored { anchor, shape } = anchored;
+        let cell = self.anchor_cell(&anchor);
+        if cell.get().is_some() {
+            // `prepare` found it proven for another shape: a stale
+            // generation, which goes.
+            self.invalidate(&anchor, &cell);
         }
-        Ok(target)
-    }
-
-    async fn verify_parent(
-        &self,
-        canonical_root: &Path,
-        dest_root: &Path,
-        chain: &[&OsStr],
-        parent: &Path,
-    ) -> Result<()> {
-        let cell = self.parent_cell(parent);
-        let proven = cell.get().and_then(|proof| proof.shape.as_ref());
-        if let Some(shape) = proven {
-            if read_chain_shape(dest_root, chain).as_deref() == Some(shape.as_slice()) {
-                return Ok(());
-            }
-            // The destination tree moved under the cached verdict. Drop
-            // only the generation this caller observed — another worker
-            // may already have installed a re-proven replacement.
-            self.invalidate(parent, &cell);
-        }
-
-        let cell = self.parent_cell(parent);
+        let cell = self.anchor_cell(&anchor);
         let outcome = cell
             .get_or_try_init(|| async {
-                self.walk(canonical_root, parent)?;
-                Ok::<ParentProof, eyre::Report>(ParentProof {
-                    shape: read_chain_shape(dest_root, chain),
+                self.walk(canonical_root, &anchor)?;
+                Ok::<AnchorProof, eyre::Report>(AnchorProof {
+                    canonical_root: canonical_root.to_path_buf(),
+                    shape: shape.clone(),
                 })
             })
             .await;
-        let reusable = match outcome {
-            Ok(proof) => proof.shape.is_some(),
-            Err(error) => {
-                // A refusal leaves the cell empty; drop it so a refused
-                // parent cannot grow the map without bound.
-                self.invalidate(parent, &cell);
-                return Err(error);
+        match outcome {
+            Ok(proof) if proof.canonical_root == canonical_root && proof.shape == shape => {
+                Ok(target)
             }
-        };
-        if !reusable {
-            self.invalidate(parent, &cell);
+            // Proven by another for another shape since this one was read:
+            // not this entry's proof.
+            Ok(_) => {
+                self.walk(canonical_root, &target)?;
+                Ok(target)
+            }
+            // A refusal is never cached: the entry's own walk answers.
+            Err(_) => {
+                self.invalidate(&anchor, &cell);
+                self.walk(canonical_root, &target)?;
+                Ok(target)
+            }
         }
-        Ok(())
     }
 
-    fn parent_cell(&self, parent: &Path) -> Arc<tokio::sync::OnceCell<ParentProof>> {
+    /// diff-resolve-uncached: [`Self::safe_join_contained_named`] for a
+    /// caller on a blocking thread — the wire carrier's comparison, which
+    /// runs on the blocking pool. The same cells, the same verdicts; where an
+    /// anchor is not proven yet it is walked here, and two threads that meet
+    /// one unproven anchor may each walk it once.
+    pub fn safe_join_contained_named_blocking(
+        &self,
+        canonical_root: &Path,
+        dest_root: &Path,
+        wire_path: &str,
+        raw: Option<&[u8]>,
+    ) -> Result<PathBuf> {
+        let (target, anchored) = match self.prepare(canonical_root, dest_root, wire_path, raw)? {
+            Prepared::Walk(target) => {
+                self.walk(canonical_root, &target)?;
+                return Ok(target);
+            }
+            Prepared::Proven(target) => return Ok(target),
+            Prepared::Anchored(target, anchored) => (target, anchored),
+        };
+        let Anchored { anchor, shape } = anchored;
+        let cell = self.anchor_cell(&anchor);
+        if cell.get().is_some() {
+            // `prepare` found it unproven or proven for another shape: a
+            // stale generation, which goes.
+            self.invalidate(&anchor, &cell);
+        }
+        match self.walk(canonical_root, &anchor) {
+            Ok(()) => {
+                // Taken by another meanwhile, it stays theirs.
+                let _ = self.anchor_cell(&anchor).set(AnchorProof {
+                    canonical_root: canonical_root.to_path_buf(),
+                    shape,
+                });
+                Ok(target)
+            }
+            // A refusal is never cached: the entry's own walk answers.
+            Err(_) => {
+                self.walk(canonical_root, &target)?;
+                Ok(target)
+            }
+        }
+    }
+
+    /// What one entry needs: the lexical target, and either the anchor its
+    /// verdict hangs on — answered already when its proof stands — or the
+    /// full walk.
+    fn prepare(
+        &self,
+        canonical_root: &Path,
+        dest_root: &Path,
+        wire_path: &str,
+        raw: Option<&[u8]>,
+    ) -> Result<Prepared> {
+        let validated = validate_wire_name(wire_path, raw)?;
+        if validated.as_os_str().is_empty() {
+            // The single-file destination case: `dest_root` IS the target,
+            // so there is nothing below the root to amortize against.
+            return Ok(Prepared::Walk(dest_root.to_path_buf()));
+        }
+        let target = dest_root.join(&validated);
+        let mut chain: Vec<&OsStr> = validated.components().map(Component::as_os_str).collect();
+        chain.pop();
+        if !leaf_answers_from_parent(&target) {
+            return Ok(Prepared::Walk(target));
+        }
+        let proven_for = if self.held {
+            anchor_of(dest_root, &chain)
+        } else {
+            // sf-3d: the parent itself, signed by its chain below the root.
+            target
+                .parent()
+                .zip(read_chain_shape(dest_root, &chain))
+                .map(|(parent, shape)| (parent.to_path_buf(), shape))
+        };
+        let Some((anchor, shape)) = proven_for else {
+            return Ok(Prepared::Walk(target));
+        };
+        // Read, and the proof compared outside the lock: the comparison asks
+        // from every checker at once.
+        let cell = self
+            .anchors
+            .read()
+            .expect("contained-path cache lock poisoned")
+            .get(&anchor)
+            .cloned();
+        let proven = cell
+            .as_ref()
+            .and_then(|cell| cell.get())
+            .is_some_and(|proof| proof.canonical_root == canonical_root && proof.shape == shape);
+        if proven {
+            return Ok(Prepared::Proven(target));
+        }
+        Ok(Prepared::Anchored(target, Anchored { anchor, shape }))
+    }
+
+    fn anchor_cell(&self, anchor: &Path) -> Arc<tokio::sync::OnceCell<AnchorProof>> {
+        let mut anchors = self
+            .anchors
+            .write()
+            .expect("contained-path cache lock poisoned");
+        if anchors.len() >= MAX_CACHED_ANCHORS && !anchors.contains_key(anchor) {
+            anchors.clear();
+        }
         Arc::clone(
-            self.parents
-                .lock()
-                .expect("contained-path cache lock poisoned")
-                .entry(parent.to_path_buf())
+            anchors
+                .entry(anchor.to_path_buf())
                 .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new())),
         )
     }
 
-    fn invalidate(&self, parent: &Path, observed: &Arc<tokio::sync::OnceCell<ParentProof>>) {
-        let mut parents = self
-            .parents
-            .lock()
+    fn invalidate(&self, anchor: &Path, observed: &Arc<tokio::sync::OnceCell<AnchorProof>>) {
+        let mut anchors = self
+            .anchors
+            .write()
             .expect("contained-path cache lock poisoned");
-        if parents
-            .get(parent)
+        if anchors
+            .get(anchor)
             .is_some_and(|current| Arc::ptr_eq(current, observed))
         {
-            parents.remove(parent);
+            anchors.remove(anchor);
         }
     }
 
@@ -1024,6 +1175,41 @@ impl ContainedPathCache {
     pub(crate) fn walks(&self) -> usize {
         self.walks.load(std::sync::atomic::Ordering::Relaxed)
     }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn kept_keys(&self) -> Vec<PathBuf> {
+        self.anchors
+            .read()
+            .expect("contained-path cache lock poisoned")
+            .iter()
+            .filter(|(_, cell)| cell.get().is_some())
+            .map(|(key, _)| key.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn anchors_kept(&self) -> usize {
+        self.anchors
+            .read()
+            .expect("contained-path cache lock poisoned")
+            .len()
+    }
+}
+
+/// [`ContainedPathCache::prepare`]'s answer.
+enum Prepared {
+    /// The full walk of the target answers.
+    Walk(PathBuf),
+    /// The anchor's standing proof answers: contained.
+    Proven(PathBuf),
+    /// The anchor is to be proven (or its proof is of another shape).
+    Anchored(PathBuf, Anchored),
+}
+
+/// The anchor an entry's verdict hangs on, and the shape it is proven for.
+struct Anchored {
+    anchor: PathBuf,
+    shape: Vec<ComponentShape>,
 }
 
 /// May the parent's containment verdict answer for this target?
@@ -1044,10 +1230,10 @@ fn leaf_answers_from_parent(target: &Path) -> bool {
     }
 }
 
-/// Read the no-follow signature of the wire components below
-/// `dest_root`, deepest last. `None` means the chain cannot be signed
-/// right now — a component is missing or is not a directory — which
-/// forbids caching a verdict against it.
+/// sf-3d: the no-follow signature of the wire components below
+/// `dest_root`, deepest last — a proof's, where nothing is held. `None`
+/// means the chain cannot be signed right now — a component is missing or
+/// is not a directory — which forbids caching a verdict against it.
 fn read_chain_shape(dest_root: &Path, chain: &[&OsStr]) -> Option<Vec<ComponentShape>> {
     let mut probe = dest_root.to_path_buf();
     let mut shape = Vec::with_capacity(chain.len());
@@ -1063,6 +1249,51 @@ fn read_chain_shape(dest_root: &Path, chain: &[&OsStr]) -> Option<Vec<ComponentS
         }
     }
     Some(shape)
+}
+
+/// diff-resolve-uncached: the anchor of the parents `chain` below
+/// `dest_root` — the path down to the deepest symlink among them, or
+/// `dest_root` itself where there is none — with the no-follow shape it is
+/// proven for: the root's own shape, then each part to and including the
+/// anchor. `None` where the way cannot be signed: a part that is neither a
+/// directory, a symlink nor missing (a file stands there), or one that
+/// cannot be looked at — the full walk answers those. Everything below
+/// the anchor on the way is a real directory, or missing, and nothing
+/// below a missing part is looked at.
+fn anchor_of(dest_root: &Path, chain: &[&OsStr]) -> Option<(PathBuf, Vec<ComponentShape>)> {
+    let shape_at = |probe: &Path| -> Option<ComponentShape> {
+        match std::fs::symlink_metadata(probe) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                Some(ComponentShape::Symlink(std::fs::read_link(probe).ok()?))
+            }
+            Ok(metadata) if metadata.file_type().is_dir() => Some(ComponentShape::Directory),
+            Ok(_) => None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Some(ComponentShape::Missing)
+            }
+            Err(_) => None,
+        }
+    };
+    let mut shape = Vec::with_capacity(chain.len() + 1);
+    shape.push(shape_at(dest_root)?);
+    let mut probe = dest_root.to_path_buf();
+    for component in chain {
+        if shape.last() == Some(&ComponentShape::Missing) {
+            break;
+        }
+        probe.push(component);
+        shape.push(shape_at(&probe)?);
+    }
+    let deepest = shape
+        .iter()
+        .rposition(|part| matches!(part, ComponentShape::Symlink(_)))
+        .unwrap_or(0);
+    shape.truncate(deepest + 1);
+    let mut anchor = dest_root.to_path_buf();
+    for component in &chain[..deepest] {
+        anchor.push(component);
+    }
+    Some((anchor, shape))
 }
 
 /// Detect strings that represent Windows-absolute paths regardless of
@@ -1733,6 +1964,8 @@ mod contained_path_cache_tests {
         }
     }
 
+    /// Nothing held (sf-3d): siblings share one walk, and a new directory
+    /// earns its own — each proof is of one parent.
     #[tokio::test]
     async fn siblings_share_one_walk_and_a_new_directory_earns_its_own() {
         let tmp = tempdir().unwrap();
@@ -1740,6 +1973,7 @@ mod contained_path_cache_tests {
         std::fs::create_dir_all(root.join("a")).unwrap();
         std::fs::create_dir_all(root.join("b")).unwrap();
         let cache = ContainedPathCache::new();
+        assert!(!cache.is_beneath_a_held_root());
 
         for index in 0..8 {
             cache
@@ -1754,6 +1988,75 @@ mod contained_path_cache_tests {
             .await
             .unwrap();
         assert_eq!(cache.walks(), 2, "a distinct parent proves itself");
+    }
+
+    /// diff-resolve-uncached, the root held: siblings share the walk that
+    /// proves their way, and so do cousins — a tree of real directories is
+    /// proven by one walk of its root, whatever stands in it or is not there
+    /// yet. Each distinct parent walked once (sf-3d, nothing held), a tree
+    /// of 20,000 directories holding a file each walked 20,000 times.
+    #[tokio::test]
+    async fn siblings_and_cousins_share_the_one_walk_of_their_root() {
+        let tmp = tempdir().unwrap();
+        let (root, canonical) = dest(tmp.path());
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        let cache = ContainedPathCache::beneath_a_held_root();
+
+        for index in 0..8 {
+            cache
+                .safe_join_contained(&canonical, &root, &format!("a/file-{index}.txt"))
+                .await
+                .unwrap();
+        }
+        assert_eq!(cache.walks(), 1);
+
+        cache
+            .safe_join_contained(&canonical, &root, "b/file.txt")
+            .await
+            .unwrap();
+        for wire in ["b/new/deeper/file.txt", "not-yet/file.txt", "a/b/c/d"] {
+            cache
+                .safe_join_contained(&canonical, &root, wire)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            cache.walks(),
+            1,
+            "a distinct parent of real directories is proven by its root's walk"
+        );
+        // The blocking form, the comparison's, answers from the same proof.
+        cache
+            .safe_join_contained_named_blocking(&canonical, &root, "b/other.txt", None)
+            .unwrap();
+        assert_eq!(cache.walks(), 1);
+        assert_eq!(cache.anchors_kept(), 1, "one anchor: the root");
+    }
+
+    /// diff-resolve-uncached, the root held: a destination root not there
+    /// yet is proven as it is, and proven again once it is made — its own
+    /// shape is part of the proof.
+    #[test]
+    fn a_root_not_there_yet_is_proven_again_once_it_is_made() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("not").join("yet");
+        let canonical = canonical_dest_root(&root).unwrap();
+        let cache = ContainedPathCache::beneath_a_held_root();
+        for wire in ["f", "d/f"] {
+            assert_eq!(
+                cache
+                    .safe_join_contained_named_blocking(&canonical, &root, wire, None)
+                    .unwrap(),
+                root.join(wire)
+            );
+        }
+        assert_eq!(cache.walks(), 1);
+        std::fs::create_dir_all(&root).unwrap();
+        cache
+            .safe_join_contained_named_blocking(&canonical, &root, "d/f", None)
+            .unwrap();
+        assert_eq!(cache.walks(), 2, "the root made since is proven again");
     }
 }
 
@@ -1771,6 +2074,372 @@ mod contained_path_cache_symlink_tests {
         std::fs::create_dir_all(&root).unwrap();
         let canonical = canonical_dest_root(&root).unwrap();
         (root, canonical)
+    }
+
+    /// What a verdict is, to compare two: the target, or the refusal — its
+    /// kind (a place that leads out, one that cannot be looked up, a name
+    /// refused as it reads) and its words.
+    fn verdict(result: Result<PathBuf>) -> std::result::Result<PathBuf, (String, String)> {
+        result.map_err(|error| {
+            let kind = match error.downcast_ref::<Uncontained>() {
+                Some(uncontained) => format!("{:?}", uncontained.kind),
+                None => "refused as it reads".to_string(),
+            };
+            (kind, format!("{error:#}"))
+        })
+    }
+
+    /// diff-resolve-uncached, the differential guard: over a destination
+    /// holding every case the uncached walk's own tests have — a link out at
+    /// the place, on the way to it, a dangling one inside and out, one that
+    /// leads out and back in, one inside, a loop, `..` and absolute names, a
+    /// place not there yet, a file on the way, a directory that may not be
+    /// searched, a name that is not text, the root itself, and a root not
+    /// there yet — the cache's verdict is the uncached one for every entry,
+    /// target for target and refusal for refusal, kind and words: cold and
+    /// warm, in either order, blocking and async, where nothing is held and
+    /// where the root is; and for a canonical root other than the one a
+    /// proof was made for.
+    #[tokio::test]
+    async fn the_cached_verdict_is_the_uncached_one_for_every_case() {
+        let tmp = tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let (root, canonical) = dest(&base);
+        let outside = base.join("outside");
+        std::fs::create_dir_all(outside.join("sub")).unwrap();
+        std::fs::write(outside.join("victim"), b"v").unwrap();
+        std::fs::create_dir_all(root.join("ok")).unwrap();
+        std::fs::write(root.join("ok/f"), b"f").unwrap();
+        std::fs::create_dir_all(root.join("deep/a/b")).unwrap();
+        std::fs::write(root.join("blocker"), b"a file").unwrap();
+        symlink(outside.join("victim"), root.join("leafout")).unwrap();
+        symlink(&outside, root.join("wayout")).unwrap();
+        symlink(root.join("nowhere"), root.join("dangle")).unwrap();
+        symlink(base.join("nowhere"), root.join("dangleout")).unwrap();
+        symlink("ok", root.join("inlink")).unwrap();
+        symlink(&base, root.join("back")).unwrap();
+        symlink("loop2", root.join("loop1")).unwrap();
+        symlink("loop1", root.join("loop2")).unwrap();
+        let locked = root.join("locked");
+        std::fs::create_dir_all(locked.join("sub")).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            std::fs::create_dir_all(root.join(OsStr::from_bytes(b"raw\xff"))).unwrap();
+        }
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        struct Unlock(PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _unlock = Unlock(locked.clone());
+
+        let mut entries: Vec<(&str, Option<&[u8]>)> = [
+            "",
+            "ok",
+            "ok/f",
+            "ok/new",
+            "ok/new/deeper/f",
+            "deep/a/b",
+            "deep/a/b/f",
+            "fresh/deep/f",
+            "leafout",
+            "leafout/x",
+            "wayout",
+            "wayout/f",
+            "wayout/sub/f",
+            "dangle",
+            "dangle/f",
+            "dangleout",
+            "dangleout/f",
+            "inlink/f",
+            "inlink/new/f",
+            "back/dst/ok/f",
+            "back/outside/f",
+            "blocker",
+            "blocker/f",
+            "loop1",
+            "loop1/f",
+            "locked/f",
+            "locked/sub/f",
+            "../escape",
+            "ok/../../escape",
+            "/etc/passwd",
+            "C:\\evil",
+        ]
+        .into_iter()
+        .map(|wire| (wire, None))
+        .collect();
+        // Names that are not text: where a name can be other than text.
+        if cfg!(target_os = "linux") {
+            entries.push(("raw\u{FFFD}", Some(&b"raw\xff"[..])));
+            entries.push(("raw\u{FFFD}/f", Some(&b"raw\xff/f"[..])));
+            entries.push(("raw\u{FFFD}/new/f", Some(&b"raw\xff/new/f"[..])));
+        }
+        let uncached = |root: &Path, canonical: &Path, wire: &str, raw: Option<&[u8]>| {
+            verdict(safe_join_contained_named(canonical, root, wire, raw))
+        };
+        let refused_somewhere = entries
+            .iter()
+            .filter(|(wire, raw)| uncached(&root, &canonical, wire, *raw).is_err())
+            .count();
+        assert!(
+            refused_somewhere >= 10,
+            "the cases refuse: {refused_somewhere}"
+        );
+
+        for (order, held) in [
+            ("forward", false),
+            ("reverse", false),
+            ("forward", true),
+            ("reverse", true),
+        ] {
+            let mut order_entries = entries.clone();
+            if order == "reverse" {
+                order_entries.reverse();
+            }
+            let cache = if held {
+                ContainedPathCache::beneath_a_held_root()
+            } else {
+                ContainedPathCache::new()
+            };
+            let order = format!("{order}, held {held}");
+            for round in ["cold", "warm"] {
+                for (wire, raw) in &order_entries {
+                    let expected = uncached(&root, &canonical, wire, *raw);
+                    let blocking = verdict(
+                        cache.safe_join_contained_named_blocking(&canonical, &root, wire, *raw),
+                    );
+                    assert_eq!(blocking, expected, "{order}, {round}, blocking: {wire:?}");
+                    let asynchronous = verdict(
+                        cache
+                            .safe_join_contained_named(&canonical, &root, wire, *raw)
+                            .await,
+                    );
+                    assert_eq!(asynchronous, expected, "{order}, {round}, async: {wire:?}");
+                }
+            }
+            // Proven for one canonical root, asked for another: the other's.
+            let other = base.join("outside");
+            for (wire, raw) in &order_entries {
+                let expected = uncached(&root, &other, wire, *raw);
+                let cached =
+                    verdict(cache.safe_join_contained_named_blocking(&other, &root, wire, *raw));
+                assert_eq!(cached, expected, "{order}, another root: {wire:?}");
+            }
+        }
+
+        // And a root not there yet, cold and warm, in either mode.
+        let unmade = base.join("unmade").join("deeper");
+        let unmade_canonical = canonical_dest_root(&unmade).unwrap();
+        for (round, cache) in [
+            ("cold", ContainedPathCache::new()),
+            ("warm", ContainedPathCache::new()),
+            ("cold, held", ContainedPathCache::beneath_a_held_root()),
+            ("warm, held", ContainedPathCache::beneath_a_held_root()),
+        ] {
+            if round.starts_with("warm") {
+                let _ =
+                    cache.safe_join_contained_named_blocking(&unmade_canonical, &unmade, "f", None);
+            }
+            for wire in ["", "f", "d/f", "../escape"] {
+                assert_eq!(
+                    verdict(cache.safe_join_contained_named_blocking(
+                        &unmade_canonical,
+                        &unmade,
+                        wire,
+                        None
+                    )),
+                    uncached(&unmade, &unmade_canonical, wire, None),
+                    "a root not there yet, {round}: {wire:?}"
+                );
+            }
+        }
+    }
+
+    /// diff-resolve-uncached, what each mode believes — the destination
+    /// root's path given to another directory (an ancestor exchanged for a
+    /// link out) after a first proof, then an entry in a parent not proven
+    /// yet: where nothing is held, refused, as before the anchors — the
+    /// parent's walk re-resolves the root's ancestors; where the root is
+    /// held, the root's proof answers (the write beneath the hold lands in
+    /// the directory held: `sink.rs`, "the root's path given away").
+    #[test]
+    fn the_roots_path_given_away_is_refused_where_nothing_is_held() {
+        for held in [false, true] {
+            let tmp = tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let root = base.join("area").join("dst");
+            for dir in ["sub", "newdir"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+                std::fs::create_dir_all(base.join("outside/dst").join(dir)).unwrap();
+            }
+            let canonical = canonical_dest_root(&root).unwrap();
+            let cache = if held {
+                ContainedPathCache::beneath_a_held_root()
+            } else {
+                ContainedPathCache::new()
+            };
+            cache
+                .safe_join_contained_named_blocking(&canonical, &root, "sub/f", None)
+                .unwrap();
+            std::fs::rename(base.join("area"), base.join("area.old")).unwrap();
+            symlink(base.join("outside"), base.join("area")).unwrap();
+            let after =
+                cache.safe_join_contained_named_blocking(&canonical, &root, "newdir/f", None);
+            if held {
+                assert_eq!(
+                    after.unwrap(),
+                    root.join("newdir/f"),
+                    "believed, the root held"
+                );
+            } else {
+                let refused = after.expect_err("the parent's walk sees the root's path given away");
+                assert_eq!(
+                    refused.downcast_ref::<Uncontained>().map(|u| u.kind),
+                    Some(UncontainedKind::LeadsOutside),
+                    "{refused:#}"
+                );
+            }
+        }
+    }
+
+    /// diff-resolve-uncached, what each mode believes — the directory a
+    /// symlink inside the root points to exchanged for a link out, the
+    /// symlink's own text unchanged, then an entry in a new parent beneath
+    /// it: where nothing is held, the new parent's walk refuses it; where
+    /// the root is held, the symlink's proof answers (and the write beneath
+    /// the hold refuses: `transfer_session`'s "a place changed after the
+    /// comparison proved it").
+    #[test]
+    fn a_symlinks_target_exchanged_is_refused_in_a_new_parent_where_nothing_is_held() {
+        for held in [false, true] {
+            let tmp = tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let (root, canonical) = dest(&base);
+            std::fs::create_dir_all(root.join("v1/newdir")).unwrap();
+            std::fs::create_dir_all(base.join("outside/newdir")).unwrap();
+            symlink("v1", root.join("latest")).unwrap();
+            let cache = if held {
+                ContainedPathCache::beneath_a_held_root()
+            } else {
+                ContainedPathCache::new()
+            };
+            cache
+                .safe_join_contained_named_blocking(&canonical, &root, "latest/a", None)
+                .unwrap();
+            std::fs::rename(root.join("v1"), root.join("v1.saved")).unwrap();
+            symlink(base.join("outside"), root.join("v1")).unwrap();
+            let after = cache.safe_join_contained_named_blocking(
+                &canonical,
+                &root,
+                "latest/newdir/f",
+                None,
+            );
+            if held {
+                assert!(after.is_ok(), "believed, the root held: {after:?}");
+            } else {
+                let refused = after.expect_err("the new parent's walk follows the link out");
+                assert_eq!(
+                    refused.downcast_ref::<Uncontained>().map(|u| u.kind),
+                    Some(UncontainedKind::LeadsOutside),
+                    "{refused:#}"
+                );
+            }
+        }
+    }
+
+    /// diff-resolve-uncached: a cache told nothing is held keeps no anchored
+    /// proof — only its parents', each by its own walk — whatever it is
+    /// asked: real directories, a symlink on the way, a place not there yet.
+    #[test]
+    fn a_cache_told_nothing_is_held_keeps_no_anchored_proof() {
+        let tmp = tempdir().unwrap();
+        let (root, canonical) = dest(tmp.path());
+        std::fs::create_dir_all(root.join("a/deep")).unwrap();
+        std::fs::create_dir_all(root.join("b")).unwrap();
+        std::fs::create_dir_all(root.join("v1/c")).unwrap();
+        symlink("v1", root.join("latest")).unwrap();
+        let cache = ContainedPathCache::new();
+        for wire in [
+            "a/f",
+            "a/g",
+            "a/deep/f",
+            "b/f",
+            "latest/f",
+            "latest/c/f",
+            "fresh/x/f",
+        ] {
+            cache
+                .safe_join_contained_named_blocking(&canonical, &root, wire, None)
+                .unwrap();
+        }
+        let mut kept = cache.kept_keys();
+        kept.sort();
+        let expected: Vec<PathBuf> = ["a", "a/deep", "b", "latest", "latest/c"]
+            .iter()
+            .map(|part| root.join(part))
+            .collect();
+        assert_eq!(
+            kept, expected,
+            "one proof for each parent, none for the root"
+        );
+        // Each parent its own walk, and the place not there yet its entry's.
+        assert_eq!(cache.walks(), 6);
+    }
+
+    /// diff-resolve-uncached: an anchor is the deepest symlink on the way —
+    /// a symlink inside the root is proven once for everything beneath it,
+    /// each its own; and what a cache keeps is bounded.
+    #[test]
+    fn a_symlink_on_the_way_is_its_own_anchor_and_the_anchors_are_bounded() {
+        let tmp = tempdir().unwrap();
+        let (root, canonical) = dest(tmp.path());
+        std::fs::create_dir_all(root.join("v1/deep")).unwrap();
+        symlink("v1", root.join("latest")).unwrap();
+        let cache = ContainedPathCache::beneath_a_held_root();
+        for wire in [
+            "top.txt",
+            "latest/a",
+            "latest/b",
+            "latest/deep/c",
+            "latest/new/d",
+        ] {
+            cache
+                .safe_join_contained_named_blocking(&canonical, &root, wire, None)
+                .unwrap();
+        }
+        assert_eq!(cache.walks(), 2, "the root, and the symlink on the way");
+        assert_eq!(cache.anchors_kept(), 2);
+
+        for at in 0..MAX_CACHED_ANCHORS + 8 {
+            let link = root.join(format!("l{at}"));
+            symlink("v1", &link).unwrap();
+        }
+        // Bounded in either mode: anchors where the root is held, parents
+        // where nothing is.
+        for cache in [cache, ContainedPathCache::new()] {
+            for at in 0..MAX_CACHED_ANCHORS + 8 {
+                cache
+                    .safe_join_contained_named_blocking(
+                        &canonical,
+                        &root,
+                        &format!("l{at}/f"),
+                        None,
+                    )
+                    .unwrap();
+            }
+            assert!(
+                cache.anchors_kept() <= MAX_CACHED_ANCHORS,
+                "held {}: bounded: {}",
+                cache.is_beneath_a_held_root(),
+                cache.anchors_kept()
+            );
+        }
     }
 
     /// The whole point of the guard: a parent proved contained, then

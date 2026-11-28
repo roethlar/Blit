@@ -6375,6 +6375,15 @@ async fn destination_session_inner(
             .as_ref()
             .is_some_and(|la| la.dry_run)
             .then(|| std::sync::Mutex::new(UnseenFolds::default())),
+        // diff-resolve-uncached: the writers' containment cache, for the wire
+        // carrier's comparison to resolve each entry's place through as they
+        // do. Not the local carrier's: its comparison runs on its checker
+        // pool, whose dial judges concurrency from each chunk's time, and a
+        // comparison this cheap left it settled low — measured, 20,000 empty
+        // directories copied locally took 360 ms in half the runs where
+        // walking each place took 275 — so it walks each place, across its
+        // checkers, as before.
+        containment: local_apply.is_none().then(|| sink.containment()).flatten(),
     });
     // ls-5: ONE destination directory-sweep cache for the whole session,
     // shared by both carriers for the same reason the repair state is —
@@ -8516,6 +8525,12 @@ struct AttributeRepair {
     /// TRANSFER_RULINGS T2 (a dry run): in a dry run only, the names it would
     /// make where nothing stands ([`UnseenClash`]).
     folds: Option<std::sync::Mutex<UnseenFolds>>,
+    /// diff-resolve-uncached: the containment cache the comparison resolves
+    /// each entry's place through — the writers' own
+    /// ([`TransferSink::containment`]), so the comparison and the writers
+    /// hold one belief about the destination, proven once. `None`: each
+    /// place is walked alone ([`crate::path_safety::safe_join_contained_named`]).
+    containment: Option<Arc<crate::path_safety::ContainedPathCache>>,
 }
 
 /// ls-5: resolve one destination target — `(size, mtime)` when a regular
@@ -8617,14 +8632,23 @@ fn destination_needs(
     // Contract v7 (D-F): a non-UTF-8 name is compared at its raw-byte
     // path, the only place its destination copy can exist.
     let raw = header.raw_relative_path.as_deref();
-    let dst = match canonical_dst_root {
-        Some(canonical) => crate::path_safety::safe_join_contained_named(
+    // diff-resolve-uncached: through the session's containment cache — the
+    // writers' — whose verdicts are the uncached walk's, error for error,
+    // and cost a walk only where an anchor is not proven yet.
+    let dst = match (canonical_dst_root, repair.containment.as_deref()) {
+        (Some(canonical), Some(cache)) => cache.safe_join_contained_named_blocking(
             canonical,
             dst_root,
             &header.relative_path,
             raw,
         ),
-        None => crate::path_safety::safe_join_named(dst_root, &header.relative_path, raw),
+        (Some(canonical), None) => crate::path_safety::safe_join_contained_named(
+            canonical,
+            dst_root,
+            &header.relative_path,
+            raw,
+        ),
+        (None, _) => crate::path_safety::safe_join_named(dst_root, &header.relative_path, raw),
     }
     .map_err(
         |err| match err.downcast::<crate::path_safety::Uncontained>() {
@@ -11254,6 +11278,7 @@ mod tests {
             retry_places: None,
             refused: std::sync::Mutex::new(Vec::new()),
             folds: None,
+            containment: Default::default(),
         };
         let needs = |name: &str| {
             destination_needs(
@@ -11330,6 +11355,93 @@ mod tests {
             std::fs::read(outside.join("target.txt")).unwrap(),
             b"outside"
         );
+    }
+
+    /// diff-resolve-uncached: the comparison resolves each entry's place
+    /// through the session's containment cache, when it has one — so a tree
+    /// of real directories, those there and those not yet, with the files
+    /// in them, costs the one walk of its root (once for each checker that
+    /// meets it unproven at once, where a checker pool runs it) — and each
+    /// verdict is the one it had: a directory to make, one up to date, a
+    /// file to send. Resolved alone, each entry walked from the filesystem's
+    /// root, and a place not there yet once more for each part of it
+    /// missing. The session gives its wire carrier's comparison the writers'
+    /// cache ([`TransferSink::containment`]); here, one told the root is held.
+    #[tokio::test]
+    async fn the_comparison_resolves_each_place_through_the_sessions_cache() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(dst.join("there")).unwrap();
+        std::fs::write(dst.join("there/f"), b"other bytes").unwrap();
+        let canonical = crate::path_safety::canonical_dest_root(&dst).unwrap();
+        let file = |name: &str| FileHeader {
+            relative_path: name.into(),
+            size: 3,
+            ..Default::default()
+        };
+        let chunk = || {
+            let mut chunk = Vec::new();
+            for at in 0..40 {
+                chunk.push(crate::entry_kind::directory_header(
+                    format!("new{at}/deeper"),
+                    None,
+                ));
+                chunk.push(crate::entry_kind::directory_header(
+                    format!("new{at}"),
+                    None,
+                ));
+                chunk.push(file(&format!("new{at}/deeper/h")));
+            }
+            chunk.push(crate::entry_kind::directory_header("there".into(), None));
+            chunk.push(file("there/f"));
+            chunk.push(file("there/g"));
+            chunk
+        };
+        let pool = crate::transfer_session::checkers::CheckerPool::new(4).expect("pool");
+        for pool in [None, Some(&pool)] {
+            let repair = Arc::new(AttributeRepair {
+                enabled: true,
+                repaired: AtomicU64::new(0),
+                left_listed: false,
+                kept: std::sync::Mutex::new(Vec::new()),
+                uncompared: std::sync::Mutex::new(Vec::new()),
+                phase_probe: LocalPhaseProbe::disabled(),
+                claims: Arc::default(),
+                clashes: std::sync::Mutex::new(Vec::new()),
+                retry_places: None,
+                refused: std::sync::Mutex::new(Vec::new()),
+                folds: None,
+                containment: Some(Arc::new(
+                    crate::path_safety::ContainedPathCache::beneath_a_held_root(),
+                )),
+            });
+            let diffed = diff_chunk_verdicts(
+                chunk(),
+                &dst,
+                Some(&canonical),
+                &CompareOptions::default(),
+                &repair,
+                &Arc::new(dir_stat::DirStatCache::default()),
+                pool,
+            )
+            .await
+            .expect("the chunk is diffed");
+            let pooled = pool.is_some();
+            // Checkers that meet the root unproven at once each walk it once.
+            let most = if pooled { 4 } else { 1 };
+            let walks = repair.containment.as_ref().expect("a cache").walks();
+            assert!(
+                (1..=most).contains(&walks),
+                "pooled {pooled}: the root's walk, once for each checker at most: {walks}"
+            );
+            assert!(
+                diffed.refused.is_empty(),
+                "pooled {pooled}: {:?}",
+                diffed.refused
+            );
+            assert_eq!(diffed.directories.len(), 80, "pooled {pooled}");
+            assert_eq!(diffed.needed.len(), 42, "pooled {pooled}");
+        }
     }
 
     /// TRANSFER_RULINGS T2 (a dry run): of the names a dry run would make
@@ -11450,6 +11562,7 @@ mod tests {
                 retry_places: Some(Arc::clone(&places)),
                 refused: std::sync::Mutex::new(Vec::new()),
                 folds: None,
+                containment: Default::default(),
             };
             let opts = CompareOptions {
                 ignore_existing,
@@ -11549,6 +11662,7 @@ mod tests {
                 retry_places: None,
                 refused: std::sync::Mutex::new(Vec::new()),
                 folds: None,
+                containment: Default::default(),
             },
             &dir_stat::DirStatCache::default(),
         )
@@ -14543,6 +14657,145 @@ mod tests {
                     (1, 2),
                     "{initiator_role:?}, {way}: {summary:?}"
                 );
+            }
+        }
+    }
+
+    /// diff-resolve-uncached, what a cached verdict may believe: on the wire
+    /// in both layouts and each way a destination reaches a place, a place
+    /// the comparison proved through the session's containment cache, then
+    /// changed before its writer checks it — (a) a directory on the way
+    /// exchanged for a link out, which the writer's own look at the way
+    /// sees; (b) the directory a symlink inside the root points to,
+    /// exchanged for a link out, while the symlink's own text stays — a
+    /// change the proof does not see: the writer answers from the proof the
+    /// comparison made, and its making beneath the root it holds refuses. Either way each entry there fails alone,
+    /// nothing is written outside nor in the directory moved aside, and the
+    /// rest lands.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_place_changed_after_the_comparison_proved_it_fails_that_entry_alone() {
+        for initiator_role in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let root = tmp.path().canonicalize().expect("canonical tempdir");
+            for &(way, off) in crate::copy::EACH_WAY {
+                for believed in [false, true] {
+                    let case = format!("{initiator_role:?}, {way}, believed {believed}");
+                    let tag = format!("{}-{believed}", way.len());
+                    let _switched = crate::copy::kernel_walk_switched(&root, off);
+                    let (src_root, dst_root, outside) = (
+                        root.join(format!("src-{tag}")),
+                        root.join(format!("dst-{tag}")),
+                        root.join(format!("outside-{tag}")),
+                    );
+                    std::fs::create_dir_all(src_root.join("a")).unwrap();
+                    std::fs::create_dir_all(dst_root.join("v1")).unwrap();
+                    std::fs::create_dir_all(&outside).unwrap();
+                    std::fs::write(src_root.join("good.txt"), b"good").unwrap();
+                    std::fs::write(src_root.join("a/small.txt"), b"small").unwrap();
+                    // A file of its own record, whose writer resolves its
+                    // place through the session's cache; the small one rides
+                    // a batch, whose writer walks each member's place.
+                    std::fs::write(src_root.join("a/big.bin"), vec![b'b'; 3 << 20]).unwrap();
+                    // The destination's `a`: a directory, or a symlink inside
+                    // the root to one.
+                    let moved = if believed {
+                        std::os::unix::fs::symlink("v1", dst_root.join("a")).unwrap();
+                        "v1"
+                    } else {
+                        std::fs::create_dir_all(dst_root.join("a")).unwrap();
+                        "a"
+                    };
+                    let (at, saved, to) = (
+                        dst_root.join(moved),
+                        dst_root.join(format!("{moved}.saved")),
+                        outside.clone(),
+                    );
+                    let once = std::sync::Once::new();
+                    crate::remote::transfer::sink::BEFORE_A_WRITER_CHECKS
+                        .lock()
+                        .unwrap()
+                        .push((
+                            dst_root.join("a"),
+                            Arc::new(move |_: &Path| {
+                                once.call_once(|| {
+                                    std::fs::rename(&at, &saved).expect("move it aside");
+                                    std::os::unix::fs::symlink(&to, &at)
+                                        .expect("a link in its place");
+                                });
+                            }),
+                        ));
+                    struct Cleared(PathBuf);
+                    impl Drop for Cleared {
+                        fn drop(&mut self) {
+                            if let Ok(mut hooks) =
+                                crate::remote::transfer::sink::BEFORE_A_WRITER_CHECKS.lock()
+                            {
+                                hooks.retain(|(under, _)| under != &self.0);
+                            }
+                        }
+                    }
+                    let _seam = Cleared(dst_root.join("a"));
+                    let open = SessionOpen {
+                        initiator_role: initiator_role as i32,
+                        compare_mode: ComparisonMode::SizeMtime as i32,
+                        in_stream_bytes: true,
+                        ..Default::default()
+                    };
+                    let (source_result, destination_result) = run_in_stream_session(
+                        open,
+                        Arc::new(FsTransferSource::new(src_root.clone())),
+                        &dst_root,
+                    )
+                    .await;
+                    source_result.unwrap_or_else(|e| panic!("{case}: source: {e:#}"));
+                    let summary = destination_result
+                        .unwrap_or_else(|e| panic!("{case}: destination: {e:#}"))
+                        .summary;
+                    assert!(
+                        dst_root.join(format!("{moved}.saved")).is_dir(),
+                        "{case}: the seam ran"
+                    );
+                    assert_eq!(
+                        std::fs::read_dir(&outside).unwrap().count(),
+                        0,
+                        "{case}: nothing is written outside the destination"
+                    );
+                    assert_eq!(
+                        std::fs::read_dir(dst_root.join(format!("{moved}.saved")))
+                            .unwrap()
+                            .count(),
+                        0,
+                        "{case}: nor in the directory moved aside"
+                    );
+                    assert_eq!(
+                        std::fs::read(dst_root.join("good.txt")).unwrap(),
+                        b"good",
+                        "{case}"
+                    );
+                    let mut failed = summary.failed_paths.clone();
+                    failed.sort();
+                    assert_eq!(
+                        failed,
+                        ["a/big.bin", "a/small.txt"],
+                        "{case}: those entries alone: {summary:?}"
+                    );
+                    if believed {
+                        // The record's writer answered from the proof the
+                        // comparison made — the one cache — and what refused
+                        // it is the root held, not a walk of its own.
+                        let big = summary
+                            .failures
+                            .iter()
+                            .find(|failure| failure.relative_path == "a/big.bin")
+                            .expect("its failure");
+                        assert!(
+                            !big.reason.starts_with("`a` at the destination is a link"),
+                            "{case}: {}",
+                            big.reason
+                        );
+                    }
+                }
             }
         }
     }
@@ -18333,6 +18586,7 @@ mod own_incomplete_copy_tests {
             retry_places: None,
             refused: std::sync::Mutex::new(Vec::new()),
             folds: None,
+            containment: Default::default(),
         }
     }
 

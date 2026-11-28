@@ -720,6 +720,36 @@ impl Within {
         &self.path
     }
 
+    /// diff-resolve-uncached: whether this root holds a directory, beneath
+    /// which every write is made (TREE_FIDELITY slice 2) — never off Unix,
+    /// where every write is made by its path, nor where nothing could be
+    /// held (a destination that is one file, a root that could not be
+    /// opened). What a containment cache may believe turns on it
+    /// ([`crate::path_safety::ContainedPathCache`]).
+    pub fn holds_a_directory(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.held.is_some()
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    /// Test seam (diff-resolve-uncached): `root` with nothing held — every
+    /// write by its path, as off Unix.
+    #[cfg(all(test, unix))]
+    pub(crate) fn unheld(root: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            held: None,
+            parents: parents::Parents::default(),
+            path: root.into(),
+            named: None,
+            made: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
     /// TREE_FIDELITY D9 (slice 3): how many directories have been made
     /// beneath this root so far ([`create_dirs_within`]) — the root's own
     /// missing part among them.
