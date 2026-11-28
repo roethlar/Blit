@@ -667,10 +667,15 @@ case may hold the name in another spelling (`fifo` for the source's `Fifo`):
 that entry is the name's, and is kept. An entry the filters leave out is
 kept or removed as its scope says.
 
-A destination directory is kept where the source carries a directory at
-its path: an empty one both sides have stays. One the source does not
-carry — it has nothing there, or a directory the filter leaves nothing
-of — is deleted with everything in it, unless something in it is kept.
+A destination directory is kept where the source has a directory at its
+path: one it carries, the empty ones too, and one it has and does not carry
+— one the filter leaves nothing of, one that holds only what is not carried.
+Such a directory is not made, not counted and said nothing of, but its
+counterpart is not removed for being empty; what is in it is judged by the
+delete scope as anything is (under `--include '*.jpg'`, a destination
+`photos/old.jpg` the source lacks goes, and `photos/` stays). One the source
+has nothing at is deleted with everything in it, unless something in it is
+kept.
 
 `mirror` deletes nothing when the source could not be read completely (a
 directory it was refused): it copies what it could read, names what it

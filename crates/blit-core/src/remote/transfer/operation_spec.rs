@@ -190,10 +190,11 @@ use crate::generated::{
 ///   - 20: what is not carried is counted, said and protecting (TREE_FIDELITY
 ///     slice 4): on the daemon-to-daemon route too, the source sends every
 ///     entry its walk met and did not carry — a link, a FIFO, a socket, a
-///     device — by its exact name and kind; the destination counts them by
+///     device — by its exact name and kind, and, on a mirror, every
+///     directory it has and did not carry; the destination counts them by
 ///     kind in its summary (`DelegatedPullSummary.not_carried`, with a
 ///     sample of names), and a mirror deletes nothing that stands at such a
-///     name. A version-19
+///     name, nor a directory the source has for being empty. A version-19
 ///     daemon would not read the names, and a mirror of it would delete what
 ///     they protect; the request names the version it expects, and each
 ///     refuses the other's number.

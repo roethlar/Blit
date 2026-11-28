@@ -388,7 +388,10 @@ mod tests {
             .collect();
         not_carried
             .take(
-                crate::generated::ManifestNotCarried { entries },
+                crate::generated::ManifestNotCarried {
+                    entries,
+                    kept_directories: Vec::new(),
+                },
                 false,
                 |_, _| {},
             )

@@ -15,6 +15,10 @@
 //! delete scope. So every name travels to the destination exactly — its
 //! bytes where it is not text — in frames bounded each, as many as it takes
 //! (`ManifestNotCarried`), and none is dropped as a report's sample may be.
+//! A directory the source has and does not carry (the filter left nothing
+//! of it, or it holds only what is not carried) travels with them on a
+//! mirror, so its counterpart is not removed for being empty
+//! ([`KeptDirectory`]).
 //!
 //! This module holds the kinds and their counts, what a source's walk
 //! records ([`PassedOver`]), the frames, and what a destination keeps of
@@ -24,7 +28,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::generated::{ManifestNotCarried, NotCarriedCount, NotCarriedEntry};
+use crate::generated::{KeptDirectory, ManifestNotCarried, NotCarriedCount, NotCarriedEntry};
 
 /// What an entry not carried is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -225,7 +229,8 @@ impl NotCarriedCounts {
 
 /// TREE_FIDELITY D10 (slice 4): what a source's walk records of what it did
 /// not carry, for its session to send (`ManifestNotCarried`): each entry it
-/// met and did not carry that the run selects by name, with its kind.
+/// met and did not carry that the run selects by name, with its kind; and
+/// each directory it read whole and did not carry, which a mirror keeps.
 /// Complete once the walk has ended; taken whole, once.
 #[derive(Debug, Default)]
 pub struct PassedOver(parking_lot::Mutex<Recorded>);
@@ -233,6 +238,7 @@ pub struct PassedOver(parking_lot::Mutex<Recorded>);
 #[derive(Debug, Default)]
 struct Recorded {
     entries: Vec<(PathBuf, NotCarriedKind)>,
+    directories: Vec<PathBuf>,
 }
 
 impl PassedOver {
@@ -241,10 +247,15 @@ impl PassedOver {
         self.0.lock().entries.push((rel.to_path_buf(), kind));
     }
 
+    /// The directory `rel` below the root was read whole and not carried.
+    pub(crate) fn directory_kept(&self, rel: &Path) {
+        self.0.lock().directories.push(rel.to_path_buf());
+    }
+
     /// Everything recorded, in the wire's form, leaving nothing behind.
-    pub fn take(&self) -> Vec<NotCarriedEntry> {
+    pub fn take(&self) -> (Vec<NotCarriedEntry>, Vec<KeptDirectory>) {
         let recorded = std::mem::take(&mut *self.0.lock());
-        recorded
+        let entries = recorded
             .entries
             .into_iter()
             .map(|(rel, kind)| NotCarriedEntry {
@@ -252,7 +263,16 @@ impl PassedOver {
                 raw_relative_path: crate::raw_name::raw_relative_bytes(&rel),
                 kind: kind.to_wire() as i32,
             })
-            .collect()
+            .collect();
+        let directories = recorded
+            .directories
+            .into_iter()
+            .map(|rel| KeptDirectory {
+                relative_path: crate::path_posix::relative_path_to_posix(&rel),
+                raw_relative_path: crate::raw_name::raw_relative_bytes(&rel),
+            })
+            .collect();
+        (entries, directories)
     }
 }
 
@@ -268,23 +288,45 @@ fn cost(text: &str, raw: Option<&[u8]>) -> usize {
     text.len() + raw.map_or(0, <[u8]>::len) + 16
 }
 
-/// `entries` split into frames of at most [`MAX_NOT_CARRIED_FRAME_BYTES`] of
-/// names each (a name longer than that rides alone), in order; none for
-/// nothing.
-pub fn frames(entries: Vec<NotCarriedEntry>) -> Vec<ManifestNotCarried> {
+/// `entries` and `directories` split into frames of at most
+/// [`MAX_NOT_CARRIED_FRAME_BYTES`] of names each (a name longer than that
+/// rides alone), in order; none for nothing.
+pub fn frames(
+    entries: Vec<NotCarriedEntry>,
+    directories: Vec<KeptDirectory>,
+) -> Vec<ManifestNotCarried> {
     let mut frames = Vec::new();
     let mut current = ManifestNotCarried::default();
     let mut bytes = 0usize;
-    for entry in entries {
-        let needed = cost(&entry.relative_path, entry.raw_relative_path.as_deref());
-        if !current.entries.is_empty() && bytes + needed > MAX_NOT_CARRIED_FRAME_BYTES {
-            frames.push(std::mem::take(&mut current));
-            bytes = 0;
+    let mut room = |current: &mut ManifestNotCarried, bytes: &mut usize, needed: usize| {
+        if (!current.entries.is_empty() || !current.kept_directories.is_empty())
+            && *bytes + needed > MAX_NOT_CARRIED_FRAME_BYTES
+        {
+            frames.push(std::mem::take(current));
+            *bytes = 0;
         }
-        bytes += needed;
+        *bytes += needed;
+    };
+    for entry in entries {
+        room(
+            &mut current,
+            &mut bytes,
+            cost(&entry.relative_path, entry.raw_relative_path.as_deref()),
+        );
         current.entries.push(entry);
     }
-    if !current.entries.is_empty() {
+    for directory in directories {
+        room(
+            &mut current,
+            &mut bytes,
+            cost(
+                &directory.relative_path,
+                directory.raw_relative_path.as_deref(),
+            ),
+        );
+        current.kept_directories.push(directory);
+    }
+    if !current.entries.is_empty() || !current.kept_directories.is_empty() {
         frames.push(current);
     }
     frames
@@ -345,20 +387,28 @@ pub(crate) struct NotCarriedAtDestination {
     pub(crate) protected: Vec<String>,
     /// And every one that is not, by its bytes.
     pub(crate) protected_raw: Vec<crate::mirror_planner::RawNamedEntry>,
+    /// Every directory the source has and did not carry — on a mirror only.
+    pub(crate) kept_directories: Vec<String>,
+    pub(crate) kept_directories_raw: Vec<crate::mirror_planner::RawNamedEntry>,
 }
 
 impl NotCarriedAtDestination {
     /// Take one frame: each entry counted by its kind, named in the sample
     /// while it has room, and — `mirror` — kept by its exact name. A kind
-    /// this contract does not have, and a name that is no relative path
-    /// below the root, are the peer's breach. `each` is told every entry
-    /// taken, for a log.
+    /// this contract does not have, a name that is no relative path below
+    /// the root, and a kept directory on a session that does not mirror are
+    /// the peer's breach. `each` is told every entry taken, for a log.
     pub(crate) fn take(
         &mut self,
         frame: ManifestNotCarried,
         mirror: bool,
         mut each: impl FnMut(&NotCarriedEntry, NotCarriedKind),
     ) -> Result<(), Breach> {
+        if !mirror && !frame.kept_directories.is_empty() {
+            return Err(Breach(
+                "directories kept on a session that does not mirror".to_string(),
+            ));
+        }
         for entry in frame.entries {
             let Some(kind) = NotCarriedKind::from_wire(entry.kind) else {
                 return Err(Breach(format!(
@@ -381,6 +431,21 @@ impl NotCarriedAtDestination {
                 }
             }
             self.name(entry);
+        }
+        for directory in frame.kept_directories {
+            checked_name(
+                &directory.relative_path,
+                directory.raw_relative_path.as_deref(),
+            )?;
+            match directory.raw_relative_path {
+                Some(raw) => self
+                    .kept_directories_raw
+                    .push(crate::mirror_planner::RawNamedEntry {
+                        text: directory.relative_path,
+                        raw,
+                    }),
+                None => self.kept_directories.push(directory.relative_path),
+            }
         }
         Ok(())
     }
@@ -406,12 +471,14 @@ impl NotCarriedAtDestination {
         (self.named.clone(), self.named_truncated)
     }
 
-    /// What a mirror's deletions are to keep, taken: every name not
-    /// carried, each exact.
+    /// What a mirror's deletions are to keep, taken: every name not carried
+    /// and every directory kept, each exact.
     pub(crate) fn take_protection(&mut self) -> Protection {
         Protection {
             names: std::mem::take(&mut self.protected),
             names_raw: std::mem::take(&mut self.protected_raw),
+            kept_directories: std::mem::take(&mut self.kept_directories),
+            kept_directories_raw: std::mem::take(&mut self.kept_directories_raw),
         }
     }
 }
@@ -419,18 +486,24 @@ impl NotCarriedAtDestination {
 /// TREE_FIDELITY D9, D10 (slice 4): what a mirror's deletions keep for what
 /// the source did not carry. Each name not carried protects what stands at
 /// it — an entry, everything in it, every directory on the way to it — as a
-/// failed entry's name does. Names are paired with the destination's own
-/// spellings of them where it holds them under another (a disk that folds
-/// case: `fifo` for `Fifo`).
+/// failed entry's name does; each directory kept is kept itself, with every
+/// directory on the way to it, and what is in it is judged as ever. Names
+/// are paired with the destination's own spellings of them where it holds
+/// them under another (a disk that folds case: `fifo` for `Fifo`).
 #[derive(Debug, Default, Clone)]
 pub(crate) struct Protection {
     pub(crate) names: Vec<String>,
     pub(crate) names_raw: Vec<crate::mirror_planner::RawNamedEntry>,
+    pub(crate) kept_directories: Vec<String>,
+    pub(crate) kept_directories_raw: Vec<crate::mirror_planner::RawNamedEntry>,
 }
 
 impl Protection {
     pub(crate) fn is_empty(&self) -> bool {
-        self.names.is_empty() && self.names_raw.is_empty()
+        self.names.is_empty()
+            && self.names_raw.is_empty()
+            && self.kept_directories.is_empty()
+            && self.kept_directories_raw.is_empty()
     }
 }
 
@@ -505,7 +578,11 @@ mod tests {
         let entries: Vec<NotCarriedEntry> = (0..10_000)
             .map(|at| entry(&format!("{long}/{at:05}"), NotCarriedKind::Fifo))
             .collect();
-        let cut = frames(entries.clone());
+        let directories = vec![KeptDirectory {
+            relative_path: "kept".into(),
+            raw_relative_path: None,
+        }];
+        let cut = frames(entries.clone(), directories.clone());
         assert!(cut.len() > 1, "ten thousand names cross a frame's bound");
         for frame in &cut {
             assert!(frame.encoded_len() <= MAX_NOT_CARRIED_FRAME_BYTES + 64);
@@ -513,12 +590,20 @@ mod tests {
         let rejoined: Vec<NotCarriedEntry> =
             cut.iter().flat_map(|frame| frame.entries.clone()).collect();
         assert_eq!(rejoined, entries, "every name, in order");
-        assert!(frames(Vec::new()).is_empty());
+        let kept: Vec<KeptDirectory> = cut
+            .iter()
+            .flat_map(|frame| frame.kept_directories.clone())
+            .collect();
+        assert_eq!(kept, directories);
+        assert!(frames(Vec::new(), Vec::new()).is_empty());
         let huge = entry(
             &"x".repeat(MAX_NOT_CARRIED_FRAME_BYTES + 1),
             NotCarriedKind::Link,
         );
-        let alone = frames(vec![entry("a", NotCarriedKind::Fifo), huge.clone()]);
+        let alone = frames(
+            vec![entry("a", NotCarriedKind::Fifo), huge.clone()],
+            Vec::new(),
+        );
         assert_eq!(alone.len(), 2, "a name past the bound rides alone");
         assert_eq!(alone[1].entries, vec![huge]);
     }
@@ -538,6 +623,10 @@ mod tests {
                     kind: NotCarriedKind::Link.to_wire() as i32,
                 }])
                 .collect(),
+            kept_directories: vec![KeptDirectory {
+                relative_path: "d".into(),
+                raw_relative_path: None,
+            }],
         };
         let mut told = 0;
         kept.take(frame, true, |_, _| told += 1).unwrap();
@@ -550,11 +639,13 @@ mod tests {
         assert_eq!(kept.protected.len(), 100, "every name kept, none sampled");
         assert_eq!(kept.protected_raw.len(), 1);
         assert_eq!(kept.protected_raw[0].raw, b"x\xff".to_vec());
+        assert_eq!(kept.kept_directories, vec!["d".to_string()]);
 
         let mut copy = NotCarriedAtDestination::default();
         copy.take(
             ManifestNotCarried {
                 entries: vec![entry("p", NotCarriedKind::Socket)],
+                kept_directories: Vec::new(),
             },
             false,
             |_, _| {},
@@ -571,18 +662,21 @@ mod tests {
                         raw_relative_path: None,
                         kind: 0,
                     }],
+                    kept_directories: Vec::new(),
                 },
                 true,
             ),
             (
                 ManifestNotCarried {
                     entries: vec![entry("../out", NotCarriedKind::Fifo)],
+                    kept_directories: Vec::new(),
                 },
                 true,
             ),
             (
                 ManifestNotCarried {
                     entries: vec![entry("", NotCarriedKind::Fifo)],
+                    kept_directories: Vec::new(),
                 },
                 true,
             ),
@@ -593,8 +687,19 @@ mod tests {
                         raw_relative_path: Some(b"../\xff".to_vec()),
                         kind: NotCarriedKind::Fifo.to_wire() as i32,
                     }],
+                    kept_directories: Vec::new(),
                 },
                 true,
+            ),
+            (
+                ManifestNotCarried {
+                    entries: Vec::new(),
+                    kept_directories: vec![KeptDirectory {
+                        relative_path: "d".into(),
+                        raw_relative_path: None,
+                    }],
+                },
+                false,
             ),
         ] {
             let mut kept = NotCarriedAtDestination::default();

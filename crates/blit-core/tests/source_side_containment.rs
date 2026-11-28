@@ -1083,11 +1083,12 @@ async fn manifest_pruned_is_refused_outside_a_filtered_mirror_or_after_the_manif
 /// the source's walk did not carry, every name exact — is accepted on any
 /// session, and only before `ManifestComplete`; an entry of a kind the
 /// contract does not have, or one whose name is no relative path below the
-/// root (the root itself, a `..`, by its text or its bytes), is a protocol
-/// violation, never absorbed.
+/// root (the root itself, a `..`, by its text or its bytes), or directories
+/// kept on a session that does not mirror, is a protocol violation, never
+/// absorbed.
 #[tokio::test]
 async fn manifest_not_carried_is_refused_after_the_manifest_or_unless_well_formed() {
-    use blit_core::generated::{ManifestNotCarried, NotCarriedEntry};
+    use blit_core::generated::{KeptDirectory, ManifestNotCarried, NotCarriedEntry};
     let entry = |path: &str, raw: Option<&[u8]>, kind: i32| NotCarriedEntry {
         relative_path: path.into(),
         raw_relative_path: raw.map(<[u8]>::to_vec),
@@ -1100,6 +1101,7 @@ async fn manifest_not_carried_is_refused_after_the_manifest_or_unless_well_forme
             true,
             ManifestNotCarried {
                 entries: vec![entry("p", None, fifo)],
+                kept_directories: Vec::new(),
             },
             "ManifestNotCarried after ManifestComplete",
         ),
@@ -1108,6 +1110,7 @@ async fn manifest_not_carried_is_refused_after_the_manifest_or_unless_well_forme
             false,
             ManifestNotCarried {
                 entries: vec![entry("p", None, 0)],
+                kept_directories: Vec::new(),
             },
             "of a kind this contract does not have",
         ),
@@ -1116,6 +1119,7 @@ async fn manifest_not_carried_is_refused_after_the_manifest_or_unless_well_forme
             false,
             ManifestNotCarried {
                 entries: vec![entry("../out", None, fifo)],
+                kept_directories: Vec::new(),
             },
             "no relative path",
         ),
@@ -1124,6 +1128,7 @@ async fn manifest_not_carried_is_refused_after_the_manifest_or_unless_well_forme
             false,
             ManifestNotCarried {
                 entries: vec![entry("", None, fifo)],
+                kept_directories: Vec::new(),
             },
             "names the source's own root",
         ),
@@ -1132,8 +1137,21 @@ async fn manifest_not_carried_is_refused_after_the_manifest_or_unless_well_forme
             false,
             ManifestNotCarried {
                 entries: vec![entry("a", Some(b"../\xff"), fifo)],
+                kept_directories: Vec::new(),
             },
             "no relative path",
+        ),
+        (
+            false,
+            false,
+            ManifestNotCarried {
+                entries: Vec::new(),
+                kept_directories: vec![KeptDirectory {
+                    relative_path: "d".into(),
+                    raw_relative_path: None,
+                }],
+            },
+            "directories kept on a session that does not mirror",
         ),
     ];
     for (mirror, after_complete, frame, needle) in cases {

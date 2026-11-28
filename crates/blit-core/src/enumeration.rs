@@ -2263,7 +2263,7 @@ pub(crate) mod walk_by_descriptor_tests {
             reread: outcome.reread_seen,
             pruned: pruned.take(),
             left,
-            passed_over: passed_over.take(),
+            passed_over: passed_over.take().0,
         })
     }
 

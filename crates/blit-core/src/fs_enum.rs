@@ -879,6 +879,18 @@ impl FileFilter {
         selection.retries_directory(rel_dir) || (physically_empty && selection.reread_at(rel_dir))
     }
 
+    /// TREE_FIDELITY D10 (slice 4): whether the run's selection — the
+    /// selection where the walk carries it, else this filter — is a list of
+    /// names, under which a mirror removes no directory the list does not
+    /// name (contract 11), so none need be kept by name.
+    pub(crate) fn selection_lists(&self) -> bool {
+        self.selection
+            .as_deref()
+            .unwrap_or(self)
+            .files_from
+            .is_some()
+    }
+
     /// TREE_FIDELITY D7 (slice 3): `rel_dir` is a directory's entry a
     /// retry's list asks for again (`files_from_directories`). The empty
     /// path in a list is a retry's mark for a source that is ONE FILE

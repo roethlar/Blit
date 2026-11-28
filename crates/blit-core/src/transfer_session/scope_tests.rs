@@ -264,6 +264,57 @@ fn a_name_not_carried_stored_in_another_spelling_is_kept_whatever_the_roots_path
     }
 }
 
+/// TREE_FIDELITY D10 (slice 4, `tf-4c`): a directory the source has and does
+/// not carry keeps its counterpart in the spelling the destination stores it
+/// under — the source's `Photos`, the destination's empty `photos/` on a
+/// filesystem that folds case — read beneath the root held, whatever the
+/// root's path names after the check; what is in it is judged as ever: its
+/// `old.jpg` goes, as does the root held's extraneous file. Where case is
+/// kept, `photos/` is another name, and goes with what is in it.
+#[test]
+fn a_directory_kept_stored_in_another_spelling_is_kept_whatever_the_roots_path_names() {
+    let guard = "a_directory_kept_stored_in_another_spelling_is_kept_whatever_the_roots_path_names";
+    let mut folded = false;
+    for away in tree(|_| {}).ways() {
+        let tree = tree(|dst| {
+            std::fs::create_dir_all(dst.join("photos")).unwrap();
+            std::fs::write(dst.join("photos/old.jpg"), b"goes").unwrap();
+            std::fs::write(dst.join("extra.txt"), b"extraneous").unwrap();
+        });
+        folded = tree.folds;
+        let (canonical, within) = held_root(&tree.dst);
+        let _away = tree.give_away(away, |other| {
+            std::fs::write(other.join("intruder.txt"), b"other").unwrap();
+        });
+        let protecting = crate::not_carried::Protection {
+            kept_directories: vec!["Photos".to_string()],
+            ..Default::default()
+        };
+        let deleted = pass_protecting(&tree.dst, &protecting, &within, &canonical);
+        let case = format!("{away:?}");
+        let held = tree.root_held(away);
+        assert!(!held.join("extra.txt").exists(), "{case}");
+        assert!(
+            !held.join("photos/old.jpg").exists(),
+            "{case}: judged as ever"
+        );
+        if tree.folds {
+            assert!(
+                held.join("photos").is_dir(),
+                "{case}: `photos` is `Photos`'s"
+            );
+            assert_eq!(deleted, (2, 0), "{case}");
+        } else {
+            assert!(!held.join("photos").exists(), "{case}: another name");
+            assert_eq!(deleted, (2, 1), "{case}");
+        }
+        nothing_else_touched(&tree, away, &case);
+    }
+    if !folded {
+        folding_case_not_run(guard);
+    }
+}
+
 /// Nothing in what took the root's path, nor outside, was touched.
 fn nothing_else_touched(tree: &Tree, away: Away, case: &str) {
     assert_eq!(

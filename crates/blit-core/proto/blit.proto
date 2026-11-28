@@ -379,15 +379,27 @@ message NotCarriedEntry {
   NotCarriedKind kind = 3;
 }
 
+// Contract 40 (TREE_FIDELITY D10): a directory the SOURCE has and does not
+// carry (D4: the filter left nothing of it, or it holds only what is not
+// carried), by its exact name — sent on a mirror only. It is not made and
+// not counted; its counterpart at the destination is not removed for being
+// empty.
+message KeptDirectory {
+  string relative_path = 1;
+  optional bytes raw_relative_path = 2;
+}
+
 // Contract 40 (TREE_FIDELITY D9, D10): what the SOURCE's walk did not carry,
 // every name exact — on EVERY session, after the last manifest entry and
 // before `ManifestComplete`, in as many frames as it takes, each bounded far
 // below the 4 MiB frame limit (as `ManifestPruned`). None may be dropped: on
 // a mirror each name protects what stands at it at the destination, under
 // either delete scope — an entry, everything in it, every directory on the
-// way to it. Rejected after `ManifestComplete`.
+// way to it. `kept_directories` only on a mirror. Rejected after
+// `ManifestComplete`.
 message ManifestNotCarried {
   repeated NotCarriedEntry entries = 1;
+  repeated KeptDirectory kept_directories = 2;
 }
 
 // Contract 40: how many entries of one kind were not carried.

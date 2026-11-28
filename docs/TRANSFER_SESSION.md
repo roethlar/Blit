@@ -530,6 +530,12 @@ size.
   read by), read beneath the root the pass holds; a name that is not text,
   by its bytes where the destination stores bytes, by its text where it does
   not.
+- On a mirror the same frames carry `kept_directories` (`KeptDirectory {
+  relative_path, raw_relative_path }`): every directory the source read
+  whole and did not carry, save under a list of names. The destination keeps
+  each as a directory the source carries is kept — what is in it is judged
+  by the scope — and refuses, as a `PROTOCOL_VIOLATION`, `kept_directories`
+  on a session that does not mirror.
 - Spec version 20 carries the same to a daemon-to-daemon request.
 
 ### `TransferSummary` per-file failure report (contract v6)

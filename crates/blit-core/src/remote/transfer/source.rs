@@ -101,9 +101,15 @@ impl SourceScan {
 
     /// TREE_FIDELITY D9, D10 (slice 4): every entry this scan's walk met and
     /// did not carry that the run selects by name, each by its exact name and
-    /// kind — none from a source whose walk does not say them. Complete after
+    /// kind; and every directory it read whole and did not carry — both
+    /// empty from a source whose walk does not say them. Complete after
     /// [`Self::finish`]; taken, so a second call is empty.
-    pub fn take_passed_over(&self) -> Vec<crate::generated::NotCarriedEntry> {
+    pub fn take_passed_over(
+        &self,
+    ) -> (
+        Vec<crate::generated::NotCarriedEntry>,
+        Vec<crate::generated::KeptDirectory>,
+    ) {
         self.passed_over
             .as_ref()
             .map(|record| record.take())
@@ -1005,6 +1011,12 @@ fn spawn_manifest_task_with(
         // time, the file itself gone at its open, its Windows metadata — can
         // fail it (`FileFilter::selects_file`).
         let selection_rules = filter.clone_without_cache();
+        // TREE_FIDELITY D10 (slice 4): a directory read whole and not carried
+        // is recorded for a mirror to keep — save under a list of names, by
+        // which a mirror removes no directory the list does not name.
+        let kept_directories = passed_over
+            .clone()
+            .filter(|_| !selection_rules.selection_lists());
         let enumerator = FileEnumerator::new(filter)
             .with_excluded_subtree(excluded_subtree)
             .passing_over(passed_over);
@@ -1056,6 +1068,14 @@ fn spawn_manifest_task_with(
                     crate::path_posix::relative_path_to_posix(left.rel),
                     crate::raw_name::raw_relative_bytes(left.rel),
                 ))?;
+            } else if left.read_whole && !left.rel.as_os_str().is_empty() {
+                // TREE_FIDELITY D10 (slice 4): a directory the source has
+                // and does not carry — the filter left nothing of it, or it
+                // holds only what is not carried. It is not made and not
+                // counted; a mirror keeps its counterpart.
+                if let Some(record) = &kept_directories {
+                    record.directory_kept(left.rel);
+                }
             }
             Ok(())
         };

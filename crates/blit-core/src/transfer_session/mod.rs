@@ -369,13 +369,15 @@ use transport::{FrameRx, FrameTransport, FrameTx};
 /// walk met below its root and did not carry that the run selects by name —
 /// a link, a FIFO, a socket, a device — by its exact name and its kind
 /// (`ManifestNotCarried`, a new frame, 24; `NotCarriedEntry`,
-/// `NotCarriedKind`), in as many frames as it takes, each bounded. The
-/// destination counts them by kind in its summary
+/// `NotCarriedKind`), in as many frames as it takes, each bounded; on a
+/// mirror, every directory it has and did not carry besides
+/// (`KeptDirectory`). The destination counts them by kind in its summary
 /// (`TransferSummary.not_carried`, with a bounded sample of names,
 /// `not_carried_named`; `DelegatedPullSummary` and the daemon's record
 /// carry them too), and a mirror deletes nothing that stands at such a
 /// name — under either delete scope, with everything in it and every
-/// directory on the way to it. A peer of contract 39 would read none of the names and, as
+/// directory on the way to it — nor removes a directory the source has for
+/// being empty. A peer of contract 39 would read none of the names and, as
 /// a mirror's destination, delete what they protect, so the two are
 /// refused each other before anything is written.
 pub const CONTRACT_VERSION: u32 = 40;
@@ -3030,9 +3032,13 @@ async fn source_send_half(
         // TREE_FIDELITY D9, D10 (slice 4): and what the walk did not carry,
         // every name exact, in frames bounded each — on every session, for
         // the destination to count, to say, and on a mirror to keep what
-        // stands at each name.
-        let not_carried = scan.take_passed_over();
-        for names in crate::not_carried::frames(not_carried) {
+        // stands at each name. The directories the source has and does not
+        // carry go to a mirror only.
+        let (not_carried, mut kept_directories) = scan.take_passed_over();
+        if !negotiated.open.mirror_enabled {
+            kept_directories.clear();
+        }
+        for names in crate::not_carried::frames(not_carried, kept_directories) {
             tx.send(frame(Frame::ManifestNotCarried(names))).await?;
         }
         manifest_sent.store(true, Ordering::Release);
@@ -5746,24 +5752,40 @@ fn mirror_delete_pass_keeping(
     let filter = crate::transfers::filter::destination_scope_on(filter, dst_root, pruned, &disk);
     // TREE_FIDELITY D9, D10 (slice 4): what the source did not carry keeps
     // what stands at its name — each name as a failed entry's does, with
-    // everything in it and every directory on the way to it — in the
-    // spelling the destination stores it under — its own name, or another
-    // where a disk that folds case pairs them — read beneath the root held
-    // as every spelling is; a name that is not text by its bytes.
+    // everything in it and every directory on the way to it — and each
+    // directory the source has and did not carry is kept as the source's
+    // own directories are; each in the spelling the destination stores it
+    // under — its own name, or another where a disk that folds case pairs
+    // them — read beneath the root held as every spelling is; a name that is
+    // not text by its bytes.
     let protected;
-    let (shielded, shielded_raw) = if protecting.is_empty() {
-        (shielded, shielded_raw)
+    let (source_files, raw_entries, shielded, shielded_raw) = if protecting.is_empty() {
+        (source_files, raw_entries, shielded, shielded_raw)
     } else {
-        // A name the destination holds is among its own spellings — exactly,
-        // where it holds it so; one it does not hold has nothing to keep.
         let names_spelled =
             crate::transfers::filter::destination_spellings_on(&disk, dst_root, &protecting.names);
+        let kept_spelled = crate::transfers::filter::destination_spellings_on(
+            &disk,
+            dst_root,
+            &protecting.kept_directories,
+        );
+        // A name the destination holds is among its own spellings — exactly,
+        // where it holds it so; one it does not hold has nothing to keep.
+        let mut kept = source_files.clone();
+        kept.extend(kept_spelled);
+        let mut kept_raw = raw_entries.to_vec();
+        kept_raw.extend(protecting.kept_directories_raw.iter().cloned());
         let mut shield = shielded.clone();
         shield.extend(names_spelled);
         let mut shield_raw = shielded_raw.to_vec();
         shield_raw.extend(protecting.names_raw.iter().cloned());
-        protected = (shield, shield_raw);
-        (&protected.0, protected.1.as_slice())
+        protected = (kept, kept_raw, shield, shield_raw);
+        (
+            &protected.0,
+            protected.1.as_slice(),
+            &protected.2,
+            protected.3.as_slice(),
+        )
     };
     // cr-r50-1: a failed entry is shielded by its exact name (`shielded`, or
     // its bytes in `shielded_raw`) with the directories above it; and
