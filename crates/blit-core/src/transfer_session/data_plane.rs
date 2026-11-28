@@ -1380,7 +1380,7 @@ pub(super) struct SourceDataPlane {
     // `&self`, because its send future is selected alongside resize/control
     // work. The mutex is ownership coordination, not hot-path data: it is
     // touched only after the payload receiver closes or during teardown.
-    pipeline: tokio::sync::Mutex<Option<AbortOnDrop<Result<ElasticPipelineOutcome>>>>,
+    pipeline: tokio::sync::Mutex<HeldPipeline>,
     tuner: Option<AbortOnDrop<()>>,
     resize_rx: Option<mpsc::UnboundedReceiver<ResizeProposal>>,
     // The byte SENDER owns the live dial, bounded by the byte RECEIVER's
@@ -1409,6 +1409,35 @@ pub(super) struct SourceDataPlane {
     queue_trace_armed: AtomicBool,
 }
 
+/// The send pipeline as its plane holds it — and, once it has been joined,
+/// the failure it ended with.
+///
+/// send-worker-cause-lost: the first asker to join a failed pipeline was
+/// given its failure and the slot was left empty. An asker is one step of
+/// the source's send half, and the whole send half is raced against the
+/// worker's failure ([`SourceDataPlane::worker_failed`]): where that race
+/// was decided while the asker, its failure in hand, waited at its next
+/// step, the failure was dropped with it, and the session — asking again
+/// ([`SourceDataPlane::stopped_error`]) — was told only that the pipeline
+/// was missing. The failure is kept here, and every later asker is given
+/// the same cause.
+#[derive(Default)]
+struct HeldPipeline {
+    /// The pipeline's task, until it is joined.
+    running: Option<AbortOnDrop<Result<ElasticPipelineOutcome>>>,
+    /// What it ended with, when it failed.
+    failed: Option<SessionFault>,
+}
+
+impl HeldPipeline {
+    fn running(pipeline: AbortOnDrop<Result<ElasticPipelineOutcome>>) -> Self {
+        Self {
+            running: Some(pipeline),
+            failed: None,
+        }
+    }
+}
+
 /// Preserve the first worker failure instead of replacing it with the
 /// producer-side symptom that the payload receiver closed. This restores the
 /// pipeline error contract the pre-session sender already enforced.
@@ -1419,12 +1448,12 @@ pub(super) struct SourceDataPlane {
 /// the next caller ([`SourceDataPlane::stopped_error`]). `None` once the
 /// pipeline has been joined.
 async fn drain_send_pipeline_outcome(
-    slot: &tokio::sync::Mutex<Option<AbortOnDrop<Result<ElasticPipelineOutcome>>>>,
+    slot: &tokio::sync::Mutex<HeldPipeline>,
 ) -> Option<Result<ElasticPipelineOutcome>> {
     let mut held = slot.lock().await;
-    let joined = held.as_mut()?.join_mut().await;
-    *held = None;
-    Some(match joined {
+    let joined = held.running.as_mut()?.join_mut().await;
+    held.running = None;
+    let outcome = match joined {
         Ok(Ok(outcome)) => Ok(outcome),
         Ok(Err(error)) => Err(dp_fault_io(
             &error,
@@ -1433,18 +1462,37 @@ async fn drain_send_pipeline_outcome(
         Err(join) => Err(dp_fault(format!(
             "data-plane send pipeline panicked: {join}"
         ))),
-    })
+    };
+    // send-worker-cause-lost: kept where the pipeline was held, before the
+    // asker is given it — the asker's own wait may be dropped at its next
+    // step, and what it was given with it.
+    if let Err(error) = &outcome {
+        held.failed = error.downcast_ref::<SessionFault>().cloned();
+    }
+    Some(outcome)
 }
 
-async fn drain_send_pipeline_error(
-    slot: &tokio::sync::Mutex<Option<AbortOnDrop<Result<ElasticPipelineOutcome>>>>,
-) -> eyre::Report {
+/// send-worker-cause-lost: the failure a joined send pipeline ended with,
+/// for an asker that comes after the one it was first given to.
+async fn kept_send_pipeline_failure(
+    slot: &tokio::sync::Mutex<HeldPipeline>,
+) -> Option<eyre::Report> {
+    slot.lock().await.failed.clone().map(eyre::Report::new)
+}
+
+async fn drain_send_pipeline_error(slot: &tokio::sync::Mutex<HeldPipeline>) -> eyre::Report {
     match drain_send_pipeline_outcome(slot).await {
         Some(Ok(_)) => {
             dp_fault("data-plane send pipeline closed cleanly before all payloads were admitted")
         }
         Some(Err(error)) => error,
-        None => dp_fault("data-plane send pipeline handle missing after payload queue closed"),
+        // Joined already. send-worker-cause-lost: by an asker that was given
+        // its failure — the same failure again, never the symptom that the
+        // pipeline is gone.
+        None => match kept_send_pipeline_failure(slot).await {
+            Some(failure) => failure,
+            None => dp_fault("data-plane send pipeline handle missing after payload queue closed"),
+        },
     }
 }
 
@@ -1679,7 +1727,7 @@ async fn start_source_data_plane(
     Ok(SourceDataPlane {
         payload_tx: Some(payload_tx),
         control: Some(control),
-        pipeline: tokio::sync::Mutex::new(Some(pipeline)),
+        pipeline: tokio::sync::Mutex::new(HeldPipeline::running(pipeline)),
         tuner: Some(tuner),
         resize_rx: Some(resize_rx),
         dial,
@@ -2105,7 +2153,12 @@ impl SourceDataPlane {
         };
         match drain_send_pipeline_outcome(&self.pipeline).await {
             Some(Err(worker_error)) => Err(worker_error),
-            Some(Ok(_)) | None => Err(close_error),
+            Some(Ok(_)) => Err(close_error),
+            // send-worker-cause-lost: joined already, by an asker given its
+            // failure — that failure, not the seal's symptom.
+            None => Err(kept_send_pipeline_failure(&self.pipeline)
+                .await
+                .unwrap_or(close_error)),
         }
     }
 
@@ -2205,7 +2258,7 @@ impl SourceDataPlane {
             None => false,
         };
         self.control = None;
-        let pipeline = self.pipeline.lock().await.take();
+        let pipeline = self.pipeline.lock().await.running.take();
         if let Some(pipeline) = pipeline {
             let joined = if supervisor_drained {
                 pipeline.join().await
@@ -2994,7 +3047,7 @@ mod tests {
         let plane = SourceDataPlane {
             payload_tx: Some(payload_tx),
             control: Some(control),
-            pipeline: tokio::sync::Mutex::new(Some(pipeline)),
+            pipeline: tokio::sync::Mutex::new(HeldPipeline::running(pipeline)),
             tuner: None,
             resize_rx: None,
             dial: TransferDial::conservative().shared(),
@@ -3047,7 +3100,7 @@ mod tests {
         let mut plane = SourceDataPlane {
             payload_tx: Some(payload_tx),
             control: Some(control),
-            pipeline: tokio::sync::Mutex::new(Some(pipeline)),
+            pipeline: tokio::sync::Mutex::new(HeldPipeline::running(pipeline)),
             tuner: None,
             resize_rx: None,
             dial: TransferDial::conservative().shared(),
@@ -3156,7 +3209,7 @@ mod tests {
         let plane = SourceDataPlane {
             payload_tx: Some(payload_tx),
             control: Some(control),
-            pipeline: tokio::sync::Mutex::new(Some(pipeline)),
+            pipeline: tokio::sync::Mutex::new(HeldPipeline::running(pipeline)),
             tuner: None,
             resize_rx: None,
             dial: TransferDial::conservative().shared(),
@@ -3274,7 +3327,7 @@ mod tests {
         SourceDataPlane {
             payload_tx: Some(payload_tx),
             control: Some(control),
-            pipeline: tokio::sync::Mutex::new(Some(pipeline)),
+            pipeline: tokio::sync::Mutex::new(HeldPipeline::running(pipeline)),
             tuner: None,
             resize_rx: None,
             dial: TransferDial::conservative().shared(),
@@ -3337,6 +3390,85 @@ mod tests {
             fault.io_kind,
             Some(std::io::ErrorKind::TimedOut),
             "the worker's own error, not a missing pipeline: {error:#}"
+        );
+    }
+
+    /// send-worker-cause-lost: a failed send pipeline's cause is given to
+    /// every asker, not to the first alone. The first to join it is one step
+    /// of the source's send half, which the session stops waiting for when
+    /// the worker's failure is told — and what that step had been given went
+    /// with it: the session, asking again, was told only that the pipeline
+    /// was missing ("data-plane send pipeline handle missing after payload
+    /// queue closed"), and a seal's failure was told as the seal's. Seen
+    /// once in a whole-suite run, where the machine was busy enough for the
+    /// race to fall that way.
+    #[tokio::test(start_paused = true)]
+    async fn a_cause_given_to_an_asker_the_session_stopped_waiting_for_is_given_again() {
+        let failing = || {
+            AbortOnDrop::new(tokio::spawn(async move {
+                Err::<ElasticPipelineOutcome, _>(
+                    eyre::Report::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "no write progress",
+                    ))
+                    .wrap_err("writing payload"),
+                )
+            }))
+        };
+        let the_cause = |error: &eyre::Report, asked: &str| {
+            let fault = error
+                .downcast_ref::<SessionFault>()
+                .unwrap_or_else(|| panic!("{asked}: a data-plane fault: {error:#}"));
+            assert_eq!(fault.code, Code::DataPlaneFailed, "{asked}");
+            assert_eq!(
+                fault.io_kind,
+                Some(std::io::ErrorKind::TimedOut),
+                "{asked}: the worker's own error, not a missing pipeline: {error:#}"
+            );
+            assert!(
+                format!("{error:#}").contains("writing payload"),
+                "{asked}: {error:#}"
+            );
+        };
+
+        // The first asker joins the pipeline and is given its failure; the
+        // session stops waiting for it, and what it held is dropped.
+        let plane = plane_over(failing());
+        let first = plane.stopped_error().await;
+        the_cause(&first, "the first asker");
+        drop(first);
+        for asked in ["asked again", "and again"] {
+            let again =
+                tokio::time::timeout(std::time::Duration::from_secs(1), plane.stopped_error())
+                    .await
+                    .expect("answered at once");
+            the_cause(&again, asked);
+        }
+
+        // The same for a seal that fails after the pipeline was joined: the
+        // worker's failure, not the seal's symptom.
+        let mut plane = plane_over(failing());
+        drop(plane.stopped_error().await);
+        plane.control = None;
+        let sealed = plane
+            .close_payloads_preserving_pipeline_error()
+            .await
+            .expect_err("a seal with no control lane fails");
+        the_cause(&sealed, "the seal");
+
+        // A pipeline that ended cleanly keeps nothing: asked again, it is
+        // gone, and that is said.
+        let plane = plane_over(AbortOnDrop::new(tokio::spawn(async move {
+            Ok::<ElasticPipelineOutcome, eyre::Report>(ElasticPipelineOutcome {
+                outcome: crate::remote::transfer::SinkOutcome::default(),
+                logical_count: 1,
+            })
+        })));
+        drop(plane.stopped_error().await);
+        let gone = plane.stopped_error().await;
+        assert!(
+            format!("{gone:#}").contains("handle missing"),
+            "nothing was kept of a clean end: {gone:#}"
         );
     }
 

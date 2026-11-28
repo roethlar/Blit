@@ -706,6 +706,10 @@ called two trees that differed in them the same.
 
 ### Fixes
 
+- A transfer whose sending side failed — a file it could not read, a
+  connection given up — could end with `data-plane send pipeline handle
+  missing after payload queue closed` in place of what had failed, and
+  was then not retried under `--retry`. It names the cause, every time.
 - On a disk that ignores case, `mirror` with `--exclude` looked up the
   spelling an excluded name is stored under by the destination's path:
   with that path given to another directory as the deleting began, the
