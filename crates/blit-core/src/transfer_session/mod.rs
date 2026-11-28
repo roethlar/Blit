@@ -1000,6 +1000,12 @@ pub struct ResolvedEndpoint {
     /// SOURCE — never by `root`'s path looked up again. `None`: held from
     /// `root` when the source is made.
     pub source_root: Option<std::sync::Arc<crate::rooted::SourceRoot>>,
+    /// TREE_FIDELITY D12 (slice 2): that root as the resolver reached it, by
+    /// descriptor and held, for this end to write beneath when it is the
+    /// DESTINATION ([`crate::copy::Within::reach_within`]) — never beneath
+    /// what `root`'s path names later. `None`: held from `root` when the
+    /// destination is made.
+    pub destination_root: Option<std::sync::Arc<crate::copy::Within>>,
     /// Whether the resolved module forbids writes. A DESTINATION
     /// responder refuses `READ_ONLY`; a SOURCE responder (otp-5,
     /// daemon-send) does not care — reading a read-only module is fine.
@@ -1150,6 +1156,10 @@ struct Negotiated {
     /// TREE_FIDELITY D12: the resolver's own hold of that root, for a
     /// SOURCE Responder to read beneath ([`ResolvedEndpoint::source_root`]).
     resolved_source: Option<std::sync::Arc<crate::rooted::SourceRoot>>,
+    /// TREE_FIDELITY D12: the resolver's own hold of that root, for a
+    /// DESTINATION Responder to write beneath
+    /// ([`ResolvedEndpoint::destination_root`]).
+    resolved_destination: Option<std::sync::Arc<crate::copy::Within>>,
     /// The bound data-plane listener + credentials a DESTINATION
     /// Responder prepared before its `SessionAccept` (otp-4b). `None`
     /// on an Initiator, or when the responder granted no data plane
@@ -1337,7 +1347,7 @@ async fn responder_finish(
     // (never follows it). The resolver is caller-supplied
     // (daemon module lookup); a fixed-root responder passes
     // None and resolves nothing here.
-    let (resolved_root, resolved_source) = match resolve_open {
+    let (resolved_root, resolved_source, resolved_destination) = match resolve_open {
         Some(resolve) => match resolve(&open).await {
             Ok(resolved) => {
                 // A read-only module is fatal here only for a
@@ -1353,11 +1363,15 @@ async fn responder_finish(
                     )
                     .await);
                 }
-                (Some(resolved.root), resolved.source_root)
+                (
+                    Some(resolved.root),
+                    resolved.source_root,
+                    resolved.destination_root,
+                )
             }
             Err(fault) => return Err(notify_and_wrap(transport, fault).await),
         },
-        None => (None, None),
+        None => (None, None, None),
     };
     // Data plane (otp-4b/5b): a responder binds a TCP listener and grants
     // it, unless the initiator requested the in-stream carrier or the bind
@@ -1413,6 +1427,7 @@ async fn responder_finish(
         accept,
         resolved_root,
         resolved_source,
+        resolved_destination,
         responder_data_plane,
     })
 }
@@ -1456,6 +1471,7 @@ async fn establish(
                 accept,
                 resolved_root: None,
                 resolved_source: None,
+                resolved_destination: None,
                 responder_data_plane: None,
             })
         }
@@ -5782,6 +5798,11 @@ async fn destination_session_inner(
                     claims: Some(Arc::clone(&claims)),
                 },
             );
+            // TREE_FIDELITY D12 (slice 2): a served destination is written
+            // beneath the root its resolver reached and held.
+            if let Some(held) = negotiated.resolved_destination.clone() {
+                sink = sink.with_held_root(held);
+            }
             // otp-9a: applied payload bytes report against the caller's live
             // counter (the delegated dst daemon's jobs row) through the sink's
             // existing ByteProgressSink contract.
@@ -13640,30 +13661,6 @@ mod tests {
         }
     }
 
-    /// Each way a destination reaches a place beneath its root: the kernel's
-    /// walk (Linux), and a name at a time — macOS's only way, Linux's
-    /// without `openat2`. Whether the kernel's walk is to be switched off.
-    #[cfg(unix)]
-    const EACH_WAY: &[(&str, bool)] = if cfg!(target_os = "linux") {
-        &[("by the kernel's walk", false), ("a name at a time", true)]
-    } else {
-        &[("a name at a time", false)]
-    };
-
-    /// With `off`, the kernel's walk switched off for every thread's opens
-    /// beneath `root` — a session's workers among them — while the value
-    /// lives.
-    #[cfg(unix)]
-    fn kernel_walk_switched(root: &Path, off: bool) -> Option<impl Drop> {
-        #[cfg(target_os = "linux")]
-        return off.then(|| crate::copy::no_openat2_beneath(root));
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (root, off);
-            None::<Box<u8>>
-        }
-    }
-
     /// TREE_FIDELITY D5 (slice 2), on the wire in both layouts and each way a
     /// destination reaches a place: a destination directory exchanged for a
     /// link out of the destination AFTER the writers checked its entries —
@@ -13677,8 +13674,8 @@ mod tests {
         for initiator_role in [TransferRole::Source, TransferRole::Destination] {
             let tmp = tempfile::tempdir().expect("tempdir");
             let root = tmp.path().canonicalize().expect("canonical tempdir");
-            for &(way, off) in EACH_WAY {
-                let _switched = kernel_walk_switched(&root, off);
+            for &(way, off) in crate::copy::EACH_WAY {
+                let _switched = crate::copy::kernel_walk_switched(&root, off);
                 let (src_root, dst_root, outside) = (
                     root.join(format!("src-{}", way.len())),
                     root.join(format!("dst-{}", way.len())),
@@ -15369,6 +15366,7 @@ mod tests {
                         root: src_root,
                         read_only: false,
                         source_root: Some(Arc::new(held)),
+                        destination_root: None,
                     })
                 })
             })
@@ -15412,6 +15410,114 @@ mod tests {
             outcome.summary
         );
         assert_eq!(std::fs::read(dst_root.join("f.txt")).unwrap(), b"inside");
+    }
+
+    /// TREE_FIDELITY D12 (slice 2): a served DESTINATION writes beneath the
+    /// root its resolver reached and held
+    /// ([`ResolvedEndpoint::destination_root`]), never beneath what the
+    /// resolved path names later — each way a destination reaches a place,
+    /// for a root that is there and for one two names of which are not there
+    /// yet. After the resolver holds it, that part is moved aside and its
+    /// path given either a link out of the module — nothing is written
+    /// outside, and each entry fails alone — or another directory, into
+    /// which nothing is written. (The writers' checks, which judge by the
+    /// path, then refuse what the held place received: entries fail, or the
+    /// session ends as for a root gone.) Held from the path again when the
+    /// destination was made, the files went through the link out of the
+    /// module, and into the other directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_served_destination_writes_beneath_the_root_its_resolver_held() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            for (missing, a_link) in [(false, false), (true, false), (false, true), (true, true)] {
+                let case = format!("{way}, missing {missing}, a link {a_link}");
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let root = tmp.path().canonicalize().expect("canonical tempdir");
+                let _switched = crate::copy::kernel_walk_switched(&root, off);
+                let (src_root, module, outside) =
+                    (root.join("src"), root.join("module"), root.join("outside"));
+                std::fs::create_dir_all(src_root.join("sub")).unwrap();
+                std::fs::create_dir_all(module.join("dst")).unwrap();
+                std::fs::create_dir_all(&outside).unwrap();
+                std::fs::write(src_root.join("f.txt"), b"inside").unwrap();
+                std::fs::write(src_root.join("sub/g.txt"), b"below").unwrap();
+                let dst_root = if missing {
+                    module.join("dst/new/deeper")
+                } else {
+                    module.join("dst")
+                };
+                let resolver: Box<OpenResolver> = {
+                    let (dst_root, module, outside) =
+                        (dst_root.clone(), module.clone(), outside.clone());
+                    Box::new(move |_open: &SessionOpen| {
+                        let (dst_root, module, outside) =
+                            (dst_root.clone(), module.clone(), outside.clone());
+                        Box::pin(async move {
+                            let held = crate::copy::Within::reach_within(&dst_root, &module)
+                                .expect("held");
+                            std::fs::rename(module.join("dst"), module.join("dst.held")).unwrap();
+                            if a_link {
+                                std::os::unix::fs::symlink(&outside, module.join("dst")).unwrap();
+                            } else {
+                                std::fs::create_dir(module.join("dst")).unwrap();
+                            }
+                            Ok(ResolvedEndpoint {
+                                root: dst_root,
+                                read_only: false,
+                                source_root: None,
+                                destination_root: Some(Arc::new(held)),
+                            })
+                        })
+                    })
+                };
+                let open = SessionOpen {
+                    initiator_role: TransferRole::Source as i32,
+                    compare_mode: ComparisonMode::SizeMtime as i32,
+                    in_stream_bytes: true,
+                    ..Default::default()
+                };
+                let (initiator_transport, responder_transport) = transport::in_process_pair();
+                let responder = run_responder(
+                    HelloConfig::default(),
+                    responder_transport,
+                    SourceResponderTarget::Fixed(Arc::new(FsTransferSource::new(PathBuf::new()))),
+                    DestinationTarget::Resolve(resolver),
+                    ResponderInstruments::default(),
+                    ResponderPolicy::default(),
+                );
+                let cfg = SourceSessionConfig {
+                    hello: HelloConfig::default(),
+                    endpoint: SessionEndpoint::initiator(open),
+                    plan_options: PlanOptions::default(),
+                    data_plane_host: None,
+                    instruments: SourceInstruments::default(),
+                };
+                let (initiator, responder) = tokio::join!(
+                    run_source(
+                        cfg,
+                        initiator_transport,
+                        Arc::new(FsTransferSource::new(src_root.clone())),
+                    ),
+                    responder
+                );
+                let _ = responder;
+                assert_eq!(
+                    std::fs::read_dir(&outside).unwrap().count(),
+                    0,
+                    "{case}: nothing is written outside the module"
+                );
+                if a_link {
+                    let summary = initiator.unwrap_or_else(|e| panic!("{case}: source: {e:#}"));
+                    assert_eq!(summary.files_failed, 2, "{case}: {summary:?}");
+                    continue;
+                }
+                assert_eq!(
+                    std::fs::read_dir(module.join("dst")).unwrap().count(),
+                    0,
+                    "{case}: nothing in the directory put at its path: {initiator:?}"
+                );
+            }
+        }
     }
 
     /// One served session over the in-process transport: `run_responder`

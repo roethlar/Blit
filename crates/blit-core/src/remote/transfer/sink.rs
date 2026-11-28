@@ -1878,6 +1878,17 @@ impl FsTransferSink {
         self
     }
 
+    /// TREE_FIDELITY D12 (slice 2): write beneath `within` — the root a
+    /// daemon's resolver reached and held where it judged it
+    /// ([`crate::copy::Within::reach_within`]) — never beneath what the
+    /// destination's path names now; its checks judge against the same
+    /// root.
+    pub(crate) fn with_held_root(mut self, within: Arc<crate::copy::Within>) -> Self {
+        self.canonical_dst_root = Some(within.path().to_path_buf());
+        self.within = Some(within);
+        self
+    }
+
     pub(crate) fn with_small_file_probe(mut self, probe: Option<BoundSmallFileProbe>) -> Self {
         self.small_file_probe = probe;
         self

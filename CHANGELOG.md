@@ -672,6 +672,8 @@ holding one entry.
 
 ### Fixes
 
+- A daemon checked the path a destination named and then wrote by that
+  path. It holds the folder the check judged and writes beneath it.
 - Where the system has no way to open a file beneath a folder in one step
   (macOS; an older Linux), a destination's files were opened and its
   folders made by name: a link put on the way between blit's check and

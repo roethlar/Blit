@@ -643,6 +643,43 @@ impl Within {
         }
     }
 
+    /// TREE_FIDELITY D12 (slice 2): a daemon's destination root at `path`,
+    /// judged by a resolver that keeps it inside `module` — a module's
+    /// canonical root — and HELD where it was judged: the deepest part of
+    /// `path` that stands, every link on the way resolved, must lie in
+    /// `module`; that place, a path with no link in it, is opened from `/`
+    /// one name at a time and never through a link, and held. Every entry
+    /// is then written beneath that directory, never beneath what `path`
+    /// names later; the part of `path` not there yet is made by descriptor
+    /// beneath it as the first entry needs it ([`create_dirs_within`]). A
+    /// destination that is one file is held by nothing: written by its
+    /// name, as [`Self::hold`] holds one. Leading out of `module`: an error
+    /// of kind `PermissionDenied`.
+    #[cfg(unix)]
+    pub fn reach_within(path: &Path, module: &Path) -> std::io::Result<Self> {
+        let (canonical, tail) = crate::path_safety::canonical_ancestor_and_tail(path)
+            .map_err(|error| std::io::Error::other(format!("{error:#}")))?;
+        if !canonical.starts_with(module) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("{} leads out of the module", path.display()),
+            ));
+        }
+        let held = match crate::held::directory_unlinked(&canonical) {
+            Ok(directory) => Some(std::sync::Arc::new(directory)),
+            // No directory at its deepest part: a destination that is one
+            // file, written by its name.
+            Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Self {
+            held,
+            parents: parents::Parents::default(),
+            path: canonical,
+            named: Some((path.to_path_buf(), tail.iter().collect())),
+        })
+    }
+
     /// The transfer's own name for its root, `named`, lying at `tail`
     /// beneath the canonical root (nothing, when it is that root).
     pub fn named(
@@ -991,6 +1028,30 @@ thread_local! {
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) static NO_OPENAT2_BENEATH: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
+
+/// Each way a destination reaches a place beneath its root, for the guards:
+/// the kernel's walk (Linux), and a name at a time — macOS's only way,
+/// Linux's without `openat2` — with whether the kernel's walk is to be
+/// switched off ([`kernel_walk_switched`]).
+#[cfg(all(test, unix))]
+pub(crate) const EACH_WAY: &[(&str, bool)] = if cfg!(target_os = "linux") {
+    &[("by the kernel's walk", false), ("a name at a time", true)]
+} else {
+    &[("a name at a time", false)]
+};
+
+/// With `off`, the kernel's walk switched off for every thread's opens
+/// beneath `root` — a session's workers among them — while the value lives.
+#[cfg(all(test, unix))]
+pub(crate) fn kernel_walk_switched(root: &Path, off: bool) -> Option<impl Drop> {
+    #[cfg(target_os = "linux")]
+    return off.then(|| no_openat2_beneath(root));
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root, off);
+        None::<Box<u8>>
+    }
+}
 
 /// Switch the kernel's walk off for every open beneath `under` while the
 /// guard lives ([`NO_OPENAT2_BENEATH`]).
@@ -3320,6 +3381,32 @@ mod held_parent_tests {
             drop(within);
             #[cfg(target_os = "linux")]
             assert_eq!(held_beneath(&root), 0, "{way}: let go with the root");
+        });
+    }
+
+    /// TREE_FIDELITY D12: a destination root reached within a module is held
+    /// where it was judged — written beneath, though its path is exchanged
+    /// for a link out since — and one not there yet beneath the deepest part
+    /// that is; one that leads out of the module is refused.
+    #[test]
+    fn a_destination_reached_within_a_module_is_held_where_it_was_judged() {
+        each_way(|way| {
+            let (_dir, module, outside) = tree();
+            std::fs::create_dir(module.join("d")).unwrap();
+            let held = Within::reach_within(&module.join("d"), &module).unwrap();
+            let missing = Within::reach_within(&module.join("d/new/deeper"), &module).unwrap();
+            std::fs::rename(module.join("d"), module.join("d.saved")).unwrap();
+            symlink(&outside, module.join("d")).unwrap();
+            drop(create_regular_within(&module.join("d/f.bin"), Some(&held)).unwrap());
+            create_dirs_within(&module.join("d/new/deeper"), Some(&missing)).unwrap();
+            drop(
+                create_regular_within(&module.join("d/new/deeper/g.bin"), Some(&missing)).unwrap(),
+            );
+            assert!(module.join("d.saved/f.bin").is_file(), "{way}");
+            assert!(module.join("d.saved/new/deeper/g.bin").is_file(), "{way}");
+            assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "{way}");
+            let out = Within::reach_within(&module.join("d"), &module).unwrap_err();
+            assert_eq!(out.kind(), std::io::ErrorKind::PermissionDenied, "{way}");
         });
     }
 }

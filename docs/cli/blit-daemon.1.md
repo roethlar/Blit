@@ -111,9 +111,12 @@ does not start. `read_only = true` refuses every write, `rm` and
 `find -delete` in the module, and a `move` from it — before anything is
 copied, since a move removes its source. A client can never remove a module itself,
 and nothing it writes can reach outside the module's directory: a
-symbolic link that points out of it is refused. A file it serves is read
-beneath the directory the request was found to name, never through a
-symbolic link put there afterwards (Linux and macOS). A module's directory is
+symbolic link that points out of it is refused. A file it serves is read,
+and a file it receives is written, beneath the directory the request was
+found to name — a destination not there yet is made beneath the deepest
+part of it that was — never through a symbolic link put there afterwards
+(Linux and macOS; a daemon pulling from another daemon still writes
+beneath its destination's path). A module's directory is
 resolved when the daemon starts; if it, or a directory above it, is later
 replaced by a symbolic link, `rm` and `find -delete` refuse and remove
 nothing until the daemon is started again.

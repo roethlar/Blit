@@ -427,6 +427,35 @@ fn hold_the_source(
     }
 }
 
+/// TREE_FIDELITY D12 (slice 2): the root a served DESTINATION writes,
+/// reached beneath the module's canonical root and held
+/// ([`blit_core::copy::Within::reach_within`]): the deepest part of it that
+/// stands, opened from the top one name at a time and never through a
+/// link; what is not there yet is made by descriptor beneath it. One that
+/// leads out of the module is refused as the containment check refuses it.
+/// Off Unix: nothing held, written by its path as before.
+fn hold_the_destination(
+    root: &std::path::Path,
+    module_root: &std::path::Path,
+) -> Result<Option<Arc<blit_core::copy::Within>>, SessionFault> {
+    #[cfg(unix)]
+    {
+        blit_core::copy::Within::reach_within(root, module_root)
+            .map(|held| Some(Arc::new(held)))
+            .map_err(|error| {
+                SessionFault::refusal(
+                    Code::ProtocolViolation,
+                    format!("path containment: {error}"),
+                )
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, module_root);
+        Ok(None)
+    }
+}
+
 /// Build the daemon's [`OpenResolver`]: given a received `SessionOpen`,
 /// resolve its module + path to an absolute local root and report the
 /// module's read-only flag. Mirrors the push Header sequence
@@ -487,10 +516,18 @@ pub(crate) fn make_open_resolver(
             } else {
                 None
             };
+            // And a root this end writes, held the same way: written beneath
+            // the place the check judged, never what its path names later.
+            let destination_root = if read_from {
+                None
+            } else {
+                hold_the_destination(&root, &config.canonical_root)?
+            };
             Ok(ResolvedEndpoint {
                 root,
                 read_only: config.read_only,
                 source_root,
+                destination_root,
             })
         })
     })
@@ -781,6 +818,70 @@ mod tests {
             ..Default::default()
         };
         assert!(resolver(&escaping).await.is_err());
+    }
+
+    /// TREE_FIDELITY D12 (slice 2): a served DESTINATION is held where the
+    /// daemon's resolver judged it, and written beneath that: its directory
+    /// exchanged for a link out of the module after the open resolved, what
+    /// is written lands in the directory held and nothing outside. One not
+    /// there yet is made beneath the module by descriptor. One that leads
+    /// out of the module is refused at the open. Written beneath the
+    /// resolved path, the file went where the link led.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_served_destination_is_written_beneath_the_root_the_resolver_held() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (module, outside) = (base.join("module"), base.join("outside"));
+        std::fs::create_dir_all(module.join("d")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let modules = Arc::new(Mutex::new(HashMap::from([(
+            "m".to_string(),
+            ModuleConfig {
+                name: "m".into(),
+                path: module.clone(),
+                canonical_root: module.clone(),
+                read_only: false,
+                _comment: None,
+                delegation_allowed: true,
+            },
+        )])));
+        let resolver = make_open_resolver(modules, None);
+        let pushed_to = |path: &str| SessionOpen {
+            module: "m".into(),
+            path: path.into(),
+            initiator_role: TransferRole::Source as i32,
+            ..Default::default()
+        };
+        let resolved = resolver(&pushed_to("d")).await.expect("the open resolves");
+        let held = resolved
+            .destination_root
+            .clone()
+            .expect("a served destination is held");
+        // After the open resolved: `d` exchanged for a link out.
+        std::fs::rename(module.join("d"), module.join("d.saved")).unwrap();
+        std::os::unix::fs::symlink(&outside, module.join("d")).unwrap();
+        blit_core::copy::create_dirs_within(&resolved.root.join("sub"), Some(&held)).unwrap();
+        drop(
+            blit_core::copy::create_regular_within(&resolved.root.join("sub/f.txt"), Some(&held))
+                .expect("written beneath the root held"),
+        );
+        assert!(module.join("d.saved/sub/f.txt").is_file());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+
+        // Not there yet: made beneath the module, by descriptor.
+        let resolved = resolver(&pushed_to("new/deeper"))
+            .await
+            .expect("the open resolves");
+        let held = resolved
+            .destination_root
+            .clone()
+            .expect("a served destination is held");
+        blit_core::copy::create_dirs_within(&resolved.root, Some(&held)).unwrap();
+        assert!(module.join("new/deeper").is_dir());
+
+        // And a root that leads out of the module is refused at the open.
+        assert!(resolver(&pushed_to("d/x")).await.is_err());
     }
 
     #[test]
