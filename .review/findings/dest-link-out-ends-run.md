@@ -31,7 +31,7 @@ Both changed the same match in the destination's comparison. Merged by the worki
 - `docs/cli/blit.1.md`, `CHANGELOG.md`, `docs/plan/CONSISTENCY_SWEEP.md` — the words.
 
 ## Known gaps
-- ~~A link that appears between the comparison and the write still ends the session~~ — closed by `tf-2b` (2026-11-28): every writer fails that entry alone. What is left is narrower: off Linux the write after the writer's own check is made by name, so a link that comes between those two is followed.
+- ~~A link that appears between the comparison and the write still ends the session~~ — closed by `tf-2b` (2026-11-28): every writer fails that entry alone. What was left — off Linux the write after the writer's own check was made by name — is closed by `tf-2e` (2026-11-29) for every writer of a session on every Unix; it stands for macOS's copy between two local folders and for Windows.
 - The kind does not cross the wire: the initiator sees one more failed file, and with the default `--retries 1` such an entry is tried once more and fails again. (Whether retries should pass it over goes with the consistency sweep's question on a failure's kind in `--json`.)
 - A peer of the build before, as the destination, still ends the run on such a link; no message changed, and the next raise names this rule.
 - Unix guards only; the rule compiles for Windows and was not run there.

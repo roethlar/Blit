@@ -342,6 +342,15 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
 | C55 | a temporary file left by a command killed in the middle of a rewrite (seeds, settings, history, recent transfers) is never swept | noted: a few bytes each, named apart from the files they were for |
 | C56 | the daemon's own settings file has no command that sets it | with the seventeenth question |
 
+### Met while the held parent was built for every Unix (2026-11-29)
+
+| # | What | Becomes |
+|---|---|---|
+| C60 | a destination folder on a daemon renamed away during a run, another put at its name: blit goes on writing into the folder it began on (nothing reaches outside, or into the new one) and reports those files as not copied, or ends as for a destination that is gone | said, not asked: left so — the files are not at the path that was named, which is what "not copied" says |
+| F78 | a daemon pulling from another daemon still holds its destination by its path | the rest of `TREE_FIDELITY` slice 2 |
+| F79 | `mirror`'s delete pass on a daemon reaches its root again by its path as the pass begins | the rest of `TREE_FIDELITY` slice 2 |
+| F80 | macOS's copy between two local folders probes, clones, makes and stamps its destination by name | blocked: it can be written only where it can be run |
+
 ## Intake 4 — the sweep's third pass: IPv6 daemons, `jobs cancel`, a real terminal (2026-11-28)
 
 Measured by an agent that ran the release build of `b319a4ac` as a user would and changed nothing: daemons bound to `::1`, `::`, a link-local address and a local one; transfers cancelled and interrupted in every phase, through relays that slow a link; every command under a pseudo-terminal of 40, 80 and 200 columns. Twenty-two faults, each admitted with its record; three questions for the owner.
