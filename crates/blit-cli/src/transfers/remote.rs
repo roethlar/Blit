@@ -40,11 +40,6 @@ fn carries_payload(event: &ProgressEvent) -> bool {
 struct RateSample {
     avg_bps: f64,
     current_bps: f64,
-    /// The window moved nothing while payload was still in flight.
-    /// `current_bps` is a true 0 — the human line says so in words
-    /// ("stalled") rather than printing a rate that reads like a
-    /// measurement, and the JSON keeps its frozen numeric shape.
-    stalled: bool,
 }
 
 /// The window the CLI progress monitor measures rates against.
@@ -129,8 +124,8 @@ impl RateWindow {
     }
 
     /// The per-second decision. `None` means "print nothing for this
-    /// tick"; a sample with `stalled` set means "print the line, but
-    /// say stalled instead of a rate".
+    /// tick"; a mid-payload idle second is a sample whose current rate is
+    /// a true 0.
     ///
     /// The window always rolls forward, emitted or not: an idle second
     /// must not dilute the *next* window's current rate.
@@ -161,38 +156,17 @@ impl RateWindow {
             return Some(RateSample {
                 avg_bps: self.avg_bps(totals.bytes, now),
                 current_bps: 0.0,
-                stalled: true,
             });
         }
         Some(RateSample {
             avg_bps: self.avg_bps(totals.bytes, now),
             current_bps: (window_bytes as f64) / window_elapsed,
-            stalled: false,
         })
     }
 }
 
+#[cfg(test)]
 const MIB: f64 = 1024.0 * 1024.0;
-
-/// Only the trailing segment moves: a measured second reports its rate,
-/// a mid-payload idle second reports the word "stalled". Printing
-/// "0.00 MiB/s current" there would read as a measurement of a moving
-/// stream rather than as an absence of one.
-fn progress_line(totals: &ProgressTotals, sample: &RateSample) -> String {
-    let current = if sample.stalled {
-        "stalled".to_string()
-    } else {
-        format!("{:.2} MiB/s current", sample.current_bps / MIB)
-    };
-    format!(
-        "[progress] {}/{} files \u{2022} {:.2} MiB copied \u{2022} {:.2} MiB/s avg \u{2022} {}",
-        totals.files,
-        totals.manifest_files,
-        totals.bytes as f64 / MIB,
-        sample.avg_bps / MIB,
-        current,
-    )
-}
 
 /// JSON shape is frozen: same event name, same five fields, always
 /// present — a stall is expressed as `current_bytes_sec: 0`, never as a
@@ -207,15 +181,6 @@ fn progress_json_line(totals: &ProgressTotals, sample: &RateSample) -> String {
     )
 }
 
-fn final_line(totals: &ProgressTotals, avg_bps: f64) -> String {
-    format!(
-        "[progress] final: {} file(s) transferred \u{2022} {:.2} MiB total \u{2022} {:.2} MiB/s avg",
-        totals.files,
-        totals.bytes as f64 / MIB,
-        avg_bps / MIB,
-    )
-}
-
 /// Same three fields as before. `avg_bytes_sec` is the payload-window
 /// average (see [`progress_json_line`]).
 fn final_json_line(totals: &ProgressTotals, avg_bps: f64) -> String {
@@ -225,20 +190,84 @@ fn final_json_line(totals: &ProgressTotals, avg_bps: f64) -> String {
     )
 }
 
-/// Spawn the per-transfer progress monitor. `suppress_final_line=true`
-/// lets move callers gate the post-transfer "[progress] final: …"
-/// line so a transfer-looking success summary doesn't appear on
-/// stdout before source-delete runs (and possibly fails). The
-/// per-file / per-second progress lines still emit because the
-/// user wants liveness signal during the transfer; only the
-/// post-transfer "final:" line is gated (R53-F1). `one_file` is the name
-/// `-v` lists a source that is one file under ([`super::one_file_name`]).
-pub(crate) fn spawn_progress_monitor_with_options(
+/// The progress a remote route shows (remote-progress-not-fitted): under
+/// `--json`, its JSON lines; otherwise the one display every route shows —
+/// a row redrawn in place and fitted on a terminal, plain lines where
+/// standard error is none ([`super::local::LiveProgressRow`]). `starting`
+/// is what the row says until the first event lands; `one_file` the name a
+/// source that is one file is listed and shown under
+/// ([`super::one_file_name`]).
+pub(crate) struct RemoteProgress {
+    json: Option<JoinHandle<()>>,
+    row: Option<super::local::LiveProgressRow>,
+}
+
+impl RemoteProgress {
+    /// Start what `args` asks for — `-p`, the interactive default, or `-v`
+    /// — and the sink the route reports into.
+    pub(crate) fn start(
+        args: &TransferArgs,
+        starting: String,
+        suppress_final_line: bool,
+        one_file: Option<String>,
+    ) -> (Option<RemoteTransferProgress>, Self) {
+        let requested = args.effective_progress() || args.verbose;
+        if args.json {
+            let (handle, task) =
+                spawn_progress_monitor_with_options(requested, suppress_final_line);
+            return (
+                handle,
+                Self {
+                    json: task,
+                    row: None,
+                },
+            );
+        }
+        match super::local::LiveProgressRow::start(
+            requested,
+            true,
+            args.verbose,
+            starting,
+            args.retry_pass,
+            one_file,
+        ) {
+            Some((handle, row)) => (
+                Some(handle),
+                Self {
+                    json: None,
+                    row: Some(row),
+                },
+            ),
+            None => (
+                None,
+                Self {
+                    json: None,
+                    row: None,
+                },
+            ),
+        }
+    }
+
+    /// The route's work is over and its sink dropped: let the display
+    /// drain and leave nothing behind it.
+    pub(crate) async fn finish(self, succeeded: bool) {
+        if let Some(task) = self.json {
+            let _ = task.await;
+        }
+        if let Some(row) = self.row {
+            row.finish(succeeded).await;
+        }
+    }
+}
+
+/// Spawn the per-transfer JSON progress monitor. `suppress_final_line=true`
+/// lets move callers gate the post-transfer `final` event so a
+/// transfer-looking success doesn't appear before source-delete runs (and
+/// possibly fails). The per-file / per-second events still emit because the
+/// user wants liveness signal during the transfer (R53-F1).
+fn spawn_progress_monitor_with_options(
     enabled: bool,
-    verbose: bool,
-    json: bool,
     suppress_final_line: bool,
-    one_file: Option<String>,
 ) -> (Option<RemoteTransferProgress>, Option<JoinHandle<()>>) {
     if !enabled {
         return (None, None);
@@ -271,29 +300,16 @@ pub(crate) fn spawn_progress_monitor_with_options(
                                 // ticks are normal from here (phase 3).
                                 window.begin_post_payload();
                             }
-                            if let ProgressEvent::FileComplete { path, raw } = &event {
-                                if json {
-                                    // `bytes` stays in the JSON shape for
-                                    // stream compatibility; per-event bytes
-                                    // no longer exist under the contract
-                                    // (they ride Payload events), so it is
-                                    // always 0.
-                                    eprintln!(
-                                        "{{\"event\":\"file_complete\",\"path\":\"{}\",\"bytes\":0}}",
-                                        path.replace('\\', "\\\\").replace('"', "\\\""),
-                                    );
-                                } else if verbose {
-                                    // names-raw-on-terminal: a name is
-                                    // shown as every message shows one, by
-                                    // the bytes the event carries.
-                                    outln!(
-                                        "{}",
-                                        blit_core::shown::name(
-                                            super::listed_name(path, one_file.as_deref()),
-                                            raw.as_deref()
-                                        )
-                                    );
-                                }
+                            if let ProgressEvent::FileComplete { path, .. } = &event {
+                                // `bytes` stays in the JSON shape for
+                                // stream compatibility; per-event bytes
+                                // no longer exist under the contract
+                                // (they ride Payload events), so it is
+                                // always 0.
+                                eprintln!(
+                                    "{{\"event\":\"file_complete\",\"path\":\"{}\",\"bytes\":0}}",
+                                    path.replace('\\', "\\\\").replace('"', "\\\""),
+                                );
                             }
                         }
                         None => break,
@@ -308,24 +324,13 @@ pub(crate) fn spawn_progress_monitor_with_options(
                         // A mid-payload idle tick returns a `stalled`
                         // sample instead, so the user sees the hang.
                         if let Some(sample) = window.tick(&totals, Instant::now()) {
-                            if json {
-                                eprintln!("{}", progress_json_line(&totals, &sample));
-                            } else {
-                                outln!("{}", progress_line(&totals, &sample));
-                            }
+                            eprintln!("{}", progress_json_line(&totals, &sample));
                         }
                     } else if totals.manifest_files > 0 {
-                        if json {
-                            eprintln!(
-                                "{{\"event\":\"manifest\",\"total_files\":{}}}",
-                                totals.manifest_files
-                            );
-                        } else {
-                            outln!(
-                                "[progress] manifest enumerated {} file(s)\u{2026}",
-                                totals.manifest_files
-                            );
-                        }
+                        eprintln!(
+                            "{{\"event\":\"manifest\",\"total_files\":{}}}",
+                            totals.manifest_files
+                        );
                     }
                 }
             }
@@ -335,23 +340,12 @@ pub(crate) fn spawn_progress_monitor_with_options(
             // Payload window, not total wall: a post-payload purge is
             // not transfer time and must not dilute the average.
             let avg_bps = window.avg_bps(totals.bytes, Instant::now());
-            if json {
-                eprintln!("{}", final_json_line(&totals, avg_bps));
-            } else {
-                outln!("{}", final_line(&totals, avg_bps));
-            }
+            eprintln!("{}", final_json_line(&totals, avg_bps));
         } else if !totals.started() && totals.manifest_files > 0 {
-            if json {
-                eprintln!(
-                    "{{\"event\":\"manifest\",\"total_files\":{}}}",
-                    totals.manifest_files
-                );
-            } else {
-                outln!(
-                    "[progress] manifest enumerated {} file(s)",
-                    totals.manifest_files
-                );
-            }
+            eprintln!(
+                "{{\"event\":\"manifest\",\"total_files\":{}}}",
+                totals.manifest_files
+            );
         }
     });
 
@@ -486,11 +480,14 @@ async fn run_remote_push_transfer_inner(
     perf_history: bool,
     lifecycle_trace: &TransferLifecycleTrace,
 ) -> Result<DeferredPushState> {
-    let show_progress = args.effective_progress() || args.verbose;
-    let (progress_handle, progress_task) = spawn_progress_monitor_with_options(
-        show_progress,
-        args.verbose,
-        args.json,
+    let (progress_handle, progress_display) = RemoteProgress::start(
+        args,
+        format!(
+            "{} {} → {}",
+            if mirror_mode { "Mirroring" } else { "Copying" },
+            blit_core::shown::path(&source),
+            blit_core::shown::name(&format_remote_endpoint(&remote), None)
+        ),
         defer_output, // R53-F1: suppress the final progress line on move
         super::one_file_name(&Endpoint::Local(source.clone())),
     );
@@ -574,9 +571,7 @@ async fn run_remote_push_transfer_inner(
     let outcome = run_remote_push(execution, progress_handle.as_ref()).await;
 
     drop(progress_handle);
-    if let Some(task) = progress_task {
-        let _ = task.await;
-    }
+    progress_display.finish(outcome.is_ok()).await;
 
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -674,11 +669,14 @@ async fn run_remote_pull_transfer_inner(
     // deletions with it — identical rules to push, by construction.
     let filter_spec = super::build_filter_spec(args)?;
 
-    let show_progress = args.effective_progress() || args.verbose;
-    let (progress_handle, progress_task) = spawn_progress_monitor_with_options(
-        show_progress,
-        args.verbose,
-        args.json,
+    let (progress_handle, progress_display) = RemoteProgress::start(
+        args,
+        format!(
+            "{} {} → {}",
+            if mirror_mode { "Mirroring" } else { "Copying" },
+            blit_core::shown::name(&format_remote_endpoint(&remote), None),
+            blit_core::shown::path(dest_root)
+        ),
         defer_output, // R53-F1: suppress final progress line on move
         super::one_file_name(&Endpoint::Remote(remote.clone())),
     );
@@ -748,9 +746,7 @@ async fn run_remote_pull_transfer_inner(
     let outcome = run_remote_pull(execution, progress_handle.as_ref()).await;
 
     drop(progress_handle);
-    if let Some(task) = progress_task {
-        let _ = task.await;
-    }
+    progress_display.finish(outcome.is_ok()).await;
 
     let state = match outcome {
         Ok(state) => state,
@@ -936,7 +932,7 @@ pub fn describe_push_result(summary: &blit_core::generated::TransferSummary, des
 
 #[cfg(test)]
 mod rate_window_tests {
-    use super::{carries_payload, final_line, progress_json_line, progress_line, RateWindow, MIB};
+    use super::{carries_payload, final_json_line, progress_json_line, RateWindow, MIB};
     use blit_core::remote::transfer::{ProgressEvent, ProgressTotals};
     use std::time::{Duration, Instant};
 
@@ -948,14 +944,15 @@ mod rate_window_tests {
         Tick,
     }
 
-    /// What a replayed timeline would have printed.
+    /// What a replayed timeline would have printed (remote-progress-not-
+    /// fitted: the text lines are the one display's now; these are the
+    /// `--json` events of the very same ticks).
     struct Replayed {
-        /// The human per-second lines, in order.
+        /// The per-second `progress` events, in order.
         lines: Vec<String>,
-        /// The `--json` rendering of the very same ticks, so the two
-        /// surfaces cannot silently disagree about a tick.
+        /// The same, by another name kept for the assertions below.
         json: Vec<String>,
-        /// The final line rendered at the script's end instant.
+        /// The `final` event rendered at the script's end instant.
         final_text: String,
     }
 
@@ -983,7 +980,7 @@ mod rate_window_tests {
                 Step::Tick => {
                     if totals.started() {
                         if let Some(sample) = window.tick(&totals, at(*ms)) {
-                            lines.push(progress_line(&totals, &sample));
+                            lines.push(progress_json_line(&totals, &sample));
                             json.push(progress_json_line(&totals, &sample));
                         }
                     }
@@ -994,7 +991,7 @@ mod rate_window_tests {
         Replayed {
             lines,
             json,
-            final_text: final_line(&totals, avg),
+            final_text: final_json_line(&totals, avg),
         }
     }
 
@@ -1053,23 +1050,17 @@ mod rate_window_tests {
             "one line per payload-carrying second, none for the purge: {lines:#?}"
         );
         assert!(
-            lines.iter().all(|l| !l.contains("0.00 MiB/s current")),
-            "no tick may report a fabricated zero current rate: {lines:#?}"
+            lines
+                .iter()
+                .all(|l| !l.contains("\"current_bytes_sec\":0}")),
+            "no tick may report a fabricated zero current rate, nor a stall: {lines:#?}"
         );
         assert!(
-            lines.iter().all(|l| !l.contains("stalled")),
-            "a post-payload purge is not a stall: {lines:#?}"
-        );
-        assert!(
-            final_text.contains("3.00 MiB/s avg"),
+            final_text.contains("\"avg_bytes_sec\":3145728"),
             "the average divides by the payload window: {final_text}"
         );
         assert!(
-            !final_text.contains("1.12 MiB/s avg"),
-            "wall-clock dilution regressed: {final_text}"
-        );
-        assert!(
-            final_text.contains("9.00 MiB total"),
+            final_text.contains("\"total_bytes\":9437184"),
             "byte total is untouched by the window change: {final_text}"
         );
     }
@@ -1106,7 +1097,11 @@ mod rate_window_tests {
             2,
             "empty-file progress is still progress, and pre-payload idle stays silent: {lines:#?}"
         );
-        assert!(lines[1].contains("2/0 files"), "got: {}", lines[1]);
+        assert!(
+            lines[1].contains("\"files\":2,\"total_files\":0"),
+            "got: {}",
+            lines[1]
+        );
     }
 
     /// Phase 2, the behaviour "revised b" adds. Payload starts, then the
@@ -1139,16 +1134,10 @@ mod rate_window_tests {
             "a mid-payload stall is reported, not swallowed: {lines:#?}"
         );
         assert!(
-            lines[0].contains("MiB/s current") && !lines[0].contains("stalled"),
-            "the moving second is unchanged: {}",
+            !lines[0].contains("\"current_bytes_sec\":0}"),
+            "the moving second is measured: {}",
             lines[0]
         );
-        for line in &lines[1..] {
-            assert_eq!(
-                line, "[progress] 1/2 files \u{2022} 3.00 MiB copied \u{2022} 3.00 MiB/s avg \u{2022} stalled",
-                "exact stalled shape: only the rate segment changes"
-            );
-        }
         assert!(
             json[1].contains("\"current_bytes_sec\":0"),
             "JSON expresses a stall as a zero rate, not a new field: {}",
@@ -1203,11 +1192,13 @@ mod rate_window_tests {
             "the summary wait is not a stall: {lines:#?}"
         );
         assert!(
-            lines.iter().all(|l| !l.contains("stalled")),
+            lines
+                .iter()
+                .all(|l| !l.contains("\"current_bytes_sec\":0}")),
             "no stall may be reported once every manifest file is placed: {lines:#?}"
         );
         assert!(
-            final_text.contains("3.00 MiB/s avg"),
+            final_text.contains("\"avg_bytes_sec\":3145728"),
             "the average still divides by the 2 s payload window: {final_text}"
         );
     }
@@ -1243,11 +1234,12 @@ mod rate_window_tests {
             "two live seconds bracketing two stalled ones: {lines:#?}"
         );
         assert!(
-            lines[1].ends_with("stalled") && lines[2].ends_with("stalled"),
+            lines[1].ends_with("\"current_bytes_sec\":0}")
+                && lines[2].ends_with("\"current_bytes_sec\":0}"),
             "the idle stretch is reported as stalled: {lines:#?}"
         );
         assert!(
-            lines[3].contains("4.00 MiB/s current"),
+            lines[3].contains("\"current_bytes_sec\":4194304"),
             "the resumed window is measured from the last tick, not from the last live one: {}",
             lines[3]
         );

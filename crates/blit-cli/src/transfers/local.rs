@@ -203,17 +203,23 @@ async fn run_local_transfer_inner(
         );
     }
 
-    // `effective_progress` decides WHEN a row engages (unchanged); what
-    // it shows is now the live lane instead of a fixed spinner message.
-    // Per-file lines are a `-v` feature of the row; `--json` keeps its
-    // stderr free of unstructured lines.
+    // `effective_progress` decides WHEN a row engages; what it shows is
+    // the live lane. Per-file lines are a `-v` feature of the display, and
+    // `-v` shows the display (remote-progress-not-fitted: as on every
+    // route); `--json` keeps its stderr free of unstructured lines — a row
+    // on a terminal, nothing else.
     let progress_row = LiveProgressRow::start(
-        args.effective_progress(),
+        args.effective_progress() || (verbose && !json_output),
+        !json_output,
         verbose && !json_output,
-        mirror,
-        src_path,
-        dest_path,
+        format!(
+            "{} {} → {}",
+            if mirror { "Mirroring" } else { "Copying" },
+            blit_core::shown::path(src_path),
+            blit_core::shown::path(dest_path)
+        ),
         args.retry_pass,
+        super::one_file_name(&Endpoint::Local(src_path.to_path_buf())),
     )
     .map(|(sink, row)| {
         options.progress_events = Some(sink);
@@ -332,6 +338,12 @@ struct LiveRowState {
     /// ssc-6: `(pass, of, files)` while an end-of-run retry pass runs, so
     /// the copy row says "retrying …" instead of "copying …".
     retry_pass: Option<(u32, u32, usize)>,
+    /// remote-progress-not-fitted: the bytes a second the copy moved over
+    /// the last measured second, once one has been measured ([`Pace`]).
+    rate: Option<u64>,
+    /// Nothing has moved for [`STALL_AFTER`] while files are still to come
+    /// ([`Pace`]): the copy row says "stalled" in place of a rate.
+    stalled: bool,
 }
 
 impl LiveRowState {
@@ -374,9 +386,9 @@ impl LiveRowState {
 /// string (the row's only other content is the spinner), so the format
 /// and the truncation are unit-testable.
 ///
-/// Columns are counted as `char`s: a double-width name can still render
-/// narrower than the budget, and indicatif's `{wide_msg}` makes the
-/// final cut against the real terminal anyway.
+/// Columns are counted as a terminal shows them (remote-progress-not-fitted:
+/// a wide character takes two), and the width is the terminal's own, read
+/// at each repaint; indicatif's `{wide_msg}` cuts again against it.
 /// Production always goes through the styled path — with a disabled palette
 /// when colour is unwanted — so this plain form exists only as the reference
 /// the clp-3 guards compare against.
@@ -388,18 +400,43 @@ fn render_live_row(state: &LiveRowState, width: usize) -> String {
 /// clp-3: the row, coloured. `render_live_row` above is this with a disabled
 /// palette, so the plain form cannot drift from the coloured one.
 fn render_live_row_styled(state: &LiveRowState, width: usize, palette: Palette) -> String {
+    let (head, file, shown) = row_parts(state);
+    lay_out_row(head, file, width).render(palette, shown)
+}
+
+/// The row as a plain line (remote-progress-not-fitted): what the row says,
+/// but the file it last finished, unfitted and uncoloured — for a standard
+/// error that is not a terminal, where nothing is redrawn.
+fn plain_line(state: &LiveRowState) -> (String, LivePhase) {
+    let (head, _, shown) = row_parts(state);
+    (head, shown)
+}
+
+/// The row's pieces: its head (phase word and counters), the file it last
+/// finished, and the phase it is showing.
+fn row_parts(state: &LiveRowState) -> (String, Option<&str>, LivePhase) {
     let totals = &state.totals;
+    // remote-progress-not-fitted: the rate of the last measured second, or
+    // that nothing moves.
+    let pace = if state.stalled {
+        format!("{ROW_SEPARATOR}stalled")
+    } else {
+        state
+            .rate
+            .map(|rate| format!("{ROW_SEPARATOR}{}", format_bps(rate)))
+            .unwrap_or_default()
+    };
     let copy_row = || match state.retry_pass {
         // ssc-6: a retry pass is a copy over the failed set; the phase word
         // says which pass and how many files it is retrying.
         Some((pass, of, files)) => format!(
-            "retrying {files} file(s) (pass {pass} of {of}) • {}/{} files • {}",
+            "retrying {files} file(s) (pass {pass} of {of}) • {}/{} files • {}{pace}",
             totals.files,
             totals.manifest_files,
             format_bytes(totals.bytes)
         ),
         None => format!(
-            "copying • {}/{} files • {}",
+            "copying • {}/{} files • {}{pace}",
             totals.files,
             totals.manifest_files,
             format_bytes(totals.bytes)
@@ -461,7 +498,7 @@ fn render_live_row_styled(state: &LiveRowState, width: usize, palette: Palette) 
             }
         }
     };
-    lay_out_row(head, file, width).render(palette, shown)
+    (head, file, shown)
 }
 
 /// The row after truncation, still in pieces.
@@ -512,13 +549,13 @@ impl RowLayout {
 const ROW_SEPARATOR: &str = " • ";
 
 fn lay_out_row(head: String, file: Option<&str>, width: usize) -> RowLayout {
-    let head = truncate_columns(&head, width);
+    let head = fit_head(&head, width);
     let Some(file) = file else {
         return RowLayout { head, file: None };
     };
     let remaining = width
-        .saturating_sub(head.chars().count())
-        .saturating_sub(ROW_SEPARATOR.chars().count());
+        .saturating_sub(columns(&head))
+        .saturating_sub(columns(ROW_SEPARATOR));
     if remaining < MIN_FILE_SEGMENT {
         return RowLayout { head, file: None };
     }
@@ -529,38 +566,102 @@ fn lay_out_row(head: String, file: Option<&str>, width: usize) -> RowLayout {
     }
 }
 
+/// The columns `text` takes on a terminal: a wide character two.
+fn columns(text: &str) -> usize {
+    console::measure_text_width(text)
+}
+
 /// Shorten a path from the LEFT: the tail names the file, the leading
 /// directories are the disposable part.
 fn truncate_path_head(path: &str, width: usize) -> String {
-    let columns = path.chars().count();
-    if columns <= width {
+    if columns(path) <= width {
         return path.to_string();
     }
-    let keep = width.saturating_sub(1);
+    let keep = width.saturating_sub(columns("…"));
+    let mut tail: Vec<char> = Vec::new();
+    let mut used = 0;
+    for character in path.chars().rev() {
+        let wide = columns(character.encode_utf8(&mut [0; 4]));
+        if used + wide > keep {
+            break;
+        }
+        used += wide;
+        tail.push(character);
+    }
     let mut out = String::from("…");
-    out.extend(path.chars().skip(columns - keep));
+    out.extend(tail.into_iter().rev());
     out
 }
 
 /// Hard bound for text that must not push the row past `width`.
 fn truncate_columns(text: &str, width: usize) -> String {
-    if text.chars().count() <= width {
-        return text.to_string();
+    let mut out = String::new();
+    let mut used = 0;
+    for character in text.chars() {
+        let wide = columns(character.encode_utf8(&mut [0; 4]));
+        if used + wide > width {
+            break;
+        }
+        used += wide;
+        out.push(character);
     }
-    text.chars().take(width).collect()
+    out
 }
 
-/// Whether a live row attaches its sink to the transfer.
-///
-/// Two inputs, one rule. The caller must have asked for progress
-/// (`-p`, or the interactive-TTY default), AND indicatif must be able
-/// to draw: with stderr redirected the bar is hidden and draws nothing,
-/// while attaching the sink would still gate blit-core's enumeration
-/// heartbeat — the redirected log would lose its only liveness signal
-/// and gain nothing. Not attaching there keeps the legacy
-/// once-per-second lines flowing into the log (clp-2 residue c).
-fn live_row_attaches(progress_requested: bool, bar_hidden: bool) -> bool {
-    progress_requested && !bar_hidden
+/// The head, fitted to `width` (remote-progress-not-fitted): as many of its
+/// ` • `-joined segments as fit whole — a segment is never cut, so no row
+/// ends in a separator — and the first alone cut short where not even it
+/// fits.
+fn fit_head(head: &str, width: usize) -> String {
+    let mut fitted = String::new();
+    for segment in head.split(ROW_SEPARATOR) {
+        let longer = if fitted.is_empty() {
+            segment.to_string()
+        } else {
+            format!("{fitted}{ROW_SEPARATOR}{segment}")
+        };
+        if columns(&longer) <= width {
+            fitted = longer;
+        } else {
+            if fitted.is_empty() {
+                fitted = truncate_columns(segment, width);
+            }
+            break;
+        }
+    }
+    fitted
+}
+
+/// How the one progress display shows itself (remote-progress-not-fitted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowMode {
+    /// One row on standard error, redrawn in place and fitted to the
+    /// terminal's width, cleared when the run ends.
+    Live,
+    /// Plain lines on standard error, never redrawn — where standard error
+    /// is no terminal, or one that cannot redraw (`TERM=dumb`).
+    Plain,
+}
+
+/// Which display a run shows, if any. The caller must have asked for one
+/// (`-p`, the interactive-TTY default, or `-v`, whose names it lists); a
+/// terminal that can redraw gets the row; anything else plain lines, when
+/// the caller takes them (`plain`). (clp-2 residue c kept the redirected
+/// stream silent but for blit-core's enumeration heartbeat; the plain lines
+/// are now its liveness, the same on every route.)
+fn display_mode(requested: bool, plain: bool, can_redraw: bool) -> Option<RowMode> {
+    match (requested, can_redraw) {
+        (false, _) => None,
+        (true, true) => Some(RowMode::Live),
+        (true, false) => plain.then_some(RowMode::Plain),
+    }
+}
+
+/// Whether standard error can show a row redrawn in place: indicatif can
+/// draw there (a terminal), and the terminal is not one that cannot move
+/// the cursor (`TERM=dumb`).
+fn stderr_can_redraw(bar_hidden: bool) -> bool {
+    !bar_hidden && std::env::var_os("TERM").is_none_or(|term| term != "dumb")
 }
 
 /// The row's output surface. `ProgressBar` in production; a test
@@ -568,6 +669,119 @@ fn live_row_attaches(progress_requested: bool, bar_hidden: bool) -> bool {
 trait RowOutput: Send + Sync + 'static {
     fn set_message(&self, message: String);
     fn println(&self, line: &str);
+    /// The columns the row may take: the terminal's own, read again at
+    /// each repaint (remote-progress-not-fitted).
+    fn columns(&self) -> usize {
+        ROW_COLUMNS
+    }
+}
+
+/// The columns of standard error's terminal less the spinner's two and the
+/// last column — a terminal that wraps on writing it would otherwise take
+/// the row to a second line — or [`ROW_COLUMNS`] where it says none.
+fn stderr_row_columns() -> usize {
+    console::Term::stderr()
+        .size_checked()
+        .map_or(ROW_COLUMNS, |(_, cols)| {
+            usize::from(cols).saturating_sub(SPINNER_COLUMNS + 1)
+        })
+}
+
+/// The spinner and the space after it, before the row's message.
+const SPINNER_COLUMNS: usize = 2;
+
+/// remote-progress-not-fitted: a copy in which nothing has moved for this
+/// long, with files still to come, is said to be stalled — once.
+const STALL_AFTER: Duration = Duration::from_secs(5);
+
+/// How often a plain line may be written while the copy moves.
+const PLAIN_EVERY: Duration = Duration::from_secs(1);
+
+/// The rate and the stall the row shows, measured on the drain loop's own
+/// clock from the totals it folds.
+struct Pace {
+    since: tokio::time::Instant,
+    bytes_then: u64,
+    moved_at: tokio::time::Instant,
+    seen: (u64, u64),
+}
+
+impl Pace {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            since: now,
+            bytes_then: 0,
+            moved_at: now,
+            seen: (0, 0),
+        }
+    }
+
+    /// Measure at `now`: the rate of the last whole second, and whether
+    /// the copy stalls — something moved before, files are still to come,
+    /// it is not deleting, and nothing has moved for [`STALL_AFTER`].
+    fn measure(&mut self, state: &mut LiveRowState, now: tokio::time::Instant) {
+        let totals = state.totals;
+        let seen = (totals.files, totals.bytes);
+        if seen != self.seen {
+            self.seen = seen;
+            self.moved_at = now;
+            if state.stalled {
+                // Moving again: the idle seconds' rate is no rate of this.
+                state.rate = None;
+            }
+        }
+        let elapsed = now.saturating_duration_since(self.since);
+        if elapsed >= Duration::from_secs(1) {
+            let moved = totals.bytes.saturating_sub(self.bytes_then);
+            state.rate = Some((moved as f64 / elapsed.as_secs_f64()) as u64);
+            self.since = now;
+            self.bytes_then = totals.bytes;
+        }
+        state.stalled = totals.started()
+            && state.phase == LivePhase::Copying
+            && totals.files < totals.manifest_files
+            && now.saturating_duration_since(self.moved_at) >= STALL_AFTER;
+    }
+}
+
+/// What the plain lines last said, so each is written once — a stall, whose
+/// line does not change while it lasts, among them: at once when the phase
+/// shown changes or a stall begins or ends, and otherwise at most every
+/// [`PLAIN_EVERY`] while what it says changes.
+#[derive(Default)]
+struct PlainSaid {
+    line: Option<String>,
+    phase: Option<LivePhase>,
+    stalled: bool,
+    at: Option<tokio::time::Instant>,
+}
+
+impl PlainSaid {
+    /// The line to write for `state` at `now`, if one is due.
+    fn due(&mut self, state: &LiveRowState, now: tokio::time::Instant) -> Option<String> {
+        let (line, phase) = plain_line(state);
+        if self.line.as_deref() == Some(line.as_str()) {
+            return None;
+        }
+        let turned = self.phase != Some(phase) || self.stalled != state.stalled;
+        let waited = self
+            .at
+            .is_none_or(|at| now.saturating_duration_since(at) >= PLAIN_EVERY);
+        if !(turned || waited) {
+            return None;
+        }
+        self.phase = Some(phase);
+        self.stalled = state.stalled;
+        self.at = Some(now);
+        self.line = Some(line.clone());
+        Some(line)
+    }
+
+    /// The last line, at the end, when it says something not yet said.
+    fn last(&mut self, state: &LiveRowState) -> Option<String> {
+        let (line, _) = plain_line(state);
+        (self.line.as_deref() != Some(line.as_str())).then_some(line)
+    }
 }
 
 /// The sink the `log` backend routes through while a row is live — a
@@ -605,6 +819,10 @@ impl RowOutput for ThreadedRowOutput {
 
     fn println(&self, line: &str) {
         let _ = self.0.send(RowWrite::Line(line.to_string()));
+    }
+
+    fn columns(&self) -> usize {
+        stderr_row_columns()
     }
 }
 
@@ -645,6 +863,18 @@ impl RowOutput for ProgressBar {
     }
 }
 
+/// Plain lines on standard error (remote-progress-not-fitted): nothing is
+/// drawn, every line is written once.
+struct PlainStderr;
+
+impl RowOutput for PlainStderr {
+    fn set_message(&self, _message: String) {}
+
+    fn println(&self, line: &str) {
+        eprintln!("{line}");
+    }
+}
+
 /// Consume the progress lane into one row until the channel closes.
 ///
 /// Extracted from the spawn so the event → state → repaint decision is
@@ -658,7 +888,7 @@ async fn drain_progress_lane(
     verbose: bool,
     palette: Palette,
 ) {
-    drain_progress_lane_with(rx, output, verbose, palette, None, None).await
+    drain_progress_lane_with(rx, output, verbose, palette, None, None, RowMode::Live).await
 }
 
 /// ssc-6: the drainer with the retry-pass label the row shows while an
@@ -672,6 +902,7 @@ async fn drain_progress_lane_with(
     palette: Palette,
     retry_pass: Option<(u32, u32, usize)>,
     one_file: Option<String>,
+    mode: RowMode,
 ) {
     let mut state = LiveRowState {
         retry_pass,
@@ -680,6 +911,10 @@ async fn drain_progress_lane_with(
     let mut pending_repaint = false;
     let mut ticker = interval(ROW_REFRESH);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut pace = Pace::new(tokio::time::Instant::now());
+    let mut said = PlainSaid::default();
+    // Plain lines say nothing before the transfer has said something.
+    let mut heard = false;
     loop {
         // Unbiased: the lane is unbounded so a producer never blocks on
         // the renderer regardless of poll order, and fair polling keeps
@@ -687,6 +922,7 @@ async fn drain_progress_lane_with(
         tokio::select! {
             event = rx.recv() => match event {
                 Some(event) => {
+                    heard = true;
                     // pull-v-single-file-empty-name: a source that is one
                     // file lands under no name; it is listed, and shown on
                     // the row, by its own.
@@ -713,15 +949,43 @@ async fn drain_progress_lane_with(
                 None => break,
             },
             _ = ticker.tick() => {
-                if pending_repaint {
-                    output.set_message(render_live_row_styled(&state, ROW_COLUMNS, palette));
-                    pending_repaint = false;
+                let now = tokio::time::Instant::now();
+                let (rate, stalled) = (state.rate, state.stalled);
+                pace.measure(&mut state, now);
+                pending_repaint |= state.rate != rate || state.stalled != stalled;
+                match mode {
+                    RowMode::Live => {
+                        if pending_repaint {
+                            output.set_message(render_live_row_styled(
+                                &state,
+                                output.columns(),
+                                palette,
+                            ));
+                        }
+                    }
+                    RowMode::Plain if heard => {
+                        if let Some(line) = said.due(&state, now) {
+                            output.println(&line);
+                        }
+                    }
+                    RowMode::Plain => {}
                 }
+                pending_repaint = false;
             }
         }
     }
-    if pending_repaint {
-        output.set_message(render_live_row_styled(&state, ROW_COLUMNS, palette));
+    match mode {
+        RowMode::Live => {
+            if pending_repaint {
+                output.set_message(render_live_row_styled(&state, output.columns(), palette));
+            }
+        }
+        RowMode::Plain if heard => {
+            if let Some(line) = said.last(&state) {
+                output.println(&line);
+            }
+        }
+        RowMode::Plain => {}
     }
 }
 
@@ -739,34 +1003,39 @@ async fn join_drained(consumer: JoinHandle<()>, grace: Duration) -> bool {
     true
 }
 
-/// The live status row: one `ProgressBar` on stderr plus the task that
-/// drains the transfer's progress lane into it. While this is alive it
-/// is the only writer of transfer-time stderr — anything that must
-/// print goes through [`ProgressBar::println`] / `suspend`, never raw
-/// `eprintln!` (that is what scrolled the pre-clp spinner off-row).
-/// That includes the `log` facade: `_log_redirect` routes every backend
-/// line through the same handle for the row's lifetime.
-struct LiveProgressRow {
+/// The one progress display of every route (remote-progress-not-fitted):
+/// the live status row — one `ProgressBar` on stderr — or, where stderr
+/// cannot redraw it, plain lines ([`RowMode`]), and the task that drains
+/// the transfer's progress lane into it. While the row is alive it is the
+/// only writer of transfer-time stderr — anything that must print goes
+/// through [`ProgressBar::println`] / `suspend`, never raw `eprintln!`
+/// (that is what scrolled the pre-clp spinner off-row). That includes the
+/// `log` facade: `_log_redirect` routes every backend line through the
+/// same handle for the row's lifetime.
+pub(crate) struct LiveProgressRow {
     consumer: JoinHandle<()>,
     writer_done: tokio::sync::oneshot::Receiver<()>,
-    _log_redirect: blit_core::stderr_log::LineRedirect,
+    _log_redirect: Option<blit_core::stderr_log::LineRedirect>,
 }
 
 impl LiveProgressRow {
-    /// Build the row and the sink the session reports into, or `None`
-    /// when no row attaches (see [`live_row_attaches`]). A local
+    /// Build the display and the sink the session reports into, or `None`
+    /// when none is shown ([`display_mode`]: `requested`, and `plain` where
+    /// standard error cannot redraw a row). `starting` is what the row says
+    /// until the first event lands; `one_file` the name a source that is one
+    /// file is listed and shown under ([`super::one_file_name`]). A local
     /// session runs both roles in this process, so this ONE sink covers
     /// enumeration, diff, apply, and delete events, and this ONE task
-    /// consumes them.
-    fn start(
-        progress_requested: bool,
+    /// consumes them; a remote route's sink is its own end's.
+    pub(crate) fn start(
+        requested: bool,
+        plain: bool,
         verbose: bool,
-        mirror: bool,
-        src_path: &Path,
-        dest_path: &Path,
+        starting: String,
         retry_pass: Option<(u32, u32, usize)>,
+        one_file: Option<String>,
     ) -> Option<(RemoteTransferProgress, Self)> {
-        if !progress_requested {
+        if !requested {
             // Probe nothing: constructing a bar on a terminal and
             // dropping it writes to stderr, and a run that asked for no
             // progress must touch stderr exactly as it did before.
@@ -776,9 +1045,55 @@ impl LiveProgressRow {
         // picks for stderr, so the bar has to exist to answer it. A
         // hidden bar draws nothing on drop.
         let bar = ProgressBar::new_spinner();
-        if !live_row_attaches(progress_requested, bar.is_hidden()) {
-            return None;
+        let mode = display_mode(requested, plain, stderr_can_redraw(bar.is_hidden()));
+        if mode != Some(RowMode::Live) {
+            // Never drawn, and never to draw on its drop.
+            bar.set_draw_target(indicatif::ProgressDrawTarget::hidden());
         }
+        match mode {
+            None => None,
+            Some(RowMode::Plain) => Some(Self::plain(verbose, retry_pass, one_file)),
+            Some(RowMode::Live) => Some(Self::live(bar, verbose, starting, retry_pass, one_file)),
+        }
+    }
+
+    /// Plain lines on stderr, through the same writer thread.
+    fn plain(
+        verbose: bool,
+        retry_pass: Option<(u32, u32, usize)>,
+        one_file: Option<String>,
+    ) -> (RemoteTransferProgress, Self) {
+        let (write_tx, write_rx) = std::sync::mpsc::channel::<RowWrite>();
+        let (done_tx, writer_done) = tokio::sync::oneshot::channel::<()>();
+        std::thread::spawn(move || run_row_writer(write_rx, PlainStderr, || {}, done_tx));
+        let (tx, rx) = mpsc::unbounded_channel::<ProgressEvent>();
+        let consumer = tokio::spawn(drain_progress_lane_with(
+            rx,
+            ThreadedRowOutput(write_tx),
+            verbose,
+            Palette::disabled(),
+            retry_pass,
+            one_file,
+            RowMode::Plain,
+        ));
+        (
+            RemoteTransferProgress::new(tx),
+            Self {
+                consumer,
+                writer_done,
+                _log_redirect: None,
+            },
+        )
+    }
+
+    /// The row, redrawn in place.
+    fn live(
+        bar: ProgressBar,
+        verbose: bool,
+        starting: String,
+        retry_pass: Option<(u32, u32, usize)>,
+        one_file: Option<String>,
+    ) -> (RemoteTransferProgress, Self) {
         bar.set_style(
             // `{wide_msg}` truncates the message to the live terminal
             // width on every draw — the row cannot wrap, whatever the
@@ -815,12 +1130,7 @@ impl LiveProgressRow {
         });
         let threaded = ThreadedRowOutput(write_tx);
         // Until the first event lands the row still says what is running.
-        threaded.set_message(format!(
-            "{} {} → {}",
-            if mirror { "Mirroring" } else { "Copying" },
-            blit_core::shown::path(src_path),
-            blit_core::shown::path(dest_path)
-        ));
+        threaded.set_message(truncate_columns(&starting, threaded.columns()));
         let log_redirect = blit_core::stderr_log::redirect_lines(row_line_sink(threaded.clone()));
 
         let (tx, rx) = mpsc::unbounded_channel::<ProgressEvent>();
@@ -829,19 +1139,24 @@ impl LiveProgressRow {
         // bar returns None above — so the terminal question is settled and
         // `detect` only adds the colour-specific conventions.
         let palette = Palette::detect(console::Term::stderr().features().colors_supported());
-        let one_file = super::one_file_name(&Endpoint::Local(src_path.to_path_buf()));
         let consumer = tokio::spawn(drain_progress_lane_with(
-            rx, threaded, verbose, palette, retry_pass, one_file,
+            rx,
+            threaded,
+            verbose,
+            palette,
+            retry_pass,
+            one_file,
+            RowMode::Live,
         ));
 
-        Some((
+        (
             RemoteTransferProgress::new(tx),
             Self {
                 consumer,
                 writer_done,
-                _log_redirect: log_redirect,
+                _log_redirect: Some(log_redirect),
             },
-        ))
+        )
     }
 
     /// Let the consumer drain, then clear the row so the summary owns
@@ -854,7 +1169,7 @@ impl LiveProgressRow {
     /// lines. The bounded grace + abort exists only for the FAILED
     /// path, where a blocking enumeration task can survive holding a
     /// sink clone that keeps the lane open.
-    async fn finish(self, session_succeeded: bool) {
+    pub(crate) async fn finish(self, session_succeeded: bool) {
         let Self {
             consumer,
             writer_done,
@@ -2108,14 +2423,71 @@ mod live_row_tests {
     }
 
     /// Multi-byte names are cut on character boundaries, never mid-byte
-    /// (a byte slice here would panic).
+    /// (a byte slice here would panic) — and (remote-progress-not-fitted)
+    /// by the columns a terminal gives them: a wide character takes two.
     #[test]
     fn truncation_respects_character_boundaries() {
         let name = "报告/".repeat(40);
         let cut = truncate_path_head(&name, 10);
-        assert_eq!(cut.chars().count(), 10);
+        assert!(columns(&cut) <= 10 && columns(&cut) >= 9, "{cut:?}");
         assert!(cut.starts_with('…'));
         assert!(name.ends_with(cut.trim_start_matches('…')));
+    }
+
+    /// remote-progress-not-fitted: at every width the row fits the columns
+    /// a terminal gives it — wide names counted as they show — and a cut
+    /// never leaves a separator at its end (the stray "•" at 40 columns).
+    #[test]
+    fn the_row_fits_its_columns_and_never_ends_in_a_separator() {
+        let mut state = fold(&[
+            ProgressEvent::ManifestBatch {
+                files: 60000,
+                bytes: 10,
+            },
+            ProgressEvent::Payload {
+                files: 0,
+                bytes: 123_456_789,
+            },
+            ProgressEvent::FileComplete {
+                path: format!("{}/{}N0001.txt", "D".repeat(200), "中".repeat(60)),
+                raw: None,
+            },
+        ]);
+        state.rate = Some(41_234_567);
+        for width in 0..=200 {
+            let row = render_live_row(&state, width);
+            assert!(columns(&row) <= width, "{width}: {row:?}");
+            assert!(
+                !row.ends_with('•') && !row.ends_with("• "),
+                "{width}: {row:?}"
+            );
+        }
+        assert_eq!(
+            render_live_row(&state, 37),
+            "copying • 1/60000 files • 117.74 MiB"
+        );
+        assert!(render_live_row(&state, 200).contains("39.32 MiB/s • …"));
+    }
+
+    /// remote-progress-not-fitted: the copy row says the rate of the last
+    /// measured second, or that nothing moves.
+    #[test]
+    fn the_copy_row_says_its_rate_or_that_it_stalls() {
+        let mut state = fold(&[
+            ProgressEvent::ManifestBatch { files: 2, bytes: 8 },
+            ProgressEvent::Payload { files: 0, bytes: 4 },
+        ]);
+        assert_eq!(render_live_row(&state, 80), "copying • 0/2 files • 4 B");
+        state.rate = Some(2 * 1024 * 1024);
+        assert_eq!(
+            render_live_row(&state, 80),
+            "copying • 0/2 files • 4 B • 2.00 MiB/s"
+        );
+        state.stalled = true;
+        assert_eq!(
+            render_live_row(&state, 80),
+            "copying • 0/2 files • 4 B • stalled"
+        );
     }
 }
 
@@ -2265,6 +2637,79 @@ mod live_row_loop_tests {
         assert!(
             lines.len() == 1 && !lines[0].contains('\n') && !lines[0].contains('\x1b'),
             "routed backend lines must be sanitized: {lines:?}"
+        );
+    }
+
+    /// remote-progress-not-fitted: where standard error is no terminal the
+    /// display writes plain lines, never redrawn — none the same as the
+    /// one before it, a stall said once, and once more, at once, when it
+    /// ends.
+    #[tokio::test(start_paused = true)]
+    async fn plain_lines_say_a_stall_once_and_once_more_when_it_ends() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let recorder = Recorder::default();
+        let consumer = tokio::spawn(drain_progress_lane_with(
+            rx,
+            recorder.clone(),
+            false,
+            Palette::disabled(),
+            None,
+            None,
+            RowMode::Plain,
+        ));
+        tx.send(ProgressEvent::ManifestBatch {
+            files: 3,
+            bytes: 30,
+        })
+        .expect("send");
+        for name in ["a", "b"] {
+            tx.send(ProgressEvent::Payload {
+                files: 0,
+                bytes: 10,
+            })
+            .expect("send");
+            tx.send(ProgressEvent::FileComplete {
+                path: name.into(),
+                raw: None,
+            })
+            .expect("send");
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        // Nothing moves for twenty seconds, then the last file lands.
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        tx.send(ProgressEvent::Payload {
+            files: 0,
+            bytes: 10,
+        })
+        .expect("send");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(tx);
+        consumer.await.expect("consumer");
+        let lines = recorder.lines();
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.starts_with("copying • ") || line.starts_with("comparing • ")),
+            "{lines:#?}"
+        );
+        assert!(
+            lines.windows(2).all(|pair| pair[0] != pair[1]),
+            "a line said twice: {lines:#?}"
+        );
+        let stalls: Vec<usize> = (0..lines.len())
+            .filter(|at| lines[*at].ends_with("stalled"))
+            .collect();
+        assert_eq!(stalls.len(), 1, "a stall is said once: {lines:#?}");
+        assert_eq!(lines[stalls[0]], "copying • 2/3 files • 20 B • stalled");
+        assert!(
+            lines
+                .get(stalls[0] + 1)
+                .is_some_and(|line| line.contains("• 30 B") && !line.ends_with(" 0 B/s")),
+            "and once more when it ends, with no rate of the idle seconds: {lines:#?}"
+        );
+        assert!(
+            lines.len() <= 8,
+            "a line a second at most while it moves: {lines:#?}"
         );
     }
 
@@ -2436,6 +2881,7 @@ mod live_row_loop_tests {
             Palette::disabled(),
             None,
             Some("a.txt".into()),
+            RowMode::Live,
         )
         .await;
         assert_eq!(recorder.lines(), vec!["a.txt"]);
@@ -2588,28 +3034,26 @@ mod live_row_loop_tests {
     /// hidden row would gate blit-core's enumeration heartbeat while
     /// showing nothing — the log would lose its only liveness signal.
     #[test]
-    fn the_row_attaches_only_when_requested_and_drawable() {
-        assert!(live_row_attaches(true, false));
-        assert!(
-            !live_row_attaches(true, true),
-            "redirected stderr keeps the legacy heartbeat lines"
+    fn the_display_is_a_row_where_it_can_redraw_and_plain_lines_elsewhere() {
+        assert_eq!(display_mode(true, true, true), Some(RowMode::Live));
+        assert_eq!(
+            display_mode(true, true, false),
+            Some(RowMode::Plain),
+            "redirected stderr, or TERM=dumb, gets plain lines"
         );
-        assert!(!live_row_attaches(false, false));
-        assert!(!live_row_attaches(false, true));
+        assert_eq!(
+            display_mode(true, false, false),
+            None,
+            "--json draws no lines"
+        );
+        assert_eq!(display_mode(false, true, true), None);
+        assert_eq!(display_mode(false, true, false), None);
     }
 
     /// The gate the row is built on: with no row requested nothing is
     /// constructed and no sink is handed to the session.
     #[test]
     fn no_row_is_built_when_progress_was_not_requested() {
-        assert!(LiveProgressRow::start(
-            false,
-            false,
-            true,
-            Path::new("src"),
-            Path::new("dst"),
-            None
-        )
-        .is_none());
+        assert!(LiveProgressRow::start(false, true, false, "Copying".into(), None, None).is_none());
     }
 }

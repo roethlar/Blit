@@ -1,14 +1,15 @@
-//! The `-p` live row's redirected-stderr posture (clp-2 residue c).
+//! The `-p` display's redirected-stderr posture (clp-2 residue c,
+//! remote-progress-not-fitted).
 //!
 //! A test harness — like a pipe, a `tee`, or a log file — gives the
 //! process a non-terminal stderr, and indicatif hides the bar there. The
-//! row must NOT attach its progress sink in that case: the sink is also
-//! what gates blit-core's enumeration heartbeat, so attaching it would
-//! leave the redirected stream with no row (nothing can be drawn) and no
-//! liveness line either. This binary asserts the liveness survives.
+//! display then writes plain lines, never redrawn — the same on every
+//! route — and they are the redirected stream's liveness: blit-core's own
+//! enumeration heartbeat, which spoke there before, is silent while a
+//! display reads the lane. This binary asserts the liveness survives.
 //!
 //! It also owns audit-16's gate end-to-end — the whole truth about when
-//! that heartbeat speaks lives here, on BOTH routes (cr-a16-1): quiet by
+//! that liveness speaks lives here, on BOTH routes (cr-a16-1): quiet by
 //! default, audible under `--verbose`, audible under `-p`.
 
 use std::fs;
@@ -18,10 +19,13 @@ use std::time::Duration;
 mod common;
 use common::{cli_command, run_with_timeout, TestContext};
 
+/// What the display's plain lines say of a copy: their presence is the
+/// observable proof the redirected run kept its liveness.
+const LIVENESS: &str = "copying • ";
+
 /// The line blit-core prints when a manifest scan ends with no progress
-/// sink attached. Its presence is the observable proof the sink stayed
-/// off; with a sink the enumeration reports as events instead.
-const ENUMERATION_LIVENESS: &str = "Manifest enumeration complete";
+/// sink attached: never while a display reads the lane.
+const ENUMERATION_HEARTBEAT: &str = "Manifest enumeration complete";
 
 fn copy_with_progress(extra: &[&str]) -> std::process::Output {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -52,15 +56,19 @@ fn copy_with_progress(extra: &[&str]) -> std::process::Output {
     output
 }
 
-/// `-p` with stderr redirected: no row can be drawn, so the legacy
-/// enumeration lines must still reach the stream.
+/// `-p` with stderr redirected: no row can be drawn, so the display's
+/// plain lines reach the stream — and nothing else of it.
 #[test]
 fn progress_with_redirected_stderr_keeps_the_enumeration_liveness() {
     let output = copy_with_progress(&["-p"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains(ENUMERATION_LIVENESS),
-        "a hidden row must not swallow the enumeration liveness:\n{stderr}"
+        stderr.contains(LIVENESS) && !stderr.contains(ENUMERATION_HEARTBEAT),
+        "a hidden row must keep the liveness, in the display's lines:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains('\r') && !stderr.contains('\u{1b}'),
+        "{stderr:?}"
     );
 }
 
@@ -72,21 +80,22 @@ fn plain_redirected_run_stays_quiet_without_verbose() {
     let output = copy_with_progress(&[]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !stderr.contains(ENUMERATION_LIVENESS),
+        !stderr.contains(ENUMERATION_HEARTBEAT) && !stderr.contains(LIVENESS),
         "a plain run with neither -p nor --verbose must stay quiet:\n{stderr}"
     );
 }
 
-/// `--verbose` (no `-p`) restores the sink-less heartbeat end-to-end
-/// through the real CLI flag — the audit-16 opt-in this binary's other
-/// two cases (progress-requested, and the true default above) bracket.
+/// `--verbose` (no `-p`) shows the display end-to-end through the real
+/// CLI flag — the audit-16 opt-in this binary's other two cases
+/// (progress-requested, and the true default above) bracket — and lists
+/// the files it copied.
 #[test]
 fn verbose_redirected_run_keeps_the_enumeration_liveness() {
     let output = copy_with_progress(&["--verbose"]);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains(ENUMERATION_LIVENESS),
-        "--verbose must restore the sink-less enumeration liveness:\n{stderr}"
+        stderr.contains(LIVENESS) && stderr.contains("\nb.txt\n"),
+        "--verbose must show the liveness and the files:\n{stderr}"
     );
 }
 
@@ -140,7 +149,7 @@ fn remote_push_with_progress_keeps_the_enumeration_liveness() {
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains(ENUMERATION_LIVENESS),
-        "a remote push with -p (and no -v) must keep the enumeration liveness:\n{stderr}"
+        stderr.contains(LIVENESS) && !stderr.contains(ENUMERATION_HEARTBEAT),
+        "a remote push with -p (and no -v) must keep the liveness, in the display's lines:\n{stderr}"
     );
 }

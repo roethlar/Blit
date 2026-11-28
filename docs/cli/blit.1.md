@@ -441,11 +441,17 @@ describes are named here and described there.
   stands yet it cannot see that two names will be one file: when it would
   make two names that differ only in case, it says once that only a run
   finds such a clash.
-- `-v`, `--verbose` — say more: the run ID first (see JOBS), then each
-  file as it lands on a transfer to or from a daemon (a source that is one
-  file by its own name), then planning detail.
+- `-v`, `--verbose` — say more, on standard error: the run ID first (see
+  JOBS), then each file as it lands (as it is sent, on a push; a source
+  that is one file by its own name; none between two daemons), then
+  planning detail.
 - `-p`, `--progress` — show progress while the transfer runs. It is on by
-  itself when standard output is a terminal and `--json` is not given.
+  itself when standard output is a terminal and `--json` is not given. On
+  a terminal it is one line on standard error, redrawn in place, fitted to
+  the terminal's width and gone when the run ends; where standard error
+  is not a terminal, or under `TERM=dumb`, it is plain lines, at most one
+  a second. A copy in which nothing has moved for five seconds says once
+  that it has stalled, and once more when it moves again.
 - `-y`, `--yes` — do not ask before deleting (`mirror`) or before moving
   (`move`).
 - `--json` — print the summary on standard output as one JSON object. With

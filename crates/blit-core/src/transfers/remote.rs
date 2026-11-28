@@ -248,11 +248,14 @@ pub async fn run_remote_push(
     });
 
     // cr-a16-1: `verbose || progress`, the same shape `run_local_session`
-    // uses. The SOURCE gets no progress sink here, so under plain `-p` the
-    // heartbeat's raw-stderr fallback is the only liveness signal a slow
-    // enumeration has, exactly as clp-2 left it.
+    // uses, for a source with no display to report to: the heartbeat's
+    // raw-stderr lines are then a slow enumeration's only liveness.
+    // remote-progress-not-fitted: where a display reads the lane, the
+    // source walk reports to it, as a local one does — a raw line would
+    // scroll the row, and the display says the walk.
     let source: Arc<dyn TransferSource> = Arc::new(
         FsTransferSource::new(execution.source)
+            .with_progress(progress.filter(|progress| progress.has_ui()).cloned())
             .with_verbose(execution.verbose || execution.progress),
     );
 

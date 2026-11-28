@@ -9,7 +9,7 @@ use blit_core::transfers::remote::{
     DelegatedPullOutcome,
 };
 
-use super::remote::spawn_progress_monitor_with_options;
+use super::remote::RemoteProgress;
 use blit_core::endpoints::{format_remote_endpoint, Endpoint};
 
 /// CLI-facing alias for the library's delegated-pull outcome.
@@ -145,11 +145,14 @@ async fn run_remote_to_remote_direct_inner(
     let filter_spec = super::build_filter_spec(args)?;
     let options = delegated_pull_options(args, filter_spec, mirror_mode, move_verb);
 
-    let show_progress = args.effective_progress() || args.verbose;
-    let (progress_handle, progress_task) = spawn_progress_monitor_with_options(
-        show_progress,
-        args.verbose,
-        args.json,
+    let (progress_handle, progress_display) = RemoteProgress::start(
+        args,
+        format!(
+            "{} {} → {}",
+            if mirror_mode { "Mirroring" } else { "Copying" },
+            blit_core::shown::name(&format_remote_endpoint(&src), None),
+            blit_core::shown::name(&format_remote_endpoint(&dst), None)
+        ),
         defer_output, // R53-F1: suppress final progress line on move
         super::one_file_name(&Endpoint::Remote(src.clone())),
     );
@@ -190,9 +193,7 @@ async fn run_remote_to_remote_direct_inner(
         // any in-flight `[progress]` line doesn't get
         // interleaved with the detach output.
         drop(progress_handle);
-        if let Some(task) = progress_task {
-            let _ = task.await;
-        }
+        progress_display.finish(true).await;
 
         let dst_for_state = execution.dst.clone();
         // The cancel/status hint references the destination
@@ -273,9 +274,7 @@ async fn run_remote_to_remote_direct_inner(
     .await;
 
     drop(progress_handle);
-    if let Some(task) = progress_task {
-        let _ = task.await;
-    }
+    progress_display.finish(outcome.is_ok()).await;
 
     let state = outcome?;
     if !defer_output {

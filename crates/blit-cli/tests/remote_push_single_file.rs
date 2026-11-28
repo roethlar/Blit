@@ -85,7 +85,9 @@ fn push_single_file_rename() {
 /// name. A source that is one file is recorded under no name — below the
 /// source, its path is empty — and `-v` printed an empty line where its
 /// name goes, on a push and on a pull alike (a directory's files were
-/// listed). It lists the file's own name, whatever the destination calls it.
+/// listed). It lists the file's own name, whatever the destination calls it
+/// — on standard error, where the one progress display lists what `-v` lists
+/// (remote-progress-not-fitted).
 #[test]
 fn verbose_lists_a_single_file_by_its_own_name_on_a_push_and_a_pull() {
     let ctx = TestContext::new();
@@ -95,13 +97,15 @@ fn verbose_lists_a_single_file_by_its_own_name_on_a_push_and_a_pull() {
         let mut cmd = ctx.cli();
         cmd.args(&words);
         let output = run_with_timeout(cmd, Duration::from_secs(60));
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         assert!(
             output.status.success(),
-            "{words:?}\nstdout:\n{stdout}\nstderr:\n{}",
-            String::from_utf8_lossy(&output.stderr)
+            "{words:?}\nstdout:\n{}\nstderr:\n{stderr}",
+            String::from_utf8_lossy(&output.stdout)
         );
-        stdout
+        // No empty line where the name goes.
+        assert!(!stderr.lines().any(str::is_empty), "{words:?}:\n{stderr}");
+        stderr
     };
     let push = listed(vec![
         "copy".into(),
@@ -109,7 +113,7 @@ fn verbose_lists_a_single_file_by_its_own_name_on_a_push_and_a_pull() {
         src_file.to_string_lossy().into_owned(),
         format!("127.0.0.1:{}:/test/in/", ctx.daemon_port),
     ]);
-    assert_eq!(push.lines().next(), Some("one.txt"), "push:\n{push}");
+    assert!(push.lines().any(|line| line == "one.txt"), "push:\n{push}");
     assert_eq!(
         fs::read(ctx.module_dir.join("in/one.txt")).unwrap(),
         b"by its name"
@@ -129,7 +133,7 @@ fn verbose_lists_a_single_file_by_its_own_name_on_a_push_and_a_pull() {
             format!("127.0.0.1:{}:/test/in/one.txt", ctx.daemon_port),
             destination,
         ]);
-        assert_eq!(pull.lines().next(), Some("one.txt"), "pull:\n{pull}");
+        assert!(pull.lines().any(|line| line == "one.txt"), "pull:\n{pull}");
         assert_eq!(fs::read(&landed).unwrap(), b"by its name");
     }
 }

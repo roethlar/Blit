@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- Progress through a daemon was a new line each second on standard
+  output, wider than an 80-column terminal. Every route now has the one
+  display: a line on standard error, redrawn in place and fitted on a
+  terminal, plain lines elsewhere. The `-v` list of a push or a pull is
+  on standard error with it.
 - A file's name could set the terminal's title, move the cursor or hide
   lines when blit printed it in a warning, a `-v` list or a list of failed
   files, and a name that is not valid UTF-8 showed as a replacement

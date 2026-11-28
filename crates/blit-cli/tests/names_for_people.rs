@@ -190,7 +190,7 @@ fn a_push_and_a_pull_say_every_name_for_people() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert_said_for_people("push", "stdout", &output.stdout);
     assert_said_for_people("push", "stderr", &output.stderr);
-    assert_each_named("push", "the -v list", &output.stdout, "ok");
+    assert_each_named("push", "the -v list", &output.stderr, "ok");
     assert_each_named("push", "the failure block", &output.stdout, "blocked");
     assert_each_named("push", "the warnings", &output.stderr, "unread");
 
@@ -206,7 +206,7 @@ fn a_push_and_a_pull_say_every_name_for_people() {
     assert_eq!(output.status.code(), Some(2), "{output:?}");
     assert_said_for_people("pull", "stdout", &output.stdout);
     assert_said_for_people("pull", "stderr", &output.stderr);
-    assert_each_named("pull", "the -v list", &output.stdout, "ok");
+    assert_each_named("pull", "the -v list", &output.stderr, "ok");
     assert_each_named("pull", "the failure block", &output.stdout, "blocked");
     assert_each_named("pull", "the warnings", &output.stderr, "blocked");
 }
