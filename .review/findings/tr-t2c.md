@@ -33,5 +33,5 @@ T2, "A later retry", and AC-3. Measured before: `blit jobs retry` of a run in wh
 - **A file that came since to a place recorded empty is reported not copied even when it is up to date** — so that a `move`'s retry never removes a source whose bytes it did not land. Put to the owner.
 - **Windows**: no file identity is read there, so nothing is claimed and no other name's file can be recorded; a failed name whose place holds a file is recorded as its own with no identity, and its retry writes it as before. Blocked on a host. The exclusive creation needs no identity and was not run there.
 - A `move`'s retry takes places from the record's list of failures only; past the list's bound (some 16,000 names) an entry is held to nothing.
-- The whole summary with every bounded list full was measured by the agent at about 3.8 MiB against the 4 MiB frame; a guard on that total follows in its own commit.
+- ~~The whole summary with every bounded list full was unguarded~~ — guarded by `tr-t2e` (2026-11-28), which lowered the places list to 128 KiB and the clash list to 384 KiB to leave 512 KiB of the frame.
 - An older blit reads a record that carries a place as damaged — as with every field the record has gained.
