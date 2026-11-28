@@ -19,9 +19,9 @@ use std::path::PathBuf;
 
 use blit_core::generated::blit_client::BlitClient;
 use blit_core::generated::{
-    delegated_pull_progress::Payload as ProgressPayload, DelegatedPullProgress,
+    delegated_pull_progress::Payload as ProgressPayload, DelegatedPullError, DelegatedPullProgress,
     DelegatedPullRequest, DelegatedPullSummary, MirrorMode, RemoteSourceLocator,
-    TransferOperationSpec,
+    TransferOperationSpec, TransportFailureKind,
 };
 use tokio::sync::oneshot;
 
@@ -921,6 +921,150 @@ async fn both_daemons_log_a_delegated_job_under_one_run_id() {
             "{role} records its own job ID: {start:?}"
         );
     }
+
+    src.stop().await;
+    dst.stop().await;
+}
+
+/// The one error a failed delegated pull ended with.
+fn error_of(events: &[DelegatedPullProgress]) -> &DelegatedPullError {
+    events
+        .iter()
+        .find_map(|e| match &e.payload {
+            Some(ProgressPayload::Error(error)) => Some(error),
+            _ => None,
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "no Error event; events: {:?}",
+                events.iter().map(|e| &e.payload).collect::<Vec<_>>()
+            )
+        })
+}
+
+/// A proxy on the loopback to `127.0.0.1:target` that ends each connection
+/// it carries once `cut_after` bytes have come back from the target — the
+/// source's connection lost in mid-transfer. It ends it between two HTTP/2
+/// frames: one ended in the middle of a frame is read by the HTTP/2
+/// framing as an I/O error whose kind names nothing (tokio-util's
+/// `decode_eof`, "bytes remaining on stream"), and is a gap of its own.
+/// Its port.
+async fn cutting_proxy(target: u16, cut_after: usize) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind proxy");
+    let port = listener.local_addr().expect("proxy addr").port();
+    tokio::spawn(async move {
+        while let Ok((inbound, _)) = listener.accept().await {
+            let Ok(outbound) = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, target)).await
+            else {
+                continue;
+            };
+            tokio::spawn(async move {
+                let (mut in_read, mut in_write) = inbound.into_split();
+                let (mut out_read, mut out_write) = outbound.into_split();
+                let upstream =
+                    tokio::spawn(
+                        async move { tokio::io::copy(&mut in_read, &mut out_write).await },
+                    );
+                // The server's side is frames from its first byte: a 9-byte
+                // header whose first three bytes are the payload's length.
+                let mut carried = 0usize;
+                let mut pending = Vec::new();
+                let mut buf = vec![0u8; 16 * 1024];
+                'carry: while carried < cut_after {
+                    match out_read.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => pending.extend_from_slice(&buf[..n]),
+                    }
+                    while pending.len() >= 9 {
+                        let length = usize::from(pending[0]) << 16
+                            | usize::from(pending[1]) << 8
+                            | usize::from(pending[2]);
+                        if pending.len() < 9 + length {
+                            break;
+                        }
+                        let frame: Vec<u8> = pending.drain(..9 + length).collect();
+                        if in_write.write_all(&frame).await.is_err() {
+                            break 'carry;
+                        }
+                        carried += frame.len();
+                        if carried >= cut_after {
+                            break 'carry;
+                        }
+                    }
+                }
+                // Both halves of both connections go: the destination
+                // daemon's connection ends with no word from the source.
+                upstream.abort();
+                let _ = upstream.await;
+            });
+        }
+    });
+    port
+}
+
+/// cr-r49-5: a delegated pull that fails for a transport's failure says
+/// which, as a field of its error — the kind its initiator's `--retry`
+/// decides by, exactly as it decides on its own connection's: a source
+/// that refuses the connection; a source whose connection is reset in
+/// mid-transfer. A refusal the source means — a module it does not have —
+/// carries none. It was all text, and the initiator could not tell one
+/// from another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegated_pull_says_what_kind_of_transport_failure_ended_it() {
+    use blit_core::generated::delegated_pull_error::Phase;
+    use blit_core::remote::retry::{io_kind_of_transport_failure, is_retryable_io_kind};
+    let dst = Daemon::start("dstmod", true).await;
+
+    // Nothing listens where the source is said to be.
+    let unused = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let events = run_delegated(dst.port, unused, "dstmod", spec("srcmod")).await;
+    let error = error_of(&events);
+    assert_eq!(error.phase, Phase::ConnectSource as i32, "{error:?}");
+    assert_eq!(
+        error.transport_failure,
+        TransportFailureKind::ConnectionRefused as i32,
+        "{error:?}"
+    );
+
+    // The source's connection is reset in mid-transfer: everything rides
+    // the control connection (`force_grpc`), through a proxy that resets it
+    // after the first 256 KiB the source sends of an 8 MiB file.
+    let src = Daemon::start("srcmod", false).await;
+    std::fs::write(src.root.join("big.bin"), vec![0x5au8; 8 * 1024 * 1024]).unwrap();
+    let proxy = cutting_proxy(src.port, 256 * 1024).await;
+    let mut in_stream = spec("srcmod");
+    in_stream.force_grpc = true;
+    let events = run_delegated(dst.port, proxy, "dstmod", in_stream).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e.payload, Some(ProgressPayload::Started(_)))),
+        "the transfer had started"
+    );
+    let error = error_of(&events);
+    assert_eq!(error.phase, Phase::Transfer as i32, "{error:?}");
+    let kind = io_kind_of_transport_failure(error.transport_failure);
+    assert!(
+        kind.is_some_and(is_retryable_io_kind),
+        "the source gone in mid-transfer is a transport's failure: {kind:?}, {error:?}"
+    );
+
+    // A refusal the source means.
+    let events = run_delegated(dst.port, src.port, "dstmod", spec("nosuchmod")).await;
+    let error = error_of(&events);
+    assert_eq!(error.phase, Phase::Negotiate as i32, "{error:?}");
+    assert_eq!(
+        error.transport_failure,
+        TransportFailureKind::Unspecified as i32,
+        "{error:?}"
+    );
 
     src.stop().await;
     dst.stop().await;

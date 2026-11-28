@@ -48,7 +48,7 @@
 use crate::generated::delegated_pull_error::Phase as DelegatedPullPhase;
 use crate::generated::delegated_pull_progress::Payload as DelegatedPayload;
 use crate::generated::{
-    BytesProgress, ComparisonMode, DelegatedPullRequest, DelegatedPullStarted,
+    BytesProgress, ComparisonMode, DelegatedPullError, DelegatedPullRequest, DelegatedPullStarted,
     DelegatedPullSummary, FilterSpec, MirrorMode, RemoteSourceLocator, TransferSummary,
 };
 use crate::perf_history::{HistoryStore, Initiator, LocalRole, RecordSink, RouteTag, Topology};
@@ -608,8 +608,16 @@ fn report_bytes_progress(
 
 /// Map a daemon-side `DelegatedPullError` to a human-readable
 /// CLI-facing report.
-pub fn map_delegated_error(phase: i32, message: &str) -> eyre::Report {
-    let phase = DelegatedPullPhase::try_from(phase).unwrap_or(DelegatedPullPhase::Unknown);
+///
+/// cr-r49-5: the report carries the kind of the transport failure the
+/// destination daemon met, as it sent it (`transport_failure`), so
+/// `--retry` decides on it exactly as on a failure of its own connection
+/// (`remote::retry::is_retryable`). It came as words alone, and a source
+/// that refused the destination's connection was never tried again. A
+/// refusal the daemon meant carries no kind and stays final.
+pub fn map_delegated_error(error: &DelegatedPullError) -> eyre::Report {
+    let message = error.upstream_message.as_str();
+    let phase = DelegatedPullPhase::try_from(error.phase).unwrap_or(DelegatedPullPhase::Unknown);
     let display = match phase {
         DelegatedPullPhase::DelegationRejected => {
             format!("delegation rejected by destination daemon: {message}")
@@ -630,7 +638,11 @@ pub fn map_delegated_error(phase: i32, message: &str) -> eyre::Report {
         }
         DelegatedPullPhase::Unknown => format!("delegated transfer failed: {message}"),
     };
-    delegated_report(delegated_phase_outcome(phase as i32), display)
+    eyre::Report::new(
+        TransferLifecycleFailure::new(delegated_phase_outcome(phase as i32), display).with_io_kind(
+            crate::remote::retry::io_kind_of_transport_failure(error.transport_failure),
+        ),
+    )
 }
 
 fn delegated_report(outcome: TransferLifecycleOutcome, message: impl Into<String>) -> eyre::Report {
@@ -845,7 +857,7 @@ where
             }
             Some(DelegatedPayload::Error(error)) => {
                 failure_outcome = delegated_phase_outcome(error.phase);
-                failure = Some(map_delegated_error(error.phase, &error.upstream_message));
+                failure = Some(map_delegated_error(&error));
                 break;
             }
             None => {}
@@ -1042,7 +1054,7 @@ pub async fn run_delegated_pull_until_started(
                     "delegated_body_return",
                     Some(delegated_phase_outcome(error.phase)),
                 );
-                Err(map_delegated_error(error.phase, &error.upstream_message))
+                Err(map_delegated_error(&error))
             }
             _ => {
                 lifecycle_trace.record(

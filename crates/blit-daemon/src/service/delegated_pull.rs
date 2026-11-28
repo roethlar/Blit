@@ -22,8 +22,10 @@ use blit_core::generated::{
     delegated_pull_progress::Payload as ProgressPayload, session_error, BytesProgress,
     ComparisonMode, DelegatedPullError, DelegatedPullProgress, DelegatedPullRequest,
     DelegatedPullStarted, ManifestBatch as ProtoManifestBatch, MirrorMode, TransferOperationSpec,
+    TransportFailureKind,
 };
 use blit_core::remote::endpoint::{RemoteEndpoint, RemotePath};
+use blit_core::remote::retry::{transport_failure_in, transport_failure_kind};
 use blit_core::remote::transfer::operation_spec::NormalizedTransferOperation;
 use blit_core::remote::transfer::session_client::{
     connect_transfer_client_with_trace, run_pull_session_with_client, PullSessionOptions,
@@ -107,11 +109,32 @@ fn session_error_phase(err: &eyre::Report) -> blit_core::generated::delegated_pu
     }
 }
 
-/// Build the phased error a failed delegated pull ends with.
+/// Build the phased error a failed delegated pull ends with — a refusal
+/// this daemon means, carrying no transport failure.
 fn phased_error(phase: i32, message: impl Into<String>) -> DelegatedPullError {
     DelegatedPullError {
         upstream_message: message.into(),
         phase,
+        transport_failure: TransportFailureKind::Unspecified as i32,
+    }
+}
+
+/// cr-r49-5: the phased error of a failure that `err` reports, with the
+/// kind of the transport failure beneath it as a field — read from the
+/// report's types ([`transport_failure_in`]), never from its words. A
+/// refused, reset, unreachable or timed-out connection to the source, and
+/// the source gone in mid-transfer, cross to the initiator as the kind its
+/// `--retry` decides by; they crossed as text alone. A refusal the source
+/// meant (another contract, a module it does not have, a read-only one,
+/// its own gate) carries no kind.
+fn phased_error_from(
+    phase: i32,
+    message: impl Into<String>,
+    err: &eyre::Report,
+) -> DelegatedPullError {
+    DelegatedPullError {
+        transport_failure: transport_failure_in(err) as i32,
+        ..phased_error(phase, message)
     }
 }
 
@@ -322,10 +345,16 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
 
     // Step 3: daemon-wide gate (master switch + allowlist matching +
     // DNS-rebinding mitigation by binding to the resolved IP).
+    // cr-r49-5: a lookup of the source's name that failed carries its kind
+    // (one that timed out is tried again); every other denial is meant.
     let resolved = validate_source(&delegation, &locator, resolver)
         .await
-        .map_err(|denial: GateDenial| {
-            phased_error(Phase::DelegationRejected as i32, denial.reason())
+        .map_err(|denial: GateDenial| DelegatedPullError {
+            transport_failure: denial
+                .io_kind()
+                .map_or(TransportFailureKind::Unspecified, transport_failure_kind)
+                as i32,
+            ..phased_error(Phase::DelegationRejected as i32, denial.reason())
         })?;
 
     // Step 4: module metadata lookup. resolve_module honors empty-name
@@ -399,13 +428,14 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
     let client = connect_transfer_client_with_trace(&endpoint, lifecycle_trace)
         .await
         .map_err(|err| {
-            phased_error(
+            phased_error_from(
                 Phase::ConnectSource as i32,
                 format!(
                     "connecting to source {}:{}: {err:#}",
                     resolved.ip(),
                     resolved.port()
                 ),
+                &err,
             )
         })?;
 
@@ -535,9 +565,10 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
     )
     .await
     .map_err(|err| {
-        phased_error(
+        phased_error_from(
             session_error_phase(&err) as i32,
             format!("delegated transfer: {err:#}"),
+            &err,
         )
     })?;
 
@@ -908,6 +939,136 @@ mod tests {
         // A bare transport error with no session identity → TRANSFER.
         let plain = eyre::eyre!("connection reset by peer");
         assert_eq!(session_error_phase(&plain), Phase::Transfer);
+    }
+
+    /// cr-r49-5: the phased error of a failure carries the kind of the
+    /// transport failure beneath it as a field — a connection's I/O error,
+    /// a session's fault, the refusal of an opening — and a refusal the
+    /// source meant carries none, whatever its words say.
+    #[test]
+    fn a_phased_error_carries_the_kind_of_the_transport_failure_beneath_it() {
+        use blit_core::generated::delegated_pull_error::Phase;
+        let wire = |err: &eyre::Report| {
+            TransportFailureKind::try_from(
+                phased_error_from(Phase::Transfer as i32, "x", err).transport_failure,
+            )
+            .unwrap()
+        };
+        let refused = eyre::Report::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "refused",
+        ))
+        .wrap_err("connecting to http://127.0.0.1:1");
+        assert_eq!(wire(&refused), TransportFailureKind::ConnectionRefused);
+
+        let mut gone = SessionFault::refusal(session_error::Code::Internal, "peer gone");
+        gone.io_kind = Some(std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(
+            wire(&eyre::Report::new(gone)),
+            TransportFailureKind::UnexpectedEof
+        );
+
+        let mut reset_at_open =
+            SessionFault::refusal(session_error::Code::Internal, "opening Transfer RPC");
+        reset_at_open.io_kind = Some(std::io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            wire(&eyre::Report::new(TransferOpenRefusal(reset_at_open))),
+            TransportFailureKind::ConnectionReset
+        );
+
+        for (code, said) in [
+            (session_error::Code::BuildMismatch, "connection reset"),
+            (session_error::Code::ModuleUnknown, "connection refused"),
+            (session_error::Code::ReadOnly, "timed out"),
+            (session_error::Code::DelegationRefused, "unreachable"),
+        ] {
+            let meant = eyre::Report::new(TransferOpenRefusal(SessionFault::refusal(code, said)));
+            assert_eq!(wire(&meant), TransportFailureKind::Unspecified, "{code:?}");
+        }
+        assert_eq!(
+            phased_error(Phase::DelegationRejected as i32, "connection refused").transport_failure,
+            TransportFailureKind::Unspecified as i32
+        );
+    }
+
+    /// cr-r49-5: a source whose name this daemon could not look up in
+    /// time is refused with the lookup's kind as a field — a timeout, which
+    /// the initiator's `--retry` runs the transfer again for; one with no
+    /// address carries none.
+    #[tokio::test]
+    async fn a_source_name_that_did_not_resolve_says_why_as_a_field() {
+        use blit_core::generated::{DelegatedPullRequest, RemoteSourceLocator};
+
+        struct Lookup(Option<std::io::ErrorKind>);
+        #[async_trait::async_trait]
+        impl HostResolver for Lookup {
+            async fn resolve(
+                &self,
+                _host: &str,
+                _port: u16,
+            ) -> std::io::Result<Vec<std::net::IpAddr>> {
+                match self.0 {
+                    Some(kind) => Err(std::io::Error::new(kind, "lookup failed")),
+                    None => Ok(Vec::new()),
+                }
+            }
+        }
+
+        for (lookup, carried) in [
+            (
+                Some(std::io::ErrorKind::TimedOut),
+                TransportFailureKind::TimedOut,
+            ),
+            (None, TransportFailureKind::Unspecified),
+        ] {
+            let req = DelegatedPullRequest {
+                dst_module: String::new(),
+                dst_destination_path: String::new(),
+                src: Some(RemoteSourceLocator {
+                    host: "source.lan".to_string(),
+                    port: 9031,
+                }),
+                spec: Some(wire_spec()),
+                trace_data_plane: false,
+                detach: false,
+                run_id: String::new(),
+                attempt: 0,
+            };
+            let delegation = Arc::new(crate::delegation_gate::DelegationConfig {
+                allow_delegated_pull: true,
+                allowed_source_hosts: Vec::new(),
+            });
+            let (tx, _rx) = mpsc::channel(8);
+            let jobs = crate::active_jobs::ActiveJobs::new();
+            let guard = jobs.register(
+                crate::active_jobs::ActiveJobKind::DelegatedPull,
+                "peer".into(),
+                "module".into(),
+                String::new(),
+            );
+            let error = run_delegated_pull(
+                req,
+                Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+                None,
+                delegation,
+                TransferMetrics::disabled(),
+                "t-test".to_string(),
+                &tx,
+                &Lookup(lookup),
+                &guard.bytes_counter(),
+                &guard.progress(),
+                &TransferLifecycleTrace::disabled(),
+                None,
+                &crate::job_logs::JobLog::new(None, "t-test"),
+            )
+            .await
+            .expect_err("the source cannot be looked up");
+            assert_eq!(
+                error.phase,
+                blit_core::generated::delegated_pull_error::Phase::DelegationRejected as i32
+            );
+            assert_eq!(error.transport_failure, carried as i32, "{lookup:?}");
+        }
     }
 
     /// R-followup: `handle_delegated_pull` must return an error when

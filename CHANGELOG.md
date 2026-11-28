@@ -672,6 +672,11 @@ holding one entry.
 
 ### Fixes
 
+- `--retry` did nothing for a daemon-to-daemon transfer whose destination
+  daemon could not reach the source: the reason crossed as words. It now
+  crosses as a fact, and a source that refuses, resets or cannot be
+  reached is tried again; a refusal a daemon meant still is not. (Both
+  daemons and the command must be of this build for it.)
 - `blit check FILE DIRECTORY` listed a difference with no name. A file given
   with a directory is compared with the file of its name in it, as `copy`
   would have put it; a directory given with a file is refused.

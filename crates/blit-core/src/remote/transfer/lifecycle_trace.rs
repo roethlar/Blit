@@ -22,12 +22,18 @@ pub enum TransferLifecycleOutcome {
 
 /// Preserve a known lifecycle outcome when an API must return an
 /// [`eyre::Report`] whose human-facing message cannot carry structured phase
-/// identity. The marker is diagnostic-only: its `Display` is exactly the
-/// product error text callers would otherwise receive.
+/// identity. Its `Display` is exactly the product error text callers would
+/// otherwise receive.
+///
+/// cr-r49-5: and the kind of the transport failure beneath it, when one is
+/// known — a delegated transfer's, as its destination daemon sent it
+/// (`DelegatedPullError.transport_failure`). `--retry` reads it
+/// (`remote::retry::is_retryable`); nothing reads the message.
 #[derive(Debug)]
 pub struct TransferLifecycleFailure {
     outcome: TransferLifecycleOutcome,
     message: String,
+    io_kind: Option<std::io::ErrorKind>,
 }
 
 impl TransferLifecycleFailure {
@@ -35,11 +41,23 @@ impl TransferLifecycleFailure {
         Self {
             outcome,
             message: message.into(),
+            io_kind: None,
         }
+    }
+
+    /// This failure, with the kind of the transport failure beneath it.
+    pub fn with_io_kind(mut self, io_kind: Option<std::io::ErrorKind>) -> Self {
+        self.io_kind = io_kind;
+        self
     }
 
     pub fn outcome(&self) -> TransferLifecycleOutcome {
         self.outcome
+    }
+
+    /// The kind of the transport failure beneath this failure, if any.
+    pub fn io_kind(&self) -> Option<std::io::ErrorKind> {
+        self.io_kind
     }
 }
 

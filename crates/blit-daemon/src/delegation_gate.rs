@@ -82,7 +82,16 @@ pub(crate) enum GateDenial {
     /// outbound connection attempt.
     InvalidPort(u16),
     /// DNS resolution of the host failed or returned no addresses.
-    UnresolvableHost(String),
+    ///
+    /// cr-r49-5: `kind` is the I/O kind of the resolver's failure, when
+    /// it gave one — a lookup that timed out says so, and is a transport's
+    /// failure the initiator's `--retry` runs the transfer again for. A
+    /// name the resolver says has no address gives no kind the retried set
+    /// holds, and stays final, as on a direct connection.
+    UnresolvableHost {
+        host: String,
+        kind: Option<std::io::ErrorKind>,
+    },
     /// One or more resolved addresses are not covered by any allowlist
     /// entry. The reason string lists which addresses failed.
     UnauthorizedAddress(String),
@@ -107,7 +116,7 @@ impl GateDenial {
             GateDenial::InvalidPort(port) => {
                 format!("source port {port} is reserved and not connectable")
             }
-            GateDenial::UnresolvableHost(host) => {
+            GateDenial::UnresolvableHost { host, .. } => {
                 format!("could not resolve source host '{host}'")
             }
             GateDenial::UnauthorizedAddress(detail) => {
@@ -119,6 +128,24 @@ impl GateDenial {
                      IP- or CIDR-form authorization (not a hostname entry): {detail}"
                 )
             }
+        }
+    }
+
+    /// cr-r49-5: the I/O kind of the transport failure behind this
+    /// denial — a name lookup's, when it gave one. Every other denial is
+    /// one the daemon means, and has none.
+    pub(crate) fn io_kind(&self) -> Option<std::io::ErrorKind> {
+        match self {
+            GateDenial::UnresolvableHost { kind, .. } => *kind,
+            _ => None,
+        }
+    }
+
+    /// The denial of a lookup of `host` that found no address.
+    fn unresolvable(host: &str) -> Self {
+        GateDenial::UnresolvableHost {
+            host: host.to_string(),
+            kind: None,
         }
     }
 }
@@ -326,8 +353,13 @@ pub(crate) async fn validate_source<R: HostResolver + ?Sized>(
             .expect("hostname or IP must be set");
         match resolver.resolve(host, locator.port).await {
             Ok(addrs) if !addrs.is_empty() => addrs.into_iter().map(normalize_ip).collect(),
-            Ok(_) => return Err(GateDenial::UnresolvableHost(host.to_string())),
-            Err(_) => return Err(GateDenial::UnresolvableHost(host.to_string())),
+            Ok(_) => return Err(GateDenial::unresolvable(host)),
+            Err(err) => {
+                return Err(GateDenial::UnresolvableHost {
+                    host: host.to_string(),
+                    kind: Some(err.kind()),
+                })
+            }
         }
     };
 
@@ -338,7 +370,7 @@ pub(crate) async fn validate_source<R: HostResolver + ?Sized>(
         let first = resolved
             .into_iter()
             .next()
-            .ok_or_else(|| GateDenial::UnresolvableHost(unbracketed.to_string()))?;
+            .ok_or_else(|| GateDenial::unresolvable(unbracketed))?;
         return Ok(SocketAddr::new(first, locator.port));
     }
 
@@ -379,7 +411,7 @@ pub(crate) async fn validate_source<R: HostResolver + ?Sized>(
         }
     }
 
-    let ip = chosen.ok_or_else(|| GateDenial::UnresolvableHost(unbracketed.to_string()))?;
+    let ip = chosen.ok_or_else(|| GateDenial::unresolvable(unbracketed))?;
     Ok(SocketAddr::new(ip, locator.port))
 }
 
@@ -622,6 +654,55 @@ mod tests {
         // The benign second answer was never consulted.
         let leftover = resolver.resolve("rebind.test", 9031).await.unwrap();
         assert_eq!(leftover, vec![benign_second]);
+    }
+
+    /// A resolver whose every lookup fails with `kind`.
+    struct FailingResolver(std::io::ErrorKind);
+
+    #[async_trait::async_trait]
+    impl HostResolver for FailingResolver {
+        async fn resolve(&self, _host: &str, _port: u16) -> std::io::Result<Vec<IpAddr>> {
+            Err(std::io::Error::new(self.0, "lookup failed"))
+        }
+    }
+
+    /// cr-r49-5: a name that does not resolve is refused with the kind of
+    /// the resolver's failure — a lookup that timed out is a transport's
+    /// failure, as a fact; a name with no address is none. Every other
+    /// denial is one the daemon means, and carries no kind.
+    #[tokio::test]
+    async fn an_unresolvable_source_carries_the_kind_of_its_lookup_failure() {
+        let cfg = DelegationConfig {
+            allow_delegated_pull: true,
+            allowed_source_hosts: vec![],
+        };
+        let locator = LocatorView {
+            host: "source.lan",
+            port: 9031,
+        };
+        let timed_out = FailingResolver(std::io::ErrorKind::TimedOut);
+        let err = validate_source(&cfg, &locator, &timed_out)
+            .await
+            .unwrap_err();
+        assert_eq!(err.io_kind(), Some(std::io::ErrorKind::TimedOut));
+        assert_eq!(err.reason(), "could not resolve source host 'source.lan'");
+
+        let no_address = fixed_resolver(vec![]);
+        let err = validate_source(&cfg, &locator, &no_address)
+            .await
+            .unwrap_err();
+        assert_eq!(err, GateDenial::unresolvable("source.lan"));
+        assert_eq!(err.io_kind(), None);
+
+        for meant in [
+            GateDenial::MasterSwitchOff,
+            GateDenial::InvalidHost("x".into()),
+            GateDenial::InvalidPort(0),
+            GateDenial::UnauthorizedAddress("x".into()),
+            GateDenial::SpecialRangeNeedsIpAuth("x".into()),
+        ] {
+            assert_eq!(meant.io_kind(), None, "{meant:?}");
+        }
     }
 
     #[tokio::test]

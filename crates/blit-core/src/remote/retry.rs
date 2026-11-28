@@ -60,6 +60,13 @@ fn kind_of(cause: &(dyn std::error::Error + 'static)) -> Option<io::ErrorKind> {
     {
         return refusal.0.io_kind;
     }
+    // cr-r49-5: a delegated transfer's failure carries the kind of the
+    // transport failure its destination daemon met, as that daemon sent it
+    // (`DelegatedPullError.transport_failure`).
+    if let Some(failure) = cause.downcast_ref::<crate::remote::transfer::TransferLifecycleFailure>()
+    {
+        return failure.io_kind();
+    }
     if let Some(http) = cause.downcast_ref::<hyper::Error>() {
         if http.is_canceled() || http.is_closed() {
             return Some(io::ErrorKind::ConnectionAborted);
@@ -117,6 +124,56 @@ pub fn is_retryable_io_kind(kind: io::ErrorKind) -> bool {
             | io::ErrorKind::HostUnreachable
             | io::ErrorKind::NetworkUnreachable
             | io::ErrorKind::NetworkDown
+    )
+}
+
+/// cr-r49-5: `kind` as the wire carries it (`TransportFailureKind`) — every
+/// kind [`is_retryable_io_kind`] takes has its value, and every other kind
+/// is `Unspecified`: a failure a whole transfer is not run again for. What a
+/// daemon that met the failure sends to the one that decides.
+pub fn transport_failure_kind(kind: io::ErrorKind) -> crate::generated::TransportFailureKind {
+    use crate::generated::TransportFailureKind as Wire;
+    match kind {
+        io::ErrorKind::TimedOut => Wire::TimedOut,
+        io::ErrorKind::ConnectionReset => Wire::ConnectionReset,
+        io::ErrorKind::ConnectionAborted => Wire::ConnectionAborted,
+        io::ErrorKind::ConnectionRefused => Wire::ConnectionRefused,
+        io::ErrorKind::BrokenPipe => Wire::BrokenPipe,
+        io::ErrorKind::UnexpectedEof => Wire::UnexpectedEof,
+        io::ErrorKind::NotConnected => Wire::NotConnected,
+        io::ErrorKind::HostUnreachable => Wire::HostUnreachable,
+        io::ErrorKind::NetworkUnreachable => Wire::NetworkUnreachable,
+        io::ErrorKind::NetworkDown => Wire::NetworkDown,
+        _ => Wire::Unspecified,
+    }
+}
+
+/// cr-r49-5: the I/O kind a `TransportFailureKind` on the wire names —
+/// `None` for `Unspecified`, and for a value this build does not know.
+pub fn io_kind_of_transport_failure(wire: i32) -> Option<io::ErrorKind> {
+    use crate::generated::TransportFailureKind as Wire;
+    match Wire::try_from(wire).ok()? {
+        Wire::Unspecified => None,
+        Wire::TimedOut => Some(io::ErrorKind::TimedOut),
+        Wire::ConnectionReset => Some(io::ErrorKind::ConnectionReset),
+        Wire::ConnectionAborted => Some(io::ErrorKind::ConnectionAborted),
+        Wire::ConnectionRefused => Some(io::ErrorKind::ConnectionRefused),
+        Wire::BrokenPipe => Some(io::ErrorKind::BrokenPipe),
+        Wire::UnexpectedEof => Some(io::ErrorKind::UnexpectedEof),
+        Wire::NotConnected => Some(io::ErrorKind::NotConnected),
+        Wire::HostUnreachable => Some(io::ErrorKind::HostUnreachable),
+        Wire::NetworkUnreachable => Some(io::ErrorKind::NetworkUnreachable),
+        Wire::NetworkDown => Some(io::ErrorKind::NetworkDown),
+    }
+}
+
+/// cr-r49-5: the transport failure beneath `report`, as the wire carries
+/// it — the first I/O kind its chain holds ([`io_kind_in`]), read from
+/// types alone, never from words.
+pub fn transport_failure_in(report: &eyre::Report) -> crate::generated::TransportFailureKind {
+    report.chain().find_map(io_kind_in).map_or(
+        crate::generated::TransportFailureKind::Unspecified,
+        transport_failure_kind,
     )
 }
 
@@ -200,6 +257,77 @@ mod tests {
         assert!(is_retryable(
             &eyre::Report::new(refusal).wrap_err("pushing")
         ));
+    }
+
+    /// cr-r49-5: every kind a whole transfer is run again for crosses the
+    /// wire as itself, and comes back as itself; every other kind, and a
+    /// value this build does not know, crosses as none. A kind added to the
+    /// retried set without a wire value of its own fails here.
+    #[test]
+    fn a_retried_kind_crosses_the_wire_as_itself() {
+        use crate::generated::TransportFailureKind as Wire;
+        let retried = [
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::UnexpectedEof,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::NetworkDown,
+        ];
+        let mut values = std::collections::HashSet::new();
+        for kind in retried {
+            assert!(is_retryable_io_kind(kind), "{kind:?}");
+            let wire = transport_failure_kind(kind);
+            assert_ne!(wire, Wire::Unspecified, "{kind:?} has a wire value");
+            assert!(values.insert(wire), "{kind:?} has a value of its own");
+            assert_eq!(io_kind_of_transport_failure(wire as i32), Some(kind));
+        }
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::Other,
+        ] {
+            assert_eq!(transport_failure_kind(kind), Wire::Unspecified, "{kind:?}");
+        }
+        assert_eq!(io_kind_of_transport_failure(Wire::Unspecified as i32), None);
+        assert_eq!(io_kind_of_transport_failure(9_999), None);
+        // The kind beneath a report, as the wire carries it.
+        let reset = eyre::Report::new(io::Error::new(io::ErrorKind::ConnectionReset, "x"))
+            .wrap_err("connecting to source");
+        assert_eq!(transport_failure_in(&reset), Wire::ConnectionReset);
+        assert_eq!(
+            transport_failure_in(&eyre::eyre!("no such module: connection reset")),
+            Wire::Unspecified
+        );
+    }
+
+    /// cr-r49-5: a delegated transfer's failure is retried by the kind its
+    /// destination daemon sent, and only by it — never by its words.
+    #[test]
+    fn a_delegated_failure_classifies_by_the_kind_it_carries() {
+        use crate::remote::transfer::{TransferLifecycleFailure, TransferLifecycleOutcome};
+        let failure = |kind| {
+            eyre::Report::new(
+                TransferLifecycleFailure::new(
+                    TransferLifecycleOutcome::Error,
+                    "destination daemon cannot reach source (connection refused)",
+                )
+                .with_io_kind(kind),
+            )
+        };
+        assert!(is_retryable(&failure(Some(
+            io::ErrorKind::ConnectionRefused
+        ))));
+        assert!(is_retryable(&failure(Some(io::ErrorKind::UnexpectedEof))));
+        assert!(!is_retryable(&failure(None)), "its words are not read");
+        assert!(!is_retryable(&failure(Some(
+            io::ErrorKind::PermissionDenied
+        ))));
     }
 
     #[test]

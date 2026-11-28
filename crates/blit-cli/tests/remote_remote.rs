@@ -430,6 +430,43 @@ fn source_refuses_destination_negotiation_does_not_fall_back_to_relay() {
     assert_eq!(counters.cli_data_plane_outbound_bytes, 0);
 }
 
+/// cr-r49-5: a source that refuses the destination daemon on purpose —
+/// one of another contract (it does not serve a transfer at all), one whose
+/// own gate refuses it — is not tried again under `--retry`: the refusal
+/// carries no transport failure. Reruns are counted by the diagnostics
+/// counter file's `transfer_retry` lines, never by words.
+#[test]
+fn a_source_that_refuses_on_purpose_is_not_tried_again() {
+    let ctx = DualDaemonContext::new(true);
+    let stale = spawn_fake_blit_server(UnimplementedBlit, "fake source of another contract");
+    let rejecting = spawn_fake_blit_server(RejectingTransferBlit, "fake rejecting source");
+    for (case, port) in [("stale", stale.port), ("rejecting", rejecting.port)] {
+        let counter = ctx.counter_path(case);
+        let src_remote = format!("127.0.0.1:{port}:/test/");
+        let output = run_blit(
+            &ctx,
+            &[
+                "copy",
+                "--retry",
+                "2",
+                "--wait",
+                "0",
+                &src_remote,
+                &ctx.dest_remote(),
+            ],
+            Some(&counter),
+        );
+        assert_eq!(output.status.code(), Some(1), "{case}: {output:?}");
+        let reruns: Vec<String> = fs::read_to_string(&counter)
+            .unwrap_or_default()
+            .lines()
+            .filter(|line| line.split_whitespace().next() == Some("transfer_retry"))
+            .map(str::to_string)
+            .collect();
+        assert!(reruns.is_empty(), "{case}: {reruns:?}\n{output:?}");
+    }
+}
+
 fn run_blit(
     ctx: &DualDaemonContext,
     args: &[&str],

@@ -1173,6 +1173,33 @@ message DelegatedPullError {
     APPLY = 5;               // dst-side apply failure (containment, disk, perms)
   }
   Phase phase = 2;
+
+  // cr-r49-5: the kind of the transport failure this daemon met — reaching
+  // the source, or on its connection to it mid-transfer, or looking its
+  // name up — as a fact, so the initiator's `--retry` reads it exactly as
+  // it reads its own connection's. UNSPECIFIED when the failure was no
+  // transport's: every refusal a daemon means (a module it does not have,
+  // a read-only module, a source it does not allow, another contract)
+  // carries none and stays final. `upstream_message` is for people only.
+  // (3-5 are left free.)
+  TransportFailureKind transport_failure = 6;
+}
+
+// cr-r49-5: the kind of an I/O failure of a connection, as it crosses the
+// wire — the kinds a whole transfer is run again for
+// (`blit_core::remote::retry::is_retryable_io_kind`), one for each.
+enum TransportFailureKind {
+  TRANSPORT_FAILURE_KIND_UNSPECIFIED = 0;
+  TRANSPORT_FAILURE_KIND_TIMED_OUT = 1;
+  TRANSPORT_FAILURE_KIND_CONNECTION_RESET = 2;
+  TRANSPORT_FAILURE_KIND_CONNECTION_ABORTED = 3;
+  TRANSPORT_FAILURE_KIND_CONNECTION_REFUSED = 4;
+  TRANSPORT_FAILURE_KIND_BROKEN_PIPE = 5;
+  TRANSPORT_FAILURE_KIND_UNEXPECTED_EOF = 6;
+  TRANSPORT_FAILURE_KIND_NOT_CONNECTED = 7;
+  TRANSPORT_FAILURE_KIND_HOST_UNREACHABLE = 8;
+  TRANSPORT_FAILURE_KIND_NETWORK_UNREACHABLE = 9;
+  TRANSPORT_FAILURE_KIND_NETWORK_DOWN = 10;
 }
 
 // ─────────────────────────────────────────────────────────────────────

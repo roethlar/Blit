@@ -668,7 +668,10 @@ contents match.
   connection, resets it or cannot be reached is tried again like any
   other network failure; a name that does not resolve is not, and neither
   is a refusal the daemon meant (an unknown or read-only module, another
-  version).
+  version). Between two daemons the same holds for the destination
+  daemon's own connection to the source: a source it cannot reach, or
+  whose connection is refused, reset or lost, is tried again; a source it
+  does not allow is not.
 - `--wait SECS` — wait between those runs (default 5).
 
 ## WHAT A TRANSFER CARRIES
