@@ -662,6 +662,53 @@ fn a_daemon_on_both_families_takes_127_0_0_1_for_loopback() {
     assert_eq!(cancel.status.code(), Some(0), "{cancel:?}");
 }
 
+/// jobs-list-json-order: a daemon's recent transfers were newest first as
+/// text and oldest first under `--json`. One order: newest first.
+#[test]
+fn a_daemons_recent_transfers_are_newest_first_as_text_and_as_json() {
+    let ctx = TestContext::new();
+    let src = ctx.workspace.join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("a.txt"), b"a").unwrap();
+    let host = format!("127.0.0.1:{}", ctx.daemon_port);
+    let run = |args: &[&str]| {
+        let mut cmd = Command::new(&ctx.cli_bin);
+        cmd.arg("--config-dir").arg(&ctx.config_dir).args(args);
+        run_with_timeout(cmd, Duration::from_secs(60))
+    };
+    for dst in ["first", "second", "third"] {
+        let pushed = run(&[
+            "copy",
+            &format!("{}/", src.display()),
+            &format!("{host}:/test/{dst}/"),
+        ]);
+        assert!(
+            pushed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&pushed.stderr)
+        );
+    }
+    let listed = run(&["jobs", "list", "--json", &host]);
+    let state: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let paths: Vec<&str> = state["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, ["third", "second", "first"], "{state}");
+    let text = run(&["jobs", "list", &host]);
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    let at = |path: &str| {
+        text.find(&format!("test/{path} "))
+            .unwrap_or_else(|| panic!("{text}"))
+    };
+    assert!(
+        at("third") < at("second") && at("second") < at("first"),
+        "{text}"
+    );
+}
+
 /// cancel-refusal-wrong-exit: a cancel the daemon refuses exited 1 — the
 /// status for "no active transfer has that ID" — with nothing on standard
 /// output under `--json`, and words that named the wire's call and a

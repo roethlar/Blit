@@ -2434,9 +2434,12 @@ fn print_json(state: &DaemonState) -> Result<()> {
             })
         })
         .collect();
+    // jobs-list-json-order: newest first, as the text and the runs kept
+    // here are — the wire is oldest first.
     let recent: Vec<_> = state
         .recent
         .iter()
+        .rev()
         .map(|r| {
             json!({
                 "transfer_id": r.transfer_id,

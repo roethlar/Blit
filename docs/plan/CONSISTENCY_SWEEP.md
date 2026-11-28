@@ -370,7 +370,7 @@ Measured by an agent that ran the release build of `b319a4ac` as a user would an
 | F66 | the in-stream carrier has no stall limit at the client: a silent link hangs the command for good | `grpc-carrier-no-stall-limit`, HIGH, admitted |
 | F67 | a refused cancel exits 1 (the manual's "no such ID"), prints no JSON, and the rule is nowhere said | `cancel-refusal-wrong-exit`, MEDIUM, fixed 2026-11-29 |
 | F68 | the retry wait looks like a hang; its record says "listed above" | `retry-wait-silent`, LOW, fixed 2026-11-29 |
-| F69 | `jobs list HOST` orders text and `--json` oppositely | `jobs-list-json-order`, LOW, admitted |
+| F69 | `jobs list HOST` orders text and `--json` oppositely | `jobs-list-json-order`, LOW, fixed 2026-11-29 |
 | F70 | `jobs watch` restarts the transfer's counts at zero when it attaches | `jobs-watch-counts-from-watch-start`, LOW, admitted |
 | F71 | names with control characters reach the terminal raw from listings, `-v` lists and remote warnings; one name is shown three ways | `names-raw-on-terminal`, HIGH, fixed 2026-11-29 (what blit says for people; the listing verbs wait for the owner) |
 | F72 | `-p` draws two different displays, and the remote one overruns 80 columns | `remote-progress-not-fitted`, MEDIUM, fixed 2026-11-29 |

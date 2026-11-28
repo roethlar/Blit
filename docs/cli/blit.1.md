@@ -899,7 +899,8 @@ these is doubled, so that two names never show as one. `--json` and what
 is stored keep every name exactly, and `ls`, `find`, `du` and `check`
 print the names they list as they are.
 With HOST: the daemon's release, uptime, whether it accepts delegated
-transfers, its modules, its active transfers and its recent ones.
+transfers, its modules, its active transfers and its recent ones — the
+recent ones newest first, as text and under `--json`.
 
 - `--recent-limit N` — at most N transfers. 0, the default, means the
   daemon's default (50), or every run kept here.
