@@ -119,8 +119,8 @@ symbolic link that points out of it is refused. A file it serves is read,
 and a file it receives is written, beneath the directory the request was
 found to name — a destination not there yet is made beneath the deepest
 part of it that was — never through a symbolic link put there afterwards
-(Linux and macOS; a daemon pulling from another daemon still writes
-beneath its destination's path). A module's directory is
+(Linux and macOS; a daemon pulling from another daemon writes so too). A
+module's directory is
 resolved when the daemon starts; if it, or a directory above it, is later
 replaced by a symbolic link, `rm` and `find -delete` refuse and remove
 nothing until the daemon is started again.

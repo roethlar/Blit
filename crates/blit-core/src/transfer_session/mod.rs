@@ -1048,9 +1048,24 @@ pub type OpenResolver = dyn Fn(
 /// module name and so can only be resolved mid-handshake (after HELLO,
 /// before SessionAccept). A `Resolve` target is meaningful only on a
 /// Responder; an Initiator always knows its own root.
+///
+/// TREE_FIDELITY D12 (slice 2): `Held` is a root known up front that its
+/// caller judged and HELD where it judged it
+/// ([`crate::copy::Within::reach_within`]) — a daemon pulling from another
+/// daemon, whose destination its module holds: written beneath that hold,
+/// never beneath what the path names by the time the session writes, as
+/// [`ResolvedEndpoint::destination_root`] is for a served destination.
 pub enum DestinationTarget {
     Fixed(PathBuf),
+    Held(PathBuf, std::sync::Arc<crate::copy::Within>),
     Resolve(Box<OpenResolver>),
+}
+
+/// A root known up front, held by nothing: [`DestinationTarget::Fixed`].
+impl From<PathBuf> for DestinationTarget {
+    fn from(root: PathBuf) -> Self {
+        Self::Fixed(root)
+    }
 }
 
 /// Where a SOURCE responder reads from. Symmetric with
@@ -5142,10 +5157,10 @@ pub async fn run_destination(
 
     let resolve_open: Option<&OpenResolver> = match &target {
         DestinationTarget::Resolve(resolver) => Some(resolver.as_ref()),
-        DestinationTarget::Fixed(_) => None,
+        DestinationTarget::Fixed(_) | DestinationTarget::Held(..) => None,
     };
 
-    let negotiated = establish_traced(
+    let mut negotiated = establish_traced(
         &mut transport,
         &cfg.hello,
         &endpoint,
@@ -5163,6 +5178,12 @@ pub async fn run_destination(
         Some(root) => root,
         None => match &target {
             DestinationTarget::Fixed(root) => root.clone(),
+            // TREE_FIDELITY D12: and its hold, written beneath as a
+            // resolver's is.
+            DestinationTarget::Held(root, held) => {
+                negotiated.resolved_destination = Some(Arc::clone(held));
+                root.clone()
+            }
             // Unreachable: a Resolve target always yields a root on the
             // Responder branch, and establish only skips resolution on
             // the Initiator branch (which pairs with a Fixed root).
@@ -5298,9 +5319,9 @@ pub async fn run_responder(
             let receiver_capacity = crate::dial::local_receiver_capacity();
             let resolve = match &dest_target {
                 DestinationTarget::Resolve(resolver) => Some(resolver.as_ref()),
-                DestinationTarget::Fixed(_) => None,
+                DestinationTarget::Fixed(_) | DestinationTarget::Held(..) => None,
             };
-            let negotiated = responder_finish(
+            let mut negotiated = responder_finish(
                 &mut transport,
                 open,
                 TransferRole::Destination,
@@ -5314,6 +5335,10 @@ pub async fn run_responder(
                 Some(root) => root,
                 None => match &dest_target {
                     DestinationTarget::Fixed(root) => root.clone(),
+                    DestinationTarget::Held(root, held) => {
+                        negotiated.resolved_destination = Some(Arc::clone(held));
+                        root.clone()
+                    }
                     DestinationTarget::Resolve(_) => {
                         return Err(eyre::Report::new(SessionFault::internal(
                             "resolver target produced no destination root",
@@ -15573,6 +15598,92 @@ mod tests {
                     0,
                     "{case}: nothing in the directory put at its path: {initiator:?}"
                 );
+            }
+        }
+    }
+
+    /// TREE_FIDELITY D12 (slice 2): a DESTINATION initiator given a root its
+    /// caller judged and held ([`DestinationTarget::Held`] — a daemon pulling
+    /// from another daemon) writes beneath that hold, never beneath what the
+    /// path names when the session begins — each way a destination reaches a
+    /// place, for a root that is there and for one two names of which are not
+    /// there yet. Once it is held, the part that stood is moved aside and its
+    /// path given either a link out of the module — nothing is written
+    /// outside — or another directory, into which nothing is written. Held
+    /// from the path when the destination was made, the files went through
+    /// the link out of the module, and into the other directory.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pulled_destination_writes_beneath_the_root_its_caller_held() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            for (missing, a_link) in [(false, false), (true, false), (false, true), (true, true)] {
+                let case = format!("{way}, missing {missing}, a link {a_link}");
+                let tmp = tempfile::tempdir().expect("tempdir");
+                let root = tmp.path().canonicalize().expect("canonical tempdir");
+                let _switched = crate::copy::kernel_walk_switched(&root, off);
+                let (src_root, module, outside) =
+                    (root.join("src"), root.join("module"), root.join("outside"));
+                std::fs::create_dir_all(src_root.join("sub")).unwrap();
+                std::fs::create_dir_all(module.join("dst")).unwrap();
+                std::fs::create_dir_all(&outside).unwrap();
+                std::fs::write(src_root.join("f.txt"), b"inside").unwrap();
+                std::fs::write(src_root.join("sub/g.txt"), b"below").unwrap();
+                let dst_root = if missing {
+                    module.join("dst/new/deeper")
+                } else {
+                    module.join("dst")
+                };
+                let held = crate::copy::Within::reach_within(&dst_root, &module).expect("held");
+                std::fs::rename(module.join("dst"), module.join("dst.held")).unwrap();
+                if a_link {
+                    std::os::unix::fs::symlink(&outside, module.join("dst")).unwrap();
+                } else {
+                    std::fs::create_dir(module.join("dst")).unwrap();
+                }
+                let open = SessionOpen {
+                    initiator_role: TransferRole::Destination as i32,
+                    compare_mode: ComparisonMode::SizeMtime as i32,
+                    in_stream_bytes: true,
+                    ..Default::default()
+                };
+                let (initiator_transport, responder_transport) = transport::in_process_pair();
+                let responder = run_responder(
+                    HelloConfig::default(),
+                    responder_transport,
+                    SourceResponderTarget::Fixed(Arc::new(FsTransferSource::new(src_root.clone()))),
+                    DestinationTarget::Fixed(PathBuf::new()),
+                    ResponderInstruments::default(),
+                    ResponderPolicy::default(),
+                );
+                let cfg = DestinationSessionConfig {
+                    hello: HelloConfig::default(),
+                    endpoint: SessionEndpoint::initiator(open),
+                    data_plane_host: None,
+                    receiver_capacity: None,
+                    instruments: Default::default(),
+                    local_apply: None,
+                };
+                let (initiator, responder) = tokio::join!(
+                    run_destination(
+                        cfg,
+                        initiator_transport,
+                        DestinationTarget::Held(dst_root.clone(), Arc::new(held)),
+                    ),
+                    responder
+                );
+                let _ = responder;
+                assert_eq!(
+                    std::fs::read_dir(&outside).unwrap().count(),
+                    0,
+                    "{case}: nothing is written outside the module: {initiator:?}"
+                );
+                if !a_link {
+                    assert_eq!(
+                        std::fs::read_dir(module.join("dst")).unwrap().count(),
+                        0,
+                        "{case}: nothing in the directory put at its path: {initiator:?}"
+                    );
+                }
             }
         }
     }

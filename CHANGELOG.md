@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- A daemon pulling from another daemon checked its destination's path and
+  then wrote by that path: a link put there in between had the whole tree
+  written where it led, outside the module. It writes beneath the
+  directory it checked and held.
 - `--json -p` printed plain text between two local paths, began a push
   with a text line, and gave every finished file a size of 0. Every line
   is one JSON event now, the same on every route; a file's size is

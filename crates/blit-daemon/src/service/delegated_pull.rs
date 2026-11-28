@@ -35,7 +35,7 @@ use blit_core::remote::transfer::{
     delegated_summary_from_session, SessionPhaseRole, TransferLifecycleOutcome,
     TransferLifecycleTrace,
 };
-use blit_core::transfer_session::SessionFault;
+use blit_core::transfer_session::{DestinationTarget, SessionFault};
 use tokio::sync::mpsc;
 use tonic::Status;
 
@@ -390,6 +390,24 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
     // (validated lexically at Step 2b).
     let dest_root = resolve_contained_path(&module, &dst_rel)
         .map_err(|status| phased_error(Phase::Apply as i32, status.message().to_string()))?;
+    // Step 6b (TREE_FIDELITY D12, slice 2): and HELD where Step 6 judged
+    // it — its deepest part that stands reached from the top a name at a
+    // time, never through a link, inside the module — exactly as a served
+    // push's destination is (`hold_the_destination`): the session writes
+    // beneath that hold, and what is not there yet is made by descriptor
+    // beneath it. Handed on by its path, the destination was held only
+    // when the session made it, after the connection to the source: a
+    // link out of the module put at the path in between had everything
+    // written where it led. Off Unix: nothing held, written by its path as
+    // before.
+    let destination =
+        match super::transfer::hold_the_destination(&dest_root, &module.canonical_root)
+            .map_err(|fault| phased_error(Phase::Apply as i32, fault.message))?
+        {
+            Some(held) => DestinationTarget::Held(dest_root.clone(), held),
+            None => DestinationTarget::Fixed(dest_root.clone()),
+        };
+    after_the_destination_is_held(&dest_root);
 
     // Step 7: metrics RAII. inc_pull because — from this daemon's
     // perspective — the body of work is a pull from src.
@@ -535,7 +553,7 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
     job_log.note(format!("local root: {}", dest_root.display()));
     let transfer = async move {
         let (outcome, ()) = tokio::join!(
-            run_pull_session_with_client(client, &endpoint, dest_root, options),
+            run_pull_session_with_client(client, &endpoint, destination, options),
             relay_job_progress,
         );
         if let Ok(outcome) = &outcome {
@@ -603,6 +621,37 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
         }))
         .await;
     Ok(())
+}
+
+/// Test seam (TREE_FIDELITY slice 2): hooks run once a delegated pull's
+/// destination is judged and held, before the connection to the source —
+/// each keyed by a path the destination's starts with, for a guard to give
+/// that path to something else. Production never sets it.
+#[cfg(test)]
+pub(crate) type AfterTheDestinationIsHeld = Arc<dyn Fn(&std::path::Path) + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) static AFTER_THE_DESTINATION_IS_HELD: std::sync::Mutex<
+    Vec<(PathBuf, AfterTheDestinationIsHeld)>,
+> = std::sync::Mutex::new(Vec::new());
+
+fn after_the_destination_is_held(_dest_root: &std::path::Path) {
+    #[cfg(test)]
+    {
+        let hooks: Vec<AfterTheDestinationIsHeld> = AFTER_THE_DESTINATION_IS_HELD
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(under, _)| _dest_root.starts_with(under))
+                    .map(|(_, hook)| Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(_dest_root);
+        }
+    }
 }
 
 /// A delegated request's `source_path` as the path the session to the

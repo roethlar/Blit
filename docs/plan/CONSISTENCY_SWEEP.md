@@ -347,7 +347,7 @@ These are already known and not counted again: F12, F17, F20, F21 and F23 (part 
 | # | What | Becomes |
 |---|---|---|
 | C60 | a destination folder on a daemon renamed away during a run, another put at its name: blit goes on writing into the folder it began on (nothing reaches outside, or into the new one) and reports those files as not copied, or ends as for a destination that is gone | said, not asked: left so — the files are not at the path that was named, which is what "not copied" says |
-| F78 | a daemon pulling from another daemon still holds its destination by its path | the rest of `TREE_FIDELITY` slice 2 |
+| F78 | a daemon pulling from another daemon still holds its destination by its path | landed 2026-11-29 (`tf-2h`) |
 | F79 | `mirror`'s delete pass on a daemon reaches its root again by its path as the pass begins | the rest of `TREE_FIDELITY` slice 2 |
 | F80 | macOS's copy between two local folders probes, clones, makes and stamps its destination by name | blocked: it can be written only where it can be run |
 

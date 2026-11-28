@@ -430,12 +430,19 @@ pub async fn run_pull_session(
 /// delegated dst daemon connects separately so a connect failure keeps
 /// its own error phase (`ConnectSource`) structurally, without string
 /// matching on the session error.
+///
+/// TREE_FIDELITY D12 (slice 2): `destination` is a root by its path (a
+/// `PathBuf`, held when the destination is made) or one its caller judged
+/// and held ([`DestinationTarget::Held`] — the delegated dst daemon's,
+/// held beneath its module where its check judged it), written beneath
+/// that hold.
 pub async fn run_pull_session_with_client(
     mut client: TransferClient,
     endpoint: &RemoteEndpoint,
-    dest_root: PathBuf,
+    destination: impl Into<DestinationTarget>,
     mut options: PullSessionOptions,
 ) -> Result<DestinationOutcome> {
+    let destination: DestinationTarget = destination.into();
     // mirror-list-deletes-unlisted: and here, for a caller that connected
     // itself (the delegated destination daemon) — before the RPC opens.
     crate::remote::transfer::operation_spec::refuse_a_listed_mirror(
@@ -525,12 +532,7 @@ pub async fn run_pull_session_with_client(
     };
     // win-1: the destination session is boxed so this client's own state
     // (and its callers' frames) hold a pointer, not the session.
-    let outcome = Box::pin(run_destination(
-        cfg,
-        transport,
-        DestinationTarget::Fixed(dest_root),
-    ))
-    .await?;
+    let outcome = Box::pin(run_destination(cfg, transport, destination)).await?;
 
     record_session_history(
         perf.as_ref(),

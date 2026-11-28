@@ -1145,3 +1145,133 @@ async fn a_delegated_transfer_rides_the_data_plane_whatever_the_source_is_bound_
         dst.stop().await;
     }
 }
+
+/// Drive `DelegatedPull` on the dst daemon into `dst_path` below its
+/// module, and collect every progress event until the stream ends.
+#[cfg(unix)]
+async fn run_delegated_into(
+    dst_port: u16,
+    src_port: u16,
+    dst_module: &str,
+    dst_path: &str,
+    spec: TransferOperationSpec,
+) -> Vec<DelegatedPullProgress> {
+    let mut client = BlitClient::connect(format!("http://127.0.0.1:{dst_port}"))
+        .await
+        .expect("connect dst daemon");
+    let mut stream = client
+        .delegated_pull(DelegatedPullRequest {
+            dst_module: dst_module.into(),
+            dst_destination_path: dst_path.into(),
+            src: Some(RemoteSourceLocator {
+                host: "127.0.0.1".into(),
+                port: src_port as u32,
+            }),
+            spec: Some(spec),
+            ..Default::default()
+        })
+        .await
+        .expect("delegated_pull opens")
+        .into_inner();
+    let mut events = Vec::new();
+    while let Some(msg) = stream.message().await.expect("progress stream") {
+        events.push(msg);
+    }
+    events
+}
+
+/// TREE_FIDELITY D12 (slice 2), the real delegated service: once a delegated
+/// pull's destination is judged and held — before the connection to the
+/// source — `at`, a directory of the module, is moved aside to `at.saved`
+/// and its path given a link to `to`, or another directory.
+#[cfg(unix)]
+fn given_to_another_once_held(
+    at: &std::path::Path,
+    to: &std::path::Path,
+    a_link: bool,
+) -> impl Drop {
+    struct Cleared(PathBuf);
+    impl Drop for Cleared {
+        fn drop(&mut self) {
+            if let Ok(mut hooks) = super::delegated_pull::AFTER_THE_DESTINATION_IS_HELD.lock() {
+                hooks.retain(|(under, _)| under != &self.0);
+            }
+        }
+    }
+    let (hook_at, to) = (at.to_path_buf(), to.to_path_buf());
+    super::delegated_pull::AFTER_THE_DESTINATION_IS_HELD
+        .lock()
+        .expect("seams")
+        .push((
+            at.to_path_buf(),
+            std::sync::Arc::new(move |_: &std::path::Path| {
+                let mut saved = hook_at.clone().into_os_string();
+                saved.push(".saved");
+                std::fs::rename(&hook_at, saved).expect("move the destination aside");
+                if a_link {
+                    std::os::unix::fs::symlink(&to, &hook_at).expect("a link in its place");
+                } else {
+                    std::fs::create_dir(&hook_at).expect("another directory in its place");
+                }
+            }),
+        ));
+    Cleared(at.to_path_buf())
+}
+
+/// TREE_FIDELITY D12 (slice 2): a daemon pulling from another holds its
+/// destination where its check judged it, and the session writes beneath
+/// that hold — for a destination that is there, and for one two names of
+/// which are not there yet (made by descriptor beneath the part that was).
+/// Once it is judged and held, before the connection to the source, the
+/// part that stood is moved aside and its path given a link out of the
+/// module, or another directory: nothing is written outside the module, and
+/// nothing into what took the path, and nothing anywhere in the module but
+/// beneath the directory held. (The writers' checks still judge by the
+/// path: what the held place received is then refused, and those entries
+/// fail.) Handed on by its path, the destination was held
+/// only when the session made it, and everything went through the link
+/// out, or into the other directory.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegated_destination_is_written_beneath_the_root_its_check_held() {
+    for (missing, a_link) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("missing {missing}, a link {a_link}");
+        let src = Daemon::start("srcmod", false).await;
+        let dst = Daemon::start("dstmod", true).await;
+        write_tree(&src.root, SRC_TREE);
+        let outside = tempfile::tempdir().expect("outside");
+        let outside = outside.path().canonicalize().expect("canonical outside");
+        let at = dst.root.join("d");
+        std::fs::create_dir_all(&at).unwrap();
+        let _seam = given_to_another_once_held(&at, &outside, a_link);
+        let dst_path = if missing { "d/new/deeper" } else { "d" };
+        let events =
+            run_delegated_into(dst.port, src.port, "dstmod", dst_path, spec("srcmod")).await;
+        assert!(
+            dst.root.join("d.saved").is_dir(),
+            "{case}: the seam ran: {events:?}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&outside).unwrap().count(),
+            0,
+            "{case}: nothing is written outside the module: {events:?}"
+        );
+        if !a_link {
+            assert_eq!(
+                std::fs::read_dir(&at).unwrap().count(),
+                0,
+                "{case}: nothing in the directory put at its path: {events:?}"
+            );
+        }
+        // Nothing anywhere in the module but beneath the directory held.
+        assert!(
+            walkdir_entries(&dst.root)
+                .iter()
+                .all(|entry| entry.starts_with(dst.root.join("d.saved")) || entry == &at),
+            "{case}: {:?}",
+            walkdir_entries(&dst.root)
+        );
+        src.stop().await;
+        dst.stop().await;
+    }
+}

@@ -433,8 +433,9 @@ fn hold_the_source(
 /// stands, opened from the top one name at a time and never through a
 /// link; what is not there yet is made by descriptor beneath it. One that
 /// leads out of the module is refused as the containment check refuses it.
-/// Off Unix: nothing held, written by its path as before.
-fn hold_the_destination(
+/// Off Unix: nothing held, written by its path as before. A daemon pulling
+/// from another holds its destination so too (`delegated_pull`).
+pub(crate) fn hold_the_destination(
     root: &std::path::Path,
     module_root: &std::path::Path,
 ) -> Result<Option<Arc<blit_core::copy::Within>>, SessionFault> {
