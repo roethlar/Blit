@@ -414,7 +414,12 @@ pub fn print_deferred_push_result(
     if args.json {
         print_push_json(&state.summary, &state.destination, unretried, move_fields);
     } else {
-        describe_push_result(&state.summary, &state.destination);
+        // TRANSFER_RULINGS T2 (a later retry): a retry with nothing left to
+        // send says why, in place of a summary of what it sent.
+        match super::retry::nothing_left_to_send(args) {
+            Some(clashes) => outln!("{}", super::retry::nothing_left_line(clashes)),
+            None => describe_push_result(&state.summary, &state.destination),
+        }
         // pfc-5: the end-of-operation block follows the summary, never
         // replaces it — a partial run still reports what landed.
         super::failures::print_failure_block(
@@ -616,7 +621,11 @@ pub fn print_deferred_pull_result(
     if args.json {
         print_pull_json(&state.summary, &state.dest_root, unretried, move_fields);
     } else {
-        describe_pull_result(&state.summary, &state.dest_root);
+        // TRANSFER_RULINGS T2 (a later retry): see the push's.
+        match super::retry::nothing_left_to_send(args) {
+            Some(clashes) => outln!("{}", super::retry::nothing_left_line(clashes)),
+            None => describe_pull_result(&state.summary, &state.dest_root),
+        }
         // pfc-5: the end-of-operation block follows the summary, never
         // replaces it — a partial run still reports what landed.
         super::failures::print_failure_block(

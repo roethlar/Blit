@@ -94,6 +94,7 @@ pub fn print_local_transfer_summary(
         dest_path,
         unretried,
         move_fields,
+        super::retry::nothing_left_to_send(args),
     );
     Ok(())
 }
@@ -108,6 +109,11 @@ pub fn print_local_transfer_summary(
 /// empty-source outcomes, and a run whose only planned file failed
 /// classifies as up-to-date (zero copied files) — exactly the run that must
 /// not report a clean summary and nothing else.
+///
+/// TRANSFER_RULINGS T2 (a later retry): a retry that `nothing_left` to send
+/// — every file its run failed is another name's file at the destination —
+/// says so in place of the summary of what it sent (it sent nothing, and
+/// the source was never empty), in text and in `--json` alike.
 #[allow(clippy::too_many_arguments)]
 fn emit_summary(
     json_output: bool,
@@ -118,6 +124,7 @@ fn emit_summary(
     dest_path: &Path,
     unretried: u64,
     move_fields: Option<&serde_json::Map<String, serde_json::Value>>,
+    nothing_left: Option<usize>,
 ) {
     if json_output {
         print_summary_json(
@@ -128,6 +135,15 @@ fn emit_summary(
             dest_path,
             unretried,
             move_fields,
+            nothing_left.is_some(),
+        );
+    } else if let Some(clashes) = nothing_left {
+        outln!("{}", super::retry::nothing_left_line(clashes));
+        crate::transfers::failures::print_failure_block_of(
+            summary.dry_run,
+            summary.files_failed,
+            &summary.failures,
+            unretried,
         );
     } else {
         print_summary(options, summary, elapsed);
@@ -223,6 +239,7 @@ async fn run_local_transfer_inner(
                     src_path,
                     dest_path,
                     0,
+                    None,
                     None,
                 );
                 Ok(())
@@ -1218,6 +1235,19 @@ fn outcome_lines(
     lines
 }
 
+/// The `--json` document's `outcome`. TRANSFER_RULINGS T2 (a later retry): a
+/// retry with `nothing_left` to send sent nothing, and its source was never
+/// said to be empty.
+fn outcome_word(outcome: &TransferOutcome, nothing_left: bool) -> &'static str {
+    match outcome {
+        _ if nothing_left => "nothing_to_send",
+        TransferOutcome::Transferred => "transferred",
+        TransferOutcome::UpToDate => "up_to_date",
+        TransferOutcome::SourceEmpty => "source_empty",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn print_summary_json(
     mirror: bool,
     summary: &LocalMirrorSummary,
@@ -1226,6 +1256,7 @@ fn print_summary_json(
     dst: &Path,
     unretried: u64,
     move_fields: Option<&serde_json::Map<String, serde_json::Value>>,
+    nothing_left: bool,
 ) {
     use serde_json::json;
     let duration = if summary.duration.is_zero() {
@@ -1233,11 +1264,7 @@ fn print_summary_json(
     } else {
         summary.duration
     };
-    let outcome = match summary.outcome {
-        TransferOutcome::Transferred => "transferred",
-        TransferOutcome::UpToDate => "up_to_date",
-        TransferOutcome::SourceEmpty => "source_empty",
-    };
+    let outcome = outcome_word(&summary.outcome, nothing_left);
     // pfc-5: the machine half of the human failure block, in the one shape
     // every route emits. The process still exits with the partial-failure
     // status, so a consumer that only checks the status is not misled by a
@@ -1272,6 +1299,24 @@ fn print_summary_json(
 #[cfg(test)]
 mod summary_tests {
     use super::*;
+
+    /// TRANSFER_RULINGS T2 (a later retry): `--json` says a retry with
+    /// nothing left to send sent nothing — never that its source is empty.
+    #[test]
+    fn a_retry_with_nothing_left_to_send_is_not_said_to_have_an_empty_source() {
+        assert_eq!(
+            outcome_word(&TransferOutcome::SourceEmpty, true),
+            "nothing_to_send"
+        );
+        assert_eq!(
+            outcome_word(&TransferOutcome::SourceEmpty, false),
+            "source_empty"
+        );
+        assert_eq!(
+            outcome_word(&TransferOutcome::Transferred, false),
+            "transferred"
+        );
+    }
     use crate::style::ColorDepth;
     use blit_core::transfer_session::DEFAULT_SINK_WORKERS;
 

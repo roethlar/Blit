@@ -108,7 +108,11 @@ pub fn print_deferred_delegated_result(
             move_fields,
         );
     } else {
-        describe_delegated_result(&state.summary, &state.src, &state.dst);
+        // TRANSFER_RULINGS T2 (a later retry): see the push's.
+        match super::retry::nothing_left_to_send(args) {
+            Some(clashes) => outln!("{}", super::retry::nothing_left_line(clashes)),
+            None => describe_delegated_result(&state.summary, &state.src, &state.dst),
+        }
         // pfc-5 / cr-pfc4-1: the delegated re-encode carries the same
         // report, read through the outcome's accessors, and renders through
         // the one block every route shares.

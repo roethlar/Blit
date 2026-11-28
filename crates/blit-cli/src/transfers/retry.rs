@@ -824,6 +824,29 @@ impl PassFailures {
     }
 }
 
+/// TRANSFER_RULINGS T2 (a later retry): a retry left nothing to send — every
+/// file its run failed is a name that run recorded as the same file at the
+/// destination as another source name, which a retry does not send
+/// (`TransferArgs::retry_clashes`, carried as its failures). How many such
+/// names, by those facts; `None` for any other run.
+pub(crate) fn nothing_left_to_send(args: &TransferArgs) -> Option<usize> {
+    let clashes = args
+        .retry_clashes
+        .as_ref()
+        .filter(|clashes| !clashes.is_empty())?;
+    let none_sent = args.retry_only.as_ref().is_some_and(HashSet::is_empty)
+        && args.retry_only_raw.as_ref().is_none_or(HashSet::is_empty);
+    none_sent.then_some(clashes.len())
+}
+
+/// What such a retry says in place of a summary of what it sent.
+pub(crate) fn nothing_left_line(clashes: usize) -> String {
+    format!(
+        "Nothing sent: every file left to retry ({clashes}) is the same file at the destination \
+         as another source name, and a retry does not send it."
+    )
+}
+
 /// Appended to the reason of a file that failed again on a retry pass.
 pub(crate) const RETRIED_SUFFIX: &str = " (retried)";
 
@@ -1495,6 +1518,29 @@ mod tests {
                 "retries {retries}: as the pass that last tried it found it"
             );
         }
+    }
+
+    /// TRANSFER_RULINGS T2 (a later retry): a retry has nothing left to send
+    /// only when it was given no file to send and carries clashes — by those
+    /// facts, never by what a summary says.
+    #[test]
+    fn a_retry_has_nothing_left_to_send_only_by_its_facts() {
+        let clash = blit_core::claims::SameFile {
+            name: blit_core::claims::EntryName::of("y.txt", None),
+            other: blit_core::claims::EntryName::of("x.txt", None),
+        };
+        let mut a = args(0);
+        assert_eq!(nothing_left_to_send(&a), None, "no retry");
+        a.retry_only = Some(HashSet::new());
+        assert_eq!(nothing_left_to_send(&a), None, "nothing sent, but no clash");
+        a.retry_clashes = Some(vec![clash.clone(), clash]);
+        assert_eq!(nothing_left_to_send(&a), Some(2));
+        a.retry_only_raw = Some([b"z\xff".to_vec()].into());
+        assert_eq!(nothing_left_to_send(&a), None, "a raw name is sent");
+        a.retry_only_raw = None;
+        a.retry_only = Some([PathBuf::from("b")].into());
+        assert_eq!(nothing_left_to_send(&a), None, "a file is sent");
+        assert!(nothing_left_line(2).starts_with("Nothing sent: every file left to retry (2)"));
     }
 
     /// cr-win-1: a retry pass compares like the main pass — the user's

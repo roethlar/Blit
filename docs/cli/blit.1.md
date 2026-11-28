@@ -892,8 +892,9 @@ jobs export JOB_ID`).
 A run records, for each file it failed, what stood at that file's place
 at the destination as the run ended, and its retry holds the file to
 that. A name that was reported as the same file as another name is not
-sent, and is reported again; the exit status is 2. A place that was empty
-is made only if nothing has come to it since. A file that stood there is
+sent, and is reported again; the exit status is 2. When every file the
+run failed is such a name, its retry sends nothing and says so. A place
+that was empty is made only if nothing has come to it since. A file that stood there is
 written only while it is still that file. Otherwise the file is reported
 as not copied and stays failed: run the transfer itself again to replace
 what stands there. A run recorded by an earlier blit says nothing of

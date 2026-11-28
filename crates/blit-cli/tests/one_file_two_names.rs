@@ -929,6 +929,26 @@ fn a_later_retry_leaves_the_winner_on(rig: &Rig, winner: &str, loser: &str, retr
         rig.route,
         rig.said(&retried)
     );
+    // It sent nothing, and says why — never that the source is empty — and
+    // its record says the same: nothing copied, one name failed.
+    assert!(
+        said.contains(
+            "Nothing sent: every file left to retry (1) is the same file at the destination \
+             as another source name"
+        ) && !said.contains("Source is empty"),
+        "{:?}: the retry says why it sent nothing\n{}",
+        rig.route,
+        rig.said(&retried)
+    );
+    let listed = rig.blit(&["jobs", "list", "--json"]);
+    let listing: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let record = &listing["jobs"][0];
+    assert_eq!(
+        (&record["files_copied"], &record["files_failed"]),
+        (&serde_json::json!(0), &serde_json::json!(1)),
+        "{:?}: {record}",
+        rig.route
+    );
 }
 
 /// Two destination names that are hard links to one file. Runs on any Unix
