@@ -663,3 +663,111 @@ impl FrameCuttingRelay {
         let _ = to.shutdown(std::net::Shutdown::Write);
     }
 }
+
+/// `cmd`, its standard input given `answer` and then closed — what
+/// `printf 'y\n' | blit …` gives it — and its output.
+#[cfg(unix)]
+fn answered(mut cmd: std::process::Command, answer: &[u8]) -> Output {
+    use std::io::{Read as _, Write as _};
+    use std::process::Stdio;
+    use wait_timeout::ChildExt as _;
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
+    // Written, then closed: there is no second answer to read.
+    child.stdin.take().unwrap().write_all(answer).unwrap();
+    let status = child
+        .wait_timeout(Duration::from_secs(120))
+        .unwrap()
+        .unwrap_or_else(|| {
+            let _ = child.kill();
+            panic!("the command did not end");
+        });
+    Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    }
+}
+
+/// retry-asks-again: `printf 'y\n' | blit mirror --retry 2 …` and the same
+/// `move`, to a destination that resets every connection. The question
+/// before the deletion is asked once, when the command starts, and its
+/// answer serves every attempt: the transfer is tried three times, the
+/// question asked once. Each attempt asked it again, so the second read
+/// the end of the input and stopped the command — "no answer could be
+/// read" — with no third attempt.
+#[cfg(unix)]
+#[test]
+fn the_question_before_a_deletion_is_asked_once_for_every_attempt() {
+    for verb in ["mirror", "move"] {
+        let work = tempfile::tempdir().unwrap();
+        let src = source(work.path());
+        let counters = work.path().join("counters");
+        let (port, accepted) = resetting_listener();
+        let mut cmd = cli_command();
+        cmd.arg("--diagnostics-counter-file").arg(&counters);
+        cmd.args([verb, "--retry", "2", "--wait", "0"]);
+        cmd.arg(format!("{}/", src.display()))
+            .arg(format!("127.0.0.1:{port}:/test/x/"));
+        let output = answered(cmd, b"y\n");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{verb}\n{}", said(&output));
+        assert_eq!(reruns(&counters), [1, 2], "{verb}\n{}", said(&output));
+        let offered = accepted.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            offered >= 3,
+            "{verb}: {offered} connections\n{}",
+            said(&output)
+        );
+        assert_eq!(
+            stderr.matches("Continue? [y/N]").count(),
+            1,
+            "{verb}: asked once\n{}",
+            said(&output)
+        );
+        assert!(
+            !stderr.contains("no answer could be read"),
+            "{verb}\n{}",
+            said(&output)
+        );
+        // Nothing landed, so nothing was deleted.
+        assert_eq!(fs::read(src.join("a")).unwrap(), b"a", "{verb}");
+
+        // No: nothing is done — no attempt, no connection — exit 0.
+        let counters = work.path().join("counters-no");
+        let (port, accepted) = resetting_listener();
+        let mut cmd = cli_command();
+        cmd.arg("--diagnostics-counter-file").arg(&counters);
+        cmd.args([verb, "--retry", "2", "--wait", "0"]);
+        cmd.arg(format!("{}/", src.display()))
+            .arg(format!("127.0.0.1:{port}:/test/x/"));
+        let output = answered(cmd, b"n\n");
+        assert_eq!(output.status.code(), Some(0), "{verb}\n{}", said(&output));
+        assert_eq!(
+            reruns(&counters),
+            Vec::<u64>::new(),
+            "{verb}\n{}",
+            said(&output)
+        );
+        assert_eq!(
+            accepted.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "{verb}: nothing was tried\n{}",
+            said(&output)
+        );
+        assert_eq!(fs::read(src.join("a")).unwrap(), b"a", "{verb}");
+    }
+}

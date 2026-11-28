@@ -372,6 +372,7 @@ mod delegated_options_tests {
     fn args(checksum: bool, size_only: bool) -> TransferArgs {
         TransferArgs {
             destination_nested: None,
+            said_before_starting: false,
             source: "a:/m/".into(),
             destination: "b:/m/".into(),
             dry_run: false,

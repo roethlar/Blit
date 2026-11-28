@@ -321,6 +321,13 @@ async fn run_command(
             return Err(error);
         }
     }
+    // retry-asks-again: what the command says before it starts — its
+    // warnings, and the question before a deletion — is said here, once,
+    // and its answer serves every attempt `--retry` makes and every part:
+    // each attempt asked again, and a second read the end of a piped-in
+    // answer and stopped the command. No: nothing is done, as before.
+    let go_ahead =
+        crate::transfers::say_before_starting(&mut args, kind, matches!(verb, Verb::Move));
     let wait = Duration::from_secs(args.wait);
     let parts = retry_parts(&args);
     if parts.len() > 1 {
@@ -329,7 +336,15 @@ async fn run_command(
         }
     }
     let mut result: Result<ExitCode> = Ok(ExitCode::SUCCESS);
-    for part in &parts {
+    let parts: &[TransferArgs] = match go_ahead {
+        Ok(true) => &parts,
+        Ok(false) => &[],
+        Err(error) => {
+            result = Err(error);
+            &[]
+        }
+    };
+    for part in parts {
         let part_result = run_with_retries(
             part.retry,
             wait,

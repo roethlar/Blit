@@ -573,6 +573,13 @@ pub struct TransferArgs {
     /// of the filesystem again. Never a flag.
     #[arg(skip)]
     pub destination_nested: Option<bool>,
+    /// retry-asks-again internal: what the command says before it starts —
+    /// its warnings, and for `mirror` and `move` the question before a
+    /// deletion, answered yes — has been said, once, when the command
+    /// started; no attempt `--retry` makes, nor any part, says or asks it
+    /// again. Never a flag.
+    #[arg(skip)]
+    pub said_before_starting: bool,
     /// JOB_LOGS jl-2 internal: this command's run, made once per command
     /// and shared by every pass and rerun. Never a flag.
     #[arg(skip)]

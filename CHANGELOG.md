@@ -672,6 +672,9 @@ holding one entry.
 
 ### Fixes
 
+- `mirror` and `move` asked their question again on every attempt `--retry`
+  made; with the answer piped in, the second attempt found none and
+  stopped. The question is asked once.
 - Between two daemons, `--retry` did not try again when this command's own
   connection to the destination daemon was reset or lost. It does now.
 - `blit check` said nothing of a file at the destination where the source

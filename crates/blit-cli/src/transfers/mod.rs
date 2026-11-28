@@ -554,6 +554,73 @@ fn delete_scope_note(args: &TransferArgs, mode: TransferKind) -> Option<String> 
 const DELETE_SCOPE_ALL_NOTE: &str = "--delete-scope all: the filter chooses what is copied, not \
      what is kept; destination entries it leaves out are deleted too.";
 
+/// retry-asks-again: what a command says before it starts — its warnings,
+/// then for `mirror` (not a dry run) and `move` the question before the
+/// deletion, and otherwise the note about capital letters — said ONCE,
+/// when the command starts (`run_command`), before its first attempt; and
+/// the command marked so that no attempt `--retry` makes, nor any part of
+/// a `jobs retry`, says or asks it again: the answer serves them all. Each
+/// attempt asked again, so with the answer piped in the second read the
+/// end of the input and stopped the command, and at a terminal the user
+/// was asked again partway through the run. `Ok(false)`: the answer was
+/// no, and nothing is to be done.
+pub(crate) fn say_before_starting(
+    args: &mut TransferArgs,
+    mode: TransferKind,
+    is_move: bool,
+) -> Result<bool> {
+    let prepared = select_route(args, mode, is_move)?;
+    let go_ahead = before_starting(
+        args,
+        mode,
+        is_move,
+        &prepared.src_display,
+        &prepared.dst_display,
+    )?;
+    args.said_before_starting = true;
+    Ok(go_ahead)
+}
+
+/// What [`say_before_starting`] says, in its order: the warnings first, so
+/// that the question is answered knowing them. `Ok(false)` when the answer
+/// to the question is no.
+fn before_starting(
+    args: &TransferArgs,
+    mode: TransferKind,
+    is_move: bool,
+    src_display: &str,
+    dst_display: &str,
+) -> Result<bool> {
+    warn_if_dropping_windows_metadata(args);
+    if is_move {
+        // Prompt for confirmation before move (which deletes source)
+        let prompt = format!(
+            "Move will transfer '{}' to '{}' and delete the source. Continue?",
+            src_display, dst_display
+        );
+        return confirm_destructive_operation(None, &prompt, args.yes);
+    }
+    let resolved_excludes = warn_unmatchable_excludes(args, src_display);
+
+    // For mirror operations, prompt unless --yes or --dry-run. The line
+    // about capital letters is part of the question when one is asked,
+    // and a note on stderr when none is (`copy`, a dry run): AC-3, AC-9.
+    // cr-ecm5-6: under `--delete-scope all` a filter protects nothing at
+    // the destination, and the question says that instead.
+    let case_note = delete_scope_note(args, mode).or_else(|| case_note(args, &resolved_excludes));
+    if mode.is_mirror() && !args.dry_run {
+        let prompt = format!(
+            "Mirror will delete extraneous files at destination '{}'. Continue?",
+            dst_display
+        );
+        return confirm_destructive_operation(case_note.as_deref(), &prompt, args.yes);
+    }
+    if let Some(note) = &case_note {
+        eprintln!("blit: {note}");
+    }
+    Ok(true)
+}
+
 /// The question `mirror` and `move` ask before they delete: yes goes
 /// ahead, no stops with nothing done, and with nobody to answer the
 /// command fails and names `-y` ([`crate::confirm::confirm`], AC-10).
@@ -797,25 +864,12 @@ async fn run_transfer_inner(
     // asked by `run_command` too, before a job is saved (cr-ecm4-4).
     reject_transfer_options(args, mode, &route)?;
 
-    warn_if_dropping_windows_metadata(args);
-    let resolved_excludes = warn_unmatchable_excludes(args, &src_display);
-
-    // For mirror operations, prompt unless --yes or --dry-run. The line
-    // about capital letters is part of the question when one is asked,
-    // and a note on stderr when none is (`copy`, a dry run): AC-3, AC-9.
-    // cr-ecm5-6: under `--delete-scope all` a filter protects nothing at
-    // the destination, and the question says that instead.
-    let case_note = delete_scope_note(args, mode).or_else(|| case_note(args, &resolved_excludes));
-    if mode.is_mirror() && !args.dry_run {
-        let prompt = format!(
-            "Mirror will delete extraneous files at destination '{}'. Continue?",
-            dst_display
-        );
-        if !confirm_destructive_operation(case_note.as_deref(), &prompt, args.yes)? {
-            return Ok(ExitCode::SUCCESS);
-        }
-    } else if let Some(note) = &case_note {
-        eprintln!("blit: {note}");
+    // retry-asks-again: said once, when the command started
+    // (`say_before_starting`); said here only by an attempt that was not.
+    if !args.said_before_starting
+        && !before_starting(args, mode, false, &src_display, &dst_display)?
+    {
+        return Ok(ExitCode::SUCCESS);
     }
 
     // Banner goes to stderr so stdout stays reserved for the summary /
@@ -1148,14 +1202,12 @@ async fn run_move_inner(
     // question (asked by `run_command` too, before a job is saved).
     refuse_a_local_move_source(&route)?;
 
-    warn_if_dropping_windows_metadata(args);
-
-    // Prompt for confirmation before move (which deletes source)
-    let prompt = format!(
-        "Move will transfer '{}' to '{}' and delete the source. Continue?",
-        src_display, dst_display
-    );
-    if !confirm_destructive_operation(None, &prompt, args.yes)? {
+    // retry-asks-again: the warning and the question before the source is
+    // deleted, said once, when the command started (`say_before_starting`);
+    // said here only by an attempt that was not.
+    if !args.said_before_starting
+        && !before_starting(args, TransferKind::Copy, true, &src_display, &dst_display)?
+    {
         return Ok(ExitCode::SUCCESS);
     }
 
@@ -1844,6 +1896,7 @@ mod tests {
 
         let args = TransferArgs {
             destination_nested: None,
+            said_before_starting: false,
             source: src.to_string_lossy().into_owned(),
             destination: dest.to_string_lossy().into_owned(),
             dry_run: false,
@@ -1923,6 +1976,7 @@ mod tests {
 
         let args = TransferArgs {
             destination_nested: None,
+            said_before_starting: false,
             source: src.to_string_lossy().into_owned(),
             destination: dest.to_string_lossy().into_owned(),
             dry_run: true,
@@ -2008,6 +2062,7 @@ mod tests {
     fn gate_args(source: &str, destination: &str, detach: bool, yes: bool) -> TransferArgs {
         TransferArgs {
             destination_nested: None,
+            said_before_starting: false,
             source: source.to_string(),
             destination: destination.to_string(),
             dry_run: false,

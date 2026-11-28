@@ -885,7 +885,8 @@ Every command:
   transfer first finishes its work and its record. A command that failed
   for a reason of its own ends with that status instead.
 
-The question asked by `mirror`, `move`, `rm` and `find -delete` is written
+The question is asked once, when the command starts: with `--retry` its
+answer serves every attempt. The question asked by `mirror`, `move`, `rm` and `find -delete` is written
 on standard error, as is `Aborted.`; standard output carries only the
 command's answer — with `--json`, its one document. To the question, `y` or
 `yes`, in any case, goes ahead. Anything else typed is no: the command
