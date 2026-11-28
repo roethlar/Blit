@@ -1109,12 +1109,19 @@ fn spawn_manifest_task_with(
                 // directory it lies in (D4: a directory holding only a link
                 // has something carried beneath it).
                 if let EntryKind::Link { target, points_to } = &entry.kind {
-                    send(crate::link::header(
-                        crate::path_posix::relative_path_to_posix(&entry.relative_path),
-                        crate::raw_name::raw_relative_bytes(&entry.relative_path),
-                        target.clone(),
-                        *points_to,
-                    ))?;
+                    let rel = crate::path_posix::relative_path_to_posix(&entry.relative_path);
+                    let raw = crate::raw_name::raw_relative_bytes(&entry.relative_path);
+                    // TREE_FIDELITY D11 (slice 5): a move's account holds the
+                    // link with the target this read gave; the removal takes
+                    // it only while it holds that target still.
+                    if sightings.is_some() {
+                        let name = match raw.as_deref() {
+                            Some(raw) if !raw.is_empty() => raw,
+                            _ => rel.as_bytes(),
+                        };
+                        seen.push(crate::moved::link_sighting(name, target));
+                    }
+                    send(crate::link::header(rel, raw, target.clone(), *points_to))?;
                     open.borrow_mut().carried_here();
                     return Ok(());
                 }

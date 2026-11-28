@@ -1719,7 +1719,7 @@ mod rm_tests {
         if piped {
             expected.push((
                 "pipe".to_string(),
-                "it is not a regular file, and a move carries only those".to_string(),
+                blit_core::moved::NOT_A_FILE_STAYS.to_string(),
             ));
         }
         expected.push(("same.txt".to_string(), unsent.to_string()));

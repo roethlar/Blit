@@ -71,11 +71,12 @@ fn said(output: &Output) -> String {
 /// Ungated: where no link can be made (Windows without the privilege)
 /// the tree is a file and directories alone.
 ///
-/// TREE_FIDELITY slice 5: the move carries the links — each is at the
-/// destination, holding what the source's holds — and leaves them at the
-/// source, said so, until its account holds them. A Windows source carries
-/// none yet (each is what it was: not carried). A macOS destination makes no
-/// link yet, and each is a failed delivery — so nothing at all is removed
+/// TREE_FIDELITY slice 5 (D11): the move carries the links — each is at the
+/// destination, holding what the source's holds — and its account holds
+/// each with its target: each goes from the source as itself, and the move
+/// is complete, exit 0. A Windows source carries none yet (each is what it
+/// was: not carried, named, exit 1). A macOS destination makes no link yet,
+/// and each is a failed delivery — so nothing at all is removed
 /// ([`a_local_move_to_macos_whose_links_are_not_made_removes_nothing`]).
 #[cfg(not(target_os = "macos"))]
 #[test]
@@ -94,10 +95,15 @@ fn a_local_move_removes_what_it_carried_and_leaves_what_it_did_not() {
         "{what}"
     );
     assert!(!src.join("a.txt").exists(), "the file it carried\n{what}");
+    // TREE_FIDELITY D11 (slice 5): from a Unix source the move carries every
+    // link and removes each, as itself, while it holds the target that was
+    // sent: the move is complete. A Windows source carries none yet, and
+    // each stays, named, as before.
+    let carried = cfg!(unix);
     assert_eq!(
         output.status.code(),
-        Some(1),
-        "the move is not complete\n{what}"
+        Some(if carried { 0 } else { 1 }),
+        "the move is complete only where the links are carried\n{what}"
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -107,6 +113,18 @@ fn a_local_move_removes_what_it_carried_and_leaves_what_it_did_not() {
     assert!(!stderr.contains(NOT_CARRIED), "{what}");
     for (name, target) in &links {
         let link = src.join(name);
+        if carried {
+            assert!(
+                fs::symlink_metadata(&link).is_err(),
+                "{name} is gone from the source\n{what}"
+            );
+            assert_eq!(
+                fs::read_link(dst.join(name)).expect("carried"),
+                Path::new(target),
+                "{name} is carried as a link\n{what}"
+            );
+            continue;
+        }
         assert!(
             fs::symlink_metadata(&link).is_ok_and(|entry| entry.file_type().is_symlink()),
             "{name} stays where it was\n{what}"
@@ -125,24 +143,15 @@ fn a_local_move_removes_what_it_carried_and_leaves_what_it_did_not() {
             )),
             "{name} is named, and why it stays\n{what}"
         );
-        // TREE_FIDELITY slice 5: the move carries it, as the link it is —
-        // from a Unix source; a Windows one carries none yet.
-        if cfg!(unix) {
-            assert_eq!(
-                fs::read_link(dst.join(name)).expect("carried"),
-                Path::new(target),
-                "{name} is carried as a link\n{what}"
-            );
-        } else {
-            assert!(
-                fs::symlink_metadata(dst.join(name)).is_err(),
-                "no transfer carried {name}\n{what}"
-            );
-        }
+        assert!(
+            fs::symlink_metadata(dst.join(name)).is_err(),
+            "no transfer carried {name}\n{what}"
+        );
     }
-    assert!(
+    assert_eq!(
         src.join("onlylinks").is_dir(),
-        "a directory that holds a link stays\n{what}"
+        !carried,
+        "a directory that holds only a link goes with it where it is carried\n{what}"
     );
     assert_eq!(
         fs::read(tmp.path().join("elsewhere/target.txt")).unwrap(),
@@ -578,8 +587,9 @@ fn a_local_move_leaves_a_special_file_where_it_was() {
     assert_eq!(output.status.code(), Some(1), "{what}");
     assert!(
         String::from_utf8_lossy(&output.stderr).contains(&format!(
-            "cannot remove '{}': it is not a regular file, and a move carries only those",
-            entry_below(&typed, "pipe").display()
+            "cannot remove '{}': {}",
+            entry_below(&typed, "pipe").display(),
+            blit_core::moved::NOT_A_FILE_STAYS
         )),
         "{what}"
     );

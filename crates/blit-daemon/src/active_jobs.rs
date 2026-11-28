@@ -278,6 +278,12 @@ pub struct TransferRecord {
     /// from its summary. A record from before this field reads as zero.
     #[serde(default)]
     pub links_made: u64,
+    /// TREE_FIDELITY D9 (slice 5): of `files_failed`, how many were
+    /// directories' entries and how many links', from the summary's exact
+    /// failed-path set; `None` where it could not say it of every one, and
+    /// in a record from before this field.
+    #[serde(default)]
+    pub failed_by_kind: Option<(u64, u64)>,
     /// TREE_FIDELITY D9 (slice 4): what the job's source did not carry, by
     /// kind, from its summary. A record from before this field reads as
     /// none.
@@ -328,6 +334,9 @@ struct JobProgressCounters {
     /// TREE_FIDELITY D9 (slice 5): links the destination made, from the
     /// summary.
     links_made: AtomicU64,
+    /// TREE_FIDELITY D9 (slice 5): the failed entries by kind (directories,
+    /// links), from the summary, where it says it of every one.
+    failed_by_kind: Mutex<Option<(u64, u64)>>,
     /// TREE_FIDELITY D9 (slice 4): what the source did not carry, by kind,
     /// from the summary.
     not_carried: Mutex<NotCarriedCounts>,
@@ -352,6 +361,9 @@ pub struct JobProgressSnapshot {
     /// TREE_FIDELITY D9 (slice 5): links the destination made, from the
     /// summary.
     pub links_made: u64,
+    /// TREE_FIDELITY D9 (slice 5): the failed entries by kind (directories,
+    /// links), from the summary, where it says it of every one.
+    pub failed_by_kind: Option<(u64, u64)>,
     /// TREE_FIDELITY D9 (slice 4): what the source did not carry, by kind,
     /// from the summary.
     pub not_carried: NotCarriedCounts,
@@ -504,6 +516,17 @@ impl ActiveJobProgress {
             .store(links_made, Ordering::Relaxed);
     }
 
+    /// TREE_FIDELITY D9 (slice 5): the job's failed entries by kind, from
+    /// its summary's exact failed-path set
+    /// ([`blit_core::entry_kind::failed_by_kind`]).
+    pub fn note_failed_by_kind(&self, failed_by_kind: Option<(u64, u64)>) {
+        *self
+            .counters
+            .failed_by_kind
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = failed_by_kind;
+    }
+
     /// TREE_FIDELITY D9 (slice 4): what the job's source did not carry, by
     /// kind, from its summary.
     pub fn note_not_carried(&self, not_carried: &[blit_core::generated::NotCarriedCount]) {
@@ -536,6 +559,10 @@ fn progress_snapshot(counters: &JobProgressCounters) -> JobProgressSnapshot {
         entries_deleted: counters.entries_deleted.load(Ordering::Relaxed),
         directories_made: counters.directories_made.load(Ordering::Relaxed),
         links_made: counters.links_made.load(Ordering::Relaxed),
+        failed_by_kind: *counters
+            .failed_by_kind
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
         not_carried: *counters
             .not_carried
             .lock()
@@ -1421,6 +1448,7 @@ fn build_record(
         cancelled,
         directories_made: progress.directories_made,
         links_made: progress.links_made,
+        failed_by_kind: progress.failed_by_kind,
         not_carried: progress.not_carried,
     }
 }
@@ -1844,6 +1872,7 @@ mod tests {
             cancelled: false,
             directories_made: 0,
             links_made: 0,
+            failed_by_kind: None,
             not_carried: Default::default(),
         }
     }

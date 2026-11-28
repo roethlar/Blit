@@ -717,6 +717,12 @@ pub(crate) async fn run_transfer_session(
             job_progress.note_files_failed(summary.files_failed);
             job_progress.note_directories_made(summary.directories_made);
             job_progress.note_links_made(summary.links_made);
+            job_progress.note_failed_by_kind(blit_core::entry_kind::failed_by_kind(
+                summary.files_failed,
+                summary.failed_paths.len(),
+                &summary.failed_paths_kind,
+                summary.failed_paths_truncated,
+            ));
             job_progress.note_not_carried(&summary.not_carried);
             Ok(())
         }

@@ -99,57 +99,20 @@ impl Failed {
     /// (`TransferSummary.failed_paths_kind`: none, or one for each),
     /// `truncated` where the set was cut.
     pub(crate) fn of(total: u64, paths: usize, kinds: &[i32], truncated: bool) -> Self {
-        use blit_core::generated::ManifestEntryKind;
-        let whole = !truncated && paths as u64 == total;
-        let count = |kind: ManifestEntryKind| {
-            whole.then(|| kinds.iter().filter(|mark| **mark == kind as i32).count() as u64)
-        };
+        let by_kind = blit_core::entry_kind::failed_by_kind(total, paths, kinds, truncated);
         Self {
             total,
-            directories: count(ManifestEntryKind::Directory),
-            links: count(ManifestEntryKind::Link),
+            directories: by_kind.map(|(directories, _)| directories),
+            links: by_kind.map(|(_, links)| links),
         }
     }
 
-    /// The block's first line: what did not land, by what each entry is.
+    /// The block's first line: what did not land, by what each entry is
+    /// ([`blit_core::entry_kind::entries_said`], the words every place that
+    /// counts failed entries says them in).
     fn header(self, dry_run: bool) -> String {
-        let directories = |count: u64| {
-            if count == 1 {
-                "1 directory".to_string()
-            } else {
-                format!("{count} directories")
-            }
-        };
-        let links = |count: u64| {
-            if count == 1 {
-                "1 link".to_string()
-            } else {
-                format!("{count} links")
-            }
-        };
-        let what = match (self.directories, self.links) {
-            (Some(dirs), Some(made)) => {
-                let files = self.total.saturating_sub(dirs).saturating_sub(made);
-                let mut parts = Vec::new();
-                if files > 0 || (dirs == 0 && made == 0) {
-                    parts.push(format!("{files} file(s)"));
-                }
-                if dirs > 0 {
-                    parts.push(directories(dirs));
-                }
-                if made > 0 {
-                    parts.push(links(made));
-                }
-                match parts.split_last() {
-                    Some((last, rest)) if !rest.is_empty() => {
-                        format!("{} and {last}", rest.join(", "))
-                    }
-                    Some((last, _)) => last.clone(),
-                    None => format!("{} entries", self.total),
-                }
-            }
-            _ => format!("{} entries", self.total),
-        };
+        let what =
+            blit_core::entry_kind::entries_said(self.total, self.directories.zip(self.links));
         if dry_run {
             format!("{what} would not be copied:")
         } else {

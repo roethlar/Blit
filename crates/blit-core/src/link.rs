@@ -124,13 +124,21 @@ pub fn breach(header: &FileHeader) -> Option<String> {
 
 /// TREE_FIDELITY D6: what a link made here of `link` must hold — the bytes it
 /// is made with, and the bytes a link standing at its name must hold to be
-/// up to date (`mirror`'s comparison and `check` ask this same function) — or
-/// why none is made here. Within one family the target is made byte for byte;
-/// a target of the other family is not put together yet (the next job's).
+/// up to date (`mirror`'s comparison asks this same function) — or why none
+/// is made here: this system makes no links (D12), or [`must_hold`] refuses.
 pub fn made_here(link: &LinkTarget) -> Result<&[u8], LinkFailure> {
     if let Some(refused) = system_refuses() {
         return Err(refused);
     }
+    must_hold(link)
+}
+
+/// TREE_FIDELITY D6, D11: what a link of `link` holds on a system of this
+/// family, whether or not this one makes links — the rule [`made_here`]
+/// makes a link by, and `check` compares a link standing with. Within one
+/// family the target, byte for byte; a target of the other family is not
+/// put together yet (the next job's).
+pub fn must_hold(link: &LinkTarget) -> Result<&[u8], LinkFailure> {
     match LinkFamily::try_from(link.family) {
         Ok(family) if family == family_here() => Ok(&link.target),
         _ => Err(LinkFailure::OtherFamily),

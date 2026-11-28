@@ -1609,6 +1609,18 @@ message TransferRecord {
   // Contract 41 (TREE_FIDELITY D9): the links the job's destination made,
   // from the session's summary. Zero from a daemon of a build before it.
   uint64 links_made = 22;
+  // Contract 41 (TREE_FIDELITY D9): of files_failed, how many were the
+  // entries of directories and how many of links, from the session's exact
+  // failed-path set — absent where that set could not say it of every one
+  // (it was cut), or from a daemon of a build before it.
+  FailedByKind failed_by_kind = 23;
+}
+
+// Contract 41 (TREE_FIDELITY D9): failed entries counted by what they are;
+// the rest of the count are files.
+message FailedByKind {
+  uint64 directories = 1;
+  uint64 links = 2;
 }
 
 message Counters {

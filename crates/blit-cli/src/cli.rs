@@ -66,14 +66,17 @@ EQUIVALENCE MODEL:
                copy would carry that the destination lacks is missing on
                the destination; one the destination has where the source
                has nothing is missing on the source.
-  Skipped:     Symlinks, FIFOs, devices, and other non-regular entries.
-               Two trees differing only in those will be reported
-               identical.
+               Symbolic links, by the target each holds, never followed:
+               a link whose target differs is a difference, and one only
+               one side has is missing on the other.
+  Skipped:     FIFOs, sockets, devices, and other entries that are no
+               file, directory or link. Two trees differing only in those
+               will be reported identical.
   Mismatches:  File-vs-directory at the same path produces a diff entry
                on the file side.
 
-If you need full filesystem-tree equivalence (symlinks-as-targets, etc.),
-use `diff -r` or a similar tool.";
+If you need full filesystem-tree equivalence (owners, permissions, special
+files, etc.), use `diff -r` or a similar tool.";
 
 #[derive(Parser)]
 #[command(name = "blit")]
@@ -1288,6 +1291,23 @@ mod tests {
             );
         }
         assert!(!rendered_help("move", true).contains("WHICH FILES ARE SENT"));
+    }
+
+    /// TREE_FIDELITY D11 (slice 5): `check --help` says links are compared by
+    /// the target each holds, and no longer that it skips them.
+    #[test]
+    fn check_help_says_links_are_compared_by_their_targets() {
+        let help = rendered_help("check", true);
+        for said in [
+            "Symbolic links, by the target each holds, never followed",
+            "a link whose target differs is a difference",
+            "Skipped:     FIFOs, sockets, devices",
+        ] {
+            assert!(help.contains(said), "check --help lacks {said:?}:\n{help}");
+        }
+        for unsaid in ["Symlinks, FIFOs", "symlinks-as-targets"] {
+            assert!(!help.contains(unsaid), "check --help still says {unsaid:?}");
+        }
     }
 
     fn rendered_help(verb: &str, long: bool) -> String {

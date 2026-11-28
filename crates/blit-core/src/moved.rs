@@ -597,6 +597,36 @@ pub fn name_key(path: &[u8]) -> u128 {
     path_digest(path)
 }
 
+/// TREE_FIDELITY D11 (slice 5): what a link holds, digested — the target's
+/// bytes, as the link was read in the directory that holds it.
+pub fn link_target_digest(target: &[u8]) -> [u8; 32] {
+    *blake3::hash(target).as_bytes()
+}
+
+/// TREE_FIDELITY D11 (slice 5): the digest of a link's path with what it
+/// holds — of its own kind, so that no file's is ever one.
+fn link_digest(path: &[u8], target: &[u8; 32]) -> u128 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"blit-move-link\0");
+    hasher.update(&(path.len() as u64).to_le_bytes());
+    hasher.update(path);
+    hasher.update(target);
+    first_sixteen(&hasher)
+}
+
+/// TREE_FIDELITY D11 (slice 5): one link as a walk read it, for
+/// [`Sightings::publish`]: its path below the source, as
+/// [`Account::record`] takes one, and the target it holds. An account
+/// holds it so; the removal takes the link only while it still holds that
+/// target ([`Closed::holds_link`]).
+pub fn link_sighting(path: &[u8], target: &[u8]) -> Sighting {
+    Sighting {
+        name: path_digest(path),
+        whole: link_digest(path, &link_target_digest(target)),
+        above: above(path),
+    }
+}
+
 /// A session's account, closed: the session ended well, and what did not
 /// land has been struck from it.
 #[derive(Debug)]
@@ -645,6 +675,13 @@ impl Closed {
     /// file written to since, or put there since, is another.
     pub fn holds(&self, path: &[u8], version: &Version) -> bool {
         self.sent.binary_search(&digest(path, version)).is_ok()
+    }
+
+    /// TREE_FIDELITY D11 (slice 5): whether the session sent the link at
+    /// this path holding this target ([`link_target_digest`]). One that
+    /// holds another since, or was put there since, is another.
+    pub fn holds_link(&self, path: &[u8], target: &[u8; 32]) -> bool {
+        self.sent.binary_search(&link_digest(path, target)).is_ok()
     }
 
     /// cr-uv7-1: whether the session sent this path holding exactly this
@@ -927,18 +964,20 @@ pub fn held(tickets: &[Vec<u8>]) -> Option<Vec<Arc<Closed>>> {
 }
 
 /// Why a move's removal leaves a symbolic link where it is. TREE_FIDELITY
-/// slice 5: a Unix source carries its links — the move makes each at the
-/// destination — and its account does not hold them yet; a Windows source
-/// does not carry them yet.
+/// slice 5 (D11): a Unix source carries its links, and its account holds
+/// each with the target it held when it was read: the removal takes one
+/// only while it holds that target still. A Windows source does not carry
+/// them yet.
 #[cfg(unix)]
 pub const A_LINK_STAYS: &str =
-    "it is a symbolic link: a move copies it, and leaves it at the source";
+    "it is not a symbolic link the move sent: it is new, or holds another target since it was read";
 /// Why a move's removal leaves a symbolic link where it is.
 #[cfg(not(unix))]
 pub const A_LINK_STAYS: &str = "it is a symbolic link, which a move does not carry";
 /// Why it leaves what is neither a file, a directory nor a link: a FIFO,
 /// a socket, a device.
-pub const NOT_A_FILE_STAYS: &str = "it is not a regular file, and a move carries only those";
+pub const NOT_A_FILE_STAYS: &str =
+    "it is neither a file, a directory nor a link, and a move carries only those";
 /// Why it leaves a file no account holds as it now stands.
 pub const NOT_SENT_STAYS: &str =
     "it is not a file the move sent: it is new, or has changed since it was read";
@@ -966,7 +1005,8 @@ pub const NOT_THE_PATH_THAT_WAS_SENT: &str =
 /// are for people ([`Stays::words`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stays {
-    /// A symbolic link: no transfer carries one ([`A_LINK_STAYS`]).
+    /// A symbolic link no account holds as it now stands — on Windows, any
+    /// link: no transfer from there carries one ([`A_LINK_STAYS`]).
     Link,
     /// Neither a file, a directory nor a link ([`NOT_A_FILE_STAYS`]).
     NotAFile,
@@ -1027,9 +1067,12 @@ impl From<Stays> for std::io::Error {
 /// this path, as the file it was when the walk saw it (cr-uv4-1, cr-uv5-2)
 /// — and, where its version cannot answer for what it holds, a later
 /// name of a file with several, holding what the walk read of it
-/// (cr-uv7-1). A link, of whatever kind, stays; so does what is no
-/// regular file, and a file no account holds as it now stands. Each is
-/// told in the words for what it is.
+/// (cr-uv7-1). TREE_FIDELITY D11 (slice 5): a link goes, as itself, only
+/// while it holds the target an account holds it with — what `met` read of
+/// it ([`crate::deletion::Content::Digest`], [`link_target_digest`]); one
+/// that holds another, or of which nothing was read, stays. So does what
+/// is no regular file, and a file no account holds as it now stands. Each
+/// is told in the words for what it is.
 ///
 /// A directory is asked about once what was removed below it has left it
 /// empty, and goes only if the walk read it: this path, as this directory
@@ -1093,6 +1136,22 @@ pub fn why_it_stays(
             } else {
                 Stays::NotRead
             }
+        }
+        // TREE_FIDELITY D11 (slice 5): a link goes as itself, only while it
+        // holds the target its account holds — read, as it now stands, in
+        // the directory that holds it.
+        MetKind::Link
+            if match &met.content {
+                Content::Digest(target) => {
+                    let path = sent_path(relative_path);
+                    accounts
+                        .iter()
+                        .any(|account| account.holds_link(&path, target))
+                }
+                Content::NotAsked | Content::Unreadable => false,
+            } =>
+        {
+            return None;
         }
         MetKind::Link => Stays::Link,
         MetKind::Other => Stays::NotAFile,
@@ -1734,6 +1793,60 @@ mod tests {
         assert_eq!(
             why("full/p", met(MetKind::Other, version(0, 1))),
             Some(Stays::NotAFile)
+        );
+    }
+
+    /// TREE_FIDELITY D11 (slice 5): a link the move sent goes, as itself,
+    /// only while it holds the target its account holds it with — as the
+    /// removal reads it: one holding another since, one put at another name,
+    /// and one of which nothing could be read stay, said as links.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_goes_only_while_it_holds_the_target_that_was_sent() {
+        use crate::deletion::{Content, Met, MetKind};
+        let sightings = Sightings::default();
+        sightings.publish(vec![
+            link_sighting(b"l", b"to/a"),
+            link_sighting(b"sub/\xff", b"t\xfe"),
+        ]);
+        let listed = [name_key(b"l"), name_key(b"sub/\xff")];
+        let account = sightings.account(Path::new("/srv/m/old"), &listed);
+        let ticket = keep(account);
+        confirm(&ticket, &[]);
+        let accounts = held(&[ticket]).expect("kept");
+        let accounts: Vec<&Closed> = accounts.iter().map(Arc::as_ref).collect();
+        let link = |target: Option<&[u8]>| Met {
+            kind: MetKind::Link,
+            version: version(0, 1),
+            links: 1,
+            content: target.map_or(Content::Unreadable, |target| {
+                Content::Digest(link_target_digest(target))
+            }),
+        };
+        let why = |name: &[u8], met: Met| {
+            use std::os::unix::ffi::OsStrExt as _;
+            why_it_stays(
+                &accounts,
+                Path::new(std::ffi::OsStr::from_bytes(name)),
+                &met,
+            )
+            .map(|error| Stays::of(&error).expect("a kind of its own"))
+        };
+        assert_eq!(why(b"l", link(Some(b"to/a"))), None);
+        assert_eq!(why(b"sub/\xff", link(Some(b"t\xfe"))), None);
+        assert_eq!(why(b"l", link(Some(b"to/b"))), Some(Stays::Link));
+        assert_eq!(why(b"m", link(Some(b"to/a"))), Some(Stays::Link));
+        assert_eq!(why(b"l", link(None)), Some(Stays::Link));
+        // A file of the link's name and version is no link the move sent.
+        assert_eq!(
+            why(
+                b"l",
+                Met {
+                    kind: MetKind::File,
+                    ..link(Some(b"to/a"))
+                }
+            ),
+            Some(Stays::NotSent)
         );
     }
 

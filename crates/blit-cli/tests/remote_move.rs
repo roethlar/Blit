@@ -515,8 +515,10 @@ fn a_move_through_a_link_typed_as_a_directory_is_refused_before_copying() {
 /// file alone at the destination — the link, which no transfer carries,
 /// removed with it. The daemon keeps an account of what each session sent
 /// and removes that: the files, and the directories they leave empty. The
-/// link stays where it was, the command says so, and it does not end
-/// well. To this machine and between two daemons.
+/// link stayed where it was, the command said so, and it did not end well.
+/// TREE_FIDELITY D11 (slice 5): the move carries the link, and the account
+/// holds it with its target: it goes, as itself, and the move ends well.
+/// To this machine and between two daemons.
 ///
 /// cr-r46-1 left an empty directory, `sub/empty`, which nothing was
 /// carried into, with `sub` above it, named: it went once nothing was in
@@ -556,11 +558,11 @@ fn a_move_removes_what_it_sent_and_leaves_what_it_did_not() {
             let _ = fs::remove_dir_all(lands);
             continue;
         }
-        assert_eq!(code, Some(1), "the move is not complete\n{what}");
-        assert!(
-            said.contains(&format!("link': {LINK_STAYS}")),
-            "and says what stayed, and why\n{what}"
-        );
+        // TREE_FIDELITY D11 (slice 5): the move carries the link, and its
+        // account holds it with its target — it goes with the rest, as
+        // itself, and the move is complete.
+        assert_eq!(code, Some(0), "the move is complete\n{what}");
+        assert!(!said.contains(LINK_STAYS), "{what}");
         // What was sent is at the destination, and gone from the source
         // with the directories it left empty.
         assert_eq!(
@@ -577,9 +579,10 @@ fn a_move_removes_what_it_sent_and_leaves_what_it_did_not() {
             !incoming.join("file.txt").exists() && !incoming.join("sub/inner.txt").exists(),
             "what was sent is gone\n{what}"
         );
-        // What was not is where it was — and nowhere else.
-        assert!(incoming.join("link").is_symlink(), "the link stays\n{what}");
-        // TREE_FIDELITY slice 5: the move carries it, as the link it is.
+        assert!(
+            fs::symlink_metadata(incoming.join("link")).is_err(),
+            "the link it carried is gone from the source\n{what}"
+        );
         assert_eq!(
             fs::read_link(lands.join("link")).expect("carried"),
             std::path::Path::new("file.txt"),
@@ -590,7 +593,7 @@ fn a_move_removes_what_it_sent_and_leaves_what_it_did_not() {
             "the empty directory it carried is at the destination, and gone\n{what}"
         );
         assert!(!said.contains(NOT_CARRIED), "{what}");
-        fs::remove_dir_all(&incoming).expect("for the next");
+        let _ = fs::remove_dir_all(&incoming);
     }
 
     // With nothing in it that a move does not carry, the source goes whole.
@@ -956,14 +959,27 @@ fn a_move_that_leaves_an_entry_reports_what_it_moved_on_every_route() {
         ];
         for (route, source, from, to, lands, kinds_known) in routes {
             // TREE_FIDELITY D11 (slice 3): an empty directory is carried now,
-            // and goes; what a move leaves is a link, which no transfer
-            // carries yet. Where no link can be made, there is nothing to
-            // leave.
+            // and goes. Slice 5: so is a link from a Unix source — what a
+            // move leaves there is a FIFO, which no transfer carries; from a
+            // Windows source, which carries no link yet, a link (where none
+            // can be made, there is nothing to leave).
             fs::create_dir_all(source.join("full")).expect("tree");
             fs::write(source.join("full/f.txt"), "f").expect("file");
-            if !symlink("full", &source.join("linkd"), true) {
-                continue;
-            }
+            #[cfg(unix)]
+            let (left_name, left_words, left_kind) = {
+                let name =
+                    std::ffi::CString::new(source.join("pipe").as_os_str().as_encoded_bytes())
+                        .unwrap();
+                assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o644) }, 0, "mkfifo");
+                ("pipe", blit_core::moved::NOT_A_FILE_STAYS, "not_a_file")
+            };
+            #[cfg(not(unix))]
+            let (left_name, left_words, left_kind) = {
+                if !symlink("full", &source.join("linkd"), true) {
+                    continue;
+                }
+                ("linkd", LINK_STAYS, "link")
+            };
             let mut args = vec!["move", "-y"];
             if json {
                 args.push("--json");
@@ -980,17 +996,6 @@ fn a_move_that_leaves_an_entry_reports_what_it_moved_on_every_route() {
                 "{route} ({case}): move {from} -> {to}\nexit {:?}\nstdout:\n{stdout}\nstderr:\n{stderr}",
                 output.status.code()
             );
-            // TREE_FIDELITY D0, D12 (slice 5): a macOS destination makes no
-            // link yet — the link's delivery fails — and nothing is removed
-            // while any delivery has failed.
-            if cfg!(target_os = "macos") {
-                assert_ne!(output.status.code(), Some(0), "{what}");
-                assert!(
-                    source.join("full/f.txt").exists(),
-                    "nothing removed\n{what}"
-                );
-                continue;
-            }
             assert_eq!(output.status.code(), Some(1), "as it was\n{what}");
             assert_eq!(
                 fs::read_to_string(lands.join("full/f.txt")).unwrap(),
@@ -1002,11 +1007,11 @@ fn a_move_that_leaves_an_entry_reports_what_it_moved_on_every_route() {
                 "what it carried went\n{what}"
             );
             assert!(
-                fs::symlink_metadata(source.join("linkd")).is_ok_and(|at| at.is_symlink()),
-                "the link stays\n{what}"
+                fs::symlink_metadata(source.join(left_name)).is_ok(),
+                "what no transfer carries stays\n{what}"
             );
             assert!(
-                stderr.contains(&format!("linkd': {LINK_STAYS}")),
+                stderr.contains(&format!("{left_name}': {left_words}")),
                 "what stayed is named, after the summary\n{what}"
             );
             if json {
@@ -1021,12 +1026,12 @@ fn a_move_that_leaves_an_entry_reports_what_it_moved_on_every_route() {
                 assert!(
                     left[0]["path"]
                         .as_str()
-                        .is_some_and(|path| path.ends_with("linkd")),
+                        .is_some_and(|path| path.ends_with(left_name)),
                     "{what}"
                 );
-                assert_eq!(left[0]["reason"], LINK_STAYS, "{what}");
+                assert_eq!(left[0]["reason"], left_words, "{what}");
                 let kind = if kinds_known {
-                    serde_json::json!("link")
+                    serde_json::json!(left_kind)
                 } else {
                     serde_json::Value::Null
                 };
@@ -1052,7 +1057,9 @@ fn a_move_that_leaves_an_entry_reports_what_it_moved_on_every_route() {
 /// stays where it was, holding what it held, the command names each in
 /// the same words, and it does not end well. cr-r46-1 left the empty
 /// directory, which nothing was carried into, named; TREE_FIDELITY D11
-/// (slice 3) carries it, and it goes.
+/// (slice 3) carries it, and it goes. Slice 5: from a Unix source every link
+/// is carried, and goes as itself while it holds the target that was sent —
+/// the move ends well; a Windows source carries none yet, as before.
 ///
 /// Ungated: where no link can be made (Windows without the privilege)
 /// the tree is a file and directories alone.
@@ -1080,7 +1087,15 @@ fn a_move_to_a_daemon_removes_what_it_sent_and_leaves_what_it_did_not() {
         return;
     }
     assert!(!src.join("a.txt").exists(), "what was sent is gone\n{what}");
-    assert_eq!(code, Some(1), "the move is not complete\n{what}");
+    // TREE_FIDELITY D11 (slice 5): from a Unix source the move carries every
+    // link, and removes each as itself while it holds the target that was
+    // sent: the move is complete. A Windows source carries none yet.
+    let carried = cfg!(unix) && !links.is_empty();
+    assert_eq!(
+        code,
+        Some(if carried || links.is_empty() { 0 } else { 1 }),
+        "the move is complete where its links are carried\n{what}"
+    );
     // TREE_FIDELITY D11 (slice 3): the empty directory is carried, and
     // gone from the source with `sub`, which held nothing else.
     assert!(
@@ -1089,6 +1104,18 @@ fn a_move_to_a_daemon_removes_what_it_sent_and_leaves_what_it_did_not() {
     );
     assert!(!said.contains(NOT_CARRIED), "{what}");
     for (name, target) in &links {
+        if carried {
+            assert!(
+                fs::symlink_metadata(src.join(name)).is_err(),
+                "{name} is gone from the source\n{what}"
+            );
+            assert_eq!(
+                fs::read_link(lands.join(name)).expect("carried"),
+                std::path::Path::new(target),
+                "{name} is carried as a link\n{what}"
+            );
+            continue;
+        }
         assert!(
             said.contains(&format!(
                 "cannot remove '{}': {LINK_STAYS}",
@@ -1116,9 +1143,10 @@ fn a_move_to_a_daemon_removes_what_it_sent_and_leaves_what_it_did_not() {
             );
         }
     }
-    assert!(
+    assert_eq!(
         src.join("onlylinks").is_dir(),
-        "a directory holding a link stays\n{what}"
+        !carried && !links.is_empty(),
+        "a directory holding only a link goes with it where it is carried\n{what}"
     );
     assert_eq!(
         fs::read_to_string(ctx.workspace.join("elsewhere/target.txt")).unwrap(),

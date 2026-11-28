@@ -611,6 +611,13 @@ impl Blit for BlitService {
                     job.progress()
                         .note_directories_made(summary.directories_made);
                     job.progress().note_links_made(summary.links_made);
+                    job.progress()
+                        .note_failed_by_kind(blit_core::entry_kind::failed_by_kind(
+                            summary.files_failed,
+                            summary.failed_paths.len(),
+                            &summary.failed_paths_kind,
+                            summary.failed_paths_truncated,
+                        ));
                     job.progress().note_not_carried(&summary.not_carried);
                 }
             }
@@ -1189,6 +1196,9 @@ impl Blit for BlitService {
                 directories_made: r.directories_made,
                 not_carried: r.not_carried.to_wire(),
                 links_made: r.links_made,
+                failed_by_kind: r.failed_by_kind.map(|(directories, links)| {
+                    blit_core::generated::FailedByKind { directories, links }
+                }),
             })
             .collect();
 

@@ -161,6 +161,7 @@ mod tests {
             cancelled: false,
             directories_made: 0,
             links_made: 0,
+            failed_by_kind: None,
             not_carried: Default::default(),
         }
     }

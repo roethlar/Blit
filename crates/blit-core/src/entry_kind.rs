@@ -60,9 +60,90 @@ pub fn directory_header(relative_path: String, raw_relative_path: Option<Vec<u8>
     }
 }
 
+/// TREE_FIDELITY D9 (slices 4, 5): of `total` failed entries, how many are
+/// directories and how many links — from the exact failed-path set a
+/// summary carries: `paths` of them named, `kinds` saying what each is
+/// (`failed_paths_kind`: none where every one is a file, else one for each),
+/// `truncated` where the set was cut. `None` where the set cannot say it of
+/// every one.
+pub fn failed_by_kind(
+    total: u64,
+    paths: usize,
+    kinds: &[i32],
+    truncated: bool,
+) -> Option<(u64, u64)> {
+    let whole = !truncated && paths as u64 == total && (kinds.is_empty() || kinds.len() == paths);
+    let count = |kind: ManifestEntryKind| kinds.iter().filter(|mark| **mark == kind as i32).count();
+    whole.then(|| {
+        (
+            count(ManifestEntryKind::Directory) as u64,
+            count(ManifestEntryKind::Link) as u64,
+        )
+    })
+}
+
+/// TREE_FIDELITY D9 (slices 4, 5): `total` entries said by what they are —
+/// "2 file(s)", "1 file(s) and 1 directory", "1 file(s), 2 directories and
+/// 1 link" — where `by_kind` (directories, links) says it of every one;
+/// "N entries" where it does not. Words for people; nothing reads them.
+pub fn entries_said(total: u64, by_kind: Option<(u64, u64)>) -> String {
+    let Some((directories, links)) = by_kind else {
+        return if total == 1 {
+            "1 entry".to_string()
+        } else {
+            format!("{total} entries")
+        };
+    };
+    let files = total.saturating_sub(directories).saturating_sub(links);
+    let mut parts = Vec::new();
+    if files > 0 || (directories == 0 && links == 0) {
+        parts.push(format!("{files} file(s)"));
+    }
+    match directories {
+        0 => {}
+        1 => parts.push("1 directory".to_string()),
+        n => parts.push(format!("{n} directories")),
+    }
+    match links {
+        0 => {}
+        1 => parts.push("1 link".to_string()),
+        n => parts.push(format!("{n} links")),
+    }
+    match parts.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        Some((last, _)) => last.clone(),
+        None => format!("{total} entries"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_entries_are_said_by_what_they_are_where_the_set_says_it() {
+        let (dir, link) = (
+            ManifestEntryKind::Directory as i32,
+            ManifestEntryKind::Link as i32,
+        );
+        let file = ManifestEntryKind::File as i32;
+        assert_eq!(
+            entries_said(2, failed_by_kind(2, 2, &[], false)),
+            "2 file(s)"
+        );
+        assert_eq!(
+            entries_said(3, failed_by_kind(3, 3, &[dir, file, link], false)),
+            "1 file(s), 1 directory and 1 link"
+        );
+        assert_eq!(
+            entries_said(2, failed_by_kind(2, 2, &[link, link], false)),
+            "2 links"
+        );
+        assert_eq!(
+            entries_said(70, failed_by_kind(70, 64, &[], true)),
+            "70 entries"
+        );
+    }
 
     /// An entry that says nothing of its kind is a file, whatever its name
     /// or size: what an entry of an older record means.

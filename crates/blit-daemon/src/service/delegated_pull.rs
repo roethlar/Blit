@@ -571,6 +571,12 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
             progress_for_finish.note_files_failed(outcome.summary.files_failed);
             progress_for_finish.note_directories_made(outcome.summary.directories_made);
             progress_for_finish.note_links_made(outcome.summary.links_made);
+            progress_for_finish.note_failed_by_kind(blit_core::entry_kind::failed_by_kind(
+                outcome.summary.files_failed,
+                outcome.summary.failed_paths.len(),
+                &outcome.summary.failed_paths_kind,
+                outcome.summary.failed_paths_truncated,
+            ));
             progress_for_finish.note_not_carried(&outcome.summary.not_carried);
             log_for_finish.note_summary(&outcome.summary);
             if let Some(streams) = outcome.data_plane_streams {

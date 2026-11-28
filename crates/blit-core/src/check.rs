@@ -177,7 +177,10 @@ pub fn compare_trees(
         }
     };
 
-    let enumerator = FileEnumerator::new(filter);
+    // TREE_FIDELITY D11 (slice 5): a link is an entry of each walk, as a
+    // transfer's scan has it — never followed, never entered — compared by
+    // what it holds. (A Windows source carries none yet; there, as before.)
+    let enumerator = FileEnumerator::new(filter).carrying_links(cfg!(unix));
 
     // check-unread-dir-silent: each walk as a transfer's scan walks, and
     // what it could not read kept — it was dropped, and `check` vouched for
@@ -237,6 +240,57 @@ pub fn compare_trees(
     let mut result = CheckResult::default();
 
     for src_entry in &src_entries {
+        // TREE_FIDELITY D11 (slice 5): a link is compared by the one
+        // function that decides what a link made of it must hold
+        // ([`crate::link::made_here`]), with what the link at its name at
+        // the destination holds — bytes with bytes.
+        if let EntryKind::Link { target, points_to } = &src_entry.kind {
+            let rel = &src_entry.relative_path;
+            let header = crate::link::header(String::new(), None, target.clone(), *points_to);
+            let wanted = crate::link::target_of(&header).map(crate::link::must_hold);
+            match (dst_map.get(rel).map(|entry| &entry.kind), wanted) {
+                (None, _) => {
+                    let mut hidden = false;
+                    for (unread, hides_source) in
+                        dst_unread.iter().zip(dst_unread_hides_source.iter_mut())
+                    {
+                        if unread.hides(rel) {
+                            *hides_source = true;
+                            hidden = true;
+                        }
+                    }
+                    if !hidden {
+                        result.missing_on_dest.push(shown(rel));
+                    }
+                }
+                (Some(EntryKind::Link { target: held, .. }), Some(Ok(wanted)))
+                    if held.as_slice() == wanted =>
+                {
+                    result.matching += 1
+                }
+                (Some(EntryKind::Link { .. }), Some(Ok(_))) => result.differing.push(DiffEntry {
+                    path: shown(rel),
+                    reason: "link target differs".into(),
+                    src_size: 0,
+                    dst_size: 0,
+                }),
+                (Some(EntryKind::Link { .. }), Some(Err(failure))) => {
+                    result.differing.push(DiffEntry {
+                        path: shown(rel),
+                        reason: crate::link::reason(failure).into(),
+                        src_size: 0,
+                        dst_size: 0,
+                    })
+                }
+                (Some(_), _) => result.differing.push(DiffEntry {
+                    path: shown(rel),
+                    reason: "type mismatch".into(),
+                    src_size: 0,
+                    dst_size: 0,
+                }),
+            }
+            continue;
+        }
         if !matches!(src_entry.kind, EntryKind::File { .. }) {
             continue;
         }
@@ -339,6 +393,18 @@ pub fn compare_trees(
     }
 
     for dst_entry in &dst_entries {
+        // TREE_FIDELITY D11 (slice 5): a link only the destination has is
+        // missing on the source, as `mirror` would remove it.
+        if matches!(dst_entry.kind, EntryKind::Link { .. }) {
+            let rel = &dst_entry.relative_path;
+            if !one_way
+                && !src_map.contains_key(rel)
+                && !src_unread.iter().any(|unread| unread.hides(rel))
+            {
+                result.missing_on_src.push(shown(rel));
+            }
+            continue;
+        }
         let EntryKind::File { size: dst_size } = dst_entry.kind else {
             continue;
         };
@@ -519,22 +585,76 @@ mod equivalence_tests {
         assert!(result.missing_on_dest.is_empty(), "{result:#?}");
     }
 
+    /// TREE_FIDELITY D11 (slice 5; before, links were skipped and a tree
+    /// differing only in them was identical): a link only the source has is
+    /// missing on the destination, one only the destination has is missing
+    /// on the source — a link need lead nowhere.
     #[test]
-    fn symlinks_are_skipped_silently() {
-        // src has a symlink, dst doesn't (or vice versa). The
-        // equivalence model ignores them — no diff entry produced.
+    fn a_link_only_one_side_has_is_missing_on_the_other() {
         let tmp = tempdir().unwrap();
         let src = tmp.path().join("src");
         let dst = tmp.path().join("dst");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::create_dir_all(&dst).unwrap();
-        // Symlink target doesn't need to exist for this test.
         symlink("nowhere", src.join("link")).unwrap();
+        symlink("nowhere", dst.join("theirs")).unwrap();
         let result = compare_trees(&src, &dst, false, false, FileFilter::default()).unwrap();
+        assert_eq!(
+            result.missing_on_dest,
+            vec!["link".to_string()],
+            "{result:#?}"
+        );
+        assert_eq!(
+            result.missing_on_src,
+            vec!["theirs".to_string()],
+            "{result:#?}"
+        );
+        assert!(result.differing.is_empty(), "{result:#?}");
+    }
+
+    /// AC-9 (TREE_FIDELITY D11, slice 5): links are compared by what each
+    /// holds, by the function that decides what a made link must hold: the
+    /// same target is a match, never followed — a link out of the tree, a
+    /// dangling one, one whose target is no text; another target, or a file
+    /// where the source has a link, is a difference.
+    #[test]
+    fn links_are_compared_by_what_each_holds() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        for side in [&src, &dst] {
+            std::fs::create_dir_all(side.join("sub")).unwrap();
+            symlink("/etc/hostname", side.join("out")).unwrap();
+            symlink("nothing/here", side.join("dangling")).unwrap();
+            symlink(std::ffi::OsStr::from_bytes(b"t\xff"), side.join("raw")).unwrap();
+            symlink("../out", side.join("sub/up")).unwrap();
+        }
+        let same = compare_trees(&src, &dst, false, false, FileFilter::default()).unwrap();
         assert!(
-            result.differing.is_empty() && result.missing_on_dest.is_empty(),
-            "symlink-only difference must report identical: {:#?}",
-            result
+            same.differing.is_empty() && same.missing_on_dest.is_empty(),
+            "the same links are the same trees: {same:#?}"
+        );
+        assert!(same.missing_on_src.is_empty(), "{same:#?}");
+        assert_eq!(same.matching, 4, "{same:#?}");
+        std::fs::remove_file(dst.join("dangling")).unwrap();
+        symlink("somewhere/else", dst.join("dangling")).unwrap();
+        std::fs::remove_file(dst.join("out")).unwrap();
+        std::fs::write(dst.join("out"), b"a file").unwrap();
+        let differ = compare_trees(&src, &dst, false, false, FileFilter::default()).unwrap();
+        let mut reasons: Vec<(String, String)> = differ
+            .differing
+            .iter()
+            .map(|entry| (entry.path.clone(), entry.reason.clone()))
+            .collect();
+        reasons.sort();
+        assert_eq!(
+            reasons,
+            vec![
+                ("dangling".to_string(), "link target differs".to_string()),
+                ("out".to_string(), "type mismatch".to_string()),
+            ],
+            "{differ:#?}"
         );
     }
 

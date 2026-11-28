@@ -105,10 +105,25 @@ pub fn refuse_source_delete_on_failures(
             )
         })
         .collect::<Vec<_>>();
+    // TREE_FIDELITY D9 (slice 5): said by what each entry is, from the kind
+    // each failure carries, where the failures given are every one.
+    let total = files_failed.max(clashes.len() as u64);
+    let by_kind = (failures.len() as u64 == total).then(|| {
+        let count = |kind: crate::generated::ManifestEntryKind| {
+            failures
+                .iter()
+                .filter(|failure| failure.entry_kind == kind)
+                .count() as u64
+        };
+        (
+            count(crate::generated::ManifestEntryKind::Directory),
+            count(crate::generated::ManifestEntryKind::Link),
+        )
+    });
     let mut said = format!(
-        "refusing to remove source {source}: {} file(s) did not land at the destination — \
+        "refusing to remove source {source}: {} did not land at the destination — \
          deleting the source now would destroy their only copy",
-        files_failed.max(clashes.len() as u64),
+        crate::entry_kind::entries_said(total, by_kind),
     );
     if !named.is_empty() {
         said.push_str(&format!("; first {}: {}", named.len(), named.join("; ")));
@@ -250,7 +265,9 @@ mod tests {
         let err = refuse_source_delete_on_failures("/src", 70, &failures, &[])
             .expect_err("a capped report still refuses");
         let message = format!("{err:#}");
-        assert!(message.contains("70 file(s) did not land"), "{message}");
+        // TREE_FIDELITY D9 (slice 5): 64 of 70 named, the kinds of all are
+        // not known: said as entries (it said "70 file(s)").
+        assert!(message.contains("70 entries did not land"), "{message}");
         assert!(message.contains("f0.bin"), "{message}");
         assert!(
             !message.contains("f3.bin"),

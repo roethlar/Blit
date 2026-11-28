@@ -2255,12 +2255,45 @@ mod anchored {
             };
             #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
             let links = found.st_nlink as u64;
+            // TREE_FIDELITY D11 (slice 5): what a link holds, read here — in
+            // this directory, by its name (`readlinkat`), never through it:
+            // a move's account holds a link with its target.
+            let content = if kind == super::MetKind::Link {
+                match self.link_target(name) {
+                    Ok(target) => super::Content::Digest(crate::moved::link_target_digest(&target)),
+                    Err(_) => super::Content::Unreadable,
+                }
+            } else {
+                super::Content::NotAsked
+            };
             Ok(super::Met {
                 kind,
                 version: version_of(&found),
                 links,
-                content: super::Content::NotAsked,
+                content,
             })
+        }
+
+        /// TREE_FIDELITY D11 (slice 5): what the link called `name` here
+        /// holds, as bytes — read in this directory (`readlinkat`).
+        fn link_target(&self, name: &CStr) -> io::Result<Vec<u8>> {
+            let mut held = vec![0u8; libc::PATH_MAX as usize + 1];
+            // SAFETY: the directory is open for the call, the name is a
+            // NUL-terminated string and `held` a buffer of the length given,
+            // each outliving it.
+            let read = unsafe {
+                libc::readlinkat(
+                    self.descriptor(),
+                    name.as_ptr(),
+                    held.as_mut_ptr().cast(),
+                    held.len(),
+                )
+            };
+            if read < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            held.truncate(read as usize);
+            Ok(held)
         }
 
         /// cr-uv7-1: the digest of what the regular file called `name`

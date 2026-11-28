@@ -2179,7 +2179,17 @@ fn finished_status(r: &blit_core::generated::TransferRecord) -> String {
         // jobs-daemon-words-raw: a daemon's words can hold a file's name.
         Some(format!("FAILED: {}", shown_text(&r.error_message)))
     } else if r.files_failed > 0 {
-        Some(format!("FAILED: {} file(s) did not land", r.files_failed))
+        // TREE_FIDELITY D9 (slice 5): said by what each entry is, from the
+        // record's count by kind, where it has one.
+        Some(format!(
+            "FAILED: {} did not land",
+            blit_core::entry_kind::entries_said(
+                r.files_failed,
+                r.failed_by_kind
+                    .as_ref()
+                    .map(|by_kind| (by_kind.directories, by_kind.links)),
+            )
+        ))
     } else {
         None
     };
@@ -4755,6 +4765,33 @@ mod tests {
             exit_code_repr(cancel_exit_code(&unsupported)),
             exit_code_repr(ExitCode::from(2)),
             "Unsupported must exit 2",
+        );
+    }
+
+    /// TREE_FIDELITY D9 (slice 5, item 12): a daemon's record says what did
+    /// not land by what each entry is, from its count by kind; with none, as
+    /// entries. It said `FAILED: N file(s)` of every one.
+    #[test]
+    fn a_records_failed_entries_are_said_by_their_kind() {
+        let record = |by_kind: Option<(u64, u64)>| blit_core::generated::TransferRecord {
+            ok: true,
+            files_failed: 3,
+            failed_by_kind: by_kind.map(|(directories, links)| {
+                blit_core::generated::FailedByKind { directories, links }
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            finished_status(&record(Some((1, 1)))),
+            "FAILED: 1 file(s), 1 directory and 1 link did not land"
+        );
+        assert_eq!(
+            finished_status(&record(Some((0, 0)))),
+            "FAILED: 3 file(s) did not land"
+        );
+        assert_eq!(
+            finished_status(&record(None)),
+            "FAILED: 3 entries did not land"
         );
     }
 }

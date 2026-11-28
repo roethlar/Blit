@@ -616,6 +616,12 @@ size.
   source has as a file or a directory, followed beneath the root held a name
   at a time; a link the run claimed as the source's own is data, and where
   it leads is not kept for it.
+- A move's account holds each link the session sent with a digest of its
+  path and target; the removal reads what the link holds in its held
+  directory (`readlinkat`) and takes it, as itself, only while it holds that
+  target. `TransferRecord.failed_by_kind` (23) is `FailedByKind {
+  directories, links }`, from the summary's exact failed-path set; absent
+  where that set was cut.
 - Spec version 21 carries the same to a daemon-to-daemon request.
 
 ### `TransferSummary` per-file failure report (contract v6)

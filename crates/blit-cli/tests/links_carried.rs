@@ -784,3 +784,91 @@ fn a_mirror_removes_each_link_the_source_lacks_as_itself() {
         assert_eq!(summary["files_failed"], 0, "{what}");
     }
 }
+
+/// AC-0's closing guard (D0, D11): a tree of files, directories and links
+/// moved whole on every route — every link at the destination holding the
+/// source's target byte for byte, nothing left at the source; and, where one
+/// link's delivery failed (a directory stands at its name), the whole source
+/// kept, its links and files as they were, and the move said so.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_tree_with_links_is_moved_whole_and_kept_whole_when_one_link_fails() {
+    for route in ROUTES {
+        let rig = Rig::new(route);
+        let (src, dst, src_arg, dst_arg) = rig.case("whole");
+        every_kind_of_link(&src);
+        let sent = links_below(&src);
+        let output = rig.run("move", &["--json"], &src_arg, &dst_arg);
+        let what = rig.said(&output);
+        assert_eq!(output.status.code(), Some(0), "{what}");
+        assert_eq!(links_below(&dst), sent, "{what}");
+        assert_eq!(fs::read(dst.join("sub/b.txt")).unwrap(), b"b", "{what}");
+        assert!(dst.join("empty").is_dir(), "{what}");
+        let left: Vec<_> = fs::read_dir(&src)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default();
+        assert!(
+            left.is_empty(),
+            "nothing left at the source: {left:?}\n{what}"
+        );
+
+        let (src, dst, src_arg, dst_arg) = rig.case("kept");
+        every_kind_of_link(&src);
+        let before = links_below(&src);
+        fs::create_dir_all(dst.join("to-file")).unwrap();
+        let output = rig.run("move", &["--json"], &src_arg, &dst_arg);
+        let what = rig.said(&output);
+        assert_ne!(output.status.code(), Some(0), "{what}");
+        assert_eq!(links_below(&src), before, "the source's links kept: {what}");
+        assert_eq!(fs::read(src.join("sub/b.txt")).unwrap(), b"b", "{what}");
+        assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"a", "{what}");
+        assert!(dst.join("to-file").is_dir(), "{what}: never replaced");
+        let summary = rig.json(&output);
+        assert_eq!(summary["files_failed"], 1, "{what}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            said.contains("1 link did not land at the destination"),
+            "the move says what did not land by its kind: {what}"
+        );
+        // Item 12: and the daemon's record of it, in `blit jobs` — the
+        // destination's, or a pull's source's.
+        let daemon = match route {
+            Route::Local => None,
+            Route::Pull => Some(&rig.src_arg),
+            Route::Push | Route::DaemonToDaemon => Some(&rig.dst_arg),
+        };
+        if let Some(arg) = daemon {
+            let host = arg.trim_end_matches(":/test/").to_string();
+            let listed = rig.blit(&["jobs", "list", &host]);
+            let listed = String::from_utf8_lossy(&listed.stdout).to_string();
+            assert!(
+                listed.contains("FAILED: 1 link did not land"),
+                "the daemon's record says it by its kind: {listed}"
+            );
+        }
+    }
+}
+
+/// AC-9 (D11): `blit check` says trees that hold the same links are the
+/// same — every kind of link, never followed — and reports a link whose
+/// target differs, by its name.
+#[cfg(target_os = "linux")]
+#[test]
+fn check_says_the_same_links_are_the_same_and_names_one_that_differs() {
+    let rig = Rig::new(Route::Local);
+    let (src, dst, src_arg, dst_arg) = rig.case("check");
+    every_kind_of_link(&src);
+    let copied = rig.run("copy", &[], &src_arg, &dst_arg);
+    assert_eq!(copied.status.code(), Some(0), "{}", rig.said(&copied));
+    let same = rig.blit(&["check", &src_arg, &dst_arg]);
+    assert_eq!(same.status.code(), Some(0), "{}", rig.said(&same));
+    fs::remove_file(dst.join("dangling")).unwrap();
+    symlink("somewhere/else", dst.join("dangling")).unwrap();
+    let differ = rig.blit(&["check", &src_arg, &dst_arg]);
+    let what = rig.said(&differ);
+    assert_ne!(differ.status.code(), Some(0), "{what}");
+    assert!(
+        what.contains("dangling") && what.contains("link target differs"),
+        "the link is named, and why: {what}"
+    );
+}

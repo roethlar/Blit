@@ -802,6 +802,18 @@ with exit status 2.
   and keeps every link and directory on the way to what it wrote or accepted
   through a destination link (`report -> middle -> backing`; an empty
   `album/` accepted through `album -> storage`).
+- `move` takes each link it carried, as itself, only while it holds the
+  target that was sent: a tree of files, directories and links now moves
+  whole, exit status 0, where its links were left and named, exit status 1.
+  One link whose delivery failed keeps the whole source, as any failed entry
+  does.
+- `check` compares links by the target each holds — it passed them over, and
+  two trees differing only in links were reported the same: a link whose
+  target differs is `link target differs`, and one only one side has is
+  missing on the other.
+- What did not land is said by its kind in a move's refusal and in a
+  daemon's row of `blit jobs` (`FAILED: 1 file(s), 1 directory and 1 link
+  did not land`).
 - **Both ends must be this build or later.** The wire contract is 41 and
   the daemon-to-daemon request is version 21: an older or newer peer is
   refused before anything changes.

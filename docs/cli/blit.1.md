@@ -153,9 +153,12 @@ whose contents are already there. It removes anything from the source only when 
 file landed; otherwise it keeps the whole source and fails. It then removes
 what it carried and nothing else: each file while it is still the file
 that was read, and each directory it carried — the empty ones too — once
-it is empty, by a removal of itself alone. A symbolic link and a special
-file are not carried: each stays where it was, is named, and makes the
-exit status 1, and so does the directory that holds one; so does a file
+it is empty, by a removal of itself alone; and each symbolic link it
+carried, as the link itself, while it still holds the target that was
+sent. A special file (a FIFO, a socket, a device) is not carried — nor,
+from a Windows source, a link: each stays where it was, is named, and
+makes the exit status 1, and so does the directory that holds one; so
+does a file, link
 or directory that changed or
 arrived after the source was read, and a source that was itself replaced
 by something else. Whatever became of its source, a move first prints the
@@ -180,7 +183,10 @@ Nothing is changed and nothing is sent. It compares regular files, and
 directories by their presence — the empty ones too: a directory a copy
 would carry that the destination lacks is missing on the destination, and
 one the destination has where the source has nothing is missing on the
-source. Symbolic links and special files are passed over, so two trees
+source. Symbolic links are compared by the target each holds, never
+followed: a link whose target differs is a difference (`link target
+differs`), and one only one side has is missing on the other. Special
+files are passed over, so two trees
 that differ only in those are reported the same. A file at a path
 where the other side has a directory is reported as a difference, `type
 mismatch`, whichever side has which and with `--one-way` too; what the
@@ -898,8 +904,9 @@ Between two local paths, to a daemon and from one:
   replaced and put back before the walk could read it is a directory that
   could not be read. `check` walks its two trees so. (On Windows the
   source is still walked by its path.)
-- `move` leaves at its source what it did not carry — symbolic links and
-  special files, and the directories that hold one — names each, and
+- `move` leaves at its source what it did not carry — special files (and,
+  from a Windows source, links), and the directories that hold one, and a
+  link that holds another target than the one that was sent — names each, and
   exits 1, as before; its summary of what it copied says what was not
   carried, as `copy`'s does. An empty directory is carried, and moves.
 - Two source names that are one file at the destination — `A` and `a` on a
