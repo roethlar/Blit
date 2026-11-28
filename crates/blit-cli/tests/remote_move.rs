@@ -518,9 +518,11 @@ fn a_move_through_a_link_typed_as_a_directory_is_refused_before_copying() {
 /// link stays where it was, the command says so, and it does not end
 /// well. To this machine and between two daemons.
 ///
-/// cr-r46-1: and an empty directory, `sub/empty`, which nothing was
-/// carried into, stays with `sub` above it and is named: it went once
-/// nothing was in it, at neither end. A source of files alone goes whole.
+/// cr-r46-1 left an empty directory, `sub/empty`, which nothing was
+/// carried into, with `sub` above it, named: it went once nothing was in
+/// it, at neither end. TREE_FIDELITY D11 (slice 3): the move carries it, and
+/// it is at the destination and gone from the source. A source of files
+/// alone goes whole.
 #[cfg(unix)]
 #[test]
 fn a_move_removes_what_it_sent_and_leaves_what_it_did_not() {
@@ -568,13 +570,10 @@ fn a_move_removes_what_it_sent_and_leaves_what_it_did_not() {
             "no transfer carried it\n{what}"
         );
         assert!(
-            incoming.join("sub/empty").is_dir() && !lands.join("sub/empty").exists(),
-            "a directory nothing was carried into stays\n{what}"
+            !incoming.join("sub").exists() && lands.join("sub/empty").is_dir(),
+            "the empty directory it carried is at the destination, and gone\n{what}"
         );
-        assert!(
-            said.contains(&format!("empty': {NOT_CARRIED}")),
-            "and is named\n{what}"
-        );
+        assert!(!said.contains(NOT_CARRIED), "{what}");
         fs::remove_dir_all(&incoming).expect("for the next");
     }
 
@@ -815,20 +814,23 @@ fn a_move_from_a_read_only_module_is_refused_before_copying() {
     );
 }
 
-/// cr-r46-1: what a move says of a directory it leaves because nothing
-/// was carried into it (`blit_core::moved::NOT_CARRIED_DIRECTORY_STAYS`).
-const NOT_CARRIED: &str =
-    "it is a directory nothing was carried into, and a move carries no directory by itself";
+/// cr-r46-1, TREE_FIDELITY D11: what a move says of a directory it leaves
+/// because it did not carry it (`blit_core::moved::NOT_CARRIED_DIRECTORY_STAYS`).
+const NOT_CARRIED: &str = "it is a directory the move did not carry";
+
+/// What a move says of a link it leaves (`blit_core::moved::A_LINK_STAYS`).
+const LINK_STAYS: &str = "it is a symbolic link, which a move does not carry";
 
 /// cr-r46-1, on every route with a daemon in it: from a daemon to this
 /// machine, between two daemons, and from this machine to a daemon. The
 /// reviewer's tree — a file and an empty directory, `old/empty/` — with a
-/// file three directories down and an empty sibling beside it: what was
-/// carried, and every directory on the way down to it, goes; each empty
-/// directory stays where it was, is named, and the move does not end well.
-/// It went: the file landed, `old/empty/` was at neither end, exit 0.
+/// file three directories down and an empty sibling beside it. It went:
+/// the file landed, `old/empty/` was at neither end, exit 0; cr-r46-1 left
+/// each empty directory, named, exit 1. TREE_FIDELITY D11 (slice 3): every
+/// directory is carried, the empty ones too — each is at the destination,
+/// and gone from the source — and the move ends well.
 #[test]
-fn a_move_leaves_a_directory_nothing_was_carried_into_on_every_route() {
+fn a_move_carries_and_removes_every_directory_on_every_route() {
     let ctx = TestContext::builder().delegation(true).build();
     let host = format!("127.0.0.1:{}:/test", ctx.daemon_port);
     let tree = |at: &std::path::Path| {
@@ -876,20 +878,12 @@ fn a_move_leaves_a_directory_nothing_was_carried_into_on_every_route() {
             "deep",
             "{what}"
         );
-        assert_eq!(code, Some(1), "the move is not complete\n{what}");
-        assert!(
-            !source.join("f.txt").exists() && !source.join("deep/a/b").exists(),
-            "what was carried went, and the directories on the way to it\n{what}"
-        );
-        for stays in ["empty", "deep/a/side"] {
-            assert!(source.join(stays).is_dir(), "{stays} stays\n{what}");
-            let name = stays.rsplit('/').next().unwrap();
-            assert!(
-                said.contains(&format!("{name}': {NOT_CARRIED}")),
-                "{stays} is named\n{what}"
-            );
+        assert_eq!(code, Some(0), "the move is complete\n{what}");
+        for carried in ["empty", "deep/a/side"] {
+            assert!(lands.join(carried).is_dir(), "{carried} is carried\n{what}");
         }
-        fs::remove_dir_all(&source).expect("for the next");
+        assert!(!source.exists(), "the source went whole\n{what}");
+        assert!(!said.contains(NOT_CARRIED), "{what}");
     }
 }
 
@@ -945,9 +939,15 @@ fn a_move_that_leaves_an_entry_reports_what_it_moved_on_every_route() {
             ),
         ];
         for (route, source, from, to, lands, kinds_known) in routes {
-            fs::create_dir_all(source.join("emptyd")).expect("tree");
+            // TREE_FIDELITY D11 (slice 3): an empty directory is carried now,
+            // and goes; what a move leaves is a link, which no transfer
+            // carries yet. Where no link can be made, there is nothing to
+            // leave.
             fs::create_dir_all(source.join("full")).expect("tree");
             fs::write(source.join("full/f.txt"), "f").expect("file");
+            if !symlink("full", &source.join("linkd"), true) {
+                continue;
+            }
             let mut args = vec!["move", "-y"];
             if json {
                 args.push("--json");
@@ -975,11 +975,11 @@ fn a_move_that_leaves_an_entry_reports_what_it_moved_on_every_route() {
                 "what it carried went\n{what}"
             );
             assert!(
-                source.join("emptyd").is_dir(),
-                "the empty one stays\n{what}"
+                fs::symlink_metadata(source.join("linkd")).is_ok_and(|at| at.is_symlink()),
+                "the link stays\n{what}"
             );
             assert!(
-                stderr.contains(&format!("emptyd': {NOT_CARRIED}")),
+                stderr.contains(&format!("linkd': {LINK_STAYS}")),
                 "what stayed is named, after the summary\n{what}"
             );
             if json {
@@ -994,12 +994,12 @@ fn a_move_that_leaves_an_entry_reports_what_it_moved_on_every_route() {
                 assert!(
                     left[0]["path"]
                         .as_str()
-                        .is_some_and(|path| path.ends_with("emptyd")),
+                        .is_some_and(|path| path.ends_with("linkd")),
                     "{what}"
                 );
-                assert_eq!(left[0]["reason"], NOT_CARRIED, "{what}");
+                assert_eq!(left[0]["reason"], LINK_STAYS, "{what}");
                 let kind = if kinds_known {
-                    serde_json::json!("not_carried")
+                    serde_json::json!("link")
                 } else {
                     serde_json::Value::Null
                 };
@@ -1023,8 +1023,9 @@ fn a_move_that_leaves_an_entry_reports_what_it_moved_on_every_route() {
 /// directory holding only a link — went whole, every link with it, and
 /// the move exited 0. It now removes what its sessions sent; every link
 /// stays where it was, holding what it held, the command names each in
-/// the same words, and it does not end well. cr-r46-1: and the empty
-/// directory, which nothing was carried into, stays and is named.
+/// the same words, and it does not end well. cr-r46-1 left the empty
+/// directory, which nothing was carried into, named; TREE_FIDELITY D11
+/// (slice 3) carries it, and it goes.
 ///
 /// Ungated: where no link can be made (Windows without the privilege)
 /// the tree is a file and directories alone.
@@ -1045,17 +1046,13 @@ fn a_move_to_a_daemon_removes_what_it_sent_and_leaves_what_it_did_not() {
     );
     assert!(!src.join("a.txt").exists(), "what was sent is gone\n{what}");
     assert_eq!(code, Some(1), "the move is not complete\n{what}");
+    // TREE_FIDELITY D11 (slice 3): the empty directory is carried, and
+    // gone from the source with `sub`, which held nothing else.
     assert!(
-        src.join("sub/empty").is_dir() && !lands.join("sub/empty").exists(),
-        "a directory nothing was carried into stays\n{what}"
+        !src.join("sub").exists() && lands.join("sub/empty").is_dir(),
+        "the empty directory it carried is at the destination, and gone\n{what}"
     );
-    assert!(
-        said.contains(&format!(
-            "cannot remove '{}': {NOT_CARRIED}",
-            entry_below(&typed, "sub/empty").display()
-        )),
-        "and is named\n{what}"
-    );
+    assert!(!said.contains(NOT_CARRIED), "{what}");
     for (name, target) in &links {
         assert!(
             said.contains(&format!(

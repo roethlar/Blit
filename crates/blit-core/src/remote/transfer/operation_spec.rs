@@ -171,7 +171,23 @@ use crate::generated::{
 ///     would refuse the second of them and name each entry by its text
 ///     alone; the request names the version it expects, and each refuses
 ///     the other's number.
-pub const SUPPORTED_SPEC_VERSION: u32 = 18;
+///   - 19: directories are carried (TREE_FIDELITY slice 3): on the
+///     daemon-to-daemon route too, an entry says what it is, and the source's
+///     directories — the empty ones, and its root — are on its manifest; the
+///     destination makes each, counts them in its summary
+///     (`DelegatedPullSummary.directories_made`, `source_empty`) and says
+///     which failed paths are a directory's (`failed_paths_directory`); and
+///     a mirror keeps every directory the source carries, removing one the
+///     source has but does not carry — the filter left nothing of it — when
+///     nothing in it is kept. A version-18 daemon would take a directory's
+///     entry for a file of no bytes, and a mirror of it would remove the
+///     empty directories both sides have; the request names the version it
+///     expects, and each refuses the other's number. The same raise carries
+///     what the spec gained with it, which no version-18 daemon reads: a
+///     retry's directories, `FilterSpec.files_from_directories` and
+///     `files_from_directories_raw` — the failed entries it asks for again
+///     as the directories they are, where a list's other names carry none.
+pub const SUPPORTED_SPEC_VERSION: u32 = 19;
 
 /// Normalized, internal-friendly view of a transfer operation. Folds
 /// proto-`Unspecified` into concrete defaults, converts `FilterSpec`
@@ -385,6 +401,22 @@ pub(crate) fn filter_from_spec(spec: ProtoFilterSpec) -> Result<FileFilter> {
             unread.retain(|path| !path.as_os_str().is_empty());
             listed.extend(unread.iter().cloned());
             filter.files_from_unread = unread;
+            // TREE_FIDELITY D7 (slice 3): and the directories' entries it
+            // asks for again, read the same way.
+            let mut directories = std::collections::HashSet::new();
+            for name in &spec.files_from_directories {
+                if let Some(path) = listed_name(name, cfg!(windows))? {
+                    directories.insert(path);
+                }
+            }
+            directories.extend(raw_listed(
+                &spec.files_from_directories_raw,
+                crate::raw_name::destination_can_store_raw_names(),
+            ));
+            directories.retain(|path| !path.as_os_str().is_empty());
+            listed.extend(directories.iter().cloned());
+            filter.files_from_directories =
+                (!directories.is_empty()).then(|| Box::new(directories));
         }
         filter.files_from = Some(listed);
         // cr-ecm12-1: what kind of list it is travels with it.
@@ -412,6 +444,8 @@ pub fn spec_holds_a_list(spec: &ProtoFilterSpec) -> bool {
         || !spec.files_from_unnamed.is_empty()
         || !spec.files_from_unread.is_empty()
         || !spec.files_from_unread_raw.is_empty()
+        || !spec.files_from_directories.is_empty()
+        || !spec.files_from_directories_raw.is_empty()
 }
 
 /// mirror-list-deletes-unlisted: a mirror (`mirror`) asked for with a list
@@ -1044,6 +1078,8 @@ mod tests {
             files_from_unread: Vec::new(),
             files_from_unread_raw: Vec::new(),
             retry_places: Vec::new(),
+            files_from_directories: Vec::new(),
+            files_from_directories_raw: Vec::new(),
         });
         let err = NormalizedTransferOperation::from_spec(spec).unwrap_err();
         let msg = format!("{err:#}");
@@ -1074,6 +1110,8 @@ mod tests {
             files_from_unread: Vec::new(),
             files_from_unread_raw: Vec::new(),
             retry_places: Vec::new(),
+            files_from_directories: Vec::new(),
+            files_from_directories_raw: Vec::new(),
         });
         let err = NormalizedTransferOperation::from_spec(spec).unwrap_err();
         let msg = format!("{err:#}");
@@ -1391,6 +1429,32 @@ mod tests {
         }
     }
 
+    /// TREE_FIDELITY D1 (slice 3): directories are carried since version 19
+    /// on the daemon-to-daemon route too. A daemon of version 18, which
+    /// would take a directory's entry for a file of no bytes, is not asked by
+    /// this build, and does not answer it; nor does one of a later version
+    /// (one that carries links): each refuses the other's number, naming
+    /// both.
+    #[test]
+    fn a_daemon_that_does_not_carry_directories_as_this_one_does_is_not_asked() {
+        let version = std::hint::black_box(SUPPORTED_SPEC_VERSION);
+        assert!(
+            version >= 19,
+            "directories are carried since version 19, not {version}"
+        );
+        for other in [18, version + 1] {
+            let mut spec = empty_spec();
+            spec.spec_version = other;
+            let error = NormalizedTransferOperation::from_spec(spec).unwrap_err();
+            let said = error.to_string();
+            assert!(
+                said.contains(&format!("spec_version {other}"))
+                    && said.contains(&format!("expected {version}")),
+                "{said}"
+            );
+        }
+    }
+
     /// manifest-key-display-text: an entry is known by its exact name since
     /// version 18 — two names that show as one text are two entries. A
     /// daemon of version 17, which would refuse the second of them and name
@@ -1569,6 +1633,8 @@ mod tests {
             files_from_unread: Vec::new(),
             files_from_unread_raw: Vec::new(),
             retry_places: Vec::new(),
+            files_from_directories: Vec::new(),
+            files_from_directories_raw: Vec::new(),
         });
         let normalized = NormalizedTransferOperation::from_spec(spec).unwrap();
         let filter = normalized.filter.expect("filter should pass through");

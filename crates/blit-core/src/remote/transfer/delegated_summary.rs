@@ -73,12 +73,18 @@ pub fn delegated_summary_from_session(
         failed_paths_raw: summary.failed_paths_raw.clone(),
         // cr-r49-1: and which of them the source's scan could not read.
         failed_paths_unread: summary.failed_paths_unread.clone(),
+        // TREE_FIDELITY D7 (slice 3): and which of them are a directory's.
+        failed_paths_directory: summary.failed_paths_directory.clone(),
         // TRANSFER_RULINGS T2: every clash, as the destination carried it.
         clashes: summary.clashes.clone(),
         clashes_truncated: summary.clashes_truncated,
         // TRANSFER_RULINGS T2 (a later retry): and what stood at each failed
         // entry's place, as the destination looked.
         failed_paths_place: summary.failed_paths_place.clone(),
+        // TREE_FIDELITY D9, D3 (slice 3): the directories the destination
+        // made, and whether the source named nothing but its root.
+        directories_made: summary.directories_made,
+        source_empty: summary.source_empty,
     }
 }
 
@@ -132,6 +138,9 @@ mod tests {
             clashes: Vec::new(),
             clashes_truncated: false,
             failed_paths_place: Vec::new(),
+            directories_made: 0,
+            source_empty: false,
+            failed_paths_directory: Vec::new(),
         }
     }
 
@@ -233,7 +242,8 @@ mod tests {
     /// tonic's 4 MiB decode limit, and one that does not decode ends the
     /// whole run at its last message. So with EVERY list that grows with a
     /// run at its ceiling at once — the report, the failed paths with their
-    /// raw twins and unread marks, both left-in-place lists, the removed
+    /// raw twins, unread marks and (TREE_FIDELITY D7) directory marks, both
+    /// left-in-place lists, the removed
     /// list, the clashes and the places — each entry as large as its own
     /// bound allows, built by the producers the session builds them with,
     /// both the session's frame and the delegated re-encode's must leave at
@@ -280,6 +290,16 @@ mod tests {
             let raw = raw_name("u", at);
             contained.record_scan_failure(text_of(&raw), Some(raw), reason.clone(), true);
         }
+        // TREE_FIDELITY D7 (slice 3): directories' entries the destination
+        // could not make, early in the list too: every path then carries
+        // their mark as well.
+        for at in 0..8 {
+            let raw = raw_name("d", at);
+            contained.record_directory_failure(
+                EntryName::owned(text_of(&raw), Some(raw)),
+                reason.clone(),
+            );
+        }
         // Failed paths, each with its raw twin, more than the list holds.
         for at in 0..400 {
             let raw = raw_name("f", at);
@@ -313,6 +333,8 @@ mod tests {
         let (failed_paths, failed_paths_raw, failed_paths_truncated) =
             contained.wire_failed_identities();
         let failed_paths_unread = contained.wire_failed_unread(&failed_paths, &failed_paths_raw);
+        let failed_paths_directory =
+            contained.wire_failed_directories(&failed_paths, &failed_paths_raw);
         let failures = contained.wire_failures_linked(&failed_paths, &failed_paths_raw);
         let (left_in_place, left_in_place_raw, left_in_place_truncated) =
             contained.wire_left_account(&failures);
@@ -352,12 +374,19 @@ mod tests {
             clashes_truncated,
             failed_paths_place,
             removed_incomplete_raw,
+            directories_made: u64::MAX,
+            source_empty: true,
+            failed_paths_directory,
         };
         // Each list really is at its ceiling: cut by its own bound.
         assert!(summary.failed_paths_truncated, "the failed paths are cut");
         assert_eq!(summary.failed_paths_raw.len(), summary.failed_paths.len());
         assert_eq!(
             summary.failed_paths_unread.len(),
+            summary.failed_paths.len()
+        );
+        assert_eq!(
+            summary.failed_paths_directory.len(),
             summary.failed_paths.len()
         );
         assert!(
@@ -381,7 +410,7 @@ mod tests {
         );
 
         let frame = TransferFrame {
-            frame: Some(transfer_frame::Frame::Summary(summary.clone())),
+            frame: Some(transfer_frame::Frame::Summary(Box::new(summary.clone()))),
         };
         // The delegated re-encode, with the longest diagnostic it says.
         let delegated = delegated_summary_from_session(
@@ -396,8 +425,8 @@ mod tests {
         let (frame_len, progress_len) = (frame.encoded_len(), progress.encoded_len());
         let part = |each: TransferSummary| each.encoded_len();
         eprintln!(
-            "worst-case lists: failures {}, failed paths {} + raw {} + unread {}, left in place \
-             {} + raw {}, removed (with raw) {}, clashes {}, places {}",
+            "worst-case lists: failures {}, failed paths {} + raw {} + unread {} + directory {}, \
+             left in place {} + raw {}, removed (with raw) {}, clashes {}, places {}",
             part(TransferSummary {
                 failures: summary.failures.clone(),
                 ..TransferSummary::default()
@@ -412,6 +441,10 @@ mod tests {
             }),
             part(TransferSummary {
                 failed_paths_unread: summary.failed_paths_unread.clone(),
+                ..TransferSummary::default()
+            }),
+            part(TransferSummary {
+                failed_paths_directory: summary.failed_paths_directory.clone(),
                 ..TransferSummary::default()
             }),
             part(TransferSummary {

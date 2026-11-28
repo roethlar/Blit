@@ -67,10 +67,10 @@ struct Inner {
 /// cancelled-record-zero-counts: what a run that ended before its end had
 /// done, for its record and its last words: known — from the destination
 /// that said it, or from this end's own events where this end wrote — or
-/// not.
+/// not. (Boxed: an account is large beside the word that none is known.)
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SoFar {
-    Known(RunTotals),
+    Known(Box<RunTotals>),
     NotKnown,
 }
 
@@ -585,13 +585,13 @@ impl CommandRun {
             .err()
             .and_then(blit_core::transfers::failures::account_so_far)
         {
-            return SoFar::Known(RunTotals {
+            return SoFar::Known(Box::new(RunTotals {
                 files_copied: said.files_copied,
                 files_deleted: said.entries_deleted,
                 files_failed: said.files_failed,
                 bytes_copied: said.bytes_copied,
                 ..RunTotals::default()
-            });
+            }));
         }
         let sends = self.inner.sends.load(Ordering::Relaxed);
         let writes_here = self.inner.writes_here.load(Ordering::Relaxed);
@@ -599,16 +599,16 @@ impl CommandRun {
             return SoFar::NotKnown;
         };
         if writes_here && !sends {
-            return SoFar::Known(RunTotals {
+            return SoFar::Known(Box::new(RunTotals {
                 files_copied: tally.files_copied,
                 files_deleted: tally.files_deleted,
                 files_failed: tally.files_failed(),
                 bytes_copied: tally.bytes_copied,
                 ..RunTotals::default()
-            });
+            }));
         }
         if sends && !writes_here && !tally.sent_any {
-            return SoFar::Known(RunTotals::default());
+            return SoFar::Known(Box::default());
         }
         SoFar::NotKnown
     }
@@ -629,7 +629,7 @@ impl CommandRun {
         let mut totals = lock(&self.inner.totals).take();
         let counts_not_known = matches!(so_far, Some(SoFar::NotKnown));
         if let Some(SoFar::Known(so_far)) = so_far {
-            totals.get_or_insert(so_far);
+            totals.get_or_insert(*so_far);
         }
         // Review cr-jl2-1: a run that wrote nothing copied nothing.
         if let Some(said) = self.inner.disposition.nothing_written() {
@@ -819,6 +819,9 @@ fn finish_record(
                 // TRANSFER_RULINGS T2 (a later retry): and what stood at its
                 // place as the run ended, for its retry to obey.
                 place: file.place.as_ref().map(blit_core::job_log::PlaceAtEnd::of),
+                // TREE_FIDELITY D7 (slice 3): and whether it is a directory's
+                // entry, for its retry to ask for the directory it is.
+                directory: file.directory,
                 path: file.path,
                 reason: file.reason.unwrap_or_default(),
             })
@@ -1015,6 +1018,7 @@ fn option_words(args: &TransferArgs) -> Vec<String> {
 pub fn totals_from_local(summary: &blit_core::transfer_session::LocalMirrorSummary) -> RunTotals {
     RunTotals {
         files_copied: summary.copied_files as u64,
+        directories_made: summary.directories_made,
         files_deleted: (summary.deleted_files + summary.deleted_dirs) as u64,
         files_failed: summary.files_failed,
         bytes_copied: summary.total_bytes,
@@ -1031,6 +1035,7 @@ pub fn totals_from_local(summary: &blit_core::transfer_session::LocalMirrorSumma
         left_in_place_truncated: summary.left_in_place_truncated,
         left_in_place_raw: summary.left_in_place_raw.clone(),
         failed_paths_place: summary.failed_paths_place.clone(),
+        failed_paths_directory: summary.failed_paths_directory.clone(),
     }
 }
 
@@ -1080,6 +1085,7 @@ pub fn local_details(summary: &blit_core::transfer_session::LocalMirrorSummary) 
 pub fn totals_from_delegated(summary: &blit_core::generated::DelegatedPullSummary) -> RunTotals {
     RunTotals {
         files_copied: summary.files_transferred,
+        directories_made: summary.directories_made,
         files_deleted: summary.entries_deleted,
         files_failed: summary.files_failed,
         bytes_copied: summary.bytes_transferred,
@@ -1098,6 +1104,7 @@ pub fn totals_from_delegated(summary: &blit_core::generated::DelegatedPullSummar
         left_in_place_truncated: summary.left_in_place_truncated,
         left_in_place_raw: summary.left_in_place_raw.clone(),
         failed_paths_place: summary.failed_paths_place.clone(),
+        failed_paths_directory: summary.failed_paths_directory.clone(),
     }
 }
 
@@ -1147,6 +1154,7 @@ mod tests {
                 left_unknown: false,
                 unread: false,
                 same_file_as: None,
+                entry_kind: Default::default(),
             }],
             ..RunTotals::default()
         };
@@ -1211,6 +1219,7 @@ mod tests {
                     left_unknown: false,
                     unread: false,
                     same_file_as: None,
+                    entry_kind: Default::default(),
                 },
                 blit_core::remote::transfer::sink::FileFailure {
                     relative_path: shown.clone(),
@@ -1221,6 +1230,7 @@ mod tests {
                     left_unknown: false,
                     unread: false,
                     same_file_as: None,
+                    entry_kind: Default::default(),
                 },
             ],
             // Review cr-jl4-1: which failures left their own copy is kept.
@@ -1259,18 +1269,21 @@ mod tests {
                     reason: "denied".into(),
                     raw: Some("bad\\xff.txt".into()),
                     place: None,
+                    directory: false,
                 },
                 Failure {
                     path: shown,
                     reason: "duplicate".into(),
                     raw: Some(blit_core::raw_name::escape_raw(b"bad\xfe.txt")),
                     place: None,
+                    directory: false,
                 },
                 Failure {
                     path: "plain.txt".into(),
                     reason: String::new(),
                     raw: None,
                     place: None,
+                    directory: false,
                 },
             ]
         );

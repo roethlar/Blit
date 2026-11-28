@@ -281,6 +281,11 @@ pub enum EventBody {
         /// never taken for `false`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         left_in_place: Option<bool>,
+        /// TREE_FIDELITY D7 (slice 3): the entry that failed is a
+        /// directory's — one the destination could not make — which a later
+        /// retry asks for as the directory it is. Written only when it is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        directory: bool,
     },
     /// TRANSFER_RULINGS T2 (a later retry): what stood at a failed file's
     /// place at the destination as the run ended — written as the log
@@ -462,6 +467,9 @@ impl RunTag {
 #[serde(default)]
 pub struct Summary {
     pub files_copied: u64,
+    /// TREE_FIDELITY D9 (slice 3): the directories the destination made. A
+    /// log from a blit before the field reads as zero.
+    pub directories_made: u64,
     pub files_deleted: u64,
     pub files_failed: u64,
     pub bytes_copied: u64,
@@ -2323,6 +2331,7 @@ mod tests {
             reason: "denied".into(),
             raw: None,
             left_in_place: Some(false),
+            directory: false,
         });
         writer.record(EventBody::Summary(Summary {
             files_failed: 1,
@@ -2389,6 +2398,7 @@ mod tests {
             reason: "denied".into(),
             raw: None,
             left_in_place: left,
+            directory: false,
         };
         let mut value = serde_json::to_value(said(Some(false))).unwrap();
         assert_eq!(value["left_in_place"], serde_json::Value::Bool(false));
@@ -2605,6 +2615,7 @@ mod tests {
                 reason: "denied".into(),
                 raw: None,
                 left_in_place: Some(false),
+                directory: false,
             },
             EventBody::FileDeleted {
                 path: "c".into(),
@@ -2624,6 +2635,7 @@ mod tests {
                 bytes_copied: 3,
                 elapsed_ms: 10,
                 all_events_logged: true,
+                directories_made: 0,
             }),
             EventBody::Phase {
                 name: "transfer".into(),
@@ -2696,6 +2708,7 @@ mod tests {
                 reason: "r".into(),
                 raw: None,
                 left_in_place: Some(false),
+                directory: false,
             },
         ))
         .unwrap();
@@ -3515,6 +3528,7 @@ mod tests {
                 reason: "denied".into(),
                 raw: Some("caf\\xe9".into()),
                 left_in_place: Some(false),
+                directory: false,
             }),
             "FAILED   caf\\xe9: denied"
         );
@@ -3524,6 +3538,7 @@ mod tests {
                 reason: "denied".into(),
                 raw: None,
                 left_in_place: Some(false),
+                directory: false,
             }),
             "FAILED   c: denied"
         );
@@ -3535,6 +3550,7 @@ mod tests {
                 bytes_copied: 2048,
                 elapsed_ms: 1500,
                 all_events_logged: true,
+                directories_made: 0,
             })),
             "summary  2 copied (2.00 KiB), 1 deleted, 0 failed, in 1.5s"
         );

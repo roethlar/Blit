@@ -1516,6 +1516,15 @@ fn outcome_lines(
         ),
     ];
 
+    // TREE_FIDELITY D9 (slice 3): the directories made, beside the files
+    // copied — the same count in a dry run, of those it would make.
+    if summary.directories_made > 0 {
+        lines.push(palette.paint(
+            Role::Count,
+            &format!("• Directories made: {}", summary.directories_made),
+        ));
+    }
+
     if summary.deleted_files > 0 || summary.deleted_dirs > 0 {
         // Orange, matching the row's deleting phase — the same work, named
         // the same colour whether it is happening or finished.
@@ -1660,6 +1669,7 @@ fn print_summary_json(
         "destination": dst.to_string_lossy(),
         "files_transferred": summary.copied_files,
         "files_examined": summary.scanned_files,
+        "directories_made": summary.directories_made,
         "total_bytes": summary.total_bytes,
         "deleted_files": summary.deleted_files,
         "deleted_dirs": summary.deleted_dirs,

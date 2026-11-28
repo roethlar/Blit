@@ -51,6 +51,12 @@ pub struct FilterInputs<'a> {
     /// other the exact path it is. Never set by a CLI flag.
     pub retry_unread: Option<&'a std::collections::HashSet<PathBuf>>,
     pub retry_unread_raw: Option<&'a std::collections::HashSet<Vec<u8>>>,
+    /// TREE_FIDELITY D7 (slice 3): the entries of `retry_only` (by text)
+    /// and `retry_only_raw` (by bytes) that are a directory's entry the run
+    /// could not make — asked for as the directory it is
+    /// (`FileFilter.files_from_directories`). Never set by a CLI flag.
+    pub retry_directories: Option<&'a std::collections::HashSet<PathBuf>>,
+    pub retry_directories_raw: Option<&'a std::collections::HashSet<Vec<u8>>>,
     /// cr-ecm12-2: the retry's paths are those at which this run left its
     /// own incomplete copy (`FileFilter.files_from_left`).
     pub retry_left: bool,
@@ -254,6 +260,34 @@ pub fn build(inputs: &FilterInputs<'_>) -> Result<FileFilter> {
                 .extend(unread.iter().cloned());
         }
         filter.files_from_unread = unread;
+        // TREE_FIDELITY D7 (slice 3): and which of them are a directory's
+        // entry that failed — each listed too.
+        let directories: std::collections::HashSet<PathBuf> = inputs
+            .retry_directories
+            .into_iter()
+            .flatten()
+            .cloned()
+            .chain(
+                inputs
+                    .retry_directories_raw
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|raw| {
+                        crate::raw_name::path_from_received_raw(
+                            raw,
+                            crate::raw_name::destination_can_store_raw_names(),
+                        )
+                    }),
+            )
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        if !directories.is_empty() {
+            filter
+                .files_from
+                .get_or_insert_with(Default::default)
+                .extend(directories.iter().cloned());
+        }
+        filter.files_from_directories = (!directories.is_empty()).then(|| Box::new(directories));
     }
     // R58-F12: validate glob patterns at filter-construction
     // time. The runtime build_globset silently drops invalid
@@ -376,6 +410,8 @@ pub fn build_spec(inputs: &FilterInputs<'_>) -> Result<crate::generated::FilterS
             || inputs.retry_only_raw.is_some(),
         files_from_unread: Vec::new(),
         files_from_unread_raw: Vec::new(),
+        files_from_directories: Vec::new(),
+        files_from_directories_raw: Vec::new(),
         retry_places: Vec::new(),
     };
     // cr-r49-1: which of a retry's entries its run's scan could not read,
@@ -403,6 +439,30 @@ pub fn build_spec(inputs: &FilterInputs<'_>) -> Result<crate::generated::FilterS
         unread_raw.sort();
         unread_raw.dedup();
         spec.files_from_unread_raw = unread_raw;
+        // TREE_FIDELITY D7 (slice 3): and which are a directory's entry
+        // that failed, named the same way.
+        let mut directories: Vec<String> = inputs
+            .retry_directories
+            .into_iter()
+            .flatten()
+            .filter(|path| {
+                !path.as_os_str().is_empty() && crate::raw_name::raw_relative_bytes(path).is_none()
+            })
+            .map(|path| crate::path_posix::relative_path_to_posix(path))
+            .collect();
+        directories.sort();
+        directories.dedup();
+        spec.files_from_directories = directories;
+        let mut directories_raw: Vec<Vec<u8>> = inputs
+            .retry_directories
+            .into_iter()
+            .flatten()
+            .filter_map(|path| crate::raw_name::raw_relative_bytes(path))
+            .chain(inputs.retry_directories_raw.into_iter().flatten().cloned())
+            .collect();
+        directories_raw.sort();
+        directories_raw.dedup();
+        spec.files_from_directories_raw = directories_raw;
     }
     if let Some(s) = inputs.min_size {
         spec.min_size = Some(parse_size(s).with_context(|| format!("--min-size {s}"))?);
@@ -2264,6 +2324,8 @@ mod tests {
             resolved: None,
             retry_unread: None,
             retry_unread_raw: None,
+            retry_directories: None,
+            retry_directories_raw: None,
         })
         .unwrap();
         let listed = filter.files_from.expect("a list");
@@ -2385,6 +2447,8 @@ mod tests {
             resolved: None,
             retry_unread: None,
             retry_unread_raw: None,
+            retry_directories: None,
+            retry_directories_raw: None,
         }
     }
 

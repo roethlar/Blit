@@ -152,10 +152,11 @@ whatever the destination holds; with `--checksum` it leaves out the files
 whose contents are already there. It removes anything from the source only when every
 file landed; otherwise it keeps the whole source and fails. It then removes
 what it carried and nothing else: each file while it is still the file
-that was read, and each directory a carried file was in. A symbolic link,
-a special file, and a directory that held no carried file — an empty one
-among them — are not carried: each stays where it was, is named, and
-makes the exit status 1; so does a file or directory that changed or
+that was read, and each directory it carried — the empty ones too — once
+it is empty, by a removal of itself alone. A symbolic link and a special
+file are not carried: each stays where it was, is named, and makes the
+exit status 1, and so does the directory that holds one; so does a file
+or directory that changed or
 arrived after the source was read, and a source that was itself replaced
 by something else. Whatever became of its source, a move first prints the
 summary of what it copied, as `copy` does — with `--json` the one document,
@@ -175,9 +176,12 @@ the directory it was copied into; a daemon path is not taken. A file given
 with a directory is compared with the file of its name in it — where `copy`
 puts it — with a `/` after the directory or none. A directory given with a
 file is refused.
-Nothing is changed and nothing is sent. It looks at regular files only:
-symbolic links, special files and empty directories are passed over, so two
-trees that differ only in those are reported the same. A file at a path
+Nothing is changed and nothing is sent. It compares regular files, and
+directories by their presence — the empty ones too: a directory a copy
+would carry that the destination lacks is missing on the destination, and
+one the destination has where the source has nothing is missing on the
+source. Symbolic links and special files are passed over, so two trees
+that differ only in those are reported the same. A file at a path
 where the other side has a directory is reported as a difference, `type
 mismatch`, whichever side has which and with `--one-way` too; what the
 directory holds is reported missing on the other side, file by file.
@@ -535,7 +539,9 @@ the sizes and the ages are not applied. Otherwise a file is taken when it
 fits an `--include` (if any is given), fits no `--exclude`, and its size
 and age are within the limits. A directory an `--exclude` names is not
 read at all. `--include`, sizes and ages apply to files; every directory
-not excluded is walked.
+not excluded is walked. A directory is carried when something carried lies
+beneath it, or when it is empty and no `--exclude` names it; one the
+filter leaves nothing of is not made.
 
 ### Patterns
 A pattern is a glob. It is matched against an entry's name and against its
@@ -653,9 +659,10 @@ or changed, under either scope, with or without `-y`; so is a saved job
 that holds a `mirror` and a list. Use `copy --files-from` to copy the
 listed files.
 
-A destination directory the source does not have is deleted with
-everything in it, unless something in it is kept. Empty destination
-directories the source does not have are deleted.
+A destination directory is kept where the source carries a directory at
+its path: an empty one both sides have stays. One the source does not
+carry — it has nothing there, or a directory the filter leaves nothing
+of — is deleted with everything in it, unless something in it is kept.
 
 `mirror` deletes nothing when the source could not be read completely (a
 directory it was refused): it copies what it could read, names what it
@@ -771,9 +778,18 @@ Between two local paths, to a daemon and from one:
 - A regular file arrives with its contents, its modification time and its
   permission bits. Between two local paths the time is exact; through a
   daemon it is kept to whole seconds.
-- Directories are made as files need them. A directory's own permissions
-  and times are not carried.
-- An empty directory is not carried.
+- Every directory is carried, the empty ones too — under a filter, those
+  it selects (FILTERS). A directory's own permissions and times are not
+  carried. The summary says how many were made beside the files copied
+  (`Directories made: N`; `directories_made` with `--json`), a dry run how
+  many it would make, and `blit jobs` shows it for a run that made any. A
+  source that is an empty directory makes its destination, and the
+  summary says the source is empty.
+- A directory where the destination has a file, or a file where it has a
+  directory, is not replaced: that entry fails, is named, and the exit
+  status is 2 — under `copy` and `mirror` alike, with `--ignore-existing`
+  too; what stands there is not deleted. A retry makes a directory that
+  failed once nothing stands in its way.
 - A symbolic link is not carried: neither the link nor what it points to,
   for a link to a file or to a directory. Nothing is said about it.
 - A file is read from where the source was found to hold it. A file, or a
@@ -789,9 +805,9 @@ Between two local paths, to a daemon and from one:
   replaced and put back before the walk could read it is a directory that
   could not be read. `check` walks its two trees so. (On Windows the
   source is still walked by its path.)
-- `move` leaves at its source what it did not carry — symbolic links,
-  special files, and directories that held no file it carried, an empty
-  directory among them — names each, and exits 1.
+- `move` leaves at its source what it did not carry — symbolic links and
+  special files, and the directories that hold one — names each, and
+  exits 1. An empty directory is carried, and moves.
 - Two source names that are one file at the destination — `A` and `a` on a
   disk that ignores case, or two names that are hard links to one file
   there — are written once: one is copied, the other is not, and is

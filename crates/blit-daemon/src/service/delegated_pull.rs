@@ -569,6 +569,7 @@ async fn run_delegated_pull<R: HostResolver + ?Sized>(
                 outcome.summary.in_stream_carrier_used,
             );
             progress_for_finish.note_files_failed(outcome.summary.files_failed);
+            progress_for_finish.note_directories_made(outcome.summary.directories_made);
             log_for_finish.note_summary(&outcome.summary);
             if let Some(streams) = outcome.data_plane_streams {
                 log_for_finish.note(format!("data-plane streams: {streams}"));
@@ -954,6 +955,8 @@ mod tests {
             files_from_unread: Vec::new(),
             files_from_unread_raw: Vec::new(),
             retry_places: Vec::new(),
+            files_from_directories: Vec::new(),
+            files_from_directories_raw: Vec::new(),
         });
         // We deliberately do not depend on a specific message here —
         // the contract is "from_spec rejects malformed globs", and

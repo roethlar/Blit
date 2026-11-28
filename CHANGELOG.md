@@ -21,7 +21,7 @@ cr-ssc2-2): `PreparedPayload::TarShard` gained `skipped` and
 `files_from_unnamed`; `client::connect_with_timeout` and
 `connect_transfer_client` return a `BlitClient<client::BlitChannel>`
 (the channel behind `client::BoundedResponses`). The wire
-protocol is contract 29: a peer on any other contract version (every 0.1.x
+protocol is contract 39: a peer on any other contract version (every 0.1.x
 release) is refused at session open, by design; two 1.0.0 builds from any
 channel talk to each other.
 
@@ -669,6 +669,40 @@ holding one entry.
   they were asked for, and the `Failure`s. `blit_core::listing` is the
   listing itself. `list_remote`, `list_local` and `DirEntry`, which the
   browse layer uses, keep their shape.
+
+### Directories are carried, the empty ones too
+
+A transfer made a directory only as the parent of a file: an empty
+directory did not arrive, `mirror` deleted one both sides had, and `check`
+called two trees that differed in them the same.
+
+- Every directory a run selects is carried, on every route: one with
+  something carried beneath it, and one that is empty and that no
+  `--exclude` names. One the filter leaves nothing of is not made. A
+  directory's own time and permissions are still not carried.
+- The summary says how many directories were made (`Directories made: N`;
+  `directories_made` with `--json`), a dry run how many it would make;
+  the run's record and `blit jobs` keep the count.
+- A source that is an empty directory makes its destination, exit 0, and
+  the summary says the source is empty.
+- A directory where the destination has a file is not replaced: that
+  entry fails, is named, the exit status is 2, and a retry makes it once
+  nothing stands in its way.
+- `mirror` keeps a destination directory wherever the source carries one
+  at its path; `move` carries an empty directory and removes it from the
+  source; `check` compares directories by their presence.
+- **Both ends must be this build or later.** The wire contract is 39 and
+  the daemon-to-daemon request is version 19: an older or newer peer is
+  refused before anything changes.
+- For a program built on `blit-core`: `FileHeader.kind`
+  (`ManifestEntryKind`), `FileFailure.entry_kind`, and
+  `directories_made`, `source_empty` and `failed_paths_directory` on the
+  summaries are new; `TransferSink` gained `make_directories` and
+  `directories_made`; `SweptEntry` gained `Directory`;
+  `moved::Account::record_directory` takes whether the directory was
+  carried; the opening and the summary of a session's frames are boxed
+  (`Frame::Open`, `Frame::Summary`); `check::compare_trees` compares
+  directories.
 
 ### Fixes
 

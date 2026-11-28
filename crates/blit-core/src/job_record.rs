@@ -200,6 +200,10 @@ pub struct RunRecord {
     pub detail: Option<String>,
     #[serde(default)]
     pub files_copied: u64,
+    /// TREE_FIDELITY D9 (slice 3): the directories the run's destination
+    /// made. A record from before this field reads as zero.
+    #[serde(default)]
+    pub directories_made: u64,
     #[serde(default)]
     pub files_deleted: u64,
     #[serde(default)]
@@ -292,6 +296,11 @@ pub struct Failure {
     /// look at — and a retry writes nothing that stands there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub place: Option<crate::job_log::PlaceAtEnd>,
+    /// TREE_FIDELITY D7 (slice 3): the entry is a directory's — one the
+    /// destination could not make — which a retry asks for as the directory
+    /// it is. Absent, it is a file's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub directory: bool,
 }
 
 /// Where a run is.
@@ -352,6 +361,7 @@ impl RunRecord {
             outcome: None,
             detail: None,
             files_copied: 0,
+            directories_made: 0,
             files_deleted: 0,
             files_failed: 0,
             bytes_copied: 0,
@@ -1245,6 +1255,7 @@ impl LogRead {
                 reason,
                 raw,
                 left_in_place,
+                directory,
             } => {
                 let identity = (path.clone(), raw.clone());
                 // cr-ecm36-6: an unknown is settled by what the destination
@@ -1266,17 +1277,21 @@ impl LogRead {
                 {
                     self.left_in_place.push((path.clone(), raw.clone()));
                 }
-                if !self
+                match self
                     .failures
-                    .iter()
-                    .any(|seen| seen.path == path && seen.raw == raw)
+                    .iter_mut()
+                    .find(|seen| seen.path == path && seen.raw == raw)
                 {
-                    self.failures.push(Failure {
+                    // TREE_FIDELITY D7 (slice 3): a directory's, whichever
+                    // of its failures said so.
+                    Some(seen) => seen.directory |= directory,
+                    None => self.failures.push(Failure {
                         path,
                         reason,
                         raw,
                         place: None,
-                    });
+                        directory,
+                    }),
                 }
             }
             // TRANSFER_RULINGS T2 (a later retry): what stood at a failed
@@ -1350,6 +1365,7 @@ impl LogRead {
         });
         if let Some(summary) = &self.summary {
             ended.files_copied = summary.files_copied;
+            ended.directories_made = summary.directories_made;
             ended.files_deleted = summary.files_deleted;
             ended.files_failed = summary.files_failed;
             ended.bytes_copied = summary.bytes_copied;
@@ -1450,6 +1466,7 @@ pub fn settle(
             // stopped before.
             ended.reached_end = Some(job.ok);
             ended.files_copied = job.files;
+            ended.directories_made = job.directories_made;
             ended.files_deleted = job.entries_deleted;
             ended.bytes_copied = job.bytes;
             ended.files_failed = job.files_failed;
@@ -1943,6 +1960,7 @@ mod tests {
                 reason: "denied".into(),
                 raw: None,
                 left_in_place: Some(false),
+                directory: false,
             },
             place("y.txt", PlaceAtEnd::Empty),
             place(
@@ -2015,6 +2033,7 @@ mod tests {
             reason: "denied".into(),
             raw: None,
             left_in_place: Some(false),
+            directory: false,
         };
         let copied = |path: &str| EventBody::FileCopied {
             path: path.into(),
@@ -2302,6 +2321,7 @@ mod tests {
                     reason: "denied".into(),
                     raw: None,
                     left_in_place: Some(false),
+                    directory: false,
                 });
             }
             writer.record(EventBody::Summary(Summary {
@@ -2442,6 +2462,7 @@ mod tests {
             reason: "denied".into(),
             raw: None,
             place: None,
+            directory: false,
         };
         let whole = LogRead {
             logs: 1,
@@ -2583,6 +2604,7 @@ mod tests {
             reason: "denied".into(),
             raw: None,
             left_in_place: Some(false),
+            directory: false,
         };
         let mut read = LogRead::default();
         read.begin_log(Some(asked()));
@@ -2627,6 +2649,7 @@ mod tests {
                 ),
                 raw: None,
                 left_in_place: Some(false),
+                directory: false,
             },
         ));
         assert!(words.left_in_place.is_empty(), "words say nothing");
@@ -2641,6 +2664,7 @@ mod tests {
                 reason: "denied".into(),
                 raw: None,
                 left_in_place: Some(false),
+                directory: false,
             },
         ));
         assert!(said.left_unknown.is_empty());
@@ -2654,6 +2678,7 @@ mod tests {
                 reason: "denied".into(),
                 raw: None,
                 left_in_place: None,
+                directory: false,
             },
         ));
         assert_eq!(unsaid.left_unknown, [("c.txt".to_string(), None)]);
@@ -2689,6 +2714,7 @@ mod tests {
                 reason: "source: cannot open".into(),
                 raw: None,
                 left_in_place: Some(false),
+                directory: false,
             },
         ));
         assert_eq!(retried.left_unknown, [("c.txt".to_string(), None)]);
@@ -2712,6 +2738,7 @@ mod tests {
                 ),
                 raw: None,
                 left_in_place: Some(true),
+                directory: false,
             },
         ));
         assert_eq!(own.left_in_place, [("b.txt".to_string(), None)]);
@@ -2752,6 +2779,7 @@ mod tests {
                 ),
                 raw: Some("dup\\xff".into()),
                 left_in_place: Some(true),
+                directory: false,
             },
         ));
         raw_left.read_line(event(

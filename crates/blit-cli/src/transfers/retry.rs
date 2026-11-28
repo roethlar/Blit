@@ -47,12 +47,19 @@ use crate::cli::TransferArgs;
 /// own rules. Every other is the exact path that failed, and nothing below
 /// it is asked for. Taken whole, a directory freed during the wait landed
 /// what the run's excludes left out.
+///
+/// TREE_FIDELITY D7 (slice 3): and the directories' entries that failed
+/// (`directory_text`, `directory_raw`, each within `text` or `raw`) — a
+/// directory the destination could not make, which the pass asks for as
+/// the directory it is. A list's other names carry no directory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RetrySet {
     pub text: HashSet<PathBuf>,
     pub raw: HashSet<Vec<u8>>,
     pub unread_text: HashSet<PathBuf>,
     pub unread_raw: HashSet<Vec<u8>>,
+    pub directory_text: HashSet<PathBuf>,
+    pub directory_raw: HashSet<Vec<u8>>,
 }
 
 impl RetrySet {
@@ -64,11 +71,21 @@ impl RetrySet {
         self.text.is_empty() && self.raw.is_empty()
     }
 
-    /// The entries the run's scan could not read, kept to those this set
-    /// holds.
-    fn keeping_unread(mut self, from: &RetrySet) -> RetrySet {
+    /// The entries the run's scan could not read, and (TREE_FIDELITY D7)
+    /// the directories' entries, kept to those this set holds.
+    fn keeping_marks(mut self, from: &RetrySet) -> RetrySet {
         self.unread_text = from.unread_text.intersection(&self.text).cloned().collect();
         self.unread_raw = from.unread_raw.intersection(&self.raw).cloned().collect();
+        self.directory_text = from
+            .directory_text
+            .intersection(&self.text)
+            .cloned()
+            .collect();
+        self.directory_raw = from
+            .directory_raw
+            .intersection(&self.raw)
+            .cloned()
+            .collect();
         self
     }
 
@@ -78,7 +95,7 @@ impl RetrySet {
             raw: self.raw.intersection(&other.raw).cloned().collect(),
             ..RetrySet::default()
         }
-        .keeping_unread(self)
+        .keeping_marks(self)
     }
 
     fn difference(&self, other: &RetrySet) -> RetrySet {
@@ -87,7 +104,7 @@ impl RetrySet {
             raw: self.raw.difference(&other.raw).cloned().collect(),
             ..RetrySet::default()
         }
-        .keeping_unread(self)
+        .keeping_marks(self)
     }
 
     /// Limit a pass to this set.
@@ -96,22 +113,31 @@ impl RetrySet {
         args.retry_only_raw = (!self.raw.is_empty()).then_some(self.raw);
         args.retry_unread = (!self.unread_text.is_empty()).then_some(self.unread_text);
         args.retry_unread_raw = (!self.unread_raw.is_empty()).then_some(self.unread_raw);
+        args.retry_directories = (!self.directory_text.is_empty()).then_some(self.directory_text);
+        args.retry_directories_raw = (!self.directory_raw.is_empty()).then_some(self.directory_raw);
     }
 
     /// Name `path` (its `raw` bytes where it has them) in this set, as an
-    /// entry the run's scan could not read when `unread` says so.
-    fn insert(&mut self, path: &str, raw: Option<&[u8]>, unread: bool) {
+    /// entry the run's scan could not read when `unread` says so, and
+    /// (TREE_FIDELITY D7) as a directory's entry when `directory` does.
+    fn insert(&mut self, path: &str, raw: Option<&[u8]>, unread: bool, directory: bool) {
         match raw {
             Some(raw) if !raw.is_empty() => {
                 self.raw.insert(raw.to_vec());
                 if unread {
                     self.unread_raw.insert(raw.to_vec());
                 }
+                if directory {
+                    self.directory_raw.insert(raw.to_vec());
+                }
             }
             _ => {
                 self.text.insert(PathBuf::from(path));
                 if unread {
                     self.unread_text.insert(PathBuf::from(path));
+                }
+                if directory {
+                    self.directory_text.insert(PathBuf::from(path));
                 }
             }
         }
@@ -137,24 +163,34 @@ fn where_any(raw: &[Vec<u8>]) -> Vec<Vec<u8>> {
     }
 }
 
-/// cr-r49-1: `unread` at the places of `paths`: itself when it has one
+/// cr-r49-1: `marks` (whether each is unread, or — TREE_FIDELITY D7 — a
+/// directory's entry) at the places of `paths`: itself when it has one
 /// entry for every path, and `false` at every place otherwise.
-fn unread_at_their_places(paths: &[String], unread: &[bool]) -> Vec<bool> {
-    if unread.len() == paths.len() {
-        unread.to_vec()
+fn marks_at_their_places(paths: &[String], marks: &[bool]) -> Vec<bool> {
+    if marks.len() == paths.len() {
+        marks.to_vec()
     } else {
         vec![false; paths.len()]
     }
 }
 
 /// The marks as they go back into a summary: none when no path is one.
-fn unread_where_any(unread: &[bool]) -> Vec<bool> {
-    if unread.iter().any(|unread| *unread) {
-        unread.to_vec()
+fn marks_where_any(marks: &[bool]) -> Vec<bool> {
+    if marks.iter().any(|mark| *mark) {
+        marks.to_vec()
     } else {
         Vec::new()
     }
 }
+
+/// [`PassFailures::reported`]'s report.
+type Reported = (
+    Vec<FileFailure>,
+    Vec<String>,
+    Vec<Vec<u8>>,
+    Vec<bool>,
+    Vec<bool>,
+);
 
 /// The failure report of one pass, in the one shape every route
 /// produces: the exact count, the named (capped) report, and the exact
@@ -172,6 +208,9 @@ pub(crate) struct PassFailures {
     /// cr-r49-1: whether each of `failed_paths` is an entry the source's
     /// scan could not read, at its place. Always one entry for every path.
     pub failed_paths_unread: Vec<bool>,
+    /// TREE_FIDELITY D7 (slice 3): whether each of `failed_paths` is a
+    /// directory's entry, at its place. Always one entry for every path.
+    pub failed_paths_directory: Vec<bool>,
     /// The same for `left_in_place`: the names that are not text among
     /// those, by their bytes (a list of its own, as the wire has it).
     pub left_in_place_raw: Vec<Vec<u8>>,
@@ -270,9 +309,13 @@ impl PassFailures {
             failed_paths: summary.failed_paths.clone(),
             failed_paths_truncated: summary.failed_paths_truncated,
             failed_paths_raw: at_their_places(&summary.failed_paths, &summary.failed_paths_raw),
-            failed_paths_unread: unread_at_their_places(
+            failed_paths_unread: marks_at_their_places(
                 &summary.failed_paths,
                 &summary.failed_paths_unread,
+            ),
+            failed_paths_directory: marks_at_their_places(
+                &summary.failed_paths,
+                &summary.failed_paths_directory,
             ),
             left_in_place_raw: summary.left_in_place_raw.clone(),
             left_in_place: summary.left_in_place.clone(),
@@ -301,9 +344,13 @@ impl PassFailures {
             failed_paths: summary.failed_paths.clone(),
             failed_paths_truncated: summary.failed_paths_truncated,
             failed_paths_raw: at_their_places(&summary.failed_paths, &summary.failed_paths_raw),
-            failed_paths_unread: unread_at_their_places(
+            failed_paths_unread: marks_at_their_places(
                 &summary.failed_paths,
                 &summary.failed_paths_unread,
+            ),
+            failed_paths_directory: marks_at_their_places(
+                &summary.failed_paths,
+                &summary.failed_paths_directory,
             ),
             left_in_place_raw: summary.left_in_place_raw.clone(),
             left_in_place: summary.left_in_place.clone(),
@@ -335,7 +382,8 @@ impl PassFailures {
             failed_paths: paths.to_vec(),
             failed_paths_truncated: truncated,
             failed_paths_raw: at_their_places(paths, outcome.failed_paths_raw()),
-            failed_paths_unread: unread_at_their_places(paths, outcome.failed_paths_unread()),
+            failed_paths_unread: marks_at_their_places(paths, outcome.failed_paths_unread()),
+            failed_paths_directory: marks_at_their_places(paths, outcome.failed_paths_directory()),
             left_in_place_raw: outcome.left_in_place_raw().to_vec(),
             left_in_place: left.to_vec(),
             left_in_place_truncated: left_truncated,
@@ -375,9 +423,12 @@ impl PassFailures {
                 .resize(self.failed_paths.len(), Vec::new());
             self.failed_paths_unread
                 .resize(self.failed_paths.len(), false);
+            self.failed_paths_directory
+                .resize(self.failed_paths.len(), false);
             self.failed_paths.push(clash.name.text.clone());
             self.failed_paths_raw.push(raw.clone());
             self.failed_paths_unread.push(false);
+            self.failed_paths_directory.push(false);
             self.places.insert(
                 (clash.name.text.clone(), raw),
                 blit_core::claims::place_to_wire(Some(&blit_core::claims::Place::OtherName(
@@ -437,15 +488,21 @@ impl PassFailures {
         // cr-ecm13-3: each path by its text, or — where its name is not
         // text — by its bytes and by nothing else.
         // cr-r49-1: and as an entry the scan could not read where the
-        // destination said so.
+        // destination said so; TREE_FIDELITY D7: and as a directory's entry.
         let exact = || {
             let mut set = RetrySet::default();
             for (at, path) in self.failed_paths.iter().enumerate() {
                 let unread = self.failed_paths_unread.get(at).copied().unwrap_or(false);
+                let directory = self
+                    .failed_paths_directory
+                    .get(at)
+                    .copied()
+                    .unwrap_or(false);
                 set.insert(
                     path,
                     self.failed_paths_raw.get(at).map(Vec::as_slice),
                     unread,
+                    directory,
                 );
             }
             set
@@ -483,6 +540,7 @@ impl PassFailures {
                 &failure.relative_path,
                 failure.raw_relative_path.as_deref(),
                 failure.unread,
+                failure.entry_kind == blit_core::generated::ManifestEntryKind::Directory,
             );
         }
         (named, truncated)
@@ -549,21 +607,24 @@ impl PassFailures {
 
     /// cr-ecm38-5: the report as a summary carries it — the pass's own
     /// failures and the withheld ones, each with its identity in the list:
-    /// `(failures, paths, raw at their places, unread at their places)`.
-    /// cr-r49-1: a withheld failure is a write's, never an entry the scan
-    /// could not read.
-    fn reported(&self) -> (Vec<FileFailure>, Vec<String>, Vec<Vec<u8>>, Vec<bool>) {
+    /// `(failures, paths, raw at their places, unread at their places,
+    /// directory at their places)`. cr-r49-1: a withheld failure is a
+    /// write's, never an entry the scan could not read — nor (TREE_FIDELITY
+    /// D7) a directory's, which leaves no copy to withhold for.
+    fn reported(&self) -> Reported {
         let mut failures = self.failures.clone();
         failures.extend(self.withheld.iter().cloned());
         let mut paths = self.failed_paths.clone();
         let mut raw = at_their_places(&self.failed_paths, &self.failed_paths_raw);
-        let mut unread = unread_at_their_places(&self.failed_paths, &self.failed_paths_unread);
+        let mut unread = marks_at_their_places(&self.failed_paths, &self.failed_paths_unread);
+        let mut directory = marks_at_their_places(&self.failed_paths, &self.failed_paths_directory);
         for (path, bytes) in &self.withheld_paths {
             paths.push(path.clone());
             raw.push(bytes.clone());
             unread.push(false);
+            directory.push(false);
         }
-        (failures, paths, raw, unread)
+        (failures, paths, raw, unread, directory)
     }
 
     /// Fold a second session of the same pass into this report.
@@ -573,6 +634,8 @@ impl PassFailures {
         self.failed_paths.extend(other.failed_paths);
         self.failed_paths_raw.extend(other.failed_paths_raw);
         self.failed_paths_unread.extend(other.failed_paths_unread);
+        self.failed_paths_directory
+            .extend(other.failed_paths_directory);
         self.left_in_place_raw.extend(other.left_in_place_raw);
         self.failed_paths_truncated |= other.failed_paths_truncated;
         self.left_in_place.extend(other.left_in_place);
@@ -638,8 +701,8 @@ impl PassFailures {
             })
             .cloned()
             .collect();
-        // cr-r49-1: each with its own mark, at its place.
-        let carried_paths: Vec<(String, Vec<u8>, bool)> = self
+        // cr-r49-1: each with its own marks, at its place.
+        let carried_paths: Vec<(String, Vec<u8>, bool, bool)> = self
             .failed_paths
             .iter()
             .enumerate()
@@ -648,9 +711,13 @@ impl PassFailures {
                     path.clone(),
                     self.failed_paths_raw.get(at).cloned().unwrap_or_default(),
                     self.failed_paths_unread.get(at).copied().unwrap_or(false),
+                    self.failed_paths_directory
+                        .get(at)
+                        .copied()
+                        .unwrap_or(false),
                 )
             })
-            .filter(|(path, raw, _)| Self::is_clash(&clashes, path, raw))
+            .filter(|(path, raw, _, _)| Self::is_clash(&clashes, path, raw))
             .collect();
         let carried_count = carried_paths.len() as u64;
         let previously_named = self
@@ -676,22 +743,27 @@ impl PassFailures {
         next.failures = failures;
         let at_places = at_their_places(&next.failed_paths, &next.failed_paths_raw);
         // cr-r49-1: the marks stay one for every path, at its place.
-        let unread_at_places =
-            unread_at_their_places(&next.failed_paths, &next.failed_paths_unread);
+        let unread_at_places = marks_at_their_places(&next.failed_paths, &next.failed_paths_unread);
+        let directory_at_places =
+            marks_at_their_places(&next.failed_paths, &next.failed_paths_directory);
         let mut paths = Vec::with_capacity(carried_paths.len() + next.failed_paths.len());
         let mut raw = Vec::with_capacity(paths.capacity());
         let mut unread = Vec::with_capacity(paths.capacity());
-        for (path, bytes, mark) in carried_paths {
+        let mut directory = Vec::with_capacity(paths.capacity());
+        for (path, bytes, mark, directory_mark) in carried_paths {
             paths.push(path);
             raw.push(bytes);
             unread.push(mark);
+            directory.push(directory_mark);
         }
         paths.append(&mut next.failed_paths);
         raw.extend(at_places);
         unread.extend(unread_at_places);
+        directory.extend(directory_at_places);
         next.failed_paths = paths;
         next.failed_paths_raw = raw;
         next.failed_paths_unread = unread;
+        next.failed_paths_directory = directory;
         // cr-ecm38-5: those of them this report names go on by name, with
         // their reasons, beside the anonymous remainder.
         next.withheld = self.withheld.clone();
@@ -804,7 +876,7 @@ impl PassFailures {
         summary.files_failed = self.files_failed;
         // cr-ecm37-5: each entry linked to its exact name in the list; and
         // cr-ecm38-5: the withheld named beside the pass's own.
-        let (failures, paths, raw, unread) = self.reported();
+        let (failures, paths, raw, unread, directory) = self.reported();
         summary.failures = blit_core::remote::transfer::sink::failures_to_report(
             &failures,
             &paths,
@@ -813,7 +885,8 @@ impl PassFailures {
         summary.failed_paths = paths;
         summary.failed_paths_truncated = self.failed_paths_truncated;
         summary.failed_paths_raw = where_any(&raw);
-        summary.failed_paths_unread = unread_where_any(&unread);
+        summary.failed_paths_unread = marks_where_any(&unread);
+        summary.failed_paths_directory = marks_where_any(&directory);
         summary.left_in_place_raw = self.left_in_place_raw.clone();
         summary.left_in_place = self.left_in_place.clone();
         summary.left_in_place_truncated = self.left_in_place_truncated;
@@ -830,12 +903,13 @@ impl PassFailures {
     pub(crate) fn apply_to_local(&self, summary: &mut LocalMirrorSummary) {
         summary.files_failed = self.files_failed;
         // cr-ecm38-5: the withheld named beside the pass's own.
-        let (failures, paths, raw, unread) = self.reported();
+        let (failures, paths, raw, unread, directory) = self.reported();
         summary.failures = failures;
         summary.failed_paths = paths;
         summary.failed_paths_truncated = self.failed_paths_truncated;
         summary.failed_paths_raw = where_any(&raw);
-        summary.failed_paths_unread = unread_where_any(&unread);
+        summary.failed_paths_unread = marks_where_any(&unread);
+        summary.failed_paths_directory = marks_where_any(&directory);
         summary.left_in_place_raw = self.left_in_place_raw.clone();
         summary.left_in_place = self.left_in_place.clone();
         summary.left_in_place_truncated = self.left_in_place_truncated;
@@ -896,6 +970,9 @@ pub(crate) fn detach_retry_notice(args: &TransferArgs) -> Option<String> {
 pub(crate) struct PassResult {
     pub files_transferred: u64,
     pub bytes_transferred: u64,
+    /// TREE_FIDELITY D9 (slice 3): the directories the pass made — one
+    /// whose entry failed on an earlier pass among them.
+    pub directories_made: u64,
     pub failures: PassFailures,
     /// cr-ssc6-4: carrier and resume facts of the pass, folded into the
     /// final summary (OR / sum) so a retry that fell back to the
@@ -913,6 +990,7 @@ impl PassResult {
         self.bytes_transferred = self
             .bytes_transferred
             .saturating_add(other.bytes_transferred);
+        self.directories_made = self.directories_made.saturating_add(other.directories_made);
         self.failures.merge(other.failures);
         self.in_stream_carrier_used |= other.in_stream_carrier_used;
         self.files_resumed = self.files_resumed.saturating_add(other.files_resumed);
@@ -925,6 +1003,8 @@ impl PassResult {
 pub(crate) struct RetryOutcome {
     pub added_files: u64,
     pub added_bytes: u64,
+    /// TREE_FIDELITY D9 (slice 3): the directories the retries made.
+    pub added_directories: u64,
     pub final_failures: PassFailures,
     pub passes_run: u32,
     /// cr-ssc6-4: true when any retry pass used the in-stream carrier.
@@ -967,6 +1047,9 @@ impl RetryOutcome {
         }
         summary.files_transferred = summary.files_transferred.saturating_add(self.added_files);
         summary.bytes_transferred = summary.bytes_transferred.saturating_add(self.added_bytes);
+        summary.directories_made = summary
+            .directories_made
+            .saturating_add(self.added_directories);
         summary.in_stream_carrier_used |= self.in_stream_carrier_used;
         summary.files_resumed = summary.files_resumed.saturating_add(self.files_resumed);
         self.final_failures.apply_to_summary(summary);
@@ -982,6 +1065,9 @@ impl RetryOutcome {
         }
         summary.files_transferred = summary.files_transferred.saturating_add(self.added_files);
         summary.bytes_transferred = summary.bytes_transferred.saturating_add(self.added_bytes);
+        summary.directories_made = summary
+            .directories_made
+            .saturating_add(self.added_directories);
         // The delegated summary names the carrier fact `tcp_fallback_used`
         // and carries no resume count (cr-ssc6-4 known gap: a delegated
         // retry's block-wise resumes are not reported).
@@ -990,7 +1076,7 @@ impl RetryOutcome {
         // cr-ecm38-6: linked, as every report is (cr-ecm37-5). Unlinked, a
         // long name's reason was lost on reading the summary back. And
         // cr-ecm38-5: the withheld named beside the pass's own.
-        let (failures, paths, raw, unread) = self.final_failures.reported();
+        let (failures, paths, raw, unread, directory) = self.final_failures.reported();
         summary.failures = blit_core::remote::transfer::sink::failures_to_report(
             &failures,
             &paths,
@@ -999,7 +1085,8 @@ impl RetryOutcome {
         summary.failed_paths = paths;
         summary.failed_paths_truncated = self.final_failures.failed_paths_truncated;
         summary.failed_paths_raw = where_any(&raw);
-        summary.failed_paths_unread = unread_where_any(&unread);
+        summary.failed_paths_unread = marks_where_any(&unread);
+        summary.failed_paths_directory = marks_where_any(&directory);
         summary.left_in_place_raw = self.final_failures.left_in_place_raw.clone();
         summary.left_in_place = self.final_failures.left_in_place.clone();
         summary.left_in_place_truncated = self.final_failures.left_in_place_truncated;
@@ -1086,6 +1173,7 @@ where
     };
     let mut added_files = 0u64;
     let mut added_bytes = 0u64;
+    let mut added_directories = 0u64;
     let mut passes_run = 0u32;
     let mut in_stream_carrier_used = false;
     let mut files_resumed = 0u64;
@@ -1210,6 +1298,7 @@ where
         }
         added_files = added_files.saturating_add(result.files_transferred);
         added_bytes = added_bytes.saturating_add(result.bytes_transferred);
+        added_directories = added_directories.saturating_add(result.directories_made);
         in_stream_carrier_used |= result.in_stream_carrier_used;
         files_resumed = files_resumed.saturating_add(result.files_resumed);
         current = current.after_pass(&given, truncated, result.failures);
@@ -1221,6 +1310,7 @@ where
     Ok(RetryOutcome {
         added_files,
         added_bytes,
+        added_directories,
         final_failures: current,
         passes_run,
         in_stream_carrier_used,
@@ -1280,6 +1370,7 @@ mod tests {
                     failures: PassFailures::default(),
                     in_stream_carrier_used: false,
                     files_resumed: 0,
+                    directories_made: 0,
                 })
             }
         })
@@ -1320,6 +1411,7 @@ mod tests {
             in_stream_carrier_used: false,
             files_resumed: 0,
             interrupted: false,
+            added_directories: 0,
         };
         let mut delegated = blit_core::generated::DelegatedPullSummary::default();
         out.fold_into_delegated(&mut delegated);
@@ -1425,6 +1517,7 @@ mod tests {
             left_unknown: false,
             unread: false,
             same_file_as: None,
+            entry_kind: Default::default(),
         }
     }
 
@@ -1449,6 +1542,7 @@ mod tests {
             clashes: Vec::new(),
             clashes_truncated: false,
             places: HashMap::new(),
+            failed_paths_directory: Vec::new(),
         }
     }
 
@@ -1492,6 +1586,7 @@ mod tests {
                         failures: PassFailures::default(),
                         in_stream_carrier_used: false,
                         files_resumed: 0,
+                        directories_made: 0,
                     })
                 }
             })
@@ -1536,6 +1631,7 @@ mod tests {
                         failures: next,
                         in_stream_carrier_used: false,
                         files_resumed: 0,
+                        directories_made: 0,
                     })
                 }
             })
@@ -1614,6 +1710,7 @@ mod tests {
                     failures: PassFailures::default(),
                     in_stream_carrier_used: false,
                     files_resumed: 0,
+                    directories_made: 0,
                 })
             }
         })
@@ -1628,6 +1725,7 @@ mod tests {
             failures: PassFailures::default(),
             in_stream_carrier_used: false,
             files_resumed: 0,
+            directories_made: 0,
         }
     }
 
@@ -1707,6 +1805,7 @@ mod tests {
                     failures: again,
                     in_stream_carrier_used: false,
                     files_resumed: 0,
+                    directories_made: 0,
                 })
             }
         })
@@ -1841,6 +1940,7 @@ mod tests {
                         failures: failures(&["left"]),
                         in_stream_carrier_used: false,
                         files_resumed: 0,
+                        directories_made: 0,
                     })
                 } else {
                     Ok(clean(1))
@@ -1925,6 +2025,7 @@ mod tests {
                         failures: failed,
                         in_stream_carrier_used: false,
                         files_resumed: 0,
+                        directories_made: 0,
                     })
                 } else {
                     Ok(clean(0))
@@ -1963,6 +2064,7 @@ mod tests {
                     failures: failed,
                     in_stream_carrier_used: false,
                     files_resumed: 0,
+                    directories_made: 0,
                 })
             }
         })
@@ -2095,6 +2197,7 @@ mod tests {
                     failures: PassFailures::default(),
                     in_stream_carrier_used: false,
                     files_resumed: 0,
+                    directories_made: 0,
                 })
             }
         })
@@ -2119,6 +2222,7 @@ mod tests {
                     failures: failures(&["a"]),
                     in_stream_carrier_used: false,
                     files_resumed: 0,
+                    directories_made: 0,
                 })
             }
         })
@@ -2150,6 +2254,7 @@ mod tests {
                     failures: failed,
                     in_stream_carrier_used: false,
                     files_resumed: 0,
+                    directories_made: 0,
                 })
             }
         })
@@ -2227,6 +2332,7 @@ mod tests {
                     failures: PassFailures::default(),
                     in_stream_carrier_used: false,
                     files_resumed: 0,
+                    directories_made: 0,
                 })
             }
         })
@@ -2269,6 +2375,7 @@ mod tests {
                 failures: failures(&["b"]),
                 in_stream_carrier_used: false,
                 files_resumed: 0,
+                directories_made: 0,
             })
         })
         .await
@@ -2316,6 +2423,7 @@ mod tests {
                     },
                     in_stream_carrier_used: pass == 2,
                     files_resumed: 1,
+                    directories_made: 0,
                 })
             }
         })
@@ -2378,6 +2486,7 @@ mod cr_fix2_2_tests {
                 left_unknown: false,
                 unread: false,
                 same_file_as: None,
+                entry_kind: Default::default(),
             }],
             failed_paths: vec!["a".to_string()],
             failed_paths_truncated: false,
@@ -2394,6 +2503,7 @@ mod cr_fix2_2_tests {
             clashes: Vec::new(),
             clashes_truncated: false,
             places: HashMap::new(),
+            failed_paths_directory: Vec::new(),
         };
         let mut args = TransferArgs::for_tests("src", "dst");
         args.retries = 2;
@@ -2409,6 +2519,7 @@ mod cr_fix2_2_tests {
                     failures: PassFailures::default(),
                     in_stream_carrier_used: false,
                     files_resumed: 0,
+                    directories_made: 0,
                 })
             }
         })

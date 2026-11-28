@@ -219,6 +219,8 @@ async fn run_remote_to_remote_direct_inner(
             run.note_detached(&dst_host_hint, &transfer_id);
         }
         let summary = DelegatedPullSummary {
+            directories_made: 0,
+            source_empty: false,
             failed_paths_raw: Vec::new(),
             source_ticket: Vec::new(),
             files_transferred: 0,
@@ -246,6 +248,7 @@ async fn run_remote_to_remote_direct_inner(
             clashes: Vec::new(),
             clashes_truncated: false,
             failed_paths_place: Vec::new(),
+            failed_paths_directory: Vec::new(),
         };
         let state = DeferredDelegatedState {
             summary,
@@ -327,6 +330,8 @@ fn print_delegated_json(
         "files_transferred": summary.files_transferred,
         "bytes_transferred": summary.bytes_transferred,
         "bytes_zero_copy": summary.bytes_zero_copy,
+        "directories_made": summary.directories_made,
+        "source_empty": summary.source_empty && summary.files_failed == 0,
         "entries_deleted": summary.entries_deleted,
         "tcp_fallback": summary.tcp_fallback_used,
         "source_peer_observed": summary.source_peer_observed,
@@ -347,6 +352,10 @@ fn describe_delegated_result(
     src: &RemoteEndpoint,
     dst: &RemoteEndpoint,
 ) {
+    // TREE_FIDELITY D3 (slice 3): a source with nothing in it is said so.
+    if summary.source_empty && summary.files_failed == 0 {
+        outln!("Source is empty: 0 files copied.");
+    }
     outln!(
         "Delegated remote-to-remote transfer complete: {} file(s), {} bytes (zero-copy {} bytes){} from {} to {}.",
         summary.files_transferred,
@@ -360,6 +369,10 @@ fn describe_delegated_result(
         blit_core::shown::name(&format_remote_endpoint(src), None),
         blit_core::shown::name(&format_remote_endpoint(dst), None)
     );
+    // TREE_FIDELITY D9 (slice 3): the directories made, beside the files.
+    if summary.directories_made > 0 {
+        outln!("Directories made: {}.", summary.directories_made);
+    }
     if summary.entries_deleted > 0 {
         outln!(
             "Mirror purge removed {} entrie(s) on destination.",
@@ -440,6 +453,8 @@ mod delegated_options_tests {
             retry_left_in_place_raw: None,
             retry_unread: None,
             retry_unread_raw: None,
+            retry_directories: None,
+            retry_directories_raw: None,
         }
     }
 

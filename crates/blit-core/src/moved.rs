@@ -50,15 +50,17 @@
 //! with the files that were copied, and the move ended well.
 //!
 //! cr-r46-1: and a DIRECTORY goes only where the destination is known to
-//! have its counterpart. No transfer carries a directory by itself yet; a
-//! destination has one where it made it as the parent of a file that
-//! landed. So an account holds, of the directories its walk read, those
-//! on the way to a file that landed ([`confirm`]); one that was empty, or
-//! held only what was not carried, stays and is said ([`Stays::NotCarried`]).
-//! Every directory the walk read was held, and a move left an empty one at
-//! neither end, exit 0. (When directories are carried, a carried one is
-//! confirmed as a file is: it is on the account's list, and struck when it
-//! did not land.)
+//! have its counterpart. TREE_FIDELITY D11 (slice 3): a transfer carries
+//! directories — each one it carries is on its manifest — so an account
+//! holds, of the directories its walk read, those its session carried, and
+//! confirms them as it confirms a file: struck when the destination says
+//! one did not land ([`confirm`]). One the session did not carry stays and
+//! is said ([`Stays::NotCarried`]); a removal takes a directory only while
+//! it is empty, and never by a removal that descends. Before directories
+//! were carried, an account held those on the way to a file that landed,
+//! and an empty one stayed at the source alone; before cr-r46-1, every
+//! directory the walk read was held, and a move left an empty one at
+//! neither end, exit 0.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -326,6 +328,9 @@ pub struct DirectorySighting {
     above: Option<u128>,
     /// Its path and which directory it is ([`directory_digest`]).
     whole: u128,
+    /// TREE_FIDELITY D11 (slice 3): the session put it on its manifest — it
+    /// was carried ([`Sightings::account`]).
+    listed: bool,
 }
 
 /// What a session's walk found at the source's own path (cr-r46-7): what
@@ -376,9 +381,12 @@ impl Account {
 
     /// local-move-loses-uncarried: a directory the session's walk read —
     /// its path below the source, as [`Account::record`] takes one (empty
-    /// for the source itself), as it stood.
-    pub fn record_directory(&mut self, path: &[u8], version: &Version) {
-        self.directories.push(directory_sighting(path, version));
+    /// for the source itself), as it stood. TREE_FIDELITY D11 (slice 3):
+    /// `carried`, when the session put it on its manifest.
+    pub fn record_directory(&mut self, path: &[u8], version: &Version, carried: bool) {
+        let mut sighting = directory_sighting(path, version);
+        sighting.listed = carried;
+        self.directories.push(sighting);
     }
 
     /// What is held, files and directories: what the bounds count.
@@ -502,8 +510,11 @@ impl Sightings {
     /// — `listed`, each by its [`name_key`] — every one as the walk saw
     /// it. A file the walk saw and the manifest does not list is not in
     /// it, and neither is a name the walk recorded nothing for: both stay
-    /// where they are.
+    /// where they are. TREE_FIDELITY D11 (slice 3): every directory the
+    /// walk read is in it, and those `listed` — the directories the session
+    /// carried — are known as carried.
     pub fn account(&self, root: &Path, listed: &[u128]) -> Account {
+        let carried: HashSet<u128> = listed.iter().copied().collect();
         let seen = self
             .seen
             .lock()
@@ -532,7 +543,12 @@ impl Sightings {
                 .directories
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone(),
+                .iter()
+                .map(|directory| DirectorySighting {
+                    listed: carried.contains(&directory.place),
+                    ..*directory
+                })
+                .collect(),
         }
     }
 
@@ -555,6 +571,7 @@ pub fn directory_sighting(path: &[u8], version: &Version) -> DirectorySighting {
         place: path_digest(path),
         above: above(path),
         whole: directory_digest(path, version),
+        listed: false,
     }
 }
 
@@ -817,7 +834,7 @@ pub fn confirm(ticket: &[u8], not_landed: &[Vec<u8>]) {
             .collect(),
     );
     let (directories, not_carried) =
-        carried_directories(&landed, std::mem::take(&mut account.directories));
+        carried_directories(&struck, std::mem::take(&mut account.directories));
     held.state = State::Confirmed(Arc::new(Closed {
         root: std::mem::take(&mut account.root),
         sent: sorted(landed.iter().map(|sent| sent.whole).collect()),
@@ -828,37 +845,24 @@ pub fn confirm(ticket: &[u8], not_landed: &[Vec<u8>]) {
     }));
 }
 
-/// cr-r46-1: of the directories a walk `read`, those the destination is
-/// known to have, and the rest — each by its path and which directory it
-/// is. No transfer carries a directory by itself: the destination has one
-/// where it made it as the parent of a file that LANDED, and so has every
-/// directory on the way down to it. Those go once the removal has emptied
-/// them; one that was empty at the source, or held only what is not
-/// carried, or whose every file failed, is known to the destination by
-/// nothing, and stays.
+/// TREE_FIDELITY D11 (slice 3): of the directories a walk `read`, those the
+/// destination is known to have, and the rest — each by its path and which
+/// directory it is. A directory the session carried is on its manifest
+/// (`listed`), and the destination has it unless it is among the paths the
+/// destination says did not land (`struck`): those go once the removal has
+/// emptied them. One the session did not carry — the run did not select
+/// it, or it could not be read whole — and one whose entry failed, stay.
 ///
-/// Every directory the walk read was held, and the removal took an empty
-/// one when nothing at the destination answered for it: it was at neither
-/// end, and the move ended well.
-fn carried_directories(landed: &[Sent], read: Vec<DirectorySighting>) -> (Vec<u128>, Vec<u128>) {
-    let mut reached: HashSet<u128> = landed.iter().filter_map(|sent| sent.above).collect();
-    // Up from each, by the directories the walk read: each knows the one
-    // it is in.
-    let way_up: HashMap<u128, u128> = read
-        .iter()
-        .filter_map(|directory| Some((directory.place, directory.above?)))
-        .collect();
-    let mut climbing: Vec<u128> = reached.iter().copied().collect();
-    while let Some(place) = climbing.pop() {
-        if let Some(&above) = way_up.get(&place) {
-            if reached.insert(above) {
-                climbing.push(above);
-            }
-        }
-    }
+/// cr-r46-1 took, before directories were carried, those on the way down to
+/// a file that landed — the destination made them as its parents — and an
+/// empty one stayed, at the source alone.
+fn carried_directories(
+    struck: &HashSet<u128>,
+    read: Vec<DirectorySighting>,
+) -> (Vec<u128>, Vec<u128>) {
     let (carried, not_carried): (Vec<DirectorySighting>, Vec<DirectorySighting>) = read
         .into_iter()
-        .partition(|directory| reached.contains(&directory.place));
+        .partition(|directory| directory.listed && !struck.contains(&directory.place));
     (
         carried.iter().map(|directory| directory.whole).collect(),
         not_carried
@@ -935,10 +939,10 @@ pub const NOT_SENT_STAYS: &str =
 pub const NOT_READ_DIRECTORY_STAYS: &str =
     "it is not a directory the move read: it is new, or was put in place of one, since the \
      source was read";
-/// cr-r46-1: why it leaves a directory the move read whose counterpart
-/// the destination is not known to have: nothing in it was carried.
-pub const NOT_CARRIED_DIRECTORY_STAYS: &str =
-    "it is a directory nothing was carried into, and a move carries no directory by itself";
+/// cr-r46-1, TREE_FIDELITY D11: why it leaves a directory the move read
+/// whose counterpart the destination is not known to have: the move did
+/// not carry it.
+pub const NOT_CARRIED_DIRECTORY_STAYS: &str = "it is a directory the move did not carry";
 /// cr-r46-7: why it leaves the source itself when what stands at its path
 /// is not what the move read there: a file where a directory was read, a
 /// link, another directory.
@@ -1023,10 +1027,9 @@ impl From<Stays> for std::io::Error {
 /// empty, and goes only if the walk read it: this path, as this directory
 /// (local-move-loses-uncarried). One put at the source since — empty or
 /// not — stays, and so does everything above it. And it goes only where
-/// the destination is known to have its counterpart (cr-r46-1): it is on
-/// the way to a file one of the sessions landed. One that was empty, or
-/// held only what is not carried, stays and is told so: no transfer
-/// carries a directory by itself, and it went — at neither end, exit 0.
+/// the destination is known to have its counterpart (cr-r46-1): TREE_FIDELITY
+/// D11, one of the sessions carried it, and it landed. One the move did not
+/// carry stays and is told so.
 ///
 /// One rule for a daemon's removal (`rm` with tickets) and for this
 /// machine's (`admin::rm::delete_local_path`), so that a move removes
@@ -1521,13 +1524,15 @@ mod tests {
         assert!(held(&[lost]).is_none());
     }
 
-    /// cr-r46-1: of the directories a walk read, an account holds those on
-    /// the way to a file that landed — every one, up to the source — and
-    /// knows the rest as read and not carried: one that was empty, one
-    /// beside the way, one whose only file did not land. A source that is
-    /// one file reads no directory; one whose every file failed holds none.
+    /// TREE_FIDELITY D11 (slice 3): of the directories a walk read, an
+    /// account holds those its session carried — on its manifest, and not
+    /// among what the destination says did not land — and knows the rest
+    /// as read and not carried: one beside the way the run did not select,
+    /// one whose own entry failed. cr-r46-1 held, before directories were
+    /// carried, those on the way to a file that landed: an empty one, and
+    /// one whose every file failed, were not held.
     #[test]
-    fn an_account_holds_a_directory_on_the_way_to_a_file_that_landed() {
+    fn an_account_holds_a_directory_its_session_carried() {
         let dir = |inode: u64| Version {
             size: 0,
             mtime_nanos: 0,
@@ -1535,20 +1540,21 @@ mod tests {
             device: 3,
             inode,
         };
-        // The last a name that is not text, by its bytes.
-        let names: [&[u8]; 8] = [
-            b"",
-            b"empty",
-            b"deep",
-            b"deep/a",
-            b"deep/a/b",
-            b"deep/a/side",
-            b"failed",
-            b"raw\xff",
+        // The last a name that is not text, by its bytes; each with whether
+        // the session carried it.
+        let names: [(&[u8], bool); 8] = [
+            (b"", true),
+            (b"empty", true),
+            (b"deep", true),
+            (b"deep/a", true),
+            (b"deep/a/b", true),
+            (b"deep/a/side", false),
+            (b"failed", true),
+            (b"raw\xff", true),
         ];
         let mut account = Account::of(Path::new("/srv/m/old"));
-        for (inode, name) in names.iter().enumerate() {
-            account.record_directory(name, &dir(inode as u64));
+        for (inode, (name, carried)) in names.iter().enumerate() {
+            account.record_directory(name, &dir(inode as u64), *carried);
         }
         for name in [
             &b"f.txt"[..],
@@ -1559,10 +1565,11 @@ mod tests {
             account.record(name, &version(1, 1));
         }
         let ticket = keep(account);
-        confirm(&ticket, &[b"failed/only.txt".to_vec()]);
+        // The directory `failed` did not land, nor the file in it.
+        confirm(&ticket, &[b"failed/only.txt".to_vec(), b"failed".to_vec()]);
         let account = &held(&[ticket]).expect("kept")[0];
-        for (inode, name) in names.iter().enumerate() {
-            let carried = matches!(*name, b"" | b"deep" | b"deep/a" | b"deep/a/b" | b"raw\xff");
+        for (inode, (name, _)) in names.iter().enumerate() {
+            let carried = !matches!(*name, b"deep/a/side" | b"failed");
             assert_eq!(
                 account.holds_directory(name, &dir(inode as u64)),
                 carried,
@@ -1574,16 +1581,18 @@ mod tests {
             assert!(!account.read_directory(name, &dir(100 + inode as u64)));
         }
 
-        // Every file failed: nothing is known of any directory.
+        // Every file failed, the directories carried: they are held — the
+        // destination has them — and a move's removal takes none while a
+        // file failed (D-2026-07-30-1), nor one that holds what stays.
         let mut failed = Account::of(Path::new("/srv/m/old"));
-        failed.record_directory(b"", &dir(0));
-        failed.record_directory(b"sub", &dir(1));
+        failed.record_directory(b"", &dir(0), true);
+        failed.record_directory(b"sub", &dir(1), true);
         failed.record(b"sub/f", &version(1, 1));
         let ticket = keep(failed);
         confirm(&ticket, &[b"sub/f".to_vec()]);
         let failed = &held(&[ticket]).expect("kept")[0];
-        assert!(!failed.holds_directory(b"", &dir(0)));
-        assert!(!failed.holds_directory(b"sub", &dir(1)));
+        assert!(failed.holds_directory(b"", &dir(0)));
+        assert!(failed.holds_directory(b"sub", &dir(1)));
         assert!(failed.read_directory(b"sub", &dir(1)));
     }
 
@@ -1619,8 +1628,8 @@ mod tests {
         };
 
         let mut tree = Account::of(Path::new("/srv/m/src"));
-        tree.record_directory(b"", &dir(1));
-        tree.record_directory(b"sub", &dir(2));
+        tree.record_directory(b"", &dir(1), true);
+        tree.record_directory(b"sub", &dir(2), true);
         tree.record(b"sub/f", &version(1, 1));
         let tree = closed(tree);
         assert_eq!(why(&tree, met(MetKind::Directory, dir(1))), None);
@@ -1662,7 +1671,8 @@ mod tests {
 
     /// cr-r46-1: a move's removal tells each reason it leaves an entry by
     /// a kind of its own, the words beside it: a directory the walk read
-    /// that nothing landed in is not one it did not read.
+    /// that the move did not carry (TREE_FIDELITY D11) is not one it did
+    /// not read.
     #[test]
     fn a_directory_left_is_told_by_why() {
         use crate::deletion::{Content, Met, MetKind};
@@ -1674,9 +1684,9 @@ mod tests {
             inode,
         };
         let mut account = Account::of(Path::new("/srv/m/old"));
-        account.record_directory(b"", &dir(1));
-        account.record_directory(b"full", &dir(2));
-        account.record_directory(b"empty", &dir(3));
+        account.record_directory(b"", &dir(1), true);
+        account.record_directory(b"full", &dir(2), true);
+        account.record_directory(b"empty", &dir(3), false);
         account.record(b"full/f", &version(1, 1));
         let ticket = keep(account);
         confirm(&ticket, &[]);

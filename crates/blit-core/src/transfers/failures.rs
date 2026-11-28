@@ -208,6 +208,7 @@ mod tests {
             left_unknown: false,
             unread: false,
             same_file_as: None,
+            entry_kind: Default::default(),
         }
     }
 
@@ -318,6 +319,7 @@ mod tests {
             same_file: false,
             same_file_as: String::new(),
             same_file_as_raw: Vec::new(),
+            entry_kind: Default::default(),
         }];
         let read_back = failures_from_wire(&wire);
         assert_eq!(read_back.len(), 1);

@@ -507,13 +507,16 @@ mod tests {
         let seen = |name: &str| Version::of(&std::fs::symlink_metadata(src.join(name)).unwrap());
         // As the walk records them: every file it listed, every directory
         // it read, the source itself among them.
+        // TREE_FIDELITY D11 (slice 3): every directory the session carried,
+        // as it carries them — all but `far/down/side`, which this run did
+        // not select.
         let mut account = Account::of(&src);
         for name in FILES {
             account.record(name.as_bytes(), &seen(name));
         }
-        account.record_directory(b"", &seen("."));
+        account.record_directory(b"", &seen("."), true);
         for name in DIRECTORIES {
-            account.record_directory(name.as_bytes(), &seen(name));
+            account.record_directory(name.as_bytes(), &seen(name), name != "far/down/side");
         }
         let ticket = keep(account);
         // Without the word that the session ended well, nothing.
@@ -604,25 +607,26 @@ mod tests {
                 "it holds what it holds now"
             );
         }
-        // (e) Nothing landed in these: each stays, and says so; above them,
-        // what holds one stays untold.
-        for name in ["sub/empty", "far/down/side"] {
-            let name = &native(name);
-            assert!(
-                message.contains(&named(name, crate::moved::NOT_CARRIED_DIRECTORY_STAYS)),
-                "{name}: {message}"
-            );
-            assert!(src.join(name).is_dir(), "{name} stays");
-        }
-        assert!(src.join("sub").is_dir() && src.join("far/down").is_dir());
+        // (e) TREE_FIDELITY D11: the move did not carry this one — it stays,
+        // and says so; above it, what holds it stays untold. One it carried,
+        // empty, goes — and so does the one that held it once it is empty.
+        let name = &native("far/down/side");
+        assert!(
+            message.contains(&named(name, crate::moved::NOT_CARRIED_DIRECTORY_STAYS)),
+            "{name}: {message}"
+        );
+        assert!(src.join(name).is_dir(), "{name} stays");
+        assert!(src.join("far/down").is_dir());
         // sent.txt, sub/inner.txt, deep/er/sent.txt and far/down/to/it.txt;
-        // far/down/to.
-        assert!(message.ends_with("; 5 entries were removed"), "{message}");
+        // far/down/to, sub/empty and sub.
+        assert!(message.ends_with("; 7 entries were removed"), "{message}");
         for gone in [
             "sent.txt",
             "sub/inner.txt",
             "deep/er/sent.txt",
             "far/down/to",
+            "sub/empty",
+            "sub",
         ] {
             assert!(!src.join(gone).exists(), "{gone}");
         }
@@ -635,8 +639,9 @@ mod tests {
     /// presents both tickets, as a move does, and takes what the two of
     /// them sent and the directories their walks read, emptied, on the way
     /// to what landed — `deep/er` by the retry's file alone (cr-r46-1); a
-    /// link retargeted, an empty directory and a file put there since,
-    /// and the empty directory nothing was carried into, all stay. Between
+    /// link retargeted, an empty directory and a file put there since, all
+    /// stay; the empty directory the first session carried goes
+    /// (TREE_FIDELITY D11). Between
     /// the two, presenting only the first ticket, the file that did not
     /// land stays with every directory above it.
     #[tokio::test]
@@ -747,16 +752,15 @@ mod tests {
             );
         }
         assert!(!src.join("sub/b.txt").exists());
-        // cr-r46-1: nothing landed in `sub/empty`, by either session: it
-        // stays, said — and `sub` with it.
+        // cr-r46-1 left `sub/empty`, into which nothing landed. TREE_FIDELITY
+        // D11 (slice 3): the first session carried it, and it goes; `sub`
+        // stays, for the directory that arrived in it.
+        assert!(!src.join("sub/empty").exists(), "{message}");
         assert!(
-            message.contains(&named(
-                &native("sub/empty"),
-                crate::moved::NOT_CARRIED_DIRECTORY_STAYS
-            )),
+            !message.contains(&format!("'{}'", src.join(native("sub/empty")).display())),
             "{message}"
         );
-        assert!(src.join("sub/empty").is_dir(), "{message}");
+        assert!(src.join("sub").is_dir(), "{message}");
     }
 
     /// cr-r46-7: a source that is no longer what the move read is a
@@ -780,8 +784,8 @@ mod tests {
             std::fs::write(src.join("sub/f.txt"), b"sent").unwrap();
             let seen = |at: &Path| Version::of(&std::fs::symlink_metadata(at).unwrap());
             let mut account = Account::of(&src);
-            account.record_directory(b"", &seen(&src));
-            account.record_directory(b"sub", &seen(&src.join("sub")));
+            account.record_directory(b"", &seen(&src), true);
+            account.record_directory(b"sub", &seen(&src.join("sub")), true);
             account.record(b"sub/f.txt", &seen(&src.join("sub/f.txt")));
             let ticket = keep(account);
             confirm(&ticket, &[]);
@@ -864,8 +868,8 @@ mod tests {
             std::fs::create_dir_all(src.join("sub")).unwrap();
             std::fs::write(src.join("sub/f.txt"), b"sent").unwrap();
             let mut account = Account::of(src);
-            account.record_directory(b"", &seen(src));
-            account.record_directory(b"sub", &seen(&src.join("sub")));
+            account.record_directory(b"", &seen(src), true);
+            account.record_directory(b"sub", &seen(&src.join("sub")), true);
             account.record(b"sub/f.txt", &seen(&src.join("sub/f.txt")));
             let ticket = keep(account);
             confirm(&ticket, &[]);

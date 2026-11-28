@@ -159,6 +159,7 @@ mod tests {
             run_id: String::new(),
             entries_deleted: 0,
             cancelled: false,
+            directories_made: 0,
         }
     }
 

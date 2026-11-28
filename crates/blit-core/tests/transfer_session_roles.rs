@@ -871,10 +871,10 @@ async fn file_record_for_resume_flagged_path_is_protocol_violation() {
 
     peer.send(hello_frame()).await.unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
-    peer.send(wire(Frame::Open(resume_open(
+    peer.send(wire(Frame::Open(Box::new(resume_open(
         TransferRole::Source,
         RESUME_BS,
-    ))))
+    )))))
     .await
     .unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
@@ -887,6 +887,7 @@ async fn file_record_for_resume_flagged_path_is_protocol_violation() {
         checksum: vec![],
         windows_metadata: None,
         raw_relative_path: None,
+        kind: Default::default(),
     };
     peer.send(wire(Frame::ManifestEntry(header.clone())))
         .await
@@ -1047,10 +1048,10 @@ async fn a_destination_with_one_window_sent(
     ));
     peer.send(hello_frame()).await.unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
-    peer.send(wire(Frame::Open(resume_open(
+    peer.send(wire(Frame::Open(Box::new(resume_open(
         TransferRole::Source,
         RESUME_BS,
-    ))))
+    )))))
     .await
     .unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
@@ -1138,7 +1139,7 @@ async fn a_destination_sends_the_windows_it_is_asked_for_and_no_more() {
         .unwrap();
     let summary = loop {
         match recv_or_panic(&mut peer).await {
-            Frame::Summary(summary) => break summary,
+            Frame::Summary(summary) => break *summary,
             Frame::NeedComplete(_) => continue,
             other => panic!("expected the summary, got {other:?}"),
         }
@@ -3276,6 +3277,87 @@ async fn a_peer_that_knows_an_entry_by_its_text_is_refused() {
     }
 }
 
+/// TREE_FIDELITY D1 (slice 3): directories are carried since contract 39 —
+/// an entry says what it is, and the empty directories are on the manifest.
+/// A peer of contract 38 would take a directory's entry for a file of no
+/// bytes and, on a mirror, remove the empty directories both sides have; a
+/// peer of a contract after 39 (one that carries links) would send entries
+/// this one cannot read. At either end, both ways, it is refused at HELLO,
+/// naming both versions, and nothing at the destination is touched — no
+/// directory made either.
+#[tokio::test]
+async fn a_peer_that_does_not_carry_directories_as_this_one_does_is_refused() {
+    let contract = std::hint::black_box(CONTRACT_VERSION);
+    assert!(
+        contract >= 39,
+        "directories are carried since contract 39, not {contract}"
+    );
+    for other in [38, contract + 1] {
+        for older in [TransferRole::Source, TransferRole::Destination] {
+            let tmp = tempfile::tempdir().unwrap();
+            let src_root = tmp.path().join("src");
+            let dst_root = tmp.path().join("dst");
+            write_tree(&src_root, &[("a.txt", b"source".to_vec(), 1_600_000_000)]);
+            std::fs::create_dir_all(src_root.join("empty")).unwrap();
+            std::fs::create_dir_all(&dst_root).unwrap();
+            let version_of = |end: TransferRole| if end == older { other } else { contract };
+            let source_cfg = SourceSessionConfig {
+                instruments: Default::default(),
+                hello: HelloConfig {
+                    build_id: HelloConfig::default().build_id,
+                    contract_version: version_of(TransferRole::Source),
+                },
+                endpoint: SessionEndpoint::initiator(basic_open(TransferRole::Source)),
+                plan_options: PlanOptions::default(),
+                data_plane_host: None,
+            };
+            let dest_cfg = DestinationSessionConfig {
+                hello: HelloConfig {
+                    build_id: HelloConfig::default().build_id,
+                    contract_version: version_of(TransferRole::Destination),
+                },
+                endpoint: SessionEndpoint::Responder,
+                data_plane_host: None,
+                receiver_capacity: None,
+                instruments: Default::default(),
+                local_apply: None,
+            };
+            let (a, b) = loopback_pair();
+            let source = Arc::new(FsTransferSource::new(src_root.clone()));
+            let (source_result, dest_result) = tokio::time::timeout(SUITE_TIMEOUT, async {
+                tokio::join!(
+                    run_source(source_cfg, a, source),
+                    run_destination(dest_cfg, b, DestinationTarget::Fixed(dst_root.clone())),
+                )
+            })
+            .await
+            .unwrap();
+            for (end, err) in [
+                ("source", source_result.unwrap_err()),
+                ("destination", dest_result.err().unwrap()),
+            ] {
+                let fault = fault_of(&err);
+                assert_eq!(
+                    fault.code,
+                    session_error::Code::BuildMismatch,
+                    "{end} refuses a peer of contract {other} (that end {older:?})"
+                );
+                assert!(
+                    fault.message.contains(&format!("v{other}"))
+                        && fault.message.contains(&format!("v{contract}")),
+                    "{end} names both contracts: {}",
+                    fault.message
+                );
+            }
+            assert_eq!(
+                std::fs::read_dir(&dst_root).unwrap().count(),
+                0,
+                "nothing is made at the destination on a refused handshake"
+            );
+        }
+    }
+}
+
 /// TRANSFER_RULINGS T1: what the default comparison means changed at
 /// contract 35 — a destination of the source's size and another time,
 /// newer too, is copied, and every second is stamped, those at and before
@@ -3808,7 +3890,7 @@ async fn mirror_over_an_incomplete_scan_deletes_nothing() {
     open.mirror_kind = MirrorMode::All as i32;
     peer.send(hello_frame()).await.unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
-    peer.send(wire(Frame::Open(open))).await.unwrap();
+    peer.send(wire(Frame::Open(Box::new(open)))).await.unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
 
     // An empty manifest — every destination file would be extraneous —
@@ -3832,7 +3914,7 @@ async fn mirror_over_an_incomplete_scan_deletes_nothing() {
         .await
         .unwrap();
     let summary = match recv_or_panic(&mut peer).await {
-        Frame::Summary(summary) => summary,
+        Frame::Summary(summary) => *summary,
         other => panic!("expected the summary, got {other:?}"),
     };
     assert_eq!(summary.entries_deleted, 0);
@@ -3888,7 +3970,7 @@ async fn cancel_frame_during_mirror_purge_aborts_the_deletions() {
     open.mirror_kind = MirrorMode::All as i32;
     peer.send(hello_frame()).await.unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
-    peer.send(wire(Frame::Open(open))).await.unwrap();
+    peer.send(wire(Frame::Open(Box::new(open)))).await.unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
 
     // Empty complete scan → empty need list → the purge would delete
@@ -3964,9 +4046,11 @@ async fn cancel_mid_file_record_surfaces_the_peers_fault() {
 
     peer.send(hello_frame()).await.unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
-    peer.send(wire(Frame::Open(basic_open(TransferRole::Source))))
-        .await
-        .unwrap();
+    peer.send(wire(Frame::Open(Box::new(basic_open(
+        TransferRole::Source,
+    )))))
+    .await
+    .unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
 
     let size = 3 * 1024 * 1024 + 17;
@@ -3978,6 +4062,7 @@ async fn cancel_mid_file_record_surfaces_the_peers_fault() {
         checksum: vec![],
         windows_metadata: None,
         raw_relative_path: None,
+        kind: Default::default(),
     };
     peer.send(wire(Frame::ManifestEntry(header.clone())))
         .await
@@ -4076,7 +4161,7 @@ async fn incomplete_scan_refused_when_completeness_required() {
     open.require_complete_scan = true;
     peer.send(hello_frame()).await.unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
-    peer.send(wire(Frame::Open(open))).await.unwrap();
+    peer.send(wire(Frame::Open(Box::new(open)))).await.unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
 
     peer.send(wire(Frame::ManifestEntry(FileHeader {
@@ -4087,6 +4172,7 @@ async fn incomplete_scan_refused_when_completeness_required() {
         checksum: vec![],
         windows_metadata: None,
         raw_relative_path: None,
+        kind: Default::default(),
     })))
     .await
     .unwrap();
@@ -4115,6 +4201,249 @@ async fn incomplete_scan_refused_when_completeness_required() {
     assert_eq!(
         fault_of(&dest_err).code,
         session_error::Code::ScanIncomplete
+    );
+}
+
+/// TREE_FIDELITY D2, D5 (slice 3): the directories a source carries are
+/// made only once its whole manifest is in and its scan has passed — a
+/// session refused at `ManifestComplete` (a move's incomplete scan) has
+/// made none; one that passes has made each. And an entry of a kind this
+/// contract does not carry, or a directory's entry that carries a file's
+/// Windows metadata, is the peer's breach of it.
+#[tokio::test]
+async fn directories_are_made_once_the_manifest_passes_and_a_refused_session_made_none() {
+    for scan_complete in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst_root = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst_root).unwrap();
+        let dest_cfg = DestinationSessionConfig {
+            hello: HelloConfig::default(),
+            endpoint: SessionEndpoint::Responder,
+            data_plane_host: None,
+            receiver_capacity: None,
+            instruments: Default::default(),
+            local_apply: None,
+        };
+        let (mut peer, dest_transport) = loopback_pair();
+        let dest = tokio::spawn(run_destination(
+            dest_cfg,
+            dest_transport,
+            DestinationTarget::Fixed(dst_root.clone()),
+        ));
+        let mut open = basic_open(TransferRole::Source);
+        open.require_complete_scan = true;
+        peer.send(hello_frame()).await.unwrap();
+        assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
+        peer.send(wire(Frame::Open(Box::new(open)))).await.unwrap();
+        assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
+        // More than one chunk of the diff, so that some are diffed while the
+        // manifest is still coming.
+        let mut names: Vec<String> = (0..200).map(|at| format!("many/d{at:03}")).collect();
+        names.extend(["many", "made/later", "made", ""].map(String::from));
+        for name in names {
+            peer.send(wire(Frame::ManifestEntry(
+                blit_core::entry_kind::directory_header(name, None),
+            )))
+            .await
+            .unwrap();
+        }
+        // Nothing made while the manifest is still coming.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(
+            !dst_root.join("made").exists(),
+            "made before the manifest ended"
+        );
+        peer.send(wire(Frame::ManifestComplete(ManifestComplete {
+            scan_complete,
+            ..Default::default()
+        })))
+        .await
+        .unwrap();
+        if scan_complete {
+            loop {
+                match recv_or_panic(&mut peer).await {
+                    Frame::NeedComplete(_) => break,
+                    Frame::NeedBatch(batch) => panic!("a directory is never asked for: {batch:?}"),
+                    _ => continue,
+                }
+            }
+            assert!(
+                dst_root.join("made/later").is_dir(),
+                "made once the scan passed"
+            );
+            assert!(dst_root.join("many/d199").is_dir());
+            peer.send(wire(Frame::SourceDone(Default::default())))
+                .await
+                .unwrap();
+            let summary = loop {
+                match recv_or_panic(&mut peer).await {
+                    Frame::Summary(summary) => break *summary,
+                    _ => continue,
+                }
+            };
+            assert_eq!(summary.directories_made, 203, "{summary:?}");
+            assert_eq!(summary.files_failed, 0, "{summary:?}");
+            assert!(
+                !summary.source_empty,
+                "two directories below the root: {summary:?}"
+            );
+            let _ = dest.await;
+        } else {
+            let refusal = tokio::time::timeout(SUITE_TIMEOUT, async {
+                loop {
+                    match recv_or_panic(&mut peer).await {
+                        Frame::Error(e) => break e,
+                        _ => continue,
+                    }
+                }
+            })
+            .await
+            .expect("refused");
+            assert_eq!(refusal.code, session_error::Code::ScanIncomplete as i32);
+            let _ = dest.await;
+            assert_eq!(
+                std::fs::read_dir(&dst_root).unwrap().count(),
+                0,
+                "a session refused for its scan has made nothing"
+            );
+        }
+    }
+
+    // A kind this contract does not have, and a directory's entry that
+    // carries a file's Windows metadata: each the peer's breach, refused
+    // where it arrives — before anything of the manifest is made, and with
+    // the rest of it sent.
+    let breaches = [
+        (
+            "a kind this contract does not have",
+            FileHeader {
+                relative_path: "a-link".into(),
+                kind: 2,
+                ..Default::default()
+            },
+        ),
+        (
+            "a directory with a file's Windows metadata",
+            FileHeader {
+                windows_metadata: Some(blit_core::generated::WindowsFileMetadata::default()),
+                ..blit_core::entry_kind::directory_header("attributed".into(), None)
+            },
+        ),
+    ];
+    for (breach, header) in breaches {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst_root = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst_root).unwrap();
+        let dest_cfg = DestinationSessionConfig {
+            hello: HelloConfig::default(),
+            endpoint: SessionEndpoint::Responder,
+            data_plane_host: None,
+            receiver_capacity: None,
+            instruments: Default::default(),
+            local_apply: None,
+        };
+        let (mut peer, dest_transport) = loopback_pair();
+        let dest = tokio::spawn(run_destination(
+            dest_cfg,
+            dest_transport,
+            DestinationTarget::Fixed(dst_root.clone()),
+        ));
+        peer.send(hello_frame()).await.unwrap();
+        assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
+        peer.send(wire(Frame::Open(Box::new(basic_open(
+            TransferRole::Source,
+        )))))
+        .await
+        .unwrap();
+        assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
+        peer.send(wire(Frame::ManifestEntry(
+            blit_core::entry_kind::directory_header("before".into(), None),
+        )))
+        .await
+        .unwrap();
+        peer.send(wire(Frame::ManifestEntry(header))).await.unwrap();
+        // The rest of a manifest, as a peer that went on would send it: what
+        // the destination is still reading, once it has refused, goes
+        // nowhere.
+        for frame in [
+            Frame::ManifestEntry(blit_core::entry_kind::directory_header(String::new(), None)),
+            Frame::ManifestComplete(ManifestComplete {
+                scan_complete: true,
+                ..Default::default()
+            }),
+            Frame::SourceDone(Default::default()),
+        ] {
+            let _ = peer.send(wire(frame)).await;
+        }
+        let dest_err = tokio::time::timeout(SUITE_TIMEOUT, dest)
+            .await
+            .expect("the destination refuses the entry, and does not go on")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            fault_of(&dest_err).code,
+            session_error::Code::ProtocolViolation,
+            "{breach}: {dest_err:#}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&dst_root).unwrap().count(),
+            0,
+            "{breach}: nothing of the manifest is made"
+        );
+    }
+}
+
+/// TREE_FIDELITY D1 (slice 3): a directory has no payload — a need for one
+/// is a need for no entry the source sent, and the source refuses it.
+#[tokio::test]
+async fn a_need_for_a_directory_faults_the_source() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_root = tmp.path().join("src");
+    std::fs::create_dir_all(src_root.join("d")).unwrap();
+    let source_cfg = SourceSessionConfig {
+        instruments: Default::default(),
+        hello: HelloConfig::default(),
+        endpoint: SessionEndpoint::initiator(basic_open(TransferRole::Source)),
+        plan_options: PlanOptions::default(),
+        data_plane_host: None,
+    };
+    let (source_transport, mut peer) = loopback_pair();
+    let source = tokio::spawn(run_source(
+        source_cfg,
+        source_transport,
+        Arc::new(FsTransferSource::new(src_root)),
+    ));
+    assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
+    peer.send(hello_frame()).await.unwrap();
+    assert!(matches!(recv_or_panic(&mut peer).await, Frame::Open(_)));
+    peer.send(wire(Frame::Accept(Default::default())))
+        .await
+        .unwrap();
+    let directory = loop {
+        match recv_or_panic(&mut peer).await {
+            Frame::ManifestEntry(header) => break header,
+            _ => continue,
+        }
+    };
+    assert!(blit_core::entry_kind::is_directory(&directory));
+    peer.send(wire(Frame::NeedBatch(NeedBatch {
+        entries: vec![NeedEntry {
+            relative_path: directory.relative_path.clone(),
+            resume: false,
+            raw_relative_path: None,
+        }],
+    })))
+    .await
+    .unwrap();
+    let err = tokio::time::timeout(SUITE_TIMEOUT, source)
+        .await
+        .expect("the source refuses the need, and does not go on")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        fault_of(&err).code,
+        session_error::Code::ProtocolViolation,
+        "{err:#}"
     );
 }
 
@@ -4326,9 +4655,11 @@ async fn in_stream_payload_before_manifest_complete_is_protocol_violation() {
     // may overlap after NeedBatch; this control-lane record may not.
     peer.send(hello_frame()).await.unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
-    peer.send(wire(Frame::Open(basic_open(TransferRole::Source))))
-        .await
-        .unwrap();
+    peer.send(wire(Frame::Open(Box::new(basic_open(
+        TransferRole::Source,
+    )))))
+    .await
+    .unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
 
     let header = FileHeader {
@@ -4339,6 +4670,7 @@ async fn in_stream_payload_before_manifest_complete_is_protocol_violation() {
         checksum: vec![],
         windows_metadata: None,
         raw_relative_path: None,
+        kind: Default::default(),
     };
     peer.send(wire(Frame::ManifestEntry(header.clone())))
         .await
@@ -4516,6 +4848,11 @@ async fn a_sender_names_a_file_by_the_header_asked_for() {
                 Frame::ManifestComplete(_) => break,
                 _ => continue,
             };
+            // TREE_FIDELITY slice 3: the source's root, a directory, is no
+            // file to ask for.
+            if blit_core::entry_kind::is_directory(&header) {
+                continue;
+            }
             listed.push(own_name(&header));
             if header.relative_path == "plain.txt" {
                 continue;
@@ -4775,9 +5112,11 @@ async fn manifest_entry_after_manifest_complete_is_protocol_violation() {
 
     peer.send(hello_frame()).await.unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
-    peer.send(wire(Frame::Open(basic_open(TransferRole::Source))))
-        .await
-        .unwrap();
+    peer.send(wire(Frame::Open(Box::new(basic_open(
+        TransferRole::Source,
+    )))))
+    .await
+    .unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
 
     peer.send(wire(Frame::ManifestComplete(ManifestComplete {
@@ -4794,6 +5133,7 @@ async fn manifest_entry_after_manifest_complete_is_protocol_violation() {
         checksum: vec![],
         windows_metadata: None,
         raw_relative_path: None,
+        kind: Default::default(),
     })))
     .await
     .unwrap();

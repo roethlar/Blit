@@ -76,6 +76,8 @@ impl LogPlace {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunTotals {
     pub files_copied: u64,
+    /// TREE_FIDELITY D9 (slice 3): the directories the destination made.
+    pub directories_made: u64,
     pub files_deleted: u64,
     pub files_failed: u64,
     pub bytes_copied: u64,
@@ -108,12 +110,18 @@ pub struct RunTotals {
     /// `failed_paths` (`TransferSummary.failed_paths_place`); a shorter list
     /// leaves the rest not known.
     pub failed_paths_place: Vec<crate::generated::FailedPlace>,
+    /// TREE_FIDELITY D7 (slice 3): whether each of `failed_paths` is a
+    /// directory's entry, at its place (`TransferSummary
+    /// .failed_paths_directory`); a shorter list says it of none of the
+    /// rest.
+    pub failed_paths_directory: Vec<bool>,
 }
 
 impl RunTotals {
     /// Add `other`'s account to this one: the parts of one run.
     pub fn merge(&mut self, other: RunTotals) {
         self.files_copied += other.files_copied;
+        self.directories_made += other.directories_made;
         self.files_deleted += other.files_deleted;
         self.files_failed += other.files_failed;
         self.bytes_copied += other.bytes_copied;
@@ -133,6 +141,12 @@ impl RunTotals {
         self.failed_paths_place
             .resize(self.failed_paths.len(), Default::default());
         self.failed_paths_place.extend(other_place);
+        // TREE_FIDELITY D7 (slice 3): and the directories' marks at theirs.
+        let mut other_directory = other.failed_paths_directory;
+        other_directory.resize(other.failed_paths.len(), false);
+        self.failed_paths_directory
+            .resize(self.failed_paths.len(), false);
+        self.failed_paths_directory.extend(other_directory);
         self.failed_paths.extend(other.failed_paths);
         self.failed_paths_raw.extend(other_raw);
         self.failed_paths_truncated |= other.failed_paths_truncated;
@@ -162,6 +176,10 @@ pub struct FailedFile {
     /// TRANSFER_RULINGS T2 (a later retry): what stood at its place at the
     /// destination as the run ended — `None` where that is not known.
     pub place: Option<crate::claims::Place>,
+    /// TREE_FIDELITY D7 (slice 3): it is a directory's entry — one the
+    /// destination could not make — which a later retry asks for as the
+    /// directory it is.
+    pub directory: bool,
 }
 
 impl RunTotals {
@@ -199,6 +217,25 @@ impl RunTotals {
                 .get(&(path, raw.unwrap_or_default()))
                 .and_then(|place| crate::claims::place_from_wire(place))
         };
+        // TREE_FIDELITY D7 (slice 3): the directories' entries, by identity,
+        // from the exact list — the report's sample says it of its own too.
+        let directories: std::collections::HashSet<(&str, &[u8])> = self
+            .failed_paths
+            .iter()
+            .enumerate()
+            .filter(|(at, _)| {
+                self.failed_paths_directory
+                    .get(*at)
+                    .copied()
+                    .unwrap_or(false)
+            })
+            .map(|(at, path)| {
+                let bytes = self.failed_paths_raw.get(at).map_or(&[][..], Vec::as_slice);
+                (path.as_str(), bytes)
+            })
+            .collect();
+        let directory_at =
+            |path: &str, raw: Option<&[u8]>| directories.contains(&(path, raw.unwrap_or_default()));
         let mut files: Vec<FailedFile> = Vec::new();
         // cr-ecm36-4: by hash, not by searching the list for each — a run of
         // tens of thousands of failures took seconds.
@@ -223,6 +260,8 @@ impl RunTotals {
             files.push(FailedFile {
                 left_in_place: (left_here || !failure.left_unknown).then_some(left_here),
                 place: place_of(&failure.relative_path, raw.as_deref()),
+                directory: failure.entry_kind == crate::generated::ManifestEntryKind::Directory
+                    || directory_at(&failure.relative_path, raw.as_deref()),
                 path: failure.relative_path.clone(),
                 raw,
                 reason: Some(failure.reason.clone()),
@@ -257,6 +296,7 @@ impl RunTotals {
                     .failed_paths_place
                     .get(index)
                     .and_then(crate::claims::place_from_wire),
+                directory: directory_at(path, raw.as_deref()),
                 path: path.clone(),
                 raw,
                 reason: None,
@@ -280,6 +320,7 @@ impl From<&TransferSummary> for RunTotals {
     fn from(summary: &TransferSummary) -> Self {
         Self {
             files_copied: summary.files_transferred,
+            directories_made: summary.directories_made,
             files_deleted: summary.entries_deleted,
             files_failed: summary.files_failed,
             bytes_copied: summary.bytes_transferred,
@@ -293,6 +334,7 @@ impl From<&TransferSummary> for RunTotals {
             left_in_place_truncated: summary.left_in_place_truncated,
             left_in_place_raw: summary.left_in_place_raw.clone(),
             failed_paths_place: summary.failed_paths_place.clone(),
+            failed_paths_directory: summary.failed_paths_directory.clone(),
         }
     }
 }
@@ -713,11 +755,15 @@ impl RunLog {
                     left_in_place,
                     raw,
                 } => {
+                    // TREE_FIDELITY D7 (slice 3): a directory's failure is
+                    // never said live — it is the session's, written as the
+                    // log closes, from the summary's account.
                     let body = EventBody::FileFailed {
                         path: path.clone(),
                         reason: reason.clone(),
                         raw: escaped(raw),
                         left_in_place: *left_in_place,
+                        directory: false,
                     };
                     active.failed.insert((path.clone(), escaped(raw)));
                     vec![body]
@@ -976,6 +1022,7 @@ impl RunLog {
                         path: file.path,
                         raw,
                         left_in_place,
+                        directory: file.directory,
                     });
                 }
             }
@@ -1063,6 +1110,7 @@ impl RunLog {
             let written = disposition == Disposition::Written;
             bodies.push(EventBody::Summary(Summary {
                 files_copied: if written { totals.files_copied } else { 0 },
+                directories_made: if written { totals.directories_made } else { 0 },
                 files_deleted: if written { totals.files_deleted } else { 0 },
                 files_failed: totals.files_failed,
                 bytes_copied: if written { totals.bytes_copied } else { 0 },
@@ -1402,6 +1450,7 @@ mod tests {
                 left_unknown: false,
                 unread: false,
                 same_file_as: None,
+                entry_kind: Default::default(),
             }],
             ..RunTotals::default()
         };
@@ -1716,6 +1765,7 @@ mod tests {
                 left_unknown: false,
                 unread: false,
                 same_file_as: None,
+                entry_kind: Default::default(),
             }],
             ..RunTotals::default()
         };
@@ -2562,6 +2612,7 @@ mod tests {
             reason: "denied".into(),
             raw: None,
             left_in_place: Some(false),
+            directory: false,
         };
         let log = RunLog::new(here(dir.path()), "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4");
         log.record(failed("early.txt")).await;
@@ -2705,6 +2756,7 @@ mod tests {
                     left_unknown: false,
                     unread: false,
                     same_file_as: None,
+                    entry_kind: Default::default(),
                 },
                 FileFailure {
                     relative_path: text.clone(),
@@ -2715,6 +2767,7 @@ mod tests {
                     left_unknown: false,
                     unread: false,
                     same_file_as: None,
+                    entry_kind: Default::default(),
                 },
             ],
             ..RunTotals::default()

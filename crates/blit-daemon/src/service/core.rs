@@ -603,6 +603,8 @@ impl Blit for BlitService {
                         summary.in_stream_carrier_used,
                     );
                     job.progress().note_files_failed(summary.files_failed);
+                    job.progress()
+                        .note_directories_made(summary.directories_made);
                 }
             }
             recorder.record(ok);
@@ -1168,6 +1170,7 @@ impl Blit for BlitService {
                 run_id: r.run_id,
                 entries_deleted: r.entries_deleted,
                 cancelled: r.cancelled,
+                directories_made: r.directories_made,
             })
             .collect();
 

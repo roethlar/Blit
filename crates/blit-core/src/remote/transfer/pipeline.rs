@@ -2040,7 +2040,10 @@ mod tests {
         let (mut rx, mut handle) = source.scan(None, unreadable);
         let mut headers = Vec::new();
         while let Some(h) = rx.recv().await {
-            headers.push(h);
+            // TREE_FIDELITY slice 3: the scan's directories are no payload.
+            if !crate::entry_kind::is_directory(&h) {
+                headers.push(h);
+            }
         }
         let _total = handle.finish().await.unwrap();
 
@@ -2090,7 +2093,10 @@ mod tests {
         let (mut rx, mut scan_handle) = source.scan(None, unreadable);
         let mut headers = Vec::new();
         while let Some(h) = rx.recv().await {
-            headers.push(h);
+            // TREE_FIDELITY slice 3: the scan's directories are no payload.
+            if !crate::entry_kind::is_directory(&h) {
+                headers.push(h);
+            }
         }
         let _ = scan_handle.finish().await.unwrap();
 
@@ -2157,7 +2163,10 @@ mod tests {
         let (mut rx, mut scan_handle) = source.scan(None, unreadable);
         let mut headers = Vec::new();
         while let Some(h) = rx.recv().await {
-            headers.push(h);
+            // TREE_FIDELITY slice 3: the scan's directories are no payload.
+            if !crate::entry_kind::is_directory(&h) {
+                headers.push(h);
+            }
         }
         let _ = scan_handle.finish().await.unwrap();
 
@@ -2833,7 +2842,10 @@ mod tests {
         let (mut rx, mut handle) = source.scan(None, unreadable);
         let mut headers = Vec::new();
         while let Some(h) = rx.recv().await {
-            headers.push(h);
+            // TREE_FIDELITY slice 3: the scan's directories are no payload.
+            if !crate::entry_kind::is_directory(&h) {
+                headers.push(h);
+            }
         }
         let _ = handle.finish().await.unwrap();
         let planned = crate::remote::transfer::payload::plan_transfer_payloads(
@@ -2902,7 +2914,10 @@ mod tests {
         let (mut header_rx, mut scan) = source.scan_without_windows_metadata(None, unreadable);
         let mut headers = Vec::new();
         while let Some(h) = header_rx.recv().await {
-            headers.push(h);
+            // TREE_FIDELITY slice 3: the scan's directories are no payload.
+            if !crate::entry_kind::is_directory(&h) {
+                headers.push(h);
+            }
         }
         let _ = scan.finish().await.unwrap();
         headers.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
@@ -3045,7 +3060,10 @@ mod tests {
         let (mut header_rx, mut scan_handle) = source.scan(None, unreadable);
         let mut headers = Vec::new();
         while let Some(h) = header_rx.recv().await {
-            headers.push(h);
+            // TREE_FIDELITY slice 3: the scan's directories are no payload.
+            if !crate::entry_kind::is_directory(&h) {
+                headers.push(h);
+            }
         }
         let _scanned = scan_handle.finish().await.unwrap();
 
@@ -3143,6 +3161,7 @@ mod tests {
                     checksum: Vec::new(),
                     windows_metadata: None,
                     raw_relative_path: None,
+                    kind: Default::default(),
                 })
             })
             .collect();
@@ -3303,7 +3322,10 @@ mod workqueue_tests {
         let (mut header_rx, mut scan_handle) = source.scan(None, unreadable);
         let mut headers = Vec::new();
         while let Some(h) = header_rx.recv().await {
-            headers.push(h);
+            // TREE_FIDELITY slice 3: the scan's directories are no payload.
+            if !crate::entry_kind::is_directory(&h) {
+                headers.push(h);
+            }
         }
         let _ = scan_handle.finish().await.unwrap();
         // Feed each file as its OWN payload (not via plan_transfer_payloads,
@@ -3594,7 +3616,10 @@ mod workqueue_tests {
         let (mut header_rx, mut scan_handle) = source.scan(None, unreadable);
         let mut headers = Vec::new();
         while let Some(h) = header_rx.recv().await {
-            headers.push(h);
+            // TREE_FIDELITY slice 3: the scan's directories are no payload.
+            if !crate::entry_kind::is_directory(&h) {
+                headers.push(h);
+            }
         }
         let _ = scan_handle.finish().await.unwrap();
         assert_eq!(headers.len(), n);
@@ -4240,7 +4265,10 @@ mod workqueue_tests {
         let (mut header_rx, mut scan_handle) = source.scan(None, unreadable);
         let mut headers = Vec::new();
         while let Some(h) = header_rx.recv().await {
-            headers.push(h);
+            // TREE_FIDELITY slice 3: the scan's directories are no payload.
+            if !crate::entry_kind::is_directory(&h) {
+                headers.push(h);
+            }
         }
         let _ = scan_handle.finish().await.unwrap();
         assert_eq!(headers.len(), n);
@@ -4333,7 +4361,10 @@ mod workqueue_tests {
         let (mut header_rx, mut scan_handle) = source.scan(None, unreadable);
         let mut headers = Vec::new();
         while let Some(h) = header_rx.recv().await {
-            headers.push(h);
+            // TREE_FIDELITY slice 3: the scan's directories are no payload.
+            if !crate::entry_kind::is_directory(&h) {
+                headers.push(h);
+            }
         }
         let _ = scan_handle.finish().await.unwrap();
         assert_eq!(headers.len(), n, "one header per file");
@@ -4407,7 +4438,10 @@ mod workqueue_tests {
         let (mut header_rx, mut scan_handle) = source.scan(None, unreadable);
         let mut headers = Vec::new();
         while let Some(h) = header_rx.recv().await {
-            headers.push(h);
+            // TREE_FIDELITY slice 3: the scan's directories are no payload.
+            if !crate::entry_kind::is_directory(&h) {
+                headers.push(h);
+            }
         }
         let _ = scan_handle.finish().await.unwrap();
         assert_eq!(headers.len(), n);
@@ -4467,7 +4501,10 @@ mod workqueue_tests {
         let (mut header_rx, mut scan_handle) = source.scan(None, unreadable);
         let mut headers = Vec::new();
         while let Some(h) = header_rx.recv().await {
-            headers.push(h);
+            // TREE_FIDELITY slice 3: the scan's directories are no payload.
+            if !crate::entry_kind::is_directory(&h) {
+                headers.push(h);
+            }
         }
         let _ = scan_handle.finish().await.unwrap();
         assert_eq!(headers.len(), n);

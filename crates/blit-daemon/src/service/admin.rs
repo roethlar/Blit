@@ -1359,6 +1359,7 @@ mod rm_tests {
             account.record_directory(
                 b"",
                 &blit_core::moved::Version::of(&fs::symlink_metadata(&src).unwrap()),
+                true,
             );
             for name in ["a", "b"] {
                 account.record(name.as_bytes(), &version);
@@ -1434,8 +1435,8 @@ mod rm_tests {
         fs::create_dir_all(src.join("sub")).unwrap();
         fs::write(src.join("sub/f.txt"), "sent").unwrap();
         let mut account = Account::of(&src);
-        account.record_directory(b"", &seen(&src));
-        account.record_directory(b"sub", &seen(&src.join("sub")));
+        account.record_directory(b"", &seen(&src), true);
+        account.record_directory(b"sub", &seen(&src.join("sub")), true);
         account.record(b"sub/f.txt", &seen(&src.join("sub/f.txt")));
         let accounts = held(account);
         fs::remove_dir_all(&src).unwrap();
@@ -1455,7 +1456,7 @@ mod rm_tests {
         // The module's root, read, then another directory in its place.
         fs::write(root.join("a.txt"), "sent").unwrap();
         let mut account = Account::of(&root);
-        account.record_directory(b"", &seen(&root));
+        account.record_directory(b"", &seen(&root), true);
         account.record(b"a.txt", &seen(&root.join("a.txt")));
         let accounts = held(account);
         // Unix: elsewhere a directory is told by its path alone, and
@@ -1506,8 +1507,8 @@ mod rm_tests {
             fs::create_dir_all(src.join("sub")).unwrap();
             fs::write(src.join("sub/f.txt"), "sent").unwrap();
             let mut account = Account::of(src);
-            account.record_directory(b"", &seen(src));
-            account.record_directory(b"sub", &seen(&src.join("sub")));
+            account.record_directory(b"", &seen(src), true);
+            account.record_directory(b"sub", &seen(&src.join("sub")), true);
             account.record(b"sub/f.txt", &seen(&src.join("sub/f.txt")));
             let ticket = blit_core::moved::keep(account);
             blit_core::moved::confirm(&ticket, &[]);
@@ -1632,9 +1633,11 @@ mod rm_tests {
         }
         // local-move-loses-uncarried: and every directory the walk read,
         // the source itself among them.
-        first.record_directory(b"", &as_it_is("."));
+        // TREE_FIDELITY D11 (slice 3): each with whether this session
+        // carried it — every one but `sub/deep`, whose file the other sent.
+        first.record_directory(b"", &as_it_is("."), true);
         for name in ["sub", "sub/deep", "late", "empty", "empty/nested"] {
-            first.record_directory(name.as_bytes(), &as_it_is(name));
+            first.record_directory(name.as_bytes(), &as_it_is(name), name != "sub/deep");
         }
         // Sent five bytes shorter than it now is.
         let grown = as_it_is("grown.txt");
@@ -1650,9 +1653,9 @@ mod rm_tests {
         // Its walk read the directories too, as every walk does: the way
         // down to its one file, which shows the destination has them
         // (cr-r46-1) — the first session landed nothing in `sub/deep`.
-        second.record_directory(b"", &as_it_is("."));
+        second.record_directory(b"", &as_it_is("."), true);
         for name in ["sub", "sub/deep"] {
-            second.record_directory(name.as_bytes(), &as_it_is(name));
+            second.record_directory(name.as_bytes(), &as_it_is(name), true);
         }
         let accounts = blit_core::moved::held(&[kept(first), kept(second)]).expect("both kept");
         // The reviewer's case: other bytes, as many, 800 ms later in the

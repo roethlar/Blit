@@ -1949,9 +1949,11 @@ mod phase_breakdown {
         // moment the split at the send site is removed. The split is the
         // point of step (0) — without it a slow destination reports as slow
         // enumeration.
+        // TREE_FIDELITY slice 3: eight files and the source's own root,
+        // a directory — every header handed downstream.
         assert_eq!(
             samples(report, LocalPhase::EnumerateBackpressure),
-            8,
+            9,
             "every manifest send is timed separately from the walk"
         );
         assert!(
@@ -2074,4 +2076,182 @@ mod phase_breakdown {
         assert_eq!(summary.copied_files, 1, "tracing off changes no behaviour");
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------------------
+// TREE_FIDELITY slice 3: directories are carried
+// ---------------------------------------------------------------------------
+
+/// D2, D9 (AC-1 for directories): an empty directory and one holding only an
+/// empty directory arrive; the summary counts what was made beside the files;
+/// copied again, nothing is to do.
+#[tokio::test]
+async fn empty_directories_arrive_counted_and_a_second_run_is_up_to_date() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = tmp.path().join("src");
+    let dest = tmp.path().join("dest");
+    fs::create_dir_all(src.join("empty"))?;
+    fs::create_dir_all(src.join("only/inner"))?;
+    fs::create_dir_all(src.join("full/deep"))?;
+    fs::write(src.join("full/deep/f.txt"), b"f")?;
+
+    let first = run_local_session(&src, &dest, options()).await?;
+    for dir in ["empty", "only", "only/inner", "full", "full/deep"] {
+        assert!(dest.join(dir).is_dir(), "{dir} arrived");
+    }
+    assert_eq!(first.copied_files, 1);
+    // dest itself, and the five beneath it.
+    assert_eq!(first.directories_made, 6, "{first:?}");
+    assert_eq!(first.scanned_dirs, 5);
+    assert_eq!(first.files_failed, 0);
+
+    let again = run_local_session(&src, &dest, options()).await?;
+    assert_eq!(again.directories_made, 0, "{again:?}");
+    assert_eq!(again.outcome, TransferOutcome::UpToDate, "{again:?}");
+
+    // A tree of directories alone is no empty source, and copies.
+    let dirs_only = tmp.path().join("dirs_only");
+    fs::create_dir_all(dirs_only.join("a/b"))?;
+    let made = run_local_session(&dirs_only, &tmp.path().join("dirs_dest"), options()).await?;
+    assert_eq!(made.outcome, TransferOutcome::Transferred, "{made:?}");
+    assert!(tmp.path().join("dirs_dest/a/b").is_dir());
+    Ok(())
+}
+
+/// D3 (AC-2's last clause): a source that is an empty directory, to a
+/// destination that is not there, makes it — and says the source was empty.
+#[tokio::test]
+async fn an_empty_source_makes_the_destination_and_says_it_was_empty() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = tmp.path().join("src");
+    fs::create_dir_all(&src)?;
+    let dest = tmp.path().join("not/yet/there");
+    let summary = run_local_session(&src, &dest, options()).await?;
+    assert!(dest.is_dir(), "the destination directory is made");
+    assert_eq!(summary.outcome, TransferOutcome::SourceEmpty);
+    assert_eq!(summary.files_failed, 0);
+    Ok(())
+}
+
+/// D9: a local dry run says what it would make, and makes nothing.
+#[tokio::test]
+async fn a_dry_run_counts_the_directories_it_would_make() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = tmp.path().join("src");
+    let dest = tmp.path().join("dest");
+    fs::create_dir_all(src.join("a/b"))?;
+    fs::create_dir_all(src.join("c"))?;
+    fs::create_dir_all(&dest)?;
+    let summary = run_local_session(
+        &src,
+        &dest,
+        LocalMirrorOptions {
+            dry_run: true,
+            ..options()
+        },
+    )
+    .await?;
+    assert_eq!(summary.directories_made, 3, "{summary:?}");
+    assert!(!dest.join("a").exists() && !dest.join("c").exists());
+    Ok(())
+}
+
+/// D7 (AC-5, directory and file): a file where the source has a directory,
+/// and a directory where it has a file, each fail as themselves, exit 2 —
+/// nothing is replaced, and under `mirror` what stands there is not deleted.
+#[tokio::test]
+async fn what_stands_in_a_directorys_way_fails_it_and_is_kept() -> Result<()> {
+    for mirror in [false, true] {
+        for ignore_existing in [false, true] {
+            let tmp = tempdir()?;
+            let src = tmp.path().join("src");
+            let dest = tmp.path().join("dest");
+            fs::create_dir_all(src.join("was_file"))?;
+            fs::write(src.join("was_dir"), b"source file")?;
+            fs::create_dir_all(src.join("fine"))?;
+            fs::create_dir_all(dest.join("was_dir"))?;
+            fs::write(dest.join("was_dir/kept.txt"), b"keep me")?;
+            fs::write(dest.join("was_file"), b"dest file")?;
+            let summary = run_local_session(
+                &src,
+                &dest,
+                LocalMirrorOptions {
+                    mirror,
+                    ignore_existing,
+                    ..options()
+                },
+            )
+            .await?;
+            let case = format!("mirror={mirror} ignore_existing={ignore_existing}");
+            assert_eq!(fs::read(dest.join("was_file"))?, b"dest file", "{case}");
+            assert_eq!(
+                fs::read(dest.join("was_dir/kept.txt"))?,
+                b"keep me",
+                "{case}"
+            );
+            assert!(dest.join("fine").is_dir(), "{case}: the rest is made");
+            let failed: Vec<_> = summary
+                .failures
+                .iter()
+                .map(|f| f.relative_path.clone())
+                .collect();
+            assert!(
+                failed.contains(&"was_file".to_string()),
+                "{case}: {failed:?}"
+            );
+            let directory = summary
+                .failures
+                .iter()
+                .find(|failure| failure.relative_path == "was_file")
+                .unwrap();
+            assert_eq!(
+                directory.entry_kind,
+                blit_core::generated::ManifestEntryKind::Directory,
+                "{case}: said as a directory"
+            );
+            if !ignore_existing {
+                assert!(
+                    failed.contains(&"was_dir".to_string()),
+                    "{case}: {failed:?}"
+                );
+            }
+            assert!(summary.files_failed >= 1, "{case}");
+        }
+    }
+    Ok(())
+}
+
+/// D10 (AC-4 for directories): an empty directory both sides have stays; one
+/// only the destination has goes; one the source has and the destination
+/// lacks is made.
+#[tokio::test]
+async fn a_mirror_keeps_the_sources_directories_and_removes_the_destinations_own() -> Result<()> {
+    let tmp = tempdir()?;
+    let src = tmp.path().join("src");
+    let dest = tmp.path().join("dest");
+    fs::create_dir_all(src.join("both"))?;
+    fs::create_dir_all(src.join("source_only/inner"))?;
+    fs::create_dir_all(dest.join("both"))?;
+    fs::create_dir_all(dest.join("dest_only/inner"))?;
+    let summary = run_local_session(
+        &src,
+        &dest,
+        LocalMirrorOptions {
+            mirror: true,
+            ..options()
+        },
+    )
+    .await?;
+    assert!(
+        dest.join("both").is_dir(),
+        "an empty directory both sides have stays"
+    );
+    assert!(dest.join("source_only/inner").is_dir());
+    assert!(
+        !dest.join("dest_only").exists(),
+        "one only the destination has goes"
+    );
+    assert_eq!(summary.deleted_dirs, 2, "{summary:?}");
+    assert_eq!(summary.files_failed, 0);
+    Ok(())
 }

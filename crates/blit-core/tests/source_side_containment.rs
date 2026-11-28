@@ -954,10 +954,10 @@ async fn scripted_source_with_one_grant(
     ));
     peer.send(hello_frame()).await.unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Hello(_)));
-    peer.send(wire(Frame::Open(open_for(
+    peer.send(wire(Frame::Open(Box::new(open_for(
         TransferRole::Source,
         Carrier::InStream,
-    ))))
+    )))))
     .await
     .unwrap();
     assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
@@ -1053,7 +1053,7 @@ async fn manifest_pruned_is_refused_outside_a_filtered_mirror_or_after_the_manif
             open.mirror_enabled = true;
             open.mirror_kind = MirrorMode::FilteredSubset as i32;
         }
-        peer.send(wire(Frame::Open(open))).await.unwrap();
+        peer.send(wire(Frame::Open(Box::new(open)))).await.unwrap();
         assert!(matches!(recv_or_panic(&mut peer).await, Frame::Accept(_)));
         if after_complete {
             peer.send(wire(Frame::ManifestComplete(ManifestComplete {
@@ -1109,6 +1109,7 @@ async fn skip_for_an_ungranted_path_is_a_violation() {
         same_file: false,
         same_file_as: String::new(),
         same_file_as_raw: Vec::new(),
+        entry_kind: Default::default(),
     })))
     .await
     .unwrap();
@@ -1171,6 +1172,7 @@ async fn skip_for_a_granted_need_then_source_done_completes_with_the_failure_rep
         same_file: false,
         same_file_as: String::new(),
         same_file_as_raw: Vec::new(),
+        entry_kind: Default::default(),
     })))
     .await
     .unwrap();
@@ -1179,7 +1181,7 @@ async fn skip_for_a_granted_need_then_source_done_completes_with_the_failure_rep
         .unwrap();
     let summary = tokio::time::timeout(SUITE_TIMEOUT, async {
         match recv_or_panic(&mut peer).await {
-            Frame::Summary(s) => s,
+            Frame::Summary(s) => *s,
             other => panic!("expected TransferSummary, got {other:?}"),
         }
     })
@@ -1223,7 +1225,7 @@ async fn failed_terminator_discards_the_partial_and_reports_the_file() {
         .unwrap();
     let summary = tokio::time::timeout(SUITE_TIMEOUT, async {
         match recv_or_panic(&mut peer).await {
-            Frame::Summary(s) => s,
+            Frame::Summary(s) => *s,
             other => panic!("expected TransferSummary, got {other:?}"),
         }
     })

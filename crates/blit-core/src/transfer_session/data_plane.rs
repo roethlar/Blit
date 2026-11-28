@@ -4245,6 +4245,8 @@ mod tests {
         let mut needed_paths = Vec::new();
         let mut need_batch_seq = 0;
         let mut resume_windows = std::collections::HashMap::new();
+        let mut failures = crate::remote::transfer::SinkOutcome::default();
+        let mut directories = Vec::new();
         let ask = super::super::diff_chunk_and_send_needs(
             &mut transport,
             &sink,
@@ -4266,6 +4268,8 @@ mod tests {
             &repair,
             &dir_stats,
             &mut resume_windows,
+            &mut failures,
+            &mut directories,
         );
         let mut released = None;
         let slow_destination = async {

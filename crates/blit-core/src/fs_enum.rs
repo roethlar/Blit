@@ -76,6 +76,17 @@ pub struct FileFilter {
     /// list is the exact path it is, and admits nothing below it. Ignored
     /// on a list of names.
     pub files_from_unread: HashSet<PathBuf>,
+    /// TREE_FIDELITY D7 (slice 3): the entries of a list of exact paths
+    /// (`files_from_exact`, a retry's) that are a DIRECTORY's entry the run
+    /// could not make — each also in `files_from`. Such an entry is taken
+    /// as the directory it is ([`Self::takes_directory`]); a list's other
+    /// entries take no directory by themselves. Ignored on a list of names:
+    /// a `--files-from` line naming a folder takes no folder (LIST_JOBS
+    /// rules 4 and 5), and the source reports it not found. Boxed, and none
+    /// when no entry is one: a filter is held in a session's futures, and
+    /// every byte of it is on the stack that polls them
+    /// (tests/stack_budget.rs).
+    pub files_from_directories: Option<Box<HashSet<PathBuf>>>,
     /// cr-ecm12-2, cr-ecm13-1: the list's paths are those at which a
     /// failed write of this run left its own incomplete copy — a retry's,
     /// of an `--ignore-existing` run. The end that writes copies to such a
@@ -786,6 +797,7 @@ impl FileFilter {
             files_from_unnamed: self.files_from_unnamed.clone(),
             files_from_exact: self.files_from_exact,
             files_from_unread: self.files_from_unread.clone(),
+            files_from_directories: self.files_from_directories.clone(),
             files_from_left: self.files_from_left,
             ignore_case: self.ignore_case,
             destination: self.destination.clone(),
@@ -845,6 +857,44 @@ impl FileFilter {
             || listed
                 .iter()
                 .any(|path| !path.as_os_str().is_empty() && path.starts_with(rel_dir))
+    }
+
+    /// TREE_FIDELITY D4 (slice 3): whether the run selects the directory at
+    /// `rel_dir` by itself — asked of a directory the walk read whole and
+    /// under which it carried nothing, as it leaves it. Without a list, one
+    /// that is `physically_empty`: no exclude took it (an excluded one is
+    /// never given), and a filter that left nothing of what is in it did
+    /// not ask for it. Under a list, D7: one a retry's list names as a
+    /// directory's entry that failed (`files_from_directories`) — never one
+    /// a list merely names, which a `--files-from` line naming a folder is
+    /// (LIST_JOBS rules 4 and 5: not acted on, reported not found, exit 2);
+    /// and below an entry a retry reads again, one physically empty, as the
+    /// run's first pass took it. The selection ([`Self::selection`]) where
+    /// the walk carries it, else this filter.
+    pub(crate) fn takes_directory(&self, rel_dir: &Path, physically_empty: bool) -> bool {
+        let selection = self.selection.as_deref().unwrap_or(self);
+        if selection.files_from.is_none() {
+            return physically_empty;
+        }
+        selection.retries_directory(rel_dir) || (physically_empty && selection.reread_at(rel_dir))
+    }
+
+    /// TREE_FIDELITY D7 (slice 3): `rel_dir` is a directory's entry a
+    /// retry's list asks for again (`files_from_directories`). The empty
+    /// path in a list is a retry's mark for a source that is ONE FILE
+    /// (cr-ecm11-1): a directory put in that file's place is not it, and is
+    /// never taken for it.
+    fn retries_directory(&self, rel_dir: &Path) -> bool {
+        self.files_from_exact
+            && !rel_dir.as_os_str().is_empty()
+            && self
+                .files_from_directories
+                .as_deref()
+                .is_some_and(|directories| directories.contains(rel_dir))
+            && self
+                .files_from
+                .as_ref()
+                .is_some_and(|listed| listed.contains(rel_dir))
     }
 
     /// audit-19: the part of this filter a source's own directory walk may
@@ -1381,6 +1431,7 @@ impl Default for FileFilter {
             files_from_unnamed: Vec::new(),
             files_from_exact: false,
             files_from_unread: HashSet::new(),
+            files_from_directories: None,
             files_from_left: false,
             ignore_case: false,
             destination: None,
@@ -1546,6 +1597,40 @@ mod tests {
     /// alone — how every session source (`FilteredSource`) asks.
     fn allows(filter: &FileFilter, rel: &str) -> bool {
         filter.allows_entry(Some(Path::new(rel)), Path::new(rel), 1, None)
+    }
+
+    /// TREE_FIDELITY D7 (slice 3, mend 1): under a list, a directory is
+    /// taken by itself only where a retry's list asks for it as a
+    /// directory's entry that failed — never one a list merely names (a
+    /// `--files-from` line naming a folder: LIST_JOBS rules 4 and 5), never
+    /// one a list of names says so of, never one not in the list, and never
+    /// the empty path, a retry's mark for a source that is one file.
+    #[test]
+    fn a_list_takes_a_directory_only_where_a_retry_asks_for_it_as_one() {
+        let paths =
+            |names: &[&str]| -> HashSet<PathBuf> { names.iter().map(PathBuf::from).collect() };
+        let mut list = FileFilter {
+            files_from: Some(paths(&["d", ""])),
+            files_from_directories: Some(Box::new(paths(&["d", ""]))),
+            ..FileFilter::default()
+        };
+        assert!(
+            !list.takes_directory(Path::new("d"), true),
+            "a list of names"
+        );
+        list.files_from_exact = true;
+        assert!(list.takes_directory(Path::new("d"), false), "a retry's");
+        assert!(
+            !list.takes_directory(Path::new(""), true),
+            "the empty path is the source that was one file"
+        );
+        list.files_from_directories = Some(Box::new(paths(&["e"])));
+        assert!(!list.takes_directory(Path::new("d"), true), "named only");
+        assert!(!list.takes_directory(Path::new("e"), true), "not listed");
+        assert!(
+            FileFilter::default().takes_directory(Path::new("d"), true),
+            "without a list, one physically empty"
+        );
     }
 
     /// cr-r49-1 (rewritten from unreadable-dir-exit-0's

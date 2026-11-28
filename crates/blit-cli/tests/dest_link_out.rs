@@ -164,14 +164,16 @@ fn assert_links_out_failed_alone(
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!stderr.contains("PROTOCOL_VIOLATION"), "{what}: {stderr}");
     let summary = json_of(output);
-    assert_eq!(summary["files_failed"], 2, "{what}: {summary}");
+    // TREE_FIDELITY slice 3: and the directory `linked` the source carries,
+    // whose place the link out stands in too — three entries.
+    assert_eq!(summary["files_failed"], 3, "{what}: {summary}");
     let failed = failures(&summary);
     assert_eq!(
         failed
             .iter()
             .map(|(path, _)| path.as_str())
             .collect::<Vec<_>>(),
-        ["f.txt", "linked/i.txt"],
+        ["f.txt", "linked", "linked/i.txt"],
         "{what}: {summary}"
     );
     assert!(
@@ -180,12 +182,14 @@ fn assert_links_out_failed_alone(
             .contains("`f.txt` at the destination is a link that leads outside the destination"),
         "{what}: the words say what stands in the way: {summary}"
     );
-    assert!(
-        failed[1]
-            .1
-            .contains("`linked` at the destination is a link that leads outside the destination"),
-        "{what}: {summary}"
-    );
+    for at in [1, 2] {
+        assert!(
+            failed[at].1.contains(
+                "`linked` at the destination is a link that leads outside the destination"
+            ),
+            "{what}: {summary}"
+        );
+    }
     assert_eq!(
         fs::read(dst.join("g.txt")).unwrap(),
         b"nothing wrong with it",

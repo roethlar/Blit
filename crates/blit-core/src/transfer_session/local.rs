@@ -378,6 +378,14 @@ pub struct LocalMirrorSummary {
     pub scanned_bytes: u64,
     pub deleted_files: usize,
     pub deleted_dirs: usize,
+    /// TREE_FIDELITY D9 (slice 3): the directories the source carried below
+    /// its own root — what the scan found of them, as `scanned_files` of
+    /// files.
+    pub scanned_dirs: usize,
+    /// TREE_FIDELITY D9 (slice 3): the directories this run made at the
+    /// destination — those the source carries, and the parents of files —
+    /// or, in a dry run, would make (`TransferSummary.directories_made`).
+    pub directories_made: u64,
     pub dry_run: bool,
     pub duration: std::time::Duration,
     pub tar_shard_tasks: usize,
@@ -418,6 +426,10 @@ pub struct LocalMirrorSummary {
     /// scan could not read, at its place, or none when none is
     /// (`TransferSummary.failed_paths_unread`).
     pub failed_paths_unread: Vec<bool>,
+    /// TREE_FIDELITY D7 (slice 3): whether each of `failed_paths` is a
+    /// directory's entry, at its place, or none when none is
+    /// (`TransferSummary.failed_paths_directory`).
+    pub failed_paths_directory: Vec<bool>,
     /// cr-rework-1: the subset of `failed_paths` whose failure left this
     /// run's own incomplete copy at the destination (see
     /// `TransferSummary.left_in_place`).
@@ -533,6 +545,9 @@ pub struct LocalApplyStats {
     pub(super) large_bytes: AtomicU64,
     pub(super) deleted_files: AtomicU64,
     pub(super) deleted_dirs: AtomicU64,
+    /// TREE_FIDELITY D9 (slice 3): the directory entries the source carried
+    /// below its own root.
+    pub(super) scanned_dirs: AtomicU64,
 }
 
 /// A running local-apply pipeline: the destination diff queues
@@ -781,7 +796,11 @@ impl DestSubtreeExcludedSource {
                 if name == exact.as_slice() || below {
                     continue;
                 }
-                forwarded += 1;
+                // The scan counts the files it carries (TREE_FIDELITY slice
+                // 3: its directories ride the same manifest).
+                if !crate::entry_kind::is_directory(&header) {
+                    forwarded += 1;
+                }
                 if tx.send(header).await.is_err() {
                     break;
                 }
@@ -1089,6 +1108,7 @@ pub async fn run_local_session(
     };
 
     let scanned_files = stats.scanned_files.load(Ordering::Relaxed) as usize;
+    let scanned_dirs = stats.scanned_dirs.load(Ordering::Relaxed) as usize;
     let scanned_bytes = stats.scanned_bytes.load(Ordering::Relaxed);
     // For people: each as `path (reason)`; nothing reads them back.
     let unreadable_paths = unreadable
@@ -1113,9 +1133,19 @@ pub async fn run_local_session(
     // cr-r50-5: and "empty" says the scan found nothing to carry — never of
     // one that selected an entry and could not carry it (a time it could
     // not read), which is a run with a failure.
-    let outcome_class = if classified && scanned_files == 0 && outcome.summary.files_failed == 0 {
+    // TREE_FIDELITY D3, D9 (slice 3): and "empty" is of a source with no
+    // directory below it either; "up to date" of a run that made none.
+    let outcome_class = if classified
+        && scanned_files == 0
+        && scanned_dirs == 0
+        && outcome.summary.files_failed == 0
+    {
         TransferOutcome::SourceEmpty
-    } else if classified && copied_files == 0 && outcome.summary.files_failed == 0 {
+    } else if classified
+        && copied_files == 0
+        && outcome.summary.directories_made == 0
+        && outcome.summary.files_failed == 0
+    {
         TransferOutcome::UpToDate
     } else {
         TransferOutcome::Transferred
@@ -1129,6 +1159,8 @@ pub async fn run_local_session(
         scanned_bytes,
         deleted_files: stats.deleted_files.load(Ordering::Relaxed) as usize,
         deleted_dirs: stats.deleted_dirs.load(Ordering::Relaxed) as usize,
+        scanned_dirs,
+        directories_made: outcome.summary.directories_made,
         dry_run: options.dry_run,
         duration: started.elapsed(),
         tar_shard_tasks: stats.tar_shard_tasks.load(Ordering::Relaxed) as usize,
@@ -1150,6 +1182,7 @@ pub async fn run_local_session(
         failed_paths_truncated: outcome.summary.failed_paths_truncated,
         failed_paths_raw: outcome.summary.failed_paths_raw.clone(),
         failed_paths_unread: outcome.summary.failed_paths_unread.clone(),
+        failed_paths_directory: outcome.summary.failed_paths_directory.clone(),
         left_in_place: outcome.summary.left_in_place.clone(),
         left_in_place_truncated: outcome.summary.left_in_place_truncated,
         left_in_place_raw: outcome.summary.left_in_place_raw.clone(),
@@ -2178,9 +2211,11 @@ mod tests {
             "a converged tree of plain files needs no authoritative per-file stat"
         );
         assert!(cache.sweeps() >= 3, "one sweep per destination directory");
+        // TREE_FIDELITY slice 3: nine files and the three directories they
+        // are in (the root is looked at by its own path, not swept).
         assert_eq!(
             cache.hits(),
-            9,
+            12,
             "every manifest entry must resolve from the sweep cache; zero hits \
              means the session went back to per-file stats"
         );
@@ -3437,7 +3472,11 @@ mod tests {
             forwarded.push(h.relative_path);
         }
         forwarded.sort();
-        assert_eq!(forwarded, vec!["a.txt".to_string(), "b.txt".to_string()]);
+        // TREE_FIDELITY slice 3: and the source's own root, a directory.
+        assert_eq!(
+            forwarded,
+            vec![String::new(), "a.txt".to_string(), "b.txt".to_string()]
+        );
         let count = scan.finish().await.expect("scan");
         assert_eq!(count, 2, "the forwarded count excludes the subtree");
     }

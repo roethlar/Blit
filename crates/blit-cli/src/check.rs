@@ -70,6 +70,8 @@ pub async fn run_check(args: &CheckArgs) -> Result<ExitCode> {
         resolved: Some(&resolved),
         retry_unread: None,
         retry_unread_raw: None,
+        retry_directories: None,
+        retry_directories_raw: None,
     })?;
 
     let use_checksum = args.checksum;

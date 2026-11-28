@@ -94,10 +94,14 @@ pub enum SweptEntry {
         /// from the same record — where the system gives it (Unix).
         identity: Option<crate::claims::FileIdentity>,
     },
-    /// Present but not a regular file (a directory, say). A file write
-    /// must replace it, so it diffs exactly as absent does — and unlike a
-    /// link this needs no second look: the enumeration's own type bit is
-    /// the same evidence the per-file stat would return.
+    /// TREE_FIDELITY D1 (slice 3): a directory, by the enumeration's own
+    /// type bit. To a file's entry it is what [`Self::NonFile`] is; a
+    /// directory's entry finds its directory there.
+    Directory,
+    /// Present but neither a regular file nor a directory (a FIFO, say). A
+    /// file write must replace it, so it diffs exactly as absent does — and
+    /// unlike a link this needs no second look: the enumeration's own type
+    /// bit is the same evidence the per-file stat would return.
     NonFile,
     /// A symlink or reparse point, or an entry whose metadata the sweep
     /// could not read. The per-file stat FOLLOWS links where the sweep
@@ -432,6 +436,9 @@ fn judge_entry(entry: &std::fs::DirEntry) -> SweptEntry {
                 identity: crate::claims::identity_of(&meta),
             };
         }
+        if meta.is_dir() {
+            return SweptEntry::Directory;
+        }
         SweptEntry::NonFile
     }
     #[cfg(not(windows))]
@@ -443,6 +450,9 @@ fn judge_entry(entry: &std::fs::DirEntry) -> SweptEntry {
                 attributes: None,
                 identity: crate::claims::identity_of(&meta),
             };
+        }
+        if meta.is_dir() {
+            return SweptEntry::Directory;
         }
         SweptEntry::NonFile
     }
@@ -486,7 +496,7 @@ mod tests {
         let cache = DirStatCache::default();
         assert_eq!(
             cache.lookup(dir.path(), OsStr::new("nested"), &probe()),
-            DirStatLookup::Entry(SweptEntry::NonFile)
+            DirStatLookup::Entry(SweptEntry::Directory)
         );
         // cr-ls5-1: beside LISTED entries, a Windows miss could be an 8.3
         // alias of one of them — the stat judges it. Elsewhere no alias

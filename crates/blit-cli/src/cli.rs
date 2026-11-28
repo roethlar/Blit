@@ -54,14 +54,18 @@ EQUIVALENCE MODEL:
   `blit mirror` would have produced — not full filesystem equivalence.
 
   Compared:    Regular files (by size+mtime, or hash with --checksum).
+               Directories, by their presence - the empty ones too: one a
+               copy would carry that the destination lacks is missing on
+               the destination; one the destination has where the source
+               has nothing is missing on the source.
   Skipped:     Symlinks, FIFOs, devices, and other non-regular entries.
-               Empty directories. Two trees differing only in those will
-               be reported identical.
+               Two trees differing only in those will be reported
+               identical.
   Mismatches:  File-vs-directory at the same path produces a diff entry
                on the file side.
 
-If you need full filesystem-tree equivalence (symlinks-as-targets,
-empty-dir presence, etc.), use `diff -r` or a similar tool.";
+If you need full filesystem-tree equivalence (symlinks-as-targets, etc.),
+use `diff -r` or a similar tool.";
 
 #[derive(Parser)]
 #[command(name = "blit")]
@@ -579,6 +583,14 @@ pub struct TransferArgs {
     pub retry_unread: Option<std::collections::HashSet<PathBuf>>,
     #[arg(skip)]
     pub retry_unread_raw: Option<std::collections::HashSet<Vec<u8>>>,
+    /// TREE_FIDELITY D7 (slice 3) internal: the entries of `retry_only`
+    /// (by text) and `retry_only_raw` (by bytes) that are a directory's
+    /// entry the run could not make — asked for as the directory it is.
+    /// Never a flag.
+    #[arg(skip)]
+    pub retry_directories: Option<std::collections::HashSet<PathBuf>>,
+    #[arg(skip)]
+    pub retry_directories_raw: Option<std::collections::HashSet<Vec<u8>>>,
     /// The same for `retry_left_in_place`. Never a flag.
     #[arg(skip)]
     pub retry_left_in_place_raw: Option<std::collections::HashSet<Vec<u8>>>,
@@ -1030,9 +1042,10 @@ pub struct ProfileArgs {
 ///     replicate symlink contents byte-for-byte either, so two
 ///     trees that differ only in their symlinks will be reported
 ///     identical.
-///   - **Empty directories** are not part of the diff. Transfers
-///     don't preserve them today, so verifying their presence
-///     would report false negatives on legitimate trees.
+///   - **Directories** are compared by their presence, the empty
+///     ones too (TREE_FIDELITY D11): one a copy would carry that the
+///     destination lacks is missing there, and one the destination has
+///     where the source has nothing is missing on the source.
 ///   - **File-vs-directory mismatches** at the same path produce a
 ///     diff entry on the entry that's a file (the directory side
 ///     contributes nothing on its own).

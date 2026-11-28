@@ -211,6 +211,10 @@ pub struct FileFailure {
     /// this other name — the failure's kind, carried, never read from
     /// `reason`.
     pub same_file_as: Option<crate::claims::EntryName>,
+    /// TREE_FIDELITY D1, D7 (slice 3): what the failed entry is — a
+    /// directory that could not be made, or at whose name something else
+    /// stands — carried, never read from `reason`.
+    pub entry_kind: crate::generated::ManifestEntryKind,
 }
 
 impl FileFailure {
@@ -260,6 +264,7 @@ impl FileFailure {
                 .as_ref()
                 .and_then(|other| other.raw.clone())
                 .unwrap_or_default(),
+            entry_kind: self.entry_kind as i32,
         }
     }
 
@@ -283,6 +288,10 @@ impl FileFailure {
                 text: wire.same_file_as.clone(),
                 raw: (!wire.same_file_as_raw.is_empty()).then(|| wire.same_file_as_raw.clone()),
             }),
+            // TREE_FIDELITY D1: as the wire carries it (contract 39); a kind
+            // this build does not know reads as a file's.
+            entry_kind: crate::generated::ManifestEntryKind::try_from(wire.entry_kind)
+                .unwrap_or_default(),
         }
     }
 }
@@ -564,6 +573,15 @@ pub struct SinkOutcome {
     /// read ([`FileFailure::unread`]) — exact, uncapped, merged like
     /// `failed`, so the retry set says it of each.
     unread: std::collections::HashSet<EntryName>,
+    /// TREE_FIDELITY D7 (slice 3): the failed entries that are a
+    /// DIRECTORY's ([`FileFailure::entry_kind`]) — exact, uncapped, merged
+    /// like `failed`, so the retry set says it of each, past the report's
+    /// sample. Boxed, and none until one fails: an outcome is made for every
+    /// write, and is held in the session's futures (tests/stack_budget.rs).
+    // Boxed for its size, not its contents: 8 bytes beside a set's 48, in
+    // every outcome — the 48 cost the session ~3 KiB of stack (measured).
+    #[allow(clippy::box_collection)]
+    directories: Option<Box<std::collections::HashSet<EntryName>>>,
     /// TRANSFER_RULINGS T2: every clash recorded, uncapped — the summary
     /// carries them all, past the 64 failures it samples.
     clashes: Vec<crate::claims::SameFile>,
@@ -750,9 +768,32 @@ impl SinkOutcome {
                 path_shortened: false,
                 unread,
                 same_file_as: None,
+                entry_kind: crate::generated::ManifestEntryKind::File,
             });
         }
         self.failed.insert(name);
+    }
+
+    /// TREE_FIDELITY D7 (slice 3): record the failure of a DIRECTORY's
+    /// entry — one that could not be made, or at whose name something else
+    /// stands — by its exact name, said as a directory's
+    /// ([`FileFailure::entry_kind`]). It left nothing of this run's behind.
+    pub fn record_directory_failure(
+        &mut self,
+        name: impl Into<EntryName>,
+        reason: impl Into<String>,
+    ) {
+        let name = name.into();
+        self.directories
+            .get_or_insert_with(Default::default)
+            .insert(name.clone());
+        let sampled = self.failures.len();
+        self.record_failure_as(name, reason.into(), Some(false), false);
+        if self.failures.len() > sampled {
+            if let Some(entry) = self.failures.last_mut() {
+                entry.entry_kind = crate::generated::ManifestEntryKind::Directory;
+            }
+        }
     }
 
     /// TRANSFER_RULINGS T2: record one clash — a name not copied because
@@ -852,6 +893,11 @@ impl SinkOutcome {
             .left_unknown_total
             .saturating_add(other.left_unknown_total);
         self.unread.extend(other.unread.iter().cloned());
+        if let Some(theirs) = other.directories.as_deref() {
+            self.directories
+                .get_or_insert_with(Default::default)
+                .extend(theirs.iter().cloned());
+        }
         self.clashes.extend(other.clashes.iter().cloned());
     }
 
@@ -1022,6 +1068,29 @@ impl SinkOutcome {
             })
             .collect();
         if marks.iter().any(|unread| *unread) {
+            marks
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// TREE_FIDELITY D7 (slice 3): whether each of `paths` (with `raw` at
+    /// their places, or none) — the list
+    /// [`wire_failed_identities`](Self::wire_failed_identities) gave — is a
+    /// directory's entry, at its place; no list at all when none is.
+    pub fn wire_failed_directories(&self, paths: &[String], raw: &[Vec<u8>]) -> Vec<bool> {
+        let Some(directories) = self.directories.as_deref() else {
+            return Vec::new();
+        };
+        let marks: Vec<bool> = paths
+            .iter()
+            .enumerate()
+            .map(|(at, path)| {
+                let bytes = raw.get(at).map(Vec::as_slice).unwrap_or_default();
+                directories.contains(EntryName::from_wire(path, bytes).exact())
+            })
+            .collect();
+        if marks.iter().any(|directory| *directory) {
             marks
         } else {
             Vec::new()
@@ -1535,6 +1604,24 @@ pub trait TransferSink: Send + Sync {
         None
     }
 
+    /// TREE_FIDELITY D2, D5 (slice 3): make the directories the source
+    /// carries that the destination's diff found nothing at — each as a
+    /// parent is made, beneath the root this sink holds. One that cannot be
+    /// made fails as itself, said as a directory, and the rest are made.
+    /// Sinks that hold no filesystem, and one that writes nothing, make
+    /// none.
+    async fn make_directories(&self, directories: Vec<FileHeader>) -> Result<SinkOutcome> {
+        let _ = directories;
+        Ok(SinkOutcome::default())
+    }
+
+    /// TREE_FIDELITY D9 (slice 3): how many directories this sink has made
+    /// so far — every one, a parent made for a file among them. Zero for a
+    /// sink that holds no filesystem.
+    fn directories_made(&self) -> u64 {
+        0
+    }
+
     /// Signal that all payloads have been sent. Flushes buffers, sends terminators, etc.
     /// Default implementation is a no-op.
     async fn finish(&self) -> Result<()> {
@@ -1556,6 +1643,20 @@ pub trait TransferSink: Send + Sync {
 // ---------------------------------------------------------------------------
 // FsTransferSink — local filesystem writer
 // ---------------------------------------------------------------------------
+
+/// TREE_FIDELITY D7 (slice 3): what is said of a directory the destination
+/// could not make — for people; the failure's kind is carried
+/// ([`FileFailure::entry_kind`]).
+fn directory_not_made(error: &std::io::Error) -> String {
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ENOTDIR) {
+        return format!(
+            "the directory is not made: something that is not a directory stands at its name \
+             or on the way to it, and is not replaced ({error})"
+        );
+    }
+    format!("the directory is not made: {error}")
+}
 
 /// Configuration for filesystem sink writes.
 #[derive(Debug, Clone)]
@@ -2164,6 +2265,88 @@ impl FsTransferSink {
 
 #[async_trait]
 impl TransferSink for FsTransferSink {
+    async fn make_directories(&self, mut directories: Vec<FileHeader>) -> Result<SinkOutcome> {
+        let mut outcome = SinkOutcome::default();
+        if self.config.dry_run || directories.is_empty() {
+            return Ok(outcome);
+        }
+        // A level at a time, the shallowest first: each directory's parent
+        // then stands as it is resolved and made — its containment proved
+        // once for all the directories in it, and each made in it by one
+        // name (`create_dirs_within`'s common case). The root, the empty
+        // name, is the shallowest of all.
+        let depth = |header: &FileHeader| {
+            let name = crate::entry_name::exact_of_header(header);
+            if name.is_empty() {
+                0
+            } else {
+                1 + name.iter().filter(|byte| **byte == b'/').count()
+            }
+        };
+        directories.sort_by_cached_key(depth);
+        let mut levels: Vec<(usize, Vec<FileHeader>)> = Vec::new();
+        for header in directories {
+            let at = depth(&header);
+            match levels.last_mut() {
+                Some((level_at, level)) if *level_at == at => level.push(header),
+                _ => levels.push((at, vec![header])),
+            }
+        }
+        for (_, level) in levels {
+            // Each resolved by the one containment chokepoint every write
+            // site uses (the diff resolved it so too); one whose place a
+            // link out of the destination came to since is that directory's
+            // failure.
+            let mut places = Vec::with_capacity(level.len());
+            for header in level {
+                let name = EntryName::of_header(&header);
+                match self
+                    .resolve_destination_named(
+                        &header.relative_path,
+                        header.raw_relative_path.as_deref(),
+                    )
+                    .await
+                {
+                    Ok(dst) => places.push((name, dst)),
+                    Err(error) => outcome.record_directory_failure(
+                        name,
+                        format!("the directory is not made: {error:#}"),
+                    ),
+                }
+            }
+            // cr-ecm37-1, TREE_FIDELITY D5: beneath the root this transfer
+            // holds, as a parent is made — never by a path looked up again.
+            let within = self.within.clone();
+            let made = tokio::task::spawn_blocking(move || {
+                places
+                    .into_iter()
+                    .map(|(name, dst)| {
+                        // The tests' moment between the resolution and the
+                        // making.
+                        #[cfg(unix)]
+                        crate::copy::before_a_write_opens(&dst);
+                        let made = crate::copy::create_dirs_within(&dst, within.as_deref());
+                        (name, made)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|joined| eyre::eyre!("making directories: {joined}"))?;
+            for (name, made) in made {
+                if let Err(error) = made {
+                    outcome.record_directory_failure(name, directory_not_made(&error));
+                }
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn directories_made(&self) -> u64 {
+        self.within
+            .as_ref()
+            .map_or(0, |within| within.directories_made())
+    }
+
     fn can_store_raw_names(&self) -> bool {
         crate::raw_name::destination_can_store_raw_names()
     }
@@ -6564,6 +6747,7 @@ mod tests {
             checksum: Vec::new(),
             windows_metadata: None,
             raw_relative_path: None,
+            kind: Default::default(),
         }
     }
 
@@ -7208,6 +7392,95 @@ mod tests {
             "a vanished parent must be re-proved, not answered from cache"
         );
         assert_eq!(std::fs::read(dst.join("shared/second.txt")).unwrap(), b"b");
+    }
+
+    /// TREE_FIDELITY D5 (slice 3): a directory the source carries is made
+    /// as a parent is made — beneath the root the sink holds, by the
+    /// directory that holds it, never by its path looked up again. A
+    /// directory on its way exchanged for a link out of the destination
+    /// after its place was resolved, and before it is made: nothing is made
+    /// outside, the directory fails as itself — said as a directory's — and
+    /// the others are made. Each way the destination is walked (the kernel's
+    /// own walk beneath the root, and one name at a time).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_carried_directory_is_made_beneath_the_root_held_never_through_a_link() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path().canonicalize().unwrap();
+            let _switched = crate::copy::kernel_walk_switched(&root, off);
+            let (dst, outside) = (root.join("dst"), root.join("outside"));
+            std::fs::create_dir_all(dst.join("d")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            let sink = FsTransferSink::new(PathBuf::new(), dst.clone(), FsSinkConfig::default());
+            let _seam =
+                crate::copy::exchange_for_a_link_before_the_write_opens(&dst, "d", &outside);
+            let outcome = sink
+                .make_directories(vec![
+                    crate::entry_kind::directory_header("d/e".into(), None),
+                    crate::entry_kind::directory_header("fine/deeper".into(), None),
+                ])
+                .await
+                .unwrap();
+            assert!(
+                !outside.join("e").exists(),
+                "{way}: nothing is made outside"
+            );
+            assert_eq!(
+                std::fs::read_dir(&outside).unwrap().count(),
+                0,
+                "{way}: nothing at all outside"
+            );
+            assert!(dst.join("fine/deeper").is_dir(), "{way}: the rest is made");
+            assert_eq!(outcome.files_failed_total, 1, "{way}: {outcome:?}");
+            assert_eq!(outcome.failures[0].relative_path, "d/e", "{way}");
+            assert_eq!(
+                outcome.failures[0].entry_kind,
+                crate::generated::ManifestEntryKind::Directory,
+                "{way}: said as a directory"
+            );
+            // Made beneath the root: counted, the two of `fine/deeper`.
+            assert_eq!(sink.directories_made(), 2, "{way}");
+        }
+    }
+
+    /// TREE_FIDELITY D9 (slice 3): every directory a sink makes is counted
+    /// once — a parent made for a file too — and one already there is not.
+    #[tokio::test]
+    async fn a_sink_counts_every_directory_it_makes_once() {
+        let tmp = tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(dst.join("there")).unwrap();
+        let sink = FsTransferSink::new(PathBuf::new(), dst.clone(), FsSinkConfig::default());
+        let header = make_file_header("p/q/f.txt", 1);
+        let mut body: &[u8] = b"f";
+        sink.write_file_stream(&header, &mut body).await.unwrap();
+        assert_eq!(sink.directories_made(), 2, "p and p/q, made for the file");
+        let outcome = sink
+            .make_directories(vec![
+                crate::entry_kind::directory_header("p/q".into(), None),
+                crate::entry_kind::directory_header("p".into(), None),
+                crate::entry_kind::directory_header("there".into(), None),
+                crate::entry_kind::directory_header("new".into(), None),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(outcome.files_failed_total, 0, "{outcome:?}");
+        assert_eq!(sink.directories_made(), 3, "and `new` alone besides");
+        // A sink that writes nothing makes none.
+        let dry = FsTransferSink::new(
+            PathBuf::new(),
+            tmp.path().join("dry"),
+            FsSinkConfig {
+                dry_run: true,
+                ..FsSinkConfig::default()
+            },
+        );
+        dry.make_directories(vec![crate::entry_kind::directory_header("x".into(), None)])
+            .await
+            .unwrap();
+        assert!(!tmp.path().join("dry").exists());
+        assert_eq!(dry.directories_made(), 0);
     }
 
     /// TREE_FIDELITY slice 2: `outcome` is one entry, `relative_path`,
@@ -8614,6 +8887,7 @@ mod tests {
                 left_unknown: false,
                 unread: false,
                 same_file_as: None,
+                entry_kind: Default::default(),
             })
             .collect();
         unbounded.files_failed_total = unbounded.failures.len() as u64;
@@ -8666,6 +8940,9 @@ mod tests {
             clashes_truncated: false,
             failed_paths_place: Vec::new(),
             removed_incomplete_raw: Vec::new(),
+            directories_made: 0,
+            source_empty: false,
+            failed_paths_directory: Vec::new(),
         }
     }
 
@@ -8875,6 +9152,7 @@ mod tests {
             left_unknown: false,
             unread: false,
             same_file_as: None,
+            entry_kind: Default::default(),
         };
         assert_eq!(FileFailure::from_wire(&failure.to_wire()), failure);
     }
@@ -9582,6 +9860,7 @@ mod ssc3_tests {
             checksum: Vec::new(),
             windows_metadata: None,
             raw_relative_path: None,
+            kind: Default::default(),
         }
     }
 

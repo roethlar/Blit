@@ -268,6 +268,11 @@ pub struct TransferRecord {
     /// field reads as not.
     #[serde(default)]
     pub cancelled: bool,
+    /// TREE_FIDELITY D9 (slice 3): the directories the job's destination
+    /// made, from its summary. A record from before this field reads as
+    /// zero.
+    #[serde(default)]
+    pub directories_made: u64,
     /// `true` if the handler reported success (Subscribe-era
     /// `TransferComplete`); `false` if it failed or the
     /// guard drained without a recorded outcome (panic,
@@ -307,6 +312,9 @@ struct JobProgressCounters {
     files_failed: AtomicU64,
     /// cancelled-record-zero-counts: entries the destination deleted.
     entries_deleted: AtomicU64,
+    /// TREE_FIDELITY D9 (slice 3): directories the destination made, from
+    /// the summary.
+    directories_made: AtomicU64,
 }
 
 /// Cumulative progress snapshot shared by GetState, daemon events, delegated
@@ -322,6 +330,9 @@ pub struct JobProgressSnapshot {
     /// cancelled-record-zero-counts: entries the destination deleted, as
     /// they were deleted.
     pub entries_deleted: u64,
+    /// TREE_FIDELITY D9 (slice 3): directories the destination made, from
+    /// the summary.
+    pub directories_made: u64,
 }
 
 impl JobProgressSnapshot {
@@ -454,6 +465,14 @@ impl ActiveJobProgress {
             .store(files_failed, Ordering::Relaxed);
     }
 
+    /// TREE_FIDELITY D9 (slice 3): the directories the job's destination
+    /// made, from its summary.
+    pub fn note_directories_made(&self, directories_made: u64) {
+        self.counters
+            .directories_made
+            .store(directories_made, Ordering::Relaxed);
+    }
+
     pub fn snapshot(&self) -> JobProgressSnapshot {
         progress_snapshot(&self.counters)
     }
@@ -474,6 +493,7 @@ fn progress_snapshot(counters: &JobProgressCounters) -> JobProgressSnapshot {
         tcp_fallback_used: counters.tcp_fallback_used.load(Ordering::Relaxed),
         files_failed: counters.files_failed.load(Ordering::Relaxed),
         entries_deleted: counters.entries_deleted.load(Ordering::Relaxed),
+        directories_made: counters.directories_made.load(Ordering::Relaxed),
     }
 }
 
@@ -1353,6 +1373,7 @@ fn build_record(
         run_id: row.run_id,
         entries_deleted: progress.entries_deleted,
         cancelled,
+        directories_made: progress.directories_made,
     }
 }
 
@@ -1773,6 +1794,7 @@ mod tests {
             run_id: String::new(),
             entries_deleted: 0,
             cancelled: false,
+            directories_made: 0,
         }
     }
 

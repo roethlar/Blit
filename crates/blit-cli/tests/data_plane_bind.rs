@@ -52,12 +52,12 @@ async fn hold_session_open(control_port: u16, initiator_role: TransferRole) -> H
             build_id: blit_core::transfer_session::session_build_id().into(),
             contract_version: blit_core::transfer_session::CONTRACT_VERSION,
         }),
-        Frame::Open(SessionOpen {
+        Frame::Open(Box::new(SessionOpen {
             initiator_role: initiator_role as i32,
             module: "test".into(),
             compare_mode: ComparisonMode::SizeMtime as i32,
             ..Default::default()
-        }),
+        })),
     ] {
         tx.send(TransferFrame { frame: Some(frame) })
             .await

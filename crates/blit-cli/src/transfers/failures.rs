@@ -275,6 +275,11 @@ pub(crate) fn failures_json(failures: &[FileFailure]) -> Value {
                 if let Some(raw) = &failure.raw_relative_path {
                     entry["bytes"] = json!(raw);
                 }
+                // TREE_FIDELITY D7 (slice 3): a directory's failure says it
+                // is one, from the kind it carries.
+                if failure.entry_kind == blit_core::generated::ManifestEntryKind::Directory {
+                    entry["directory"] = json!(true);
+                }
                 entry
             })
             .collect(),
@@ -316,6 +321,7 @@ mod tests {
             left_unknown: false,
             unread: false,
             same_file_as: None,
+            entry_kind: Default::default(),
         }
     }
 

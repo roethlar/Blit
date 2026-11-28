@@ -883,6 +883,8 @@ fn print_pull_json(
         "files_transferred": summary.files_transferred,
         "bytes_transferred": summary.bytes_transferred,
         "files_resumed": summary.files_resumed,
+        "directories_made": summary.directories_made,
+        "source_empty": summary.source_empty && summary.files_failed == 0,
         "entries_deleted": summary.entries_deleted,
         "tcp_fallback": summary.in_stream_carrier_used,
         "files_failed": summary.files_failed,
@@ -916,6 +918,8 @@ fn print_push_json(
         "files_transferred": summary.files_transferred,
         "bytes_transferred": summary.bytes_transferred,
         "files_resumed": summary.files_resumed,
+        "directories_made": summary.directories_made,
+        "source_empty": summary.source_empty && summary.files_failed == 0,
         "entries_deleted": summary.entries_deleted,
         "tcp_fallback": summary.in_stream_carrier_used,
         "files_failed": summary.files_failed,
@@ -941,6 +945,10 @@ pub fn describe_pull_result(summary: &blit_core::generated::TransferSummary, des
     } else {
         String::new()
     };
+    // TREE_FIDELITY D3 (slice 3): a source with nothing in it is said so.
+    if summary.source_empty && summary.files_failed == 0 {
+        outln!("Source is empty: 0 files copied.");
+    }
     outln!(
         "Pull complete: {} file(s), {} bytes{}{} -> {}.",
         summary.files_transferred,
@@ -953,6 +961,10 @@ pub fn describe_pull_result(summary: &blit_core::generated::TransferSummary, des
         },
         blit_core::shown::path(dest_root)
     );
+    // TREE_FIDELITY D9 (slice 3): the directories made, beside the files.
+    if summary.directories_made > 0 {
+        outln!("Directories made: {}.", summary.directories_made);
+    }
     if summary.entries_deleted > 0 {
         let plural = if summary.entries_deleted == 1 {
             "y"
@@ -974,7 +986,15 @@ pub fn describe_push_result(summary: &blit_core::generated::TransferSummary, des
     // wording — it marks the session's in-stream byte carrier now.
     // TRANSFER_RULINGS T1: "up to date" only where nothing was to be sent —
     // never of a run in which a file failed.
-    if summary.files_transferred == 0 && summary.files_resumed == 0 && summary.files_failed == 0 {
+    // TREE_FIDELITY D3, D9 (slice 3): a source with nothing in it is said
+    // so; and a run that made a directory changed something.
+    if summary.source_empty && summary.files_failed == 0 {
+        outln!("Source is empty: 0 files copied.");
+    } else if summary.files_transferred == 0
+        && summary.files_resumed == 0
+        && summary.files_failed == 0
+        && summary.directories_made == 0
+    {
         outln!(
             "Remote already up to date; nothing to upload ({}).",
             blit_core::shown::name(destination, None)
@@ -996,6 +1016,10 @@ pub fn describe_push_result(summary: &blit_core::generated::TransferSummary, des
             ""
         }
     );
+    // TREE_FIDELITY D9 (slice 3): the directories made, beside the files.
+    if summary.directories_made > 0 {
+        outln!("Directories made: {}.", summary.directories_made);
+    }
     if summary.entries_deleted > 0 {
         // otp-10b-2: "entr"/"entrs" typo fixed; matches the pull
         // printer's entry/entries.

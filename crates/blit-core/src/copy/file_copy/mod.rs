@@ -628,6 +628,9 @@ pub struct Within {
     held: Option<std::sync::Arc<std::os::unix::io::OwnedFd>>,
     #[cfg(unix)]
     parents: parents::Parents,
+    /// TREE_FIDELITY D9 (slice 3): the directories made beneath it so far
+    /// ([`create_dirs_within`]): each made once, by this transfer.
+    made: std::sync::atomic::AtomicU64,
 }
 
 impl Within {
@@ -641,6 +644,7 @@ impl Within {
             parents: parents::Parents::default(),
             path,
             named: None,
+            made: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -658,6 +662,7 @@ impl Within {
             parents: parents::Parents::default(),
             path: root.into(),
             named: None,
+            made: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -695,6 +700,7 @@ impl Within {
             parents: parents::Parents::default(),
             path: canonical,
             named: Some((path.to_path_buf(), tail.iter().collect())),
+            made: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -712,6 +718,18 @@ impl Within {
     /// The canonical root.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// TREE_FIDELITY D9 (slice 3): how many directories have been made
+    /// beneath this root so far ([`create_dirs_within`]) — the root's own
+    /// missing part among them.
+    pub fn directories_made(&self) -> u64 {
+        self.made.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// One more directory made beneath it.
+    pub(crate) fn note_made(&self) {
+        self.made.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// This root's held parents bounded at `most` (for the guards).
@@ -844,7 +862,7 @@ pub(crate) static BEFORE_A_WRITE_OPENS: std::sync::Mutex<
 > = std::sync::Mutex::new(Vec::new());
 
 #[cfg(unix)]
-fn before_a_write_opens(_dst: &Path) {
+pub(crate) fn before_a_write_opens(_dst: &Path) {
     #[cfg(test)]
     {
         let hooks: Vec<BeforeAWriteOpens> = BEFORE_A_WRITE_OPENS
@@ -1228,14 +1246,53 @@ pub(crate) fn openat2_resolving(
 /// cannot walk so — off Linux, TREE_FIDELITY D5 — from the root held a name
 /// at a time, each missing one made in the one above it (`mkdirat`), and
 /// the one made held for the run's files in it. Without a root, by the name.
+///
+/// TREE_FIDELITY D9 (slice 3): each directory made is counted on the root
+/// ([`Within::directories_made`]).
 pub fn create_dirs_within(directory: &Path, within: Option<&Within>) -> std::io::Result<()> {
     #[cfg(unix)]
     if let Some(within) = within {
         return make_beneath(directory, within);
     }
-    #[cfg(not(unix))]
-    let _ = within;
-    std::fs::create_dir_all(directory)
+    match within {
+        Some(within) => made_counted(directory, within),
+        None => std::fs::create_dir_all(directory),
+    }
+}
+
+/// `directory` and every missing directory above it made by their names —
+/// the standard library's `create_dir_all`, step for step — each made
+/// counted on `within` (TREE_FIDELITY D9).
+fn made_counted(directory: &Path, within: &Within) -> std::io::Result<()> {
+    if directory.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match std::fs::create_dir(directory) {
+        Ok(()) => {
+            within.note_made();
+            return Ok(());
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) if directory.is_dir() => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    match directory.parent() {
+        Some(parent) => made_counted(parent, within)?,
+        None => {
+            return Err(std::io::Error::other(format!(
+                "failed to create whole tree for {}",
+                directory.display()
+            )))
+        }
+    }
+    match std::fs::create_dir(directory) {
+        Ok(()) => {
+            within.note_made();
+            Ok(())
+        }
+        Err(_) if directory.is_dir() => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(unix)]
@@ -1250,6 +1307,16 @@ fn make_beneath(directory: &Path, within: &Within) -> std::io::Result<()> {
     let held_parents =
         match within.kernel_open(&place, crate::held::TO_SEARCH | libc::O_DIRECTORY, 0) {
             Ok(_) => return Ok(()),
+            // TREE_FIDELITY D5 (slice 3): nothing at its name, and the
+            // directory that is to hold it there — as most a run makes are:
+            // that one found by the kernel's own walk beneath the root,
+            // which refuses any way out, and the one name made in it.
+            Err(error)
+                if error.raw_os_error() == Some(libc::ENOENT)
+                    && made_in_its_parent(within, &place, directory) =>
+            {
+                return Ok(())
+            }
             Err(error) => no_kernel_walk(&error),
         };
     // cr-ecm38-2: else from the root held, one name at a time — links walked
@@ -1259,6 +1326,73 @@ fn make_beneath(directory: &Path, within: &Within) -> std::io::Result<()> {
     // the root's name since. TREE_FIDELITY D5: where it cannot walk at all,
     // one the run holds already is there, and one made is held.
     resume::make_dirs_beneath(within, &place, directory, held_parents)
+}
+
+/// TREE_FIDELITY D5 (slice 3): `place` — beneath the root `within` holds,
+/// where the kernel's walk found nothing — made in the directory that is to
+/// hold it, when that one stands: found by the kernel's own walk beneath the
+/// root (`RESOLVE_BENEATH`, as every open beneath it is), and the last name
+/// made in it by `mkdirat`, which never follows a link at the name. False
+/// where that cannot be done so — its parent missing too, the name taken
+/// since, no such walk here — and nothing was made: the walk a name at a
+/// time ([`resume::make_dirs_beneath`]) then makes what is missing, and
+/// says what stands in the way. `shown` is the directory as the run names
+/// it, for the tests' seam.
+#[cfg(unix)]
+fn made_in_its_parent(within: &Within, place: &Path, shown: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::io::AsRawFd as _;
+    let (Some(parent), Some(name)) = (place.parent(), place.file_name()) else {
+        return false;
+    };
+    let Ok(name) = std::ffi::CString::new(name.as_bytes()) else {
+        return false;
+    };
+    before_the_parent_is_found(shown);
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    let Ok(holder) = within.kernel_open(parent, crate::held::TO_SEARCH | libc::O_DIRECTORY, 0)
+    else {
+        return false;
+    };
+    // SAFETY: `holder` is open for the call; `name` is one NUL-terminated
+    // name that outlives it.
+    if unsafe { libc::mkdirat(holder.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
+        return false;
+    }
+    within.note_made();
+    true
+}
+
+/// Test seam (TREE_FIDELITY slice 3): runs after the kernel's walk found
+/// nothing at a directory's place and before the directory to hold it is
+/// found. Production never sets it.
+#[cfg(all(unix, test))]
+pub(crate) static BEFORE_THE_PARENT_IS_FOUND: std::sync::Mutex<
+    Vec<(std::path::PathBuf, BeforeAWriteOpens)>,
+> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn before_the_parent_is_found(_directory: &Path) {
+    #[cfg(test)]
+    {
+        let hooks: Vec<BeforeAWriteOpens> = BEFORE_THE_PARENT_IS_FOUND
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(at, _)| at == _directory)
+                    .map(|(_, hook)| std::sync::Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(_directory);
+        }
+    }
 }
 
 /// `directory` made by its name, once the part of it that stands is found
@@ -1287,7 +1421,7 @@ fn made_by_name_within(directory: &Path, within: &Within) -> std::io::Result<()>
             Err(error) => return Err(error),
         }
     }
-    std::fs::create_dir_all(directory)
+    made_counted(directory, within)
 }
 
 /// Test seam (cr-ecm35-1): runs between the creation that found the name
@@ -1846,6 +1980,52 @@ mod mode_tests {
             root.join("a").join("c").is_dir(),
             "made where the link leads"
         );
+    }
+
+    /// TREE_FIDELITY D5 (slice 3, Linux): a directory whose parent stands is
+    /// made in that parent as the kernel's walk finds it beneath the root —
+    /// one name, by `mkdirat` — and counted. The parent exchanged for a link
+    /// out of the destination after the walk found nothing at the place and
+    /// before the parent is found: nothing is made outside; the walk a name at
+    /// a time then refuses it. By the place's path, it was made outside.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_directory_is_made_in_its_parent_as_the_kernel_finds_it_beneath_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(dir.path().join("dst/p")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let root = std::fs::canonicalize(dir.path().join("dst")).unwrap();
+        let within = Within::hold(&root);
+        // The common case: made in its parent, once, and counted.
+        create_dirs_within(&root.join("p/new"), Some(&within)).unwrap();
+        assert!(root.join("p/new").is_dir());
+        assert_eq!(within.directories_made(), 1);
+        create_dirs_within(&root.join("p/new"), Some(&within)).unwrap();
+        assert_eq!(
+            within.directories_made(),
+            1,
+            "one already there is not made"
+        );
+        // The race: the parent given away to a link out at that moment.
+        let (parent, saved, to) = (root.join("p"), root.join("p.saved"), outside.clone());
+        let raced = root.join("p/raced");
+        super::BEFORE_THE_PARENT_IS_FOUND.lock().unwrap().push((
+            raced.clone(),
+            std::sync::Arc::new(move |_: &Path| {
+                std::fs::rename(&parent, &saved).unwrap();
+                std::os::unix::fs::symlink(&to, &parent).unwrap();
+            }),
+        ));
+        let made = create_dirs_within(&raced, Some(&within));
+        super::BEFORE_THE_PARENT_IS_FOUND
+            .lock()
+            .unwrap()
+            .retain(|(at, _)| at != &raced);
+        assert!(made.is_err(), "refused: {made:?}");
+        assert!(!outside.join("raced").exists(), "nothing made outside");
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        assert_eq!(within.directories_made(), 1, "nothing more made");
     }
 
     /// cr-ecm37-1 (Linux): where the kernel cannot open beneath the root (no
@@ -3528,5 +3708,50 @@ mod held_parent_tests {
                 "{way}: a file put at the name since is not the one made, and stays"
             );
         });
+    }
+}
+
+/// TREE_FIDELITY D9 (slice 3): the count of directories made by their
+/// names ([`made_counted`]) — on Windows the only way a transfer makes them
+/// beneath its root, and on Unix the way for a root nothing is held of and
+/// for what lies above the root (a destination that is one file, its
+/// directories not there yet). Ungated, so that it runs on every system.
+#[cfg(test)]
+mod made_counted_tests {
+    use super::*;
+
+    /// A directory made with the ones above it missing counts each once;
+    /// one already there counts nothing, and so does a second call.
+    #[test]
+    fn a_directory_made_by_its_name_counts_each_it_made_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("root");
+        std::fs::create_dir(&root).unwrap();
+        let within = Within::hold(root.clone());
+        made_counted(&root.join("a").join("b").join("c"), &within).unwrap();
+        assert_eq!(within.directories_made(), 3, "a, a/b and a/b/c");
+        assert!(root.join("a").join("b").join("c").is_dir());
+        made_counted(&root.join("a").join("b").join("c"), &within).unwrap();
+        assert_eq!(within.directories_made(), 3, "a second call makes nothing");
+        made_counted(&root.join("a").join("d"), &within).unwrap();
+        assert_eq!(within.directories_made(), 4, "a/d alone: a was there");
+        made_counted(&root, &within).unwrap();
+        assert_eq!(within.directories_made(), 4, "the root was there");
+    }
+
+    /// The same through [`create_dirs_within`], where nothing of the root is
+    /// held — its directories not there yet, as for a destination that is
+    /// one file: what it makes is counted, the root among them, on every
+    /// system.
+    #[test]
+    fn directories_made_where_the_root_is_not_there_yet_are_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap().join("not-yet");
+        let within = Within::hold(root.clone());
+        create_dirs_within(&root.join("a").join("b"), Some(&within)).unwrap();
+        assert!(root.join("a").join("b").is_dir());
+        assert_eq!(within.directories_made(), 3, "the root, a and a/b");
+        create_dirs_within(&root.join("a").join("b"), Some(&within)).unwrap();
+        assert_eq!(within.directories_made(), 3, "a second call makes nothing");
     }
 }

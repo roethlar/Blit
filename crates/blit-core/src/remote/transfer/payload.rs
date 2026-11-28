@@ -122,6 +122,7 @@ pub async fn prepare_payload_beneath(
                         left_unknown: false,
                         unread: false,
                         same_file_as: None,
+                        entry_kind: Default::default(),
                     }),
                 }
             };
@@ -150,6 +151,7 @@ pub async fn prepare_payload_beneath(
                         left_unknown: false,
                         unread: false,
                         same_file_as: None,
+                        entry_kind: Default::default(),
                     }),
                 }
             }
@@ -190,6 +192,7 @@ pub async fn prepare_payload_beneath(
                         left_unknown: false,
                         unread: false,
                         same_file_as: None,
+                        entry_kind: Default::default(),
                     }),
                 }
             };
@@ -595,6 +598,7 @@ pub fn build_tar_shard_with(
                 left_unknown: false,
                 unread: false,
                 same_file_as: None,
+                entry_kind: Default::default(),
             });
         };
 

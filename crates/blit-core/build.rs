@@ -23,6 +23,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // frame of its progress stream by far, and comes once — it rides
         // boxed, so every other frame does not carry its size.
         .boxed(".blit.v2.DelegatedPullProgress.payload.summary")
+        // TREE_FIDELITY slice 3 (mend 1): the session's opening is the
+        // largest of its frames by far — its filter holds every list a run
+        // can be given — and comes once; it rides boxed, so every other
+        // frame does not carry its size (tests/stack_budget.rs).
+        .boxed(".blit.v2.TransferFrame.frame.open")
+        // And its closing summary, which carries every list of what failed,
+        // comes once as well.
+        .boxed(".blit.v2.TransferFrame.frame.summary")
         .compile_protos(&[proto_file.as_path()], &[proto_dir.as_path()])?;
     Ok(())
 }

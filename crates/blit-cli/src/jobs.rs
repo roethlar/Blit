@@ -519,6 +519,23 @@ pub(crate) async fn job_to_retry(target: &str) -> Result<Option<JobToRun>> {
             });
         }
         let (names, raw_names) = retry_names(sent.iter());
+        // TREE_FIDELITY D7 (slice 3): and which of them are a directory's
+        // entry — by the record's word, else its log's — asked for as the
+        // directory each is. Named only, a directory freed since was a name
+        // the source reported not found.
+        let directories: FailedIdentities = sent
+            .iter()
+            .filter(|identity| {
+                record.failures.iter().any(|failure| {
+                    failure.directory && failure.path == identity.0 && failure.raw == identity.1
+                }) || logged_left.directories.contains(*identity)
+            })
+            .cloned()
+            .collect();
+        let (directory_names, directory_raw_names) = retry_names(directories.iter());
+        args.retry_directories = (!directory_names.is_empty()).then_some(directory_names);
+        args.retry_directories_raw =
+            (!directory_raw_names.is_empty()).then_some(directory_raw_names);
         // cr-ecm11-1: as they failed. A source that is one file failed
         // under the empty path, and that is what its retry asks for —
         // the source itself, not whatever now bears its name.
@@ -606,6 +623,9 @@ struct LoggedLeftovers {
     /// place as the run ended, as the log said it (`file-place`), by
     /// identity — for a file the record does not say it of.
     places: HashMap<(String, Option<String>), job_log::PlaceAtEnd>,
+    /// TREE_FIDELITY D7 (slice 3): the failed entries the log says are a
+    /// directory's, by identity — for a file the record does not name.
+    directories: HashSet<(String, Option<String>)>,
     /// cr-ecm40-2: the files whose events SAY what their failure left — a
     /// failure with its disposition, a copy that landed it, a removal — by
     /// identity. A file the log never mentions is not among them: absent
@@ -800,9 +820,13 @@ fn failed_identities(
                         path,
                         raw,
                         left_in_place,
+                        directory,
                         ..
                     } => {
                         let identity = (path.clone(), raw.clone());
+                        if directory {
+                            logged.directories.insert(identity.clone());
+                        }
                         if left_in_place.is_some() {
                             said.insert(identity.clone());
                         }
@@ -1630,8 +1654,15 @@ fn local_row(record: &RunRecord) -> String {
         if record.counts_not_known {
             status.push_str(" (what landed before it stopped is not known)");
         } else {
+            // TREE_FIDELITY D9 (slice 3): the directories made, beside the
+            // files, where any were.
+            let made = if record.directories_made > 0 {
+                format!(", {} dir(s) made", record.directories_made)
+            } else {
+                String::new()
+            };
             status.push_str(&format!(
-                " ({} copied, {} deleted, {} failed)",
+                " ({} copied{made}, {} deleted, {} failed)",
                 record.files_copied, record.files_deleted, record.files_failed
             ));
         }
@@ -2367,6 +2398,8 @@ fn watch_json(snap: &WatchSnapshot) -> serde_json::Value {
             // cancel-has-no-kind: said as a fact.
             "cancelled": r.cancelled,
             "files_deleted": r.entries_deleted,
+            // TREE_FIDELITY D9 (slice 3): beside the files.
+            "directories_made": r.directories_made,
         }),
         WatchSnapshot::NotFound => json!({
             "state": "not_found",
@@ -2518,6 +2551,8 @@ fn print_json(state: &DaemonState) -> Result<()> {
                 // cancel-has-no-kind: said as a fact.
                 "cancelled": r.cancelled,
                 "files_deleted": r.entries_deleted,
+                // TREE_FIDELITY D9 (slice 3): beside the files.
+                "directories_made": r.directories_made,
             })
         })
         .collect();
@@ -2702,6 +2737,7 @@ mod retry_name_tests {
                 reason: "denied".into(),
                 raw: raw.map(str::to_string),
                 place,
+                directory: false,
             }
         };
         record.failures = vec![
@@ -2950,6 +2986,7 @@ mod retry_name_tests {
             left_unknown: HashSet::new(),
             settled: HashSet::new(),
             places: HashMap::new(),
+            directories: HashSet::new(),
         };
         assert_eq!(
             own_leftovers(&record, &failed, &names_it).unwrap(),
@@ -2964,6 +3001,7 @@ mod retry_name_tests {
             left_unknown: HashSet::new(),
             settled: HashSet::new(),
             places: HashMap::new(),
+            directories: HashSet::new(),
         };
         assert!(own_leftovers(&record, &failed, &complete_without)
             .unwrap()
@@ -2975,6 +3013,7 @@ mod retry_name_tests {
             left_unknown: HashSet::new(),
             settled: HashSet::new(),
             places: HashMap::new(),
+            directories: HashSet::new(),
         };
         assert!(own_leftovers(&record, &failed, &incomplete_without).is_err());
         // cr-ecm34-6: a complete log whose events do not say — written
@@ -2987,6 +3026,7 @@ mod retry_name_tests {
             left_unknown: [(text.clone(), raw.clone())].into(),
             settled: HashSet::new(),
             places: HashMap::new(),
+            directories: HashSet::new(),
         };
         assert!(own_leftovers(&record, &failed, &complete_unsaid).is_err());
         // cr-ecm35-5: an unknown is its own file's: one for another file
@@ -2998,6 +3038,7 @@ mod retry_name_tests {
             left_unknown: [("other.txt".to_string(), None)].into(),
             settled: HashSet::new(),
             places: HashMap::new(),
+            directories: HashSet::new(),
         };
         assert!(own_leftovers(&record, &failed, &unsaid_elsewhere)
             .unwrap()
@@ -3043,12 +3084,14 @@ mod retry_name_tests {
             reason: "write failed".into(),
             raw: raw.clone(),
             left_in_place: None,
+            directory: false,
         });
         writer.record(EventBody::FileFailed {
             path: text.clone(),
             reason: "source: cannot open".into(),
             raw: raw.clone(),
             left_in_place: Some(false),
+            directory: false,
         });
         writer.record(EventBody::Summary(blit_core::job_log::Summary {
             all_events_logged: true,
@@ -3073,6 +3116,7 @@ mod retry_name_tests {
             reason: "write failed".into(),
             raw: raw.clone(),
             place: None,
+            directory: false,
         }];
         record.left_in_place = vec![text.clone()];
         record.left_in_place_exact = false;
@@ -3115,6 +3159,7 @@ mod retry_name_tests {
                 reason: "1 file(s) were not retried".into(),
                 raw: None,
                 place: None,
+                directory: false,
             }];
             record
         };
@@ -3140,6 +3185,7 @@ mod retry_name_tests {
             reason: "denied".into(),
             raw: None,
             left_in_place: Some(false),
+            directory: false,
         });
         writer.record(EventBody::Summary(blit_core::job_log::Summary {
             all_events_logged: true,
@@ -3161,6 +3207,7 @@ mod retry_name_tests {
             reason: "denied".into(),
             raw: None,
             left_in_place: Some(false),
+            directory: false,
         });
         writer.record(EventBody::Summary(blit_core::job_log::Summary {
             all_events_logged: true,
@@ -3205,6 +3252,7 @@ mod retry_name_tests {
                 reason: "source: read error".into(),
                 raw: None,
                 place: None,
+                directory: false,
             }];
             record.left_in_place_exact = true;
             record.dispositions_exact = false;
@@ -3219,6 +3267,7 @@ mod retry_name_tests {
                 reason: "source: read error".into(),
                 raw: None,
                 left_in_place: left,
+                directory: false,
             });
             writer.record(EventBody::Summary(blit_core::job_log::Summary {
                 all_events_logged: true,
@@ -3304,6 +3353,7 @@ mod retry_name_tests {
             reason: "denied".into(),
             raw: None,
             left_in_place: None,
+            directory: false,
         });
         writer.record(EventBody::FileCopied {
             path: "b.txt".into(),
@@ -3319,6 +3369,7 @@ mod retry_name_tests {
             reason: "denied".into(),
             raw: None,
             left_in_place: Some(false),
+            directory: false,
         });
         writer.record(EventBody::Summary(blit_core::job_log::Summary {
             all_events_logged: true,
@@ -3369,6 +3420,7 @@ mod retry_name_tests {
                 reason: "denied".into(),
                 raw: None,
                 place: None,
+                directory: false,
             }];
             record
         };
@@ -3381,6 +3433,7 @@ mod retry_name_tests {
                 reason: "denied".into(),
                 raw: None,
                 left_in_place: Some(false),
+                directory: false,
             });
             if !whole {
                 writer.record(EventBody::LogIncomplete {
@@ -3418,6 +3471,7 @@ mod retry_name_tests {
             reason: "denied".into(),
             raw: None,
             left_in_place: Some(false),
+            directory: false,
         });
         std::mem::forget(writer);
         // Made, and the event written, on the writer's thread.
@@ -3470,6 +3524,7 @@ mod retry_name_tests {
             reason: "denied".into(),
             raw: None,
             left_in_place: Some(false),
+            directory: false,
         });
         writer.record(EventBody::Diagnostic {
             message: "the transfer still held its log lane open when the run ended; events it \
@@ -3494,6 +3549,7 @@ mod retry_name_tests {
             reason: "denied".into(),
             raw: None,
             left_in_place: Some(false),
+            directory: false,
         });
         writer.record(EventBody::Summary(blit_core::job_log::Summary {
             all_events_logged: true,
@@ -3522,6 +3578,7 @@ mod retry_name_tests {
                 reason: "denied".into(),
                 raw: None,
                 left_in_place: Some(false),
+                directory: false,
             },
         ]
         .into_iter()
@@ -3554,6 +3611,7 @@ mod retry_name_tests {
             reason: "denied".into(),
             raw: None,
             left_in_place: Some(false),
+            directory: false,
         });
         writer.record(EventBody::Summary(blit_core::job_log::Summary {
             all_events_logged: true,
@@ -3639,6 +3697,7 @@ mod retry_name_tests {
                     reason: "denied".into(),
                     raw: None,
                     left_in_place: Some(*left),
+                    directory: false,
                 });
             }
             writer.record(EventBody::Summary(blit_core::job_log::Summary {
@@ -3682,6 +3741,7 @@ mod retry_name_tests {
             reason: "denied".into(),
             raw: None,
             place: None,
+            directory: false,
         }];
         let (failed, logged) =
             failed_identities(dir.path(), &record, true).expect("the record's own list");
@@ -3732,6 +3792,7 @@ mod retry_name_tests {
                     reason: "source: missing".into(),
                     raw: None,
                     left_in_place: Some(false),
+                    directory: false,
                 });
             }
             writer.record(EventBody::Summary(blit_core::job_log::Summary {
@@ -3779,12 +3840,14 @@ mod retry_name_tests {
                 reason: "source: missing".into(),
                 raw: None,
                 place: None,
+                directory: false,
             },
             blit_core::job_record::Failure {
                 path: format!("[truncated]…{}", &long[long.len() - 4000..]),
                 reason: "source: missing".into(),
                 raw: None,
                 place: None,
+                directory: false,
             },
         ];
         assert!(failed_identities(dir.path(), &record, false).is_err());
@@ -3820,6 +3883,7 @@ mod retry_name_tests {
             reason: "denied".into(),
             raw: None,
             place: None,
+            directory: false,
         }];
         let (failed, logged) =
             failed_identities(dir.path(), &record, false).expect("a whole record");
@@ -3851,12 +3915,14 @@ mod retry_name_tests {
             reason: format!("source: cannot open: {sentence}"),
             raw: None,
             left_in_place: Some(false),
+            directory: false,
         });
         writer.record(EventBody::FileFailed {
             path: "left.txt".into(),
             reason: "write failed".into(),
             raw: None,
             left_in_place: Some(true),
+            directory: false,
         });
         writer.record(EventBody::Summary(blit_core::job_log::Summary {
             all_events_logged: true,
@@ -3910,6 +3976,7 @@ mod retry_name_tests {
             ),
             raw: raw.clone(),
             left_in_place: Some(true),
+            directory: false,
         });
         writer.record(EventBody::Summary(blit_core::job_log::Summary {
             all_events_logged: true,
@@ -3937,6 +4004,7 @@ mod retry_name_tests {
             reason: "write failed".into(),
             raw: raw.clone(),
             place: None,
+            directory: false,
         }];
         record.left_in_place = vec![text.clone()];
         record.left_in_place_exact = false;
@@ -3961,6 +4029,7 @@ mod retry_name_tests {
             reason: "write failed".into(),
             raw: raw.clone(),
             left_in_place: Some(false),
+            directory: false,
         });
         writer.record(EventBody::LogIncomplete {
             reason: "disk full".into(),
@@ -3991,6 +4060,7 @@ mod retry_name_tests {
             ),
             raw: raw.clone(),
             left_in_place: Some(true),
+            directory: false,
         });
         writer.record(EventBody::Summary(blit_core::job_log::Summary {
             all_events_logged: true,
@@ -4009,6 +4079,7 @@ mod retry_name_tests {
             reason: "write failed".into(),
             raw: raw.clone(),
             left_in_place: Some(false),
+            directory: false,
         });
         writer.record(EventBody::Summary(blit_core::job_log::Summary {
             all_events_logged: true,
@@ -4036,6 +4107,7 @@ mod retry_name_tests {
             ),
             raw: raw.clone(),
             left_in_place: Some(true),
+            directory: false,
         });
         writer.record(EventBody::FileSent {
             path: text.clone(),
@@ -4072,6 +4144,7 @@ mod retry_name_tests {
                 reason: marker.clone(),
                 raw: mine_raw.clone(),
                 left_in_place: Some(true),
+                directory: false,
             });
             writer.record(EventBody::FileCopied {
                 path: theirs.clone(),
@@ -4109,6 +4182,7 @@ mod retry_name_tests {
                     reason: marker.clone(),
                     raw: raw.clone(),
                     left_in_place: Some(true),
+                    directory: false,
                 },
             ),
             (
@@ -4126,6 +4200,7 @@ mod retry_name_tests {
                     reason: "write failed".into(),
                     raw: raw.clone(),
                     left_in_place: Some(false),
+                    directory: false,
                 },
             ),
         ] {
@@ -4156,6 +4231,7 @@ mod retry_name_tests {
             reason: marker.clone(),
             raw: raw.clone(),
             left_in_place: Some(true),
+            directory: false,
         });
         writer.record(EventBody::Summary(blit_core::job_log::Summary {
             all_events_logged: true,
@@ -4252,6 +4328,8 @@ mod retry_name_tests {
                 files_from_read: None,
                 retry_unread: None,
                 retry_unread_raw: None,
+                retry_directories: None,
+                retry_directories_raw: None,
             })
             .unwrap();
         assert_eq!(spec.files_from, ["plain.txt"]);

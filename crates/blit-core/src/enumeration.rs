@@ -376,6 +376,76 @@ pub struct EnumeratedEntry {
 /// ([`FileEnumerator`]'s walk by descriptor).
 pub const WALK_HOLDS: usize = 10;
 
+/// TREE_FIDELITY D4 (slice 3): what a walk knows of a directory as it LEAVES
+/// it — told once for each directory it gave (and for its root, where that
+/// is a directory), after everything beneath it: whether its listing named
+/// nothing at all, and whether it was read whole.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DirectoryLeft<'a> {
+    /// The directory, below the walk's root (empty for the root).
+    pub(crate) rel: &'a Path,
+    /// It was read whole and its listing named no entry: nothing at all
+    /// stands in it, of any kind — what the walk leaves out (an excluded
+    /// name, a link, what is no file) counts as standing there. Never said
+    /// of one not read whole, of which it is not known.
+    pub(crate) physically_empty: bool,
+    /// Its listing was read to its end: it was entered, and nothing of its
+    /// listing failed.
+    pub(crate) read_whole: bool,
+}
+
+/// TREE_FIDELITY D4 (slice 3): the ONE rule of which directories a walk
+/// carries, decided as the walk leaves each ([`DirectoryLeft`]) — a scan's
+/// manifest and `check` ask it alike. A directory is carried when something
+/// carried lies beneath it, or when the run selects it by itself
+/// ([`FileFilter::takes_directory`]: one physically empty that no exclude
+/// took, or one a list names); one that could not be read whole is neither
+/// — it is the walk's reported failure. The walk's own root is the first
+/// directory it is in, and is decided last.
+#[derive(Debug)]
+pub(crate) struct CarriedDirectories {
+    /// The directories the walk is in, the root first, each with whether
+    /// something carried lies beneath it yet.
+    open: Vec<(PathBuf, bool)>,
+}
+
+impl Default for CarriedDirectories {
+    fn default() -> Self {
+        Self {
+            open: vec![(PathBuf::new(), false)],
+        }
+    }
+}
+
+impl CarriedDirectories {
+    /// The walk gave the directory `rel`, and is in it.
+    pub(crate) fn entered(&mut self, rel: &Path) {
+        self.open.push((rel.to_path_buf(), false));
+    }
+
+    /// An entry carried lies in the directory the walk is in.
+    pub(crate) fn carried_here(&mut self) {
+        if let Some((_, below)) = self.open.last_mut() {
+            *below = true;
+        }
+    }
+
+    /// The walk left a directory: whether it is carried, by `rules` — and so
+    /// is the one it is in, where something carried lies beneath it.
+    pub(crate) fn left(&mut self, left: DirectoryLeft<'_>, rules: &FileFilter) -> bool {
+        let Some((rel, below)) = self.open.pop() else {
+            return false;
+        };
+        debug_assert_eq!(rel.as_path(), left.rel, "the walk leaves what it entered");
+        let carried =
+            left.read_whole && (below || rules.takes_directory(left.rel, left.physically_empty));
+        if carried || below {
+            self.carried_here();
+        }
+        carried
+    }
+}
+
 /// Unified filesystem enumerator used by both local and remote paths. The
 /// enumerator honours the same filtering logic as the CLI and can be configured
 /// to follow symlinks or include them as standalone entries.
@@ -496,6 +566,40 @@ impl FileEnumerator {
         Ok((results, outcome))
     }
 
+    /// TREE_FIDELITY D11 (slice 3): [`Self::enumerate_local_capturing`],
+    /// and the directories the walk carries by the one rule a transfer's
+    /// scan follows ([`CarriedDirectories`]) — its own root among them
+    /// (the empty path) where it is carried. For `check`, which compares
+    /// a directory by its presence.
+    pub fn enumerate_carrying(
+        &self,
+        root: &Path,
+    ) -> Result<(Vec<EnumeratedEntry>, EnumerationOutcome, Vec<PathBuf>)> {
+        let entries = std::cell::RefCell::new(Vec::new());
+        let decisions = std::cell::RefCell::new(CarriedDirectories::default());
+        let carried = std::cell::RefCell::new(Vec::new());
+        let outcome = self.walk_leaving(
+            root,
+            None,
+            |entry, _| {
+                match entry.kind {
+                    EntryKind::Directory => decisions.borrow_mut().entered(&entry.relative_path),
+                    EntryKind::File { .. } => decisions.borrow_mut().carried_here(),
+                    EntryKind::Symlink { .. } => {}
+                }
+                entries.borrow_mut().push(entry);
+                Ok(())
+            },
+            |left| {
+                if decisions.borrow_mut().left(left, &self.filter) {
+                    carried.borrow_mut().push(left.rel.to_path_buf());
+                }
+                Ok(())
+            },
+        )?;
+        Ok((entries.into_inner(), outcome, carried.into_inner()))
+    }
+
     /// Enumerate entries and invoke `visit` for each discovered item.
     ///
     /// **Suppressed errors**: non-root WalkDir errors (e.g.
@@ -556,24 +660,45 @@ impl FileEnumerator {
     where
         F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
     {
+        self.walk_leaving(root, held, visit, |_| Ok(()))
+    }
+
+    /// TREE_FIDELITY D4 (slice 3): [`Self::walk`], telling `leave` of each
+    /// directory the walk is done with ([`DirectoryLeft`]) — every one it
+    /// gave, after everything beneath it, and the root last where the root
+    /// is a directory — so that what is carried of a directory can be
+    /// decided when the walk leaves it.
+    pub(crate) fn walk_leaving<F, L>(
+        &self,
+        root: &Path,
+        held: Option<&SourceRoot>,
+        visit: F,
+        leave: L,
+    ) -> Result<EnumerationOutcome>
+    where
+        F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+        L: FnMut(DirectoryLeft<'_>) -> Result<()>,
+    {
         #[cfg(unix)]
         if !self.follow_symlinks && !walked_by_path_in_tests(root) {
-            return self.walk_held(root, held, visit);
+            return self.walk_held(root, held, visit, leave);
         }
-        self.walk_by_path(root, held, visit)
+        self.walk_by_path(root, held, visit, leave)
     }
 
     /// The walk by path: Windows' walk, and every system's where links are
     /// followed (TREE_FIDELITY D2: on Unix, otherwise, the walk is by
     /// descriptor — [`Self::walk_held`]).
-    fn walk_by_path<F>(
+    fn walk_by_path<F, L>(
         &self,
         root: &Path,
         held: Option<&SourceRoot>,
         visit: F,
+        mut leave: L,
     ) -> Result<EnumerationOutcome>
     where
         F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+        L: FnMut(DirectoryLeft<'_>) -> Result<()>,
     {
         if !root.exists() {
             bail!("enumeration root does not exist: {}", root.display());
@@ -585,12 +710,48 @@ impl FileEnumerator {
             .follow_links(self.follow_symlinks)
             .into_iter();
 
+        // TREE_FIDELITY D4 (slice 3): the directories the walk is in, by
+        // their depth, each left once the walk gives an entry no deeper.
+        let mut open: Vec<PathOpen> = Vec::new();
+        let mut leave_to = |open: &mut Vec<PathOpen>, depth: usize| -> Result<()> {
+            while open.last().is_some_and(|dir| dir.depth >= depth) {
+                let done = open.pop().expect("just looked");
+                leave(DirectoryLeft {
+                    rel: &done.rel,
+                    physically_empty: !done.listed && done.whole,
+                    read_whole: done.whole,
+                })?;
+            }
+            Ok(())
+        };
+
         while let Some(next) = walker.next() {
             let entry = match next {
                 Ok(e) => e,
                 Err(err) => {
                     if err.depth() == 0 {
                         return Err(err.into());
+                    }
+                    // TREE_FIDELITY D4: a directory whose listing could not
+                    // be read is not read whole; an entry of one that could
+                    // not be looked at stands in it.
+                    match err.path() {
+                        Some(at) if open.iter().any(|dir| dir.path == at) => {
+                            if let Some(dir) = open.iter_mut().rev().find(|dir| dir.path == at) {
+                                dir.whole = false;
+                            }
+                        }
+                        Some(_) => {
+                            leave_to(&mut open, err.depth())?;
+                            if let Some(dir) = open.last_mut() {
+                                dir.listed = true;
+                            }
+                        }
+                        None => {
+                            if let Some(dir) = open.last_mut() {
+                                dir.whole = false;
+                            }
+                        }
                     }
                     // Non-root walkdir error: capture it so callers
                     // that drive destructive work can detect the
@@ -636,8 +797,21 @@ impl FileEnumerator {
                         None => EntryOpener::by_path(),
                     };
                     walk.root_file(path, EntryMetadata::from(&metadata), &opener)?;
+                } else if entry.file_type().is_dir()
+                    || fs::metadata(path).is_ok_and(|found| found.is_dir())
+                {
+                    // A directory — or a link to one, which walkdir follows
+                    // at the root — is walked beneath, and left last.
+                    open.push(PathOpen::of(0, PathBuf::new(), path.to_path_buf()));
                 }
                 continue;
+            }
+
+            // TREE_FIDELITY D4: every directory no shallower than this entry
+            // is done; the one it is in holds something.
+            leave_to(&mut open, entry.depth())?;
+            if let Some(dir) = open.last_mut() {
+                dir.listed = true;
             }
 
             let rel = relative_path(root, path);
@@ -656,7 +830,9 @@ impl FileEnumerator {
                     .map_err(Unlooked::of_walk)
             };
             if entry.file_type().is_dir() {
-                if !walk.directory(rel, path.to_path_buf(), look, &opener)? {
+                if walk.directory(rel.clone(), path.to_path_buf(), look, &opener)? {
+                    open.push(PathOpen::of(entry.depth(), rel, path.to_path_buf()));
+                } else {
                     walker.skip_current_dir();
                 }
             } else if entry.file_type().is_file() {
@@ -678,6 +854,7 @@ impl FileEnumerator {
                 )?;
             }
         }
+        leave_to(&mut open, 0)?;
 
         Ok(walk.outcome)
     }
@@ -688,14 +865,16 @@ impl FileEnumerator {
     /// listing gives them, the root never — wherever nothing is exchanged
     /// while it walks.
     #[cfg(unix)]
-    fn walk_held<F>(
+    fn walk_held<F, L>(
         &self,
         root: &Path,
         held: Option<&SourceRoot>,
         visit: F,
+        mut leave: L,
     ) -> Result<EnumerationOutcome>
     where
         F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+        L: FnMut(DirectoryLeft<'_>) -> Result<()>,
     {
         use crate::held::Directory;
         use crate::listing::Kind;
@@ -755,7 +934,10 @@ impl FileEnumerator {
             reading: true,
             rest: VecDeque::new(),
             identity: None,
+            listed: false,
+            whole: true,
         }];
+
         let mut open = 1usize;
 
         // Room for one more: the highest level held let go, where the walk
@@ -781,8 +963,11 @@ impl FileEnumerator {
                 frame.rest.pop_front()
             };
             let Some(next) = next else {
-                if frames.pop().is_some_and(|done| done.open.is_some()) {
-                    open -= 1;
+                if let Some(done) = frames.pop() {
+                    if done.open.is_some() {
+                        open -= 1;
+                    }
+                    leave(done.left())?;
                 }
                 continue;
             };
@@ -791,11 +976,15 @@ impl FileEnumerator {
                 Err(error) => {
                     // A listing that failed partway: said without the
                     // directory it was reading, as the walk by path says it.
+                    // TREE_FIDELITY D4: that directory was not read whole.
+                    frames[at].whole = false;
                     let message = error.to_string();
                     walk.unread(None, "<unknown>".to_string(), message, error.into());
                     continue;
                 }
             };
+            // TREE_FIDELITY D4: something stands in it.
+            frames[at].listed = true;
 
             // The directory the entry is in, held — reached again from the
             // root if it was let go, and only while it is still the one that
@@ -809,8 +998,12 @@ impl FileEnumerator {
                     let shown = frame.path.display().to_string();
                     let message = format!("IO error for operation on {shown}: {}", error.cause);
                     walk.unread(rel, shown, message, error);
-                    if frames.pop().is_some_and(|done| done.open.is_some()) {
-                        open -= 1;
+                    if let Some(mut done) = frames.pop() {
+                        if done.open.is_some() {
+                            open -= 1;
+                        }
+                        done.whole = false;
+                        leave(done.left())?;
                     }
                     continue;
                 }
@@ -892,10 +1085,18 @@ impl FileEnumerator {
                                 reading: true,
                                 rest: VecDeque::new(),
                                 identity,
+                                listed: false,
+                                whole: true,
                             });
                             open += 1;
                         }
                         Err(error) => {
+                            // TREE_FIDELITY D4: given, and never read.
+                            leave(DirectoryLeft {
+                                rel: &rel,
+                                physically_empty: false,
+                                read_whole: false,
+                            })?;
                             // TREE_FIDELITY D2: a directory become a link by
                             // the time the walk reaches it is a link — not
                             // entered, and said nothing of, as any link the
@@ -947,10 +1148,45 @@ struct Frame {
     /// Which directory the walk's look found it to be, for when it
     /// is reached again; none for the root, which is held.
     identity: Option<(u64, u64)>,
+    /// TREE_FIDELITY D4 (slice 3): its listing named an entry.
+    listed: bool,
+    /// And nothing of it failed.
+    whole: bool,
+}
+
+/// TREE_FIDELITY D4 (slice 3): one directory the walk by path is in.
+struct PathOpen {
+    depth: usize,
+    rel: PathBuf,
+    path: PathBuf,
+    listed: bool,
+    whole: bool,
+}
+
+impl PathOpen {
+    fn of(depth: usize, rel: PathBuf, path: PathBuf) -> Self {
+        Self {
+            depth,
+            rel,
+            path,
+            listed: false,
+            whole: true,
+        }
+    }
 }
 
 #[cfg(unix)]
 impl Frame {
+    /// TREE_FIDELITY D4 (slice 3): what the walk knows of it as it is done
+    /// with it.
+    fn left(&self) -> DirectoryLeft<'_> {
+        DirectoryLeft {
+            rel: &self.rel,
+            physically_empty: !self.listed && self.whole,
+            read_whole: self.whole,
+        }
+    }
+
     /// Let go of its descriptor, keeping what is left of its
     /// listing.
     fn let_go(&mut self) {
@@ -1854,6 +2090,10 @@ pub(crate) mod walk_by_descriptor_tests {
         )>,
         pub(crate) reread: Vec<PathBuf>,
         pub(crate) pruned: Vec<String>,
+        /// TREE_FIDELITY D4 (slice 3): each directory the walk left, in
+        /// order — how many entries it had given by then, the directory,
+        /// whether it was physically empty and whether it was read whole.
+        pub(crate) left: Vec<(usize, PathBuf, bool, bool)>,
     }
 
     impl Walked {
@@ -1886,9 +2126,10 @@ pub(crate) mod walk_by_descriptor_tests {
         let mut enumerator = enumerator.clone();
         enumerator.filter = enumerator.filter.clone_without_cache();
         enumerator.filter.pruned = Some(Arc::clone(&pruned));
-        let mut entries = Vec::new();
+        let entries = std::cell::RefCell::new(Vec::new());
+        let left = std::cell::RefCell::new(Vec::new());
         let visit = |entry: EnumeratedEntry, _: &EntryOpener<'_>| {
-            entries.push((
+            entries.borrow_mut().push((
                 entry.absolute_path,
                 entry.relative_path,
                 kind_of(&entry.kind),
@@ -1896,11 +2137,22 @@ pub(crate) mod walk_by_descriptor_tests {
             ));
             Ok(())
         };
-        let outcome = if by_path {
-            enumerator.walk_by_path(root, None, visit)
-        } else {
-            enumerator.walk_held(root, None, visit)
+        let leave = |done: DirectoryLeft<'_>| {
+            left.borrow_mut().push((
+                entries.borrow().len(),
+                done.rel.to_path_buf(),
+                done.physically_empty,
+                done.read_whole,
+            ));
+            Ok(())
         };
+        let outcome = if by_path {
+            enumerator.walk_by_path(root, None, visit, leave)
+        } else {
+            enumerator.walk_held(root, None, visit, leave)
+        };
+        let entries = entries.into_inner();
+        let left = left.into_inner();
         let outcome = outcome.map_err(|ended| {
             let kind = ended
                 .chain()
@@ -1926,6 +2178,7 @@ pub(crate) mod walk_by_descriptor_tests {
                 .collect(),
             reread: outcome.reread_seen,
             pruned: pruned.take(),
+            left,
         })
     }
 
@@ -2655,12 +2908,17 @@ pub(crate) mod walk_by_descriptor_tests {
             };
             let mut given = Vec::new();
             enumerator
-                .walk_held(&root, None, |entry, _| {
-                    let mut most = most.lock().unwrap();
-                    *most = (*most).max(held_beneath());
-                    given.push(entry.relative_path);
-                    Ok(())
-                })
+                .walk_held(
+                    &root,
+                    None,
+                    |entry, _| {
+                        let mut most = most.lock().unwrap();
+                        *most = (*most).max(held_beneath());
+                        given.push(entry.relative_path);
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
                 .unwrap();
             let by_path = walked(&enumerator, &root, true).unwrap();
             assert_eq!(given, by_path.names(), "holding {holds}: walked whole");

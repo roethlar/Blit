@@ -247,13 +247,29 @@ message FileHeader {
   // source. Manifest headers carry descriptors/hashes with empty `content`;
   // payload headers carry the complete validated named-stream bytes.
   optional WindowsFileMetadata windows_metadata = 6;
-  // Contract v7 (SOURCE_SIDE_CONTAINMENT D-F, D-2026-09-29-3): the exact
-  // source bytes of `relative_path`, present ONLY when some component is
-  // not valid UTF-8 (so `relative_path` above is the lossy text). The
-  // text stays the protocol identity everywhere; these bytes let a
-  // destination that can hold them create the real name. Wire-only in
-  // ssc-1; set by the scan and consumed in ssc-5.
+  // Contract v7 (SOURCE_SIDE_CONTAINMENT D-F): the exact source bytes of
+  // `relative_path`, present ONLY when some component is not valid UTF-8
+  // (so `relative_path` above is the text shown for it). Since contract
+  // 38 (D-2026-11-29-1, superseding D-2026-09-29-3's lossy-text identity)
+  // an entry IS its exact name: these bytes where they are present,
+  // `relative_path` where they are not — two names that show as one text
+  // are two entries; a destination that can hold the bytes creates the
+  // real name.
   optional bytes raw_relative_path = 7;
+  // Contract 39 (TREE_FIDELITY D1): what the entry is. Absent — 0 — is a
+  // regular file, what every entry was before. A directory has no
+  // payload: its size, time and permissions are 0 and mean nothing; it is
+  // never asked for, never put in a tar shard, never resumed and never
+  // hashed. The source's own root, when it is a directory, is the
+  // directory entry of the empty path, sent after everything beneath it.
+  ManifestEntryKind kind = 8;
+}
+
+// Contract 39 (TREE_FIDELITY D1): what a manifest entry is. Room is kept
+// for a link (2), which a later contract carries.
+enum ManifestEntryKind {
+  MANIFEST_ENTRY_KIND_FILE = 0;
+  MANIFEST_ENTRY_KIND_DIRECTORY = 1;
 }
 
 message WindowsFileMetadata {
@@ -995,6 +1011,16 @@ message FilterSpec {
   // not exact.
   repeated string files_from_unread = 15;
   repeated bytes files_from_unread_raw = 16;
+  // TREE_FIDELITY D7 (contract 39, spec 19): the entries of a retry's exact
+  // list (`files_from_exact`) that are a DIRECTORY's entry the run could
+  // not make (`TransferSummary.failed_paths_directory`), each also in
+  // `files_from` (text) or `files_from_raw` (bytes), named here the same
+  // way. Such an entry is carried as the directory it is, and made; any
+  // other entry of a list that names a directory carries no directory —
+  // a `--files-from` line naming a folder is a name the source reports
+  // not found. Ignored on a list that is not exact.
+  repeated string files_from_directories = 18;
+  repeated bytes files_from_directories_raw = 19;
   // TRANSFER_RULINGS T2 (a later retry): for each entry a retry sends again,
   // what stood at its place at the destination when the run it retries
   // ended (`TransferSummary.failed_paths_place`), by its exact name. The
@@ -1268,6 +1294,13 @@ message DelegatedPullSummary {
   // Contract 38 (manifest-key-display-text): `TransferSummary`'s
   // `removed_incomplete_raw`, carried as it is.
   repeated bytes removed_incomplete_raw = 22;
+  // Contract 39 (TREE_FIDELITY D9, D3): `TransferSummary`'s
+  // `directories_made` and `source_empty`, carried as they are.
+  uint64 directories_made = 23;
+  bool source_empty = 24;
+  // Contract 39 (TREE_FIDELITY D7): see
+  // TransferSummary.failed_paths_directory, re-encoded verbatim.
+  repeated bool failed_paths_directory = 25;
 }
 
 message DelegatedPullError {
@@ -1444,6 +1477,10 @@ message TransferRecord {
   // cancel-has-no-kind: the job was cancelled (`CancelJob`). `ok` is false
   // for it; `error_message` is for people only.
   bool cancelled = 19;
+  // Contract 39 (TREE_FIDELITY D9): the directories the job's destination
+  // made, from the session's summary. Zero from a daemon of a build before
+  // it.
+  uint64 directories_made = 20;
 }
 
 message Counters {
@@ -1803,6 +1840,10 @@ message FileFailure {
   bool same_file = 9;
   string same_file_as = 10;
   bytes same_file_as_raw = 11;
+  // Contract 39 (TREE_FIDELITY D1, D7): what the failed entry is — a
+  // directory that could not be made, or at whose name something else
+  // stands, is said as one. Absent: a file. Never read from `reason`.
+  ManifestEntryKind entry_kind = 12;
 }
 
 // Contract 36 (TRANSFER_RULINGS T2): one name not copied because the
@@ -1904,6 +1945,23 @@ message TransferSummary {
   // `left_in_place` and `left_in_place_raw` divide theirs. Bounded like
   // `removed_incomplete`; `removed_incomplete_truncated` covers both lists.
   repeated bytes removed_incomplete_raw = 21;
+  // Contract 39 (TREE_FIDELITY D9): the directories this session made at
+  // the destination — a directory the source carries, and a parent made
+  // for a file — or, in a run that writes nothing, would make. The root
+  // counts where it was made.
+  uint64 directories_made = 22;
+  // Contract 39 (TREE_FIDELITY D3): the manifest named nothing but the
+  // source's own root — a source that is an empty directory, or one of
+  // which the run selected nothing.
+  bool source_empty = 23;
+  // Contract 39 (TREE_FIDELITY D7): whether each path of `failed_paths` is
+  // a DIRECTORY's entry — one the destination could not make, or at whose
+  // name something else stands (`FileFailure.entry_kind`) — at its place in
+  // that list, from the exact set and not the sampled `failures`. Either no
+  // entry at all (none is), or one for every path. The retry asks for such
+  // a path as a directory to make (`FilterSpec.files_from_directories`),
+  // and for every other as itself.
+  repeated bool failed_paths_directory = 24;
 }
 
 // Structured refusal/abort — an end says why before closing.

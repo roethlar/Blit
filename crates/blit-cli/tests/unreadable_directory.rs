@@ -665,6 +665,14 @@ fn a_listed_directory_is_retried_as_the_first_pass_read_it() {
             said(&output)
         );
         assert!(!dst.join("other").exists(), "{route}");
+        // LIST_JOBS rules 4 and 5: nor the directory — a line naming a
+        // folder is not acted on until a folder is "the folder and
+        // everything in it".
+        assert!(
+            !dst.join("dir").exists(),
+            "{route}: the directory listed is not made\n{}",
+            said(&output)
+        );
     }
 }
 

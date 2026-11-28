@@ -19,10 +19,9 @@ use tempfile::tempdir;
 mod common;
 use common::{cli_command, entry_below, finding_tree, run_with_timeout, symlink};
 
-/// cr-r46-1: what a move says of a directory it leaves because nothing
-/// was carried into it (`blit_core::moved::NOT_CARRIED_DIRECTORY_STAYS`).
-const NOT_CARRIED: &str =
-    "it is a directory nothing was carried into, and a move carries no directory by itself";
+/// cr-r46-1, TREE_FIDELITY D11: what a move says of a directory it leaves
+/// because it did not carry it (`blit_core::moved::NOT_CARRIED_DIRECTORY_STAYS`).
+const NOT_CARRIED: &str = "it is a directory the move did not carry";
 
 /// `blit move -y <source> <destination>`, as typed, with `extra` options
 /// first.
@@ -63,10 +62,11 @@ fn said(output: &Output) -> String {
 /// each is named, in the words a move from a daemon uses, and the move
 /// does not end well.
 ///
-/// cr-r46-1: and the empty directory, `sub/empty`, stays with `sub`
-/// above it, and is named: nothing was carried into it, and no transfer
-/// carries a directory by itself, so the destination has none for it. It
-/// went once nothing was in it — at neither end.
+/// cr-r46-1 left the empty directory, `sub/empty`, with `sub` above it,
+/// named: no transfer carried a directory by itself. TREE_FIDELITY D11
+/// (slice 3): the move carries it — it is at the destination, and gone from
+/// the source with `sub`, which held nothing else. It went once nothing was
+/// in it — at neither end — before either.
 ///
 /// Ungated: where no link can be made (Windows without the privilege)
 /// the tree is a file and directories alone.
@@ -93,16 +93,10 @@ fn a_local_move_removes_what_it_carried_and_leaves_what_it_did_not() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        src.join("sub/empty").is_dir() && !dst.join("sub/empty").exists(),
-        "a directory nothing was carried into stays where it was\n{what}"
+        !src.join("sub").exists() && dst.join("sub/empty").is_dir(),
+        "the empty directory it carried is at the destination and gone from the source\n{what}"
     );
-    assert!(
-        stderr.contains(&format!(
-            "cannot remove '{}': {NOT_CARRIED}",
-            entry_below(&typed, "sub/empty").display()
-        )),
-        "and is named, and why it stays\n{what}"
-    );
+    assert!(!stderr.contains(NOT_CARRIED), "{what}");
     for (name, target) in &links {
         let link = src.join(name);
         assert!(
@@ -185,19 +179,21 @@ fn a_local_move_of_files_alone_removes_the_whole_source() {
 }
 
 /// cr-r46-1: a move removes a directory only where the destination is
-/// known to have its counterpart — on the way to a file that landed, which
-/// the destination made it for. The reviewer moved a file and `old/empty/`:
-/// the file landed, `old/empty/` was at neither end, and the move exited 0.
+/// known to have its counterpart. The reviewer moved a file and
+/// `old/empty/`: the file landed, `old/empty/` was at neither end, and the
+/// move exited 0; cr-r46-1 then left every directory nothing was carried
+/// into, named, exit 1. TREE_FIDELITY D11 (slice 3): a move carries every
+/// directory, the empty ones too, and removes each — emptied, by a removal
+/// of itself alone — once the destination has it.
 ///
 /// Here, typed as itself (`old`) and as its contents (`old/`): every
-/// directory on the way down to the one deep file goes; each sibling that
-/// was empty stays, and so does what holds it; each left is named, and the
-/// move does not end well. A source that is an empty directory stays,
-/// named. A source whose files the destination already held — none of
-/// them sent (`--checksum`) — goes whole: those files are there, and so
-/// are the directories they are in.
+/// directory goes, the empty siblings too, and the move ends well, each at
+/// the destination. A source that is an empty directory is moved: the
+/// destination is made, and the source goes (D3). A source whose files the
+/// destination already held — none of them sent (`--checksum`) — goes
+/// whole: those files are there, and so are the directories they are in.
 #[test]
-fn a_local_move_leaves_a_directory_nothing_was_carried_into() {
+fn a_local_move_carries_and_removes_every_directory_the_empty_ones_too() {
     for contents in [false, true] {
         let tmp = tempdir().expect("tempdir");
         let src = tmp.path().join("old");
@@ -225,31 +221,22 @@ fn a_local_move_leaves_a_directory_nothing_was_carried_into() {
             b"deep",
             "{what}"
         );
-        assert_eq!(output.status.code(), Some(1), "{what}");
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        for gone in ["f.txt", "deep/a/b"] {
-            assert!(!src.join(gone).exists(), "{gone} went\n{what}");
-        }
-        for stays in ["empty", "deep/a/side", "deep/sibling"] {
-            assert!(src.join(stays).is_dir(), "{stays} stays\n{what}");
+        assert_eq!(output.status.code(), Some(0), "{what}");
+        for carried in ["empty", "deep/a/side", "deep/sibling"] {
             assert!(
-                stderr.contains(&format!(
-                    "cannot remove '{}': {NOT_CARRIED}",
-                    entry_below(&typed, stays).display()
-                )),
-                "{stays} is named\n{what}"
+                landed.join(carried).is_dir(),
+                "{carried} is carried\n{what}"
             );
         }
-        // What holds a directory that stayed stays with it, untold.
-        assert!(src.join("deep/a").is_dir(), "{what}");
+        assert!(!src.exists(), "the source went whole\n{what}");
         assert!(
-            !stderr.contains(&format!("'{}'", entry_below(&typed, "deep/a").display())),
+            !String::from_utf8_lossy(&output.stderr).contains(NOT_CARRIED),
             "{what}"
         );
     }
 
-    // A source that is an empty directory: nothing was carried, and it
-    // stays where it was, named.
+    // A source that is an empty directory: carried — the destination is
+    // made — and gone.
     let tmp = tempdir().expect("tempdir");
     let src = tmp.path().join("nothing");
     fs::create_dir_all(&src).unwrap();
@@ -260,13 +247,9 @@ fn a_local_move_leaves_a_directory_nothing_was_carried_into() {
         &format!("{}/", tmp.path().join("dst").display()),
     );
     let what = said(&output);
-    assert_eq!(output.status.code(), Some(1), "{what}");
-    assert!(src.is_dir(), "{what}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr)
-            .contains(&format!("cannot remove '{typed}': {NOT_CARRIED}")),
-        "{what}"
-    );
+    assert_eq!(output.status.code(), Some(0), "{what}");
+    assert!(!src.exists(), "{what}");
+    assert!(tmp.path().join("dst/nothing").is_dir(), "{what}");
 
     // Every file already at the destination, as it is at the source: none
     // is sent, all count as landed, and the directories they are in are at

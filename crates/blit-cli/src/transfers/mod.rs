@@ -50,8 +50,11 @@ fn fold_local_retry(
         .copied_files
         .saturating_add(retry.added_files as usize);
     summary.total_bytes = summary.total_bytes.saturating_add(retry.added_bytes);
+    summary.directories_made = summary
+        .directories_made
+        .saturating_add(retry.added_directories);
     retry.final_failures.apply_to_local(summary);
-    if retry.added_files > 0 {
+    if retry.added_files > 0 || retry.added_directories > 0 {
         summary.outcome = blit_core::transfer_session::local::TransferOutcome::Transferred;
     }
     summary.duration = operation_started.elapsed();
@@ -102,6 +105,8 @@ fn filter_inputs<'a>(args: &'a TransferArgs, source_root: Option<&'a Path>) -> F
         retry_only_raw: args.retry_only_raw.as_ref(),
         retry_unread: args.retry_unread.as_ref(),
         retry_unread_raw: args.retry_unread_raw.as_ref(),
+        retry_directories: args.retry_directories.as_ref(),
+        retry_directories_raw: args.retry_directories_raw.as_ref(),
         source_root,
         ignore_case: args.ignore_case,
         min_size: args.min_size.as_deref(),
@@ -973,6 +978,7 @@ async fn run_transfer_inner(
                         Ok(retry::PassResult {
                             files_transferred: pass.copied_files as u64,
                             bytes_transferred: pass.total_bytes,
+                            directories_made: pass.directories_made,
                             failures: retry::PassFailures::from_local(&pass),
                             in_stream_carrier_used: false,
                             files_resumed: 0,
@@ -1045,6 +1051,7 @@ async fn run_transfer_inner(
                         Ok(retry::PassResult {
                             files_transferred: pass.summary.files_transferred,
                             bytes_transferred: pass.summary.bytes_transferred,
+                            directories_made: pass.summary.directories_made,
                             failures: retry::PassFailures::from_summary(&pass.summary),
                             in_stream_carrier_used: pass.summary.in_stream_carrier_used,
                             files_resumed: pass.summary.files_resumed,
@@ -1105,6 +1112,7 @@ async fn run_transfer_inner(
                         Ok(retry::PassResult {
                             files_transferred: pass.summary.files_transferred,
                             bytes_transferred: pass.summary.bytes_transferred,
+                            directories_made: pass.summary.directories_made,
                             failures: retry::PassFailures::from_summary(&pass.summary),
                             in_stream_carrier_used: pass.summary.in_stream_carrier_used,
                             files_resumed: pass.summary.files_resumed,
@@ -1174,6 +1182,7 @@ async fn run_transfer_inner(
                             Ok(retry::PassResult {
                                 files_transferred: pass.summary.files_transferred,
                                 bytes_transferred: pass.summary.bytes_transferred,
+                                directories_made: pass.summary.directories_made,
                                 failures: retry::PassFailures::from_delegated(&pass),
                                 // The delegated wire carries the carrier fact as
                                 // `tcp_fallback_used` and no resume count.
@@ -1332,6 +1341,7 @@ async fn run_move_inner(
                         Ok(retry::PassResult {
                             files_transferred: pass.copied_files as u64,
                             bytes_transferred: pass.total_bytes,
+                            directories_made: pass.directories_made,
                             failures: retry::PassFailures::from_local(&pass),
                             in_stream_carrier_used: false,
                             files_resumed: 0,
@@ -1467,6 +1477,7 @@ async fn run_move_inner(
                         Ok(retry::PassResult {
                             files_transferred: pass.summary.files_transferred,
                             bytes_transferred: pass.summary.bytes_transferred,
+                            directories_made: pass.summary.directories_made,
                             failures: retry::PassFailures::from_summary(&pass.summary),
                             in_stream_carrier_used: pass.summary.in_stream_carrier_used,
                             files_resumed: pass.summary.files_resumed,
@@ -1581,6 +1592,7 @@ async fn run_move_inner(
                         Ok(retry::PassResult {
                             files_transferred: pass.summary.files_transferred,
                             bytes_transferred: pass.summary.bytes_transferred,
+                            directories_made: pass.summary.directories_made,
                             failures: retry::PassFailures::from_summary(&pass.summary),
                             in_stream_carrier_used: pass.summary.in_stream_carrier_used,
                             files_resumed: pass.summary.files_resumed,
@@ -1686,6 +1698,7 @@ async fn run_move_inner(
                         Ok(retry::PassResult {
                             files_transferred: pass.summary.files_transferred,
                             bytes_transferred: pass.summary.bytes_transferred,
+                            directories_made: pass.summary.directories_made,
                             failures: retry::PassFailures::from_delegated(&pass),
                             // The delegated wire carries the carrier fact as
                             // `tcp_fallback_used` and no resume count.
@@ -2004,6 +2017,8 @@ mod tests {
             retry_left_in_place_raw: None,
             retry_unread: None,
             retry_unread_raw: None,
+            retry_directories: None,
+            retry_directories_raw: None,
         };
 
         runtime().block_on(local::run_local_transfer_quiet(
@@ -2086,6 +2101,8 @@ mod tests {
             retry_left_in_place_raw: None,
             retry_unread: None,
             retry_unread_raw: None,
+            retry_directories: None,
+            retry_directories_raw: None,
         };
 
         runtime().block_on(local::run_local_transfer_quiet(
@@ -2174,6 +2191,8 @@ mod tests {
             retry_left_in_place_raw: None,
             retry_unread: None,
             retry_unread_raw: None,
+            retry_directories: None,
+            retry_directories_raw: None,
         }
     }
 

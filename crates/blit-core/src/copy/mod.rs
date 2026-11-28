@@ -7,6 +7,8 @@ pub use compare::{
     file_needs_copy, file_needs_copy_with_checksum_type, file_needs_copy_with_mode,
     file_needs_copy_with_mode_opened,
 };
+#[cfg(unix)]
+pub(crate) use file_copy::before_a_write_opens;
 pub(crate) use file_copy::create_regular_claimed;
 #[cfg(target_os = "linux")]
 pub(crate) use file_copy::kernel_walk_off;

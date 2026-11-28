@@ -1067,7 +1067,7 @@ async fn a_hand_built_open_that_mirrors_a_list_is_refused_at_open() {
                         build_id: hello.build_id,
                         contract_version: hello.contract_version,
                     }),
-                    Frame::Open(SessionOpen {
+                    Frame::Open(Box::new(SessionOpen {
                         initiator_role: role as i32,
                         module: "test".into(),
                         mirror_enabled: true,
@@ -1075,7 +1075,7 @@ async fn a_hand_built_open_that_mirrors_a_list_is_refused_at_open() {
                         filter: Some(list.clone()),
                         in_stream_bytes: true,
                         ..SessionOpen::default()
-                    }),
+                    })),
                 ] {
                     transport
                         .send(TransferFrame { frame: Some(frame) })
@@ -1147,7 +1147,7 @@ async fn a_frame_sent_after_the_daemon_refused_carries_no_kind() {
     transport.send(hello.clone()).await.expect("send HELLO");
     transport
         .send(TransferFrame {
-            frame: Some(Frame::Open(SessionOpen {
+            frame: Some(Frame::Open(Box::new(SessionOpen {
                 initiator_role: TransferRole::Source as i32,
                 module: "test".into(),
                 mirror_enabled: true,
@@ -1159,7 +1159,7 @@ async fn a_frame_sent_after_the_daemon_refused_carries_no_kind() {
                 }),
                 in_stream_bytes: true,
                 ..SessionOpen::default()
-            })),
+            }))),
         })
         .await
         .expect("send OPEN");
@@ -2857,12 +2857,12 @@ async fn hold_session_open(
             build_id: blit_core::transfer_session::session_build_id().into(),
             contract_version: blit_core::transfer_session::CONTRACT_VERSION,
         }),
-        Frame::Open(SessionOpen {
+        Frame::Open(Box::new(SessionOpen {
             initiator_role: initiator_role as i32,
             module: "test".into(),
             compare_mode: ComparisonMode::SizeMtime as i32,
             ..Default::default()
-        }),
+        })),
     ] {
         tx.send(TransferFrame { frame: Some(frame) })
             .await

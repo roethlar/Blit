@@ -1550,6 +1550,9 @@ impl<'a> Walk<'a> {
                         if error.kind() != std::io::ErrorKind::AlreadyExists {
                             return Err(error);
                         }
+                    } else {
+                        // TREE_FIDELITY D9 (slice 3): one more made.
+                        self.within.note_made();
                     }
                     stat_at(self.here(), &c_name)?
                 }

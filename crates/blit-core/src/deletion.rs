@@ -617,8 +617,8 @@ pub enum MetKind {
 /// it empty, just before it is removed by itself — never with anything
 /// in it — and only if nothing below it stayed. cr-r50-2: the operand
 /// itself, a directory, is asked about first too, as it was opened and
-/// before anything in it is visited (Unix): any reason but that nothing
-/// was carried into it ([`crate::moved::Stays::NotCarried`]) leaves it, and
+/// before anything in it is visited (Unix): any reason but that the move
+/// did not carry it ([`crate::moved::Stays::NotCarried`]) leaves it, and
 /// everything in it, untouched.
 pub type Keep<'a> = &'a dyn Fn(&Path, &Met) -> Option<std::io::Error>;
 
@@ -978,8 +978,8 @@ pub fn remove_what_may_go(
 
 /// cr-r46-7: why the directory an [`empty_what_may_go`] empties and
 /// leaves must not be emptied at all: `keep`'s reason for it, unless that
-/// reason is only that nothing landed in it ([`crate::moved::Stays::NotCarried`]) —
-/// it is left anyway. Told by the reason's kind, never its words.
+/// reason is only that the move did not carry it
+/// ([`crate::moved::Stays::NotCarried`]) — it is left anyway. Told by the reason's kind, never its words.
 fn stays_other_than_left(keep: Keep<'_>, met: &Met) -> Option<std::io::Error> {
     keep(Path::new(""), met)
         .filter(|error| crate::moved::Stays::of(error) != Some(crate::moved::Stays::NotCarried))

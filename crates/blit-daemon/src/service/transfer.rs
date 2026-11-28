@@ -715,6 +715,7 @@ pub(crate) async fn run_transfer_session(
                 summary.in_stream_carrier_used,
             );
             job_progress.note_files_failed(summary.files_failed);
+            job_progress.note_directories_made(summary.directories_made);
             Ok(())
         }
         Err(report) => {
@@ -881,9 +882,16 @@ mod tests {
             }
             scan.finish().await.expect("the scan completes");
             listed.sort();
+            // TREE_FIDELITY slice 3: with the directories the source carries
+            // — `in`, and the source's own root.
             assert_eq!(
                 listed,
-                [("f.txt".to_string(), 6), ("in/g.txt".to_string(), 2)],
+                [
+                    (String::new(), 0),
+                    ("f.txt".to_string(), 6),
+                    ("in".to_string(), 0),
+                    ("in/g.txt".to_string(), 2)
+                ],
                 "exchanged {exchanged}: what the module held, and nothing outside it"
             );
         }

@@ -2,12 +2,15 @@
 //!
 //! Walks both source and destination trees with the same
 //! `FileFilter` the transfer commands use, then classifies each
-//! file:
+//! file — and, TREE_FIDELITY D11 (slice 3), each directory a transfer
+//! carries ([`crate::enumeration::CarriedDirectories`], the empty ones too),
+//! by its presence:
 //!   - matching        : same relative path, same size+mtime (or hash)
 //!   - differing       : same relative path, content differs — or a file on
 //!     one side and a directory on the other ("type mismatch")
 //!   - missing-on-dest : source has it, destination doesn't
-//!   - missing-on-src  : destination has it, source doesn't (skipped with `one_way`)
+//!   - missing-on-src  : destination has it, source has nothing at its path
+//!     (skipped with `one_way`)
 //!   - errors          : I/O failure during comparison, and each entry
 //!     either walk could not read (a directory it could not list, an entry
 //!     it could not look at); what lies under one is neither compared nor
@@ -178,16 +181,17 @@ pub fn compare_trees(
 
     // check-unread-dir-silent: each walk as a transfer's scan walks, and
     // what it could not read kept — it was dropped, and `check` vouched for
-    // a directory it had never read.
-    let (src_entries, src_outcome) = enumerator
-        .enumerate_local_capturing(src_root)
+    // a directory it had never read. TREE_FIDELITY D11: and each directory
+    // that walk carries, by the one rule a transfer's scan follows.
+    let (src_entries, src_outcome, src_directories) = enumerator
+        .enumerate_carrying(src_root)
         .with_context(|| format!("enumerate source {}", src_root.display()))?;
     let looked_at = source_name.as_ref().map(|_| std::fs::metadata(dst_root));
-    let (dst_entries, dst_outcome) = match looked_at {
+    let (dst_entries, dst_outcome, dst_directories) = match looked_at {
         // check-file-dir-empty-name: nothing of the file's name where it
         // is looked for — the file is missing on the destination.
         Some(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            (Vec::new(), EnumerationOutcome::default())
+            (Vec::new(), EnumerationOutcome::default(), Vec::new())
         }
         // A directory of the file's name: a file where the destination has
         // a directory, as in a tree.
@@ -199,10 +203,11 @@ pub fn compare_trees(
                 kind: EntryKind::Directory,
             }],
             EnumerationOutcome::default(),
+            Vec::new(),
         ),
         _ => enumerator
             .answering_to(source_name.clone())
-            .enumerate_local_capturing(dst_root)
+            .enumerate_carrying(dst_root)
             .with_context(|| format!("enumerate destination {}", dst_root.display()))?,
     };
     let unread_on = |outcome: &EnumerationOutcome, side| -> Vec<Unread> {
@@ -363,6 +368,43 @@ pub fn compare_trees(
         }
     }
 
+    // TREE_FIDELITY D11 (slice 3): a directory a transfer carries is
+    // compared by its presence — one the source carries that the
+    // destination has nothing at is missing there (an empty one too); one
+    // the destination carries where the source has NOTHING at its path is
+    // missing on the source, as `mirror` would remove it. A file on the
+    // other side is the type mismatch the file loops report; a directory
+    // there, carried or not, is present. Not seen because a side could not
+    // be read there: neither compared nor missing.
+    for rel in src_directories
+        .iter()
+        .filter(|rel| !rel.as_os_str().is_empty())
+    {
+        if dst_map.contains_key(rel) {
+            continue;
+        }
+        let mut hidden = false;
+        for (unread, hides_source) in dst_unread.iter().zip(dst_unread_hides_source.iter_mut()) {
+            if unread.hides(rel) {
+                *hides_source = true;
+                hidden = true;
+            }
+        }
+        if !hidden {
+            result.missing_on_dest.push(shown(rel));
+        }
+    }
+    if !one_way {
+        for rel in dst_directories
+            .iter()
+            .filter(|rel| !rel.as_os_str().is_empty())
+        {
+            if !src_map.contains_key(rel) && !src_unread.iter().any(|unread| unread.hides(rel)) {
+                result.missing_on_src.push(shown(rel));
+            }
+        }
+    }
+
     // check-unread-dir-silent: what either walk could not read is an error
     // of that entry, on either side — the source's always, as what it holds
     // there is not known; the destination's unless `one_way` and it hides
@@ -437,10 +479,11 @@ mod equivalence_tests {
     }
 
     #[test]
-    fn empty_directories_are_not_part_of_equivalence() {
-        // Source has only an empty directory; destination is empty.
-        // Equivalence model: matches transfer behavior, which doesn't
-        // replicate empty directories. Result: zero diffs.
+    fn empty_directories_are_part_of_equivalence() {
+        // TREE_FIDELITY D11 (slice 3): a transfer carries an empty directory,
+        // so `check` compares one by its presence. Source has only an empty
+        // directory; destination is empty: it is missing there. It was "zero
+        // diffs", the model matching transfers that did not carry one.
         let tmp = tempdir().unwrap();
         let src = tmp.path().join("src");
         let dst = tmp.path().join("dst");
@@ -448,13 +491,32 @@ mod equivalence_tests {
         std::fs::create_dir_all(&dst).unwrap();
         let result = compare_trees(&src, &dst, false, false, FileFilter::default()).unwrap();
         assert_eq!(result.matching, 0);
+        assert!(result.differing.is_empty(), "{result:#?}");
+        assert_eq!(result.missing_on_dest, ["empty_dir"], "{result:#?}");
+        assert!(result.missing_on_src.is_empty(), "{result:#?}");
+        // The other way round: missing on the source — and not asked under
+        // `one_way`.
+        let result = compare_trees(&dst, &src, false, false, FileFilter::default()).unwrap();
+        assert_eq!(result.missing_on_src, ["empty_dir"], "{result:#?}");
+        let result = compare_trees(&dst, &src, false, true, FileFilter::default()).unwrap();
+        assert!(result.missing_on_src.is_empty(), "{result:#?}");
+        // Both sides holding it: the same.
+        std::fs::create_dir_all(dst.join("empty_dir")).unwrap();
+        let result = compare_trees(&src, &dst, false, false, FileFilter::default()).unwrap();
         assert!(
             result.differing.is_empty()
                 && result.missing_on_dest.is_empty()
                 && result.missing_on_src.is_empty(),
-            "empty dirs must not produce diff entries: {:#?}",
-            result
+            "{result:#?}"
         );
+        // A directory the filter leaves nothing of is no directory a copy
+        // carries, and is not asked about.
+        std::fs::create_dir_all(src.join("only_tmp")).unwrap();
+        std::fs::write(src.join("only_tmp/x.tmp"), b"x").unwrap();
+        let mut filter = FileFilter::default();
+        filter.exclude_files = vec!["*.tmp".to_string()];
+        let result = compare_trees(&src, &dst, false, false, filter).unwrap();
+        assert!(result.missing_on_dest.is_empty(), "{result:#?}");
     }
 
     #[test]

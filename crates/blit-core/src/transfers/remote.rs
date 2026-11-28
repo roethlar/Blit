@@ -531,6 +531,13 @@ impl DelegatedPullOutcome {
         &self.summary.failed_paths_unread
     }
 
+    /// TREE_FIDELITY D7 (slice 3): whether each failed path is a
+    /// directory's entry, at its place (see
+    /// `TransferSummary.failed_paths_directory`).
+    pub fn failed_paths_directory(&self) -> &[bool] {
+        &self.summary.failed_paths_directory
+    }
+
     pub fn left_in_place_raw(&self) -> &[Vec<u8>] {
         &self.summary.left_in_place_raw
     }
@@ -1331,6 +1338,9 @@ mod tests {
             clashes_truncated: false,
             failed_paths_place: Vec::new(),
             removed_incomplete_raw: Vec::new(),
+            directories_made: 0,
+            source_empty: false,
+            failed_paths_directory: Vec::new(),
         };
         let endpoint = delegated_endpoint(RemotePath::Module {
             module: "mod".to_string(),

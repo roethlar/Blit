@@ -989,167 +989,202 @@ fn spawn_manifest_task_with(
         // separately and subtracted, so this reads as enumeration work rather
         // than as whatever the destination is doing downstream.
         let walk_started = phase_probe.is_enabled().then(std::time::Instant::now);
-        let scan_outcome = enumerator.walk(&root, rooted.as_deref(), |entry, opener| {
-            if matches!(entry.kind, EntryKind::Directory) && sightings.is_some() {
-                let rel = crate::path_posix::relative_path_to_posix(&entry.relative_path);
-                let raw = crate::raw_name::raw_relative_bytes(&entry.relative_path);
-                let name = match raw.as_deref() {
-                    Some(raw) if !raw.is_empty() => raw,
-                    _ => rel.as_bytes(),
-                };
-                seen_directories.push(crate::moved::directory_sighting(
-                    name,
-                    &crate::moved::Version::of_entry(&entry.metadata),
-                ));
+        // TREE_FIDELITY D4 (slice 3): the directories the walk is in, the
+        // source itself first, each with whether something carried lies
+        // beneath it — decided as the walk leaves it (below).
+        let open = std::cell::RefCell::new(crate::enumeration::CarriedDirectories::default());
+        let send = |header: FileHeader| {
+            phase_probe.measure(LocalPhase::EnumerateBackpressure, || {
+                manifest_tx
+                    .blocking_send(header)
+                    .map_err(|_| eyre!("failed to queue manifest entry"))
+            })
+        };
+        let leave = |left: crate::enumeration::DirectoryLeft<'_>| -> Result<()> {
+            // TREE_FIDELITY D4: carried when something carried lies beneath
+            // it, or when the run selects it by itself; one that could not be
+            // read whole is the walk's reported failure, and no entry.
+            let carried = open.borrow_mut().left(left, &selection_rules);
+            if carried {
+                send(crate::entry_kind::directory_header(
+                    crate::path_posix::relative_path_to_posix(left.rel),
+                    crate::raw_name::raw_relative_bytes(left.rel),
+                ))?;
             }
-            if let EntryKind::File { size } = entry.kind {
-                let rel = crate::path_posix::relative_path_to_posix(&entry.relative_path);
-                // Contract v7 (D-F): a name with a non-UTF-8 component also
-                // carries its exact bytes, so the payload paths open the
-                // real file and a capable destination creates the real name.
-                let raw_relative_path = crate::raw_name::raw_relative_bytes(&entry.relative_path);
-                let absolute = entry.absolute_path.clone();
-
-                // The time by the one conversion (TRANSFER_RULINGS T1), read
-                // before anything is failed: the run's selection is asked with
-                // it where it could be read.
-                let mtime = scanned_mtime_seconds(&absolute, &entry.metadata);
-                let selected = |mtime: Option<i64>| {
-                    selection_rules.selects_file(
-                        &entry.relative_path,
-                        &root,
-                        Some(size),
-                        mtime.map(crate::wire_metadata::system_time_of),
-                    )
-                };
-                if let Err(err) = scan_open(&absolute, opener) {
-                    match err.kind() {
-                        // unselected-vanished-blocks: a file gone since the
-                        // walk looked at it fails the run only when the run
-                        // selects it, by what that look found — an unselected
-                        // one made the scan incomplete, and a mirror withheld
-                        // its deletions over a file nobody asked for.
-                        ErrorKind::NotFound => {
-                            if selected(mtime) {
-                                record_unreadable_entry(
-                                    &unreadable,
-                                    &rel,
-                                    raw_relative_path.clone(),
-                                    UnreadableKind::Vanished,
-                                    "not found",
-                                );
-                            }
-                            return Ok(());
-                        }
-                        // win-2 (D-2026-09-28-2, D-2026-09-28-4): any other
-                        // failure — a Windows sharing violation (a file held
-                        // open with no sharing: NTUSER.DAT, a live database),
-                        // a transient EIO or EMFILE — is one file's problem,
-                        // never the session's, and the file DID enumerate. Its
-                        // header goes on the manifest like any other, so it
-                        // cannot be mistaken for extraneous by a mirror, the
-                        // scan stays complete, and the payload path reports it
-                        // per file (`source: cannot open: …`) if it still
-                        // cannot be read then — which is also what puts it in
-                        // the retry passes' set. Before this, the error ended
-                        // the whole session at scan time. D8 (D-2026-10-04-1,
-                        // owner: "consistency"): a permission refusal is no
-                        // different — it used to mark the scan incomplete, so
-                        // one access-denied file refused a whole mirror's
-                        // deletions. Only a file that vanished since the walk
-                        // stays an unreadable entry.
-                        _ => {
-                            log::debug!(
-                                "scan: '{}' enumerated but did not open ({}); \
-                                 listing it so the payload path reports it per file",
-                                rel,
-                                err
-                            );
-                        }
-                    }
+            Ok(())
+        };
+        let scan_outcome = enumerator.walk_leaving(
+            &root,
+            rooted.as_deref(),
+            |entry, opener| {
+                if matches!(entry.kind, EntryKind::Directory) {
+                    open.borrow_mut().entered(&entry.relative_path);
                 }
-
-                // TRANSFER_RULINGS T1: a time that cannot be read is no
-                // time, never 1970: the entry is failed as itself (reported
-                // with the run's failures, its destination left alone), and
-                // goes on no manifest and in no move's account. cr-r50-5: an
-                // entry the run selects — one it does not was failed too,
-                // before the selection (which runs on the headers) had seen
-                // it.
-                let Some(mtime) = mtime else {
-                    if !selected(None) {
-                        return Ok(());
-                    }
-                    record_unreadable_entry(
-                        &unreadable,
-                        &rel,
-                        raw_relative_path,
-                        UnreadableKind::TimeUnread,
-                        TIME_UNREADABLE_REASON,
-                    );
-                    return Ok(());
-                };
-
-                // cr-uv5-2: the file as THIS look found it — the look its
-                // size and time on the manifest come from, before anything
-                // of it is read. A move's account holds it so, and the
-                // removal takes it only while it still stands so.
-                if sightings.is_some() {
-                    let name = match raw_relative_path.as_deref() {
+                if matches!(entry.kind, EntryKind::Directory) && sightings.is_some() {
+                    let rel = crate::path_posix::relative_path_to_posix(&entry.relative_path);
+                    let raw = crate::raw_name::raw_relative_bytes(&entry.relative_path);
+                    let name = match raw.as_deref() {
                         Some(raw) if !raw.is_empty() => raw,
                         _ => rel.as_bytes(),
                     };
-                    let version = crate::moved::Version::of_entry(&entry.metadata);
-                    seen.push(crate::moved::sighting(name, &version));
-                    // cr-uv7-1: a file with several names is read too —
-                    // its later names are taken by what it holds. One that
-                    // cannot be read is recorded without it, and its later
-                    // names stay.
-                    //
-                    // cr-uv8-1: read through a descriptor of the entry
-                    // itself — no link followed, no wait on what is no
-                    // file — and AS THE FILE THIS LOOK SAW: another file at
-                    // the name by then, or this one changed, is not it,
-                    // and is recorded without what it holds.
-                    #[cfg(unix)]
-                    if entry.metadata.nlink() > 1 {
-                        before_a_content_is_opened(&absolute);
-                        if let Ok(content) = opener
-                            .open_unfollowed(&absolute)
-                            .and_then(|file| crate::moved::content_of(&file, &version))
-                        {
-                            seen_contents.push(crate::moved::content_sighting(name, &content));
+                    seen_directories.push(crate::moved::directory_sighting(
+                        name,
+                        &crate::moved::Version::of_entry(&entry.metadata),
+                    ));
+                }
+                if let EntryKind::File { size } = entry.kind {
+                    let rel = crate::path_posix::relative_path_to_posix(&entry.relative_path);
+                    // Contract v7 (D-F): a name with a non-UTF-8 component also
+                    // carries its exact bytes, so the payload paths open the
+                    // real file and a capable destination creates the real name.
+                    let raw_relative_path =
+                        crate::raw_name::raw_relative_bytes(&entry.relative_path);
+                    let absolute = entry.absolute_path.clone();
+
+                    // The time by the one conversion (TRANSFER_RULINGS T1), read
+                    // before anything is failed: the run's selection is asked with
+                    // it where it could be read.
+                    let mtime = scanned_mtime_seconds(&absolute, &entry.metadata);
+                    let selected = |mtime: Option<i64>| {
+                        selection_rules.selects_file(
+                            &entry.relative_path,
+                            &root,
+                            Some(size),
+                            mtime.map(crate::wire_metadata::system_time_of),
+                        )
+                    };
+                    if let Err(err) = scan_open(&absolute, opener) {
+                        match err.kind() {
+                            // unselected-vanished-blocks: a file gone since the
+                            // walk looked at it fails the run only when the run
+                            // selects it, by what that look found — an unselected
+                            // one made the scan incomplete, and a mirror withheld
+                            // its deletions over a file nobody asked for.
+                            ErrorKind::NotFound => {
+                                if selected(mtime) {
+                                    record_unreadable_entry(
+                                        &unreadable,
+                                        &rel,
+                                        raw_relative_path.clone(),
+                                        UnreadableKind::Vanished,
+                                        "not found",
+                                    );
+                                }
+                                return Ok(());
+                            }
+                            // win-2 (D-2026-09-28-2, D-2026-09-28-4): any other
+                            // failure — a Windows sharing violation (a file held
+                            // open with no sharing: NTUSER.DAT, a live database),
+                            // a transient EIO or EMFILE — is one file's problem,
+                            // never the session's, and the file DID enumerate. Its
+                            // header goes on the manifest like any other, so it
+                            // cannot be mistaken for extraneous by a mirror, the
+                            // scan stays complete, and the payload path reports it
+                            // per file (`source: cannot open: …`) if it still
+                            // cannot be read then — which is also what puts it in
+                            // the retry passes' set. Before this, the error ended
+                            // the whole session at scan time. D8 (D-2026-10-04-1,
+                            // owner: "consistency"): a permission refusal is no
+                            // different — it used to mark the scan incomplete, so
+                            // one access-denied file refused a whole mirror's
+                            // deletions. Only a file that vanished since the walk
+                            // stays an unreadable entry.
+                            _ => {
+                                log::debug!(
+                                    "scan: '{}' enumerated but did not open ({}); \
+                                 listing it so the payload path reports it per file",
+                                    rel,
+                                    err
+                                );
+                            }
                         }
                     }
+
+                    // TRANSFER_RULINGS T1: a time that cannot be read is no
+                    // time, never 1970: the entry is failed as itself (reported
+                    // with the run's failures, its destination left alone), and
+                    // goes on no manifest and in no move's account. cr-r50-5: an
+                    // entry the run selects — one it does not was failed too,
+                    // before the selection (which runs on the headers) had seen
+                    // it.
+                    let Some(mtime) = mtime else {
+                        if !selected(None) {
+                            return Ok(());
+                        }
+                        record_unreadable_entry(
+                            &unreadable,
+                            &rel,
+                            raw_relative_path,
+                            UnreadableKind::TimeUnread,
+                            TIME_UNREADABLE_REASON,
+                        );
+                        return Ok(());
+                    };
+
+                    // cr-uv5-2: the file as THIS look found it — the look its
+                    // size and time on the manifest come from, before anything
+                    // of it is read. A move's account holds it so, and the
+                    // removal takes it only while it still stands so.
+                    if sightings.is_some() {
+                        let name = match raw_relative_path.as_deref() {
+                            Some(raw) if !raw.is_empty() => raw,
+                            _ => rel.as_bytes(),
+                        };
+                        let version = crate::moved::Version::of_entry(&entry.metadata);
+                        seen.push(crate::moved::sighting(name, &version));
+                        // cr-uv7-1: a file with several names is read too —
+                        // its later names are taken by what it holds. One that
+                        // cannot be read is recorded without it, and its later
+                        // names stay.
+                        //
+                        // cr-uv8-1: read through a descriptor of the entry
+                        // itself — no link followed, no wait on what is no
+                        // file — and AS THE FILE THIS LOOK SAW: another file at
+                        // the name by then, or this one changed, is not it,
+                        // and is recorded without what it holds.
+                        #[cfg(unix)]
+                        if entry.metadata.nlink() > 1 {
+                            before_a_content_is_opened(&absolute);
+                            if let Ok(content) = opener
+                                .open_unfollowed(&absolute)
+                                .and_then(|file| crate::moved::content_of(&file, &version))
+                            {
+                                seen_contents.push(crate::moved::content_sighting(name, &content));
+                            }
+                        }
+                    }
+                    let permissions = entry.metadata.permissions_mode();
+                    let Some(mut header) = file_header_with_windows_metadata_policy(
+                        rel,
+                        size,
+                        mtime,
+                        permissions,
+                        &absolute,
+                        &unreadable,
+                        preserve_windows_metadata,
+                        crate::windows_metadata::read_manifest,
+                        || selected(Some(mtime)),
+                    ) else {
+                        return Ok(());
+                    };
+                    header.raw_relative_path = raw_relative_path;
+                    send(header)?;
+                    // TREE_FIDELITY D4: carried, where the run's whole selection
+                    // takes it (the filter after this walk asks the same) — and
+                    // so is every directory it lies in.
+                    if selected(Some(mtime)) {
+                        open.borrow_mut().carried_here();
+                    }
+                    enumerated += 1;
+                    // R46-F4: liveness to stderr, never stdout — the CLI's
+                    // `--json` modes own stdout. clp-1: with a progress sink
+                    // attached it rides the lane instead of stderr.
+                    heartbeat.tick(enumerated);
                 }
-                let permissions = entry.metadata.permissions_mode();
-                let Some(mut header) = file_header_with_windows_metadata_policy(
-                    rel,
-                    size,
-                    mtime,
-                    permissions,
-                    &absolute,
-                    &unreadable,
-                    preserve_windows_metadata,
-                    crate::windows_metadata::read_manifest,
-                    || selected(Some(mtime)),
-                ) else {
-                    return Ok(());
-                };
-                header.raw_relative_path = raw_relative_path;
-                phase_probe.measure(LocalPhase::EnumerateBackpressure, || {
-                    manifest_tx
-                        .blocking_send(header)
-                        .map_err(|_| eyre!("failed to queue manifest entry"))
-                })?;
-                enumerated += 1;
-                // R46-F4: liveness to stderr, never stdout — the CLI's
-                // `--json` modes own stdout. clp-1: with a progress sink
-                // attached it rides the lane instead of stderr.
-                heartbeat.tick(enumerated);
-            }
-            Ok(())
-        });
+                Ok(())
+            },
+            leave,
+        );
         // cr-ls1-4: record the walk BEFORE `?` propagates. A scan that dies
         // partway through a large tree spent that time walking, and
         // reporting ENUMERATE as zero on the failure path would read as
@@ -1222,6 +1257,7 @@ fn file_header_with_windows_metadata_policy(
             checksum: Vec::new(),
             windows_metadata: None,
             raw_relative_path: None,
+            kind: crate::generated::ManifestEntryKind::File as i32,
         });
     }
     file_header_with_windows_metadata(
@@ -1273,6 +1309,7 @@ fn file_header_with_windows_metadata(
         checksum: vec![],
         windows_metadata,
         raw_relative_path: None,
+        kind: crate::generated::ManifestEntryKind::File as i32,
     })
 }
 
@@ -1803,6 +1840,14 @@ impl ChecksummingSource {
         let task = tokio::spawn(async move {
             let stop = move || stop_probe.is_closed();
             while let Some(mut header) = header_rx.recv().await {
+                // TREE_FIDELITY D1 (slice 3): a directory has no content to
+                // hash.
+                if crate::entry_kind::is_directory(&header) {
+                    if tx.send(header).await.is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 match hash_header_content(inner.as_ref(), &header, &stop).await {
                     Ok(Some(checksum)) => header.checksum = checksum,
                     // Receiver gone mid-hash — the session ended; stop.
@@ -1877,6 +1922,15 @@ async fn filter_headers(
     source_root: PathBuf,
 ) {
     while let Some(header) = rx.recv().await {
+        // TREE_FIDELITY D4 (slice 3): a directory's entry was decided by the
+        // walk as it left it, by this same filter (the scan's selection);
+        // size and age are about files and take no directory.
+        if crate::entry_kind::is_directory(&header) {
+            if tx.send(header).await.is_err() {
+                break;
+            }
+            continue;
+        }
         // cr-ecm2-2: a name that is not valid UTF-8 is filtered by its own
         // bytes (the scan carries them beside the lossy text), so `?` and
         // a class count one byte of it, as on a walk of the disk.
@@ -1938,9 +1992,13 @@ mod enumeration_heartbeat_tests {
             heartbeat,
             LocalPhaseProbe::disabled(),
         );
+        // TREE_FIDELITY slice 3: the scan counts the files it enumerated;
+        // its directories ride the same manifest.
         let mut streamed = 0u64;
-        while headers.recv().await.is_some() {
-            streamed += 1;
+        while let Some(header) = headers.recv().await {
+            if !crate::entry_kind::is_directory(&header) {
+                streamed += 1;
+            }
         }
         let enumerated = task
             .await
@@ -2086,9 +2144,13 @@ mod scan_open_tests {
             None,
             None,
         );
+        // The files the scan listed (TREE_FIDELITY slice 3: its directories
+        // ride the same manifest, and are not what these guards ask about).
         let mut listed = Vec::new();
         while let Some(header) = headers.recv().await {
-            listed.push(header.relative_path);
+            if !crate::entry_kind::is_directory(&header) {
+                listed.push(header.relative_path);
+            }
         }
         listed.sort();
         let result = task.await.expect("scan task joined");
@@ -2377,6 +2439,7 @@ mod filtered_source_tests {
             checksum: vec![],
             windows_metadata: None,
             raw_relative_path: None,
+            kind: Default::default(),
         }
     }
 
@@ -2616,7 +2679,8 @@ mod filtered_source_tests {
         let names = collect(rx).await;
         scan.finish().await.expect("scan completes");
 
-        assert_eq!(names, vec!["keep.txt"]);
+        // TREE_FIDELITY slice 3: and the source's own root, a directory.
+        assert_eq!(names, vec!["keep.txt", ""]);
         if privileged {
             eprintln!("skipping the never-opened assertion: running privileged");
             return;
@@ -2665,7 +2729,10 @@ mod filtered_source_tests {
         let mut names = collect(rx).await;
         recorded.finish().await.expect("scan completes");
         names.sort();
-        assert_eq!(names, vec!["keep.txt", "y/k.txt"]);
+        // TREE_FIDELITY D4 (slice 3): with the directories it carries — `y`,
+        // which holds a file carried, and the root; `x` and `z` hold only
+        // what the filter leaves out, and are not made.
+        assert_eq!(names, vec!["", "keep.txt", "y", "y/k.txt"]);
         let mut pruned = recorded.take_pruned();
         pruned.sort();
         assert_eq!(pruned, vec!["x/cache", "y/n.tmp", "z/q.tmp"]);
@@ -2694,6 +2761,8 @@ mod checksumming_source_tests {
     struct HashStub {
         headers: StdMutex<Option<Vec<FileHeader>>>,
         root: PathBuf,
+        /// What it was asked to open, in order.
+        opened: StdMutex<Vec<String>>,
     }
 
     #[async_trait]
@@ -2722,6 +2791,10 @@ mod checksumming_source_tests {
         }
 
         async fn open_file(&self, header: &FileHeader) -> Result<OpenedSourceFile> {
+            self.opened
+                .lock()
+                .unwrap()
+                .push(header.relative_path.clone());
             if header.relative_path.starts_with("unhashable") {
                 bail!("permission denied (stub)");
             }
@@ -2736,6 +2809,37 @@ mod checksumming_source_tests {
         }
     }
 
+    /// TREE_FIDELITY D1 (slice 3): a directory's entry is never hashed — it
+    /// has no content: it is passed on as it is, with no checksum, and the
+    /// source is never asked to open it.
+    #[tokio::test]
+    async fn a_directory_is_never_hashed() {
+        let stub = Arc::new(HashStub {
+            headers: StdMutex::new(Some(vec![
+                crate::entry_kind::directory_header("d".into(), None),
+                header("d/f.txt"),
+            ])),
+            root: PathBuf::from("/stub"),
+            opened: StdMutex::new(Vec::new()),
+        });
+        let source = ChecksummingSource::new(Arc::clone(&stub) as Arc<dyn TransferSource>);
+        let (mut rx, mut scan) = source.scan(None, Arc::default());
+        let mut got = Vec::new();
+        while let Some(h) = rx.recv().await {
+            got.push((h.relative_path.clone(), h.checksum.is_empty()));
+        }
+        scan.finish().await.unwrap();
+        assert_eq!(
+            got,
+            [("d".to_string(), true), ("d/f.txt".to_string(), false)]
+        );
+        assert_eq!(
+            *stub.opened.lock().unwrap(),
+            ["d/f.txt"],
+            "never opened to hash"
+        );
+    }
+
     fn header(rel: &str) -> FileHeader {
         FileHeader {
             relative_path: rel.into(),
@@ -2745,6 +2849,7 @@ mod checksumming_source_tests {
             checksum: vec![],
             windows_metadata: None,
             raw_relative_path: None,
+            kind: Default::default(),
         }
     }
 
@@ -2759,6 +2864,7 @@ mod checksumming_source_tests {
         let stub = Arc::new(HashStub {
             headers: StdMutex::new(Some(vec![header("ok.txt"), header("unhashable.txt")])),
             root: PathBuf::from("/stub"),
+            opened: StdMutex::new(Vec::new()),
         });
         let source = ChecksummingSource::new(stub);
         let (mut rx, mut scan) = source.scan(None, Arc::default());
@@ -3003,9 +3109,13 @@ mod scan_opens_tests {
         let unreadable: Arc<Mutex<Vec<Unreadable>>> = Arc::default();
         let source = FsTransferSource::new(src.to_path_buf());
         let (mut headers, mut scan) = source.scan_seeing(None, Arc::clone(&unreadable), true);
+        // The files the scan listed (TREE_FIDELITY slice 3: not its
+        // directories, which these guards do not ask about).
         let mut listed = Vec::new();
         while let Some(header) = headers.recv().await {
-            listed.push(header.relative_path);
+            if !crate::entry_kind::is_directory(&header) {
+                listed.push(header.relative_path);
+            }
         }
         scan.finish().await.expect("the scan completes");
         listed.sort();
@@ -3168,5 +3278,315 @@ mod fifo_scan_tests {
             panic!("the scan's probe waited on the FIFO");
         };
         assert!(refused, "a FIFO is no file to send");
+    }
+}
+
+/// TREE_FIDELITY D4 (slice 3): which directories a scan carries, decided as
+/// its walk leaves each — what the manifest says of them, under each kind
+/// of selection a run makes.
+#[cfg(all(test, unix))]
+mod directory_entries_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// Every entry a scan put on its manifest, in order: its name and
+    /// whether it is a directory's.
+    async fn scanned(root: &Path, filter: FileFilter) -> (Vec<(String, bool)>, Vec<String>) {
+        let unreadable = Arc::new(Mutex::new(Vec::new()));
+        let source: Arc<dyn TransferSource> = Arc::new(FsTransferSource::new(root.to_path_buf()));
+        let (mut rx, mut scan) =
+            FilteredSource::new(source, filter).scan(None, Arc::clone(&unreadable));
+        let mut out = Vec::new();
+        while let Some(header) = rx.recv().await {
+            out.push((
+                header.relative_path.clone(),
+                crate::entry_kind::is_directory(&header),
+            ));
+        }
+        scan.finish().await.expect("the scan completes");
+        let unread = unreadable
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        (out, unread)
+    }
+
+    fn directories(entries: &[(String, bool)]) -> Vec<String> {
+        let mut found: Vec<String> = entries
+            .iter()
+            .filter(|(_, directory)| *directory)
+            .map(|(name, _)| name.clone())
+            .collect();
+        found.sort();
+        found
+    }
+
+    /// The tree every case walks: files, a directory physically empty, one
+    /// holding only an empty one, one holding only what an exclude takes,
+    /// one holding only what an include leaves, and — where this process
+    /// can be refused — one that cannot be read.
+    fn tree() -> (tempfile::TempDir, PathBuf, bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("src");
+        for sub in [
+            "photos/sub",
+            "docs",
+            "empty",
+            "nested/inner",
+            "cache",
+            "locked",
+        ] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+        }
+        for file in [
+            "a.txt",
+            "photos/x.jpg",
+            "photos/sub/y.jpg",
+            "docs/readme.txt",
+            "cache/z.tmp",
+            "locked/hidden.jpg",
+        ] {
+            std::fs::write(root.join(file), b"x").unwrap();
+        }
+        std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let refused = std::fs::read_dir(root.join("locked")).is_err();
+        (dir, root, refused)
+    }
+
+    fn unlock(root: &Path) {
+        let _ =
+            std::fs::set_permissions(root.join("locked"), std::fs::Permissions::from_mode(0o755));
+    }
+
+    /// Each directory comes after everything beneath it, the root last.
+    fn after_what_is_beneath(entries: &[(String, bool)]) {
+        for (at, (name, directory)) in entries.iter().enumerate() {
+            if !*directory {
+                continue;
+            }
+            for (later, _) in &entries[at + 1..] {
+                let beneath = if name.is_empty() {
+                    true
+                } else {
+                    later.starts_with(&format!("{name}/"))
+                };
+                assert!(!beneath, "{later:?} is beneath {name:?} and comes after it");
+            }
+        }
+        if let Some((last, directory)) = entries.last() {
+            if entries
+                .iter()
+                .any(|(name, directory)| *directory && name.is_empty())
+            {
+                assert!(
+                    last.is_empty() && *directory,
+                    "the root comes last: {entries:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scan_carries_the_directories_the_run_selects() {
+        let (_dir, root, refused) = tree();
+        let unread_root = root.clone();
+        let _unlock = scopeguard(move || unlock(&unread_root));
+
+        // No filter: every directory read whole, the empty ones too, and the
+        // source itself; one that could not be read is its failure, and no
+        // directory's entry.
+        let (entries, unread) = scanned(&root, FileFilter::default()).await;
+        after_what_is_beneath(&entries);
+        let mut every = vec![
+            "",
+            "cache",
+            "docs",
+            "empty",
+            "nested",
+            "nested/inner",
+            "photos",
+            "photos/sub",
+        ];
+        if refused {
+            assert_eq!(unread, ["locked"], "the unreadable directory is a failure");
+        } else {
+            every.push("locked");
+            every.sort();
+        }
+        assert_eq!(directories(&entries), every, "{entries:?}");
+
+        // An exclude that takes a directory: not made.
+        let mut excluded = FileFilter::default();
+        excluded.exclude_files = vec!["cache".into(), "locked".into()];
+        let (entries, _) = scanned(&root, excluded).await;
+        assert!(
+            !directories(&entries).contains(&"cache".to_string()),
+            "{entries:?}"
+        );
+
+        // A directory the filter leaves nothing of: not made.
+        let mut tmp = FileFilter::default();
+        tmp.exclude_files = vec!["*.tmp".into(), "locked".into()];
+        let (entries, _) = scanned(&root, tmp).await;
+        assert!(
+            !directories(&entries).contains(&"cache".to_string()),
+            "{entries:?}"
+        );
+        assert!(
+            directories(&entries).contains(&"empty".to_string()),
+            "{entries:?}"
+        );
+
+        // An include: the directories on the way to what it takes, and those
+        // physically empty; one holding only other files is not made.
+        let mut jpg = FileFilter::default();
+        jpg.include_files = vec!["*.jpg".into()];
+        jpg.exclude_files = vec!["locked".into()];
+        let (entries, _) = scanned(&root, jpg).await;
+        after_what_is_beneath(&entries);
+        assert_eq!(
+            directories(&entries),
+            [
+                "",
+                "empty",
+                "nested",
+                "nested/inner",
+                "photos",
+                "photos/sub"
+            ],
+            "{entries:?}"
+        );
+
+        // A list that names nothing sends nothing — no directory, no root.
+        let mut nothing = FileFilter::default();
+        nothing.files_from = Some(std::collections::HashSet::new());
+        let (entries, _) = scanned(&root, nothing).await;
+        assert!(entries.is_empty(), "{entries:?}");
+
+        // A retry of one file makes no directory but that file's own.
+        let mut one = FileFilter::default();
+        one.files_from = Some([PathBuf::from("photos/sub/y.jpg")].into_iter().collect());
+        one.files_from_exact = true;
+        let (entries, _) = scanned(&root, one).await;
+        assert_eq!(
+            entries,
+            [
+                ("photos/sub/y.jpg".to_string(), false),
+                ("photos/sub".to_string(), true),
+                ("photos".to_string(), true),
+                (String::new(), true),
+            ],
+        );
+
+        // A list that names a directory that cannot be read: not carried —
+        // it is the walk's reported failure, and no directory's entry.
+        if refused {
+            let mut locked = FileFilter::default();
+            locked.files_from = Some([PathBuf::from("locked")].into_iter().collect());
+            let (entries, unread) = scanned(&root, locked).await;
+            assert!(entries.is_empty(), "{entries:?}");
+            assert_eq!(unread, ["locked"]);
+            // Nor a retry's directory whose entry failed, and which cannot be
+            // read now.
+            let mut retried = FileFilter::default();
+            retried.files_from = Some([PathBuf::from("locked")].into_iter().collect());
+            retried.files_from_exact = true;
+            retried.files_from_directories =
+                Some(Box::new([PathBuf::from("locked")].into_iter().collect()));
+            let (entries, unread) = scanned(&root, retried).await;
+            assert!(entries.is_empty(), "{entries:?}");
+            assert_eq!(unread, ["locked"]);
+        }
+
+        // A list that names a directory carries none (LIST_JOBS rules 4
+        // and 5): a `--files-from` line naming a folder is a name the source
+        // reports not found — and so is a retry's entry that is not said to
+        // be a directory's.
+        let names = || -> std::collections::HashSet<PathBuf> {
+            [PathBuf::from("empty"), PathBuf::from("docs")]
+                .into_iter()
+                .collect()
+        };
+        for exact in [false, true] {
+            let mut listed = FileFilter::default();
+            listed.files_from = Some(names());
+            listed.files_from_exact = exact;
+            let (entries, _) = scanned(&root, listed).await;
+            assert!(entries.is_empty(), "exact {exact}: {entries:?}");
+        }
+        // D7: a retry's entries said to be a directory's that failed are
+        // carried as the directories they are, and nothing else of them; a
+        // list of names that says so is not a retry's, and carries none.
+        for exact in [false, true] {
+            let mut retried = FileFilter::default();
+            retried.files_from = Some(names());
+            retried.files_from_exact = exact;
+            retried.files_from_directories = Some(Box::new(names()));
+            let (entries, _) = scanned(&root, retried).await;
+            if exact {
+                assert_eq!(directories(&entries), ["", "docs", "empty"], "{entries:?}");
+                assert!(
+                    entries.iter().all(|(_, directory)| *directory),
+                    "{entries:?}"
+                );
+            } else {
+                assert!(entries.is_empty(), "{entries:?}");
+            }
+        }
+    }
+
+    /// A source that is an empty directory: its root alone (D3).
+    #[tokio::test]
+    async fn an_empty_source_is_its_root_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (entries, unread) = scanned(dir.path(), FileFilter::default()).await;
+        assert_eq!(entries, [(String::new(), true)]);
+        assert!(unread.is_empty());
+        // And a source that is one file has no directory at all.
+        std::fs::write(dir.path().join("one"), b"1").unwrap();
+        let (entries, _) = scanned(&dir.path().join("one"), FileFilter::default()).await;
+        assert_eq!(entries, [(String::new(), false)]);
+    }
+
+    /// A directory whose name is not text is carried by its bytes; two of
+    /// one text are two (D-2026-11-29-1).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_directory_whose_name_is_not_text_is_carried_by_its_bytes() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        for name in [&b"x\x80"[..], &b"x\x81"[..]] {
+            std::fs::create_dir(dir.path().join(std::ffi::OsStr::from_bytes(name))).unwrap();
+        }
+        let unreadable = Arc::new(Mutex::new(Vec::new()));
+        let source: Arc<dyn TransferSource> =
+            Arc::new(FsTransferSource::new(dir.path().to_path_buf()));
+        let (mut rx, mut scan) = source.scan(None, unreadable);
+        let mut raw = Vec::new();
+        while let Some(header) = rx.recv().await {
+            assert!(crate::entry_kind::is_directory(&header));
+            raw.push(header.raw_relative_path.clone());
+        }
+        scan.finish().await.unwrap();
+        raw.sort();
+        assert_eq!(
+            raw,
+            [None, Some(b"x\x80".to_vec()), Some(b"x\x81".to_vec())]
+        );
+    }
+
+    fn scopeguard(on_drop: impl FnOnce()) -> impl Drop {
+        struct Guard<F: FnOnce()>(Option<F>);
+        impl<F: FnOnce()> Drop for Guard<F> {
+            fn drop(&mut self) {
+                if let Some(on_drop) = self.0.take() {
+                    on_drop();
+                }
+            }
+        }
+        Guard(Some(on_drop))
     }
 }

@@ -2,7 +2,18 @@
 
 **Status**: Active (contract; the session is the ONLY remote transfer
 path since cutover, otp-10c-2)
-**Contract version**: 38 (v38 = an entry is known by its exact name — its
+**Contract version**: 39 (v39 = directories are carried: `FileHeader.kind`
+says what an entry is — a file, what an entry without it means, or a
+directory, which has no payload — and the source's manifest names every
+directory it carries, each after what is beneath it, the source's own root
+last as the directory of the empty path; the destination makes each beneath
+the root it holds once the whole manifest is in, fails one where something
+else stands (`FileFailure.entry_kind`) and says which failed paths are a
+directory's (`TransferSummary.failed_paths_directory`), for a retry to ask
+for them again as directories (`FilterSpec.files_from_directories`), and
+counts what it made (`TransferSummary.directories_made`; `source_empty` says
+the manifest named nothing but the root); v38 = an entry is known by its
+exact name — its
 text, and its bytes where its name is not text — from manifest to summary:
 two names that show as one text are two entries; `NeedEntry`, `BlockHashList`,
 `ResumeWindowRequest`, `BlockTransfer` and `BlockTransferComplete` carry
@@ -419,6 +430,60 @@ alone.
   the same `files_failed`, the same exit-2 semantics. A skipped or
   retracted file is in the manifest, so a mirror never treats its
   destination counterpart as extraneous.
+
+### Directories (contract v39)
+
+`FileHeader.kind` (8, `ManifestEntryKind`): `FILE` (0, and what an entry
+without the field means) or `DIRECTORY` (1); 2 is kept for a link. Any other
+value — and a directory carrying `windows_metadata` — is a
+`PROTOCOL_VIOLATION` at manifest intake. A directory's `size`,
+`mtime_seconds` and `permissions` are 0 and mean nothing (no directory's
+time or mode is carried); nothing about it is read from its name or its
+size.
+
+- The SOURCE puts on its manifest each directory its walk carries, decided
+  as the walk leaves it: one something carried lies beneath; one physically
+  empty that no exclude took; one a retry's exact list asks for again as a
+  directory's entry that failed (`FilterSpec.files_from_directories`, 18, and
+  `files_from_directories_raw`, 19, each name also in `files_from` or
+  `files_from_raw`; never the empty path, a retry's mark for a source that is
+  one file). A list's other names carry no directory: a `--files-from` line
+  naming a folder carries none, and the source reports it not found. One that
+  could not be read whole is the scan's reported failure and no entry. A
+  directory comes after everything beneath it, by its exact name
+  (`raw_relative_path` where it is not text); the source's own root, when it
+  is a directory and carried, is the directory of the empty path, last. A
+  source that is one file has no directory entry.
+- A directory is never asked for: the SOURCE keeps it out of what a need may
+  name, so a `NeedEntry` for one is a need for no entry it sent — a
+  `PROTOCOL_VIOLATION`. It is never in a tar shard, never resumed, never
+  hashed under `COMPARISON_MODE_CHECKSUM`.
+- The DESTINATION judges a directory's entry by what stands at its name,
+  resolved within the root as every entry is: a directory (or a link to one
+  within the destination) is up to date; nothing there, it is to be made;
+  anything else stands in the way, and the entry fails as itself —
+  `FileFailure.entry_kind = DIRECTORY` — and is never replaced. A directory's
+  entry refused at the diff (a link out of the destination at or above it)
+  fails as a directory's too. The directories to make are made only after
+  `ManifestComplete` has passed its scan checks (so a session refused there
+  has made none), beneath the root the destination holds, as a parent is made;
+  one that cannot be made fails as itself and the rest are made.
+- `TransferSummary.directories_made` (22) counts every directory the session
+  made — those carried, and parents made for files — or, in a run that writes
+  nothing, would make; `source_empty` (23) says the manifest named nothing but
+  the source's root; `failed_paths_directory` (24) says, at the place of each
+  of `failed_paths`, whether it is a directory's entry — from the exact set,
+  not the sampled `failures`; no list at all when none is.
+  `DelegatedPullSummary` carries the three (23, 24, 25).
+- A mirror's kept set holds the directories the source carries: a
+  destination directory the source does not carry — it has nothing at its
+  path, or a directory the filter leaves nothing of — is deleted when nothing
+  in it is kept. A move's account knows the directories its session carried,
+  and its removal takes one only when it was carried and landed.
+- Spec version 19 carries the same to a daemon-to-daemon request, and the
+  `FilterSpec` pair above rides that raise. The session's opening and its
+  summary ride boxed in `TransferFrame` — a matter of the generated types, not
+  of the wire.
 
 ### `TransferSummary` per-file failure report (contract v6)
 

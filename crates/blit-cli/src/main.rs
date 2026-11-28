@@ -445,6 +445,10 @@ fn retry_parts(args: &TransferArgs) -> Vec<TransferArgs> {
     own.retry_left = true;
     own.retry_left_in_place = None;
     own.retry_left_in_place_raw = None;
+    // TREE_FIDELITY D7 (slice 3): a directory leaves no copy of its own, so
+    // the directories go with the rest.
+    own.retry_directories = None;
+    own.retry_directories_raw = None;
     let rest: HashSet<std::path::PathBuf> = all.difference(left).cloned().collect();
     let rest_raw: HashSet<Vec<u8>> = all_raw.difference(left_raw).cloned().collect();
     if rest.is_empty() && rest_raw.is_empty() {
