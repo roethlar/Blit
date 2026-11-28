@@ -729,6 +729,9 @@ it.
 - What did not land is said as what it is: `1 file(s) and 1 directory did
   not land at the destination:`, a directory's line marked `(directory)`,
   and `directory failed, session continues` in the warning.
+- A file copied between two local paths to a place whose directories are not
+  there counts the directories it makes, as through a daemon; they are made
+  beneath the deepest of them that stands, which the run holds.
 - **Both ends must be this build or later.** The wire contract is 40 and
   the daemon-to-daemon request is version 20: an older or newer peer is
   refused before anything changes.

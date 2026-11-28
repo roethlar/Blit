@@ -793,13 +793,14 @@ fn a_directory_whose_name_is_not_text_is_made_by_the_retry_by_its_bytes() {
 }
 
 /// D9: one file copied to a place whose directories are not there makes
-/// them, and says how many — as text and in `--json` — where a daemon is an
-/// end. (A local copy makes the destination's missing directories before
-/// its session and counts none of them today: it says 0 here. Reported, not
-/// yet mended — so it is not asserted.)
+/// them, and says how many — as text and in `--json` — on every route
+/// (TREE_FIDELITY slice 4, `tf-4e`: a local copy made them before its
+/// session, by their path, and counted none). So does a tree copied to a
+/// place whose directories are not there: the missing ones above its root,
+/// and its root.
 #[test]
 fn one_file_copied_where_its_directories_are_not_there_says_how_many_it_made() {
-    for route in [Route::Push, Route::Pull, Route::DaemonToDaemon] {
+    for route in ROUTES {
         let rig = Rig::new(route);
         let (src, dst, src_arg, dst_arg) = rig.case("onefile");
         fs::write(src.join("one.txt"), b"1").unwrap();
@@ -819,6 +820,22 @@ fn one_file_copied_where_its_directories_are_not_there_says_how_many_it_made() {
         assert!(
             String::from_utf8_lossy(&output.stdout).contains("Directories made: 2"),
             "c and c/d\n{what}"
+        );
+        fs::create_dir_all(src.join("tree/sub")).unwrap();
+        fs::write(src.join("tree/sub/f"), b"f").unwrap();
+        let output = rig.run(
+            "copy",
+            &["--json"],
+            &format!("{src_arg}tree/"),
+            &format!("{dst_arg}p/q/"),
+        );
+        let what = rig.said(&output);
+        assert_eq!(output.status.code(), Some(0), "{what}");
+        assert_eq!(fs::read(dst.join("p/q/sub/f")).unwrap(), b"f", "{what}");
+        assert_eq!(
+            rig.json(&output)["directories_made"],
+            3,
+            "p, p/q and p/q/sub\n{what}"
         );
     }
 }

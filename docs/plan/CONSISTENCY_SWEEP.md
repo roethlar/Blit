@@ -470,7 +470,7 @@ The third pass is made (Intake 4). Owed before the sweep is called made: Windows
 | F90 | on the wire carrier a directory's entry costs a file's comparison: 20,000 directories with one file each push in 975 ms where they took 561 (pull 521 → 894); ordinary trees unchanged | landed 2026-11-28 (`diff-resolve-uncached`) |
 | F91 | `tf-4c`: under a filter, `mirror` removes an empty destination directory whose source directory holds only what the filter leaves out, as it did before slice 3; `TREE_FIDELITY` D10 keeps it | landed 2026-11-28 (`tf-4c`) |
 | F92 | `tf-4d`: a failed directory is counted in "N file(s) did not land" and warned of as a file | landed 2026-11-28 (`tf-4d`) |
-| F93 | `tf-4e`: one file copied between two local paths to a place whose directories are not there makes them and counts none; through a daemon it counts them | with slice 4 |
+| F93 | `tf-4e`: one file copied between two local paths to a place whose directories are not there makes them and counts none; through a daemon it counts them | landed 2026-11-28 (`tf-4e`) |
 | F94 | a directory holding only links or special files is not carried, and `mirror` removes its counterpart with what is in it (as before) | slices 4 and 5 |
 
 ### Met while the comparison's cost was fixed (2026-11-28)

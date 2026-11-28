@@ -3554,7 +3554,7 @@ fn write_file_payload(
     // local session route (otp-11) is the first caller to send a
     // file-root File payload through here.
     if header.relative_path.is_empty() {
-        return match copy_root_file_payload(src_root, &read, dst_root, header, config) {
+        return match copy_root_file_payload(src_root, &read, dst_root, within, header, config) {
             Ok(outcome) => Ok(outcome),
             Err(failed) => failed_write_outcome(dst_root, "", failed),
         };
@@ -3630,14 +3630,22 @@ fn is_unrepresentable_name_failure(error: &eyre::Report) -> bool {
 /// IS the file and `dst_root` IS the exact target path, so there is
 /// nothing to join and nothing to containment-check — the configured
 /// root cannot escape itself.
+///
+/// TREE_FIDELITY D9 (slice 4, `tf-4e`): written beneath `within`, the root
+/// the transfer holds — the deepest part of `dst_root` that stands — as a
+/// daemon's destination writes its one file: the directories above the
+/// file that are not there are made beneath it, and counted
+/// ([`crate::copy::Within::directories_made`]). Written with none, by its
+/// path, they were made by their path and counted nowhere.
 fn copy_root_file_payload(
     src_root: &Path,
     read: &SourceRead<'_>,
     dst_root: &Path,
+    within: Option<&crate::copy::Within>,
     header: &FileHeader,
     config: &FsSinkConfig,
 ) -> std::result::Result<SinkOutcome, FailedWrite> {
-    copy_resolved_file_payload(src_root, read, dst_root, header, config, None)
+    copy_resolved_file_payload(src_root, read, dst_root, header, config, within)
 }
 
 /// TREE_FIDELITY D2: how a local copy opens the file it reads — beneath the

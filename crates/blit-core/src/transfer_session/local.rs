@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
-use eyre::{eyre, Context, Result};
+use eyre::{eyre, Result};
 use tokio::sync::mpsc;
 
 use crate::fs_enum::FileFilter;
@@ -881,13 +881,14 @@ pub async fn run_local_session(
     }
     let nested_dest_rel =
         crate::transfers::resolution::validate_local_transfer_roots(src_root, dst_root, false)?;
-    if !options.dry_run {
-        if let Some(parent) = dst_root.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create destination parent {}", parent.display())
-            })?;
-        }
-    }
+    // TREE_FIDELITY D9 (slice 4, `tf-4e`): the destination's missing
+    // directories — those above its root, its root's own parent among them —
+    // are made by the session, beneath the deepest of them that stands, which
+    // its writers hold (`FsTransferSink`'s `Within`), and counted as every
+    // directory it makes is (`directories_made`), as a daemon's destination
+    // makes and counts them. They were made here, by their path, before the
+    // session, and counted nowhere: a one-file copy to `dst/a/b/one.txt`
+    // said it made no directory.
 
     let compare_mode = options
         .compare_mode

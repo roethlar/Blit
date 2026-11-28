@@ -794,8 +794,10 @@ Between two local paths, to a daemon and from one:
 - Every directory is carried, the empty ones too — under a filter, those
   it selects (FILTERS). A directory's own permissions and times are not
   carried. The summary says how many were made beside the files copied
-  (`Directories made: N`; `directories_made` with `--json`), a dry run how
-  many it would make, and `blit jobs` shows it for a run that made any. A
+  (`Directories made: N`; `directories_made` with `--json`) — the missing
+  directories above the destination among them, on every route — a dry
+  run how many it would make, and `blit jobs` shows it for a run that made
+  any. A
   source that is an empty directory makes its destination, and the
   summary says the source is empty.
 - A directory where the destination has a file, or a file where it has a
