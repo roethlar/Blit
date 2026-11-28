@@ -672,6 +672,8 @@ holding one entry.
 
 ### Fixes
 
+- `blit check` said nothing of a file at the destination where the source
+  has a directory. It is a difference now, whichever side has which.
 - A local copy with nothing to send said `Copy complete … Copied: 0
   file(s)` (`"outcome": "transferred"`) under `--checksum` or
   `--size-only`, and `Up to date` otherwise. It is `Up to date` either way.

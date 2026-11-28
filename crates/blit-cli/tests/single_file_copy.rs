@@ -532,3 +532,145 @@ fn check_names_the_file_it_compares_and_refuses_a_directory_against_a_file() {
         );
     }
 }
+
+/// check-dir-vs-file-missed: with the real binary, a path that is a
+/// directory on one side and a file on the other is a difference by its
+/// name — "type mismatch" — whichever side has which, in the text and in
+/// `--json`, exit 1, and with `--one-way` too: the destination holds that
+/// path differently. What the directory holds is missing on the other side
+/// file by file, as any file is. `mkdir -p s/x d; echo f > d/x; blit check
+/// s/ d/` said "no differences found", exit 0.
+#[test]
+fn check_reports_a_directory_against_a_file_whichever_side_has_which() {
+    let run = |args: &[&std::ffi::OsStr]| {
+        let mut cmd = cli_command();
+        cmd.args(args).stdin(std::process::Stdio::null());
+        run_with_timeout(cmd, Duration::from_secs(30))
+    };
+    let said = |output: &std::process::Output| {
+        format!(
+            "status {:?}\nstdout:\n{}\nstderr:\n{}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    };
+    let named = |rel: &[&str]| -> String {
+        rel.iter()
+            .collect::<std::path::PathBuf>()
+            .to_string_lossy()
+            .into_owned()
+    };
+    // (exit status, differing as path and reason, missing on the source,
+    // missing on the destination) of `check --json`, and the text of the
+    // same check.
+    let checked = |options: &[&str], src: &std::path::Path, dst: &std::path::Path| {
+        let mut args: Vec<&std::ffi::OsStr> = vec!["check".as_ref(), "--json".as_ref()];
+        args.extend(options.iter().map(std::ffi::OsStr::new));
+        args.extend([src.as_os_str(), dst.as_os_str()]);
+        let output = run(&args);
+        let summary: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|err| panic!("no JSON ({err}): {}", said(&output)));
+        assert_eq!(
+            summary["errors"],
+            serde_json::json!([]),
+            "{}",
+            said(&output)
+        );
+        let texts = |key: &str| -> Vec<String> {
+            summary[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|text| text.as_str().unwrap().to_string())
+                .collect()
+        };
+        let differing: Vec<(String, String)> = summary["differing"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["path"].as_str().unwrap().to_string(),
+                    entry["reason"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect();
+        let mut args: Vec<&std::ffi::OsStr> = vec!["check".as_ref()];
+        args.extend(options.iter().map(std::ffi::OsStr::new));
+        args.extend([src.as_os_str(), dst.as_os_str()]);
+        let text = run(&args);
+        assert_eq!(
+            text.status.code(),
+            output.status.code(),
+            "the text and the JSON agree\n{}",
+            said(&text)
+        );
+        (
+            (
+                output.status.code(),
+                differing,
+                texts("missing_on_src"),
+                texts("missing_on_dest"),
+            ),
+            String::from_utf8_lossy(&text.stdout).into_owned(),
+        )
+    };
+    let mismatch = || vec![(named(&["x"]), "type mismatch".to_string())];
+    let none = Vec::<String>::new;
+    for holds_more in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dirs, files) = (tmp.path().join("s2"), tmp.path().join("d2"));
+        fs::create_dir_all(dirs.join("x")).unwrap();
+        fs::create_dir_all(&files).unwrap();
+        fs::write(files.join("x"), "f\n").unwrap();
+        if holds_more {
+            fs::write(dirs.join("x").join("a"), "below").unwrap();
+        }
+        let below = || {
+            if holds_more {
+                vec![named(&["x", "a"])]
+            } else {
+                Vec::new()
+            }
+        };
+        let found = 1 + usize::from(holds_more);
+        for options in [&[][..], &["--one-way"][..]] {
+            let case = format!("holds more {holds_more}, {options:?}");
+            // The source has the directory, the destination the file —
+            // the case the manual's own example names.
+            let (summary, text) = checked(options, &dirs, &files);
+            assert_eq!(
+                summary,
+                (Some(1), mismatch(), none(), below()),
+                "directory to file: {case}\n{text}"
+            );
+            assert!(
+                text.contains(&format!("{found} difference(s) found"))
+                    && text.contains("  * x (type mismatch)"),
+                "directory to file: {case}\n{text}"
+            );
+            // The source has the file, the destination the directory: what
+            // the directory holds is the destination's own, not asked about
+            // with `--one-way`.
+            let one_way = !options.is_empty();
+            let (summary, text) = checked(options, &files, &dirs);
+            assert_eq!(
+                summary,
+                (
+                    Some(1),
+                    mismatch(),
+                    if one_way { none() } else { below() },
+                    none()
+                ),
+                "file to directory: {case}\n{text}"
+            );
+            let found = if one_way { 1 } else { found };
+            assert!(
+                text.contains(&format!("{found} difference(s) found"))
+                    && text.contains("  * x (type mismatch)"),
+                "file to directory: {case}\n{text}"
+            );
+        }
+    }
+}

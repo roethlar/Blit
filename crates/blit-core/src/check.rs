@@ -4,7 +4,8 @@
 //! `FileFilter` the transfer commands use, then classifies each
 //! file:
 //!   - matching        : same relative path, same size+mtime (or hash)
-//!   - differing       : same relative path, content differs
+//!   - differing       : same relative path, content differs — or a file on
+//!     one side and a directory on the other ("type mismatch")
 //!   - missing-on-dest : source has it, destination doesn't
 //!   - missing-on-src  : destination has it, source doesn't (skipped with `one_way`)
 //!   - errors          : I/O failure during comparison, and each entry
@@ -332,17 +333,33 @@ pub fn compare_trees(
         }
     }
 
-    if !one_way {
-        for dst_entry in &dst_entries {
-            if !matches!(dst_entry.kind, EntryKind::File { .. }) {
-                continue;
-            }
-            let rel = &dst_entry.relative_path;
+    for dst_entry in &dst_entries {
+        let EntryKind::File { size: dst_size } = dst_entry.kind else {
+            continue;
+        };
+        let rel = &dst_entry.relative_path;
+        match src_map.get(rel).map(|src_entry| &src_entry.kind) {
+            // check-dir-vs-file-missed: a file where the source has a
+            // directory is a difference, as a directory where it has a file
+            // is — reported by the path's name, with `one_way` too: the
+            // destination holds that path differently. It was passed over,
+            // the path being among the source's entries, and two such trees
+            // were "no differences found". What the directory holds is
+            // missing on the destination file by file, as any source file
+            // the destination lacks.
+            Some(EntryKind::Directory) => result.differing.push(DiffEntry {
+                path: shown(rel),
+                reason: "type mismatch".into(),
+                src_size: 0,
+                dst_size,
+            }),
+            Some(_) => {}
             // check-unread-dir-silent: nor is a file missing on a source
             // that could not be read where it would be.
-            if !src_map.contains_key(rel) && !src_unread.iter().any(|unread| unread.hides(rel)) {
+            None if !one_way && !src_unread.iter().any(|unread| unread.hides(rel)) => {
                 result.missing_on_src.push(shown(rel));
             }
+            None => {}
         }
     }
 
@@ -610,6 +627,79 @@ mod tests {
                 (1, 0),
                 "{kind:?}: {hashed:?}"
             );
+        }
+    }
+
+    /// check-dir-vs-file-missed: a path that is a directory on one side and
+    /// a file on the other is one difference, by its name, whichever side
+    /// has which, and with `one_way` too — the destination holds that path
+    /// differently. What the directory holds is missing on the other side
+    /// file by file, as any file is (on the source's side only without
+    /// `one_way`). A destination file where the source had a directory was
+    /// passed over: "no differences found".
+    #[test]
+    fn a_directory_against_a_file_is_a_difference_whichever_side_has_which() {
+        let named = |rel: &[&str]| -> String {
+            rel.iter()
+                .collect::<PathBuf>()
+                .to_string_lossy()
+                .into_owned()
+        };
+        // (differing as path and reason, missing on the source, missing on
+        // the destination, errors) of the two trees.
+        let compared = |src: &Path, dst: &Path, one_way: bool| {
+            let result = compare_trees(src, dst, false, one_way, FileFilter::default()).unwrap();
+            (
+                result
+                    .differing
+                    .iter()
+                    .map(|entry| (entry.path.clone(), entry.reason.clone()))
+                    .collect::<Vec<_>>(),
+                result.missing_on_src,
+                result.missing_on_dest,
+                result.errors.len(),
+            )
+        };
+        let mismatch = || vec![(named(&["x"]), "type mismatch".to_string())];
+        let none = Vec::<String>::new;
+        for holds_more in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (dir_side, file_side) = (tmp.path().join("dirs"), tmp.path().join("files"));
+            fs::create_dir_all(dir_side.join("x")).unwrap();
+            fs::create_dir_all(&file_side).unwrap();
+            fs::write(file_side.join("x"), b"f\n").unwrap();
+            if holds_more {
+                fs::write(dir_side.join("x").join("a"), b"below").unwrap();
+            }
+            let below = || {
+                if holds_more {
+                    vec![named(&["x", "a"])]
+                } else {
+                    Vec::new()
+                }
+            };
+            for one_way in [false, true] {
+                let case = format!("holds more {holds_more}, one way {one_way}");
+                // The source has the directory, the destination the file.
+                assert_eq!(
+                    compared(&dir_side, &file_side, one_way),
+                    (mismatch(), none(), below(), 0),
+                    "directory to file: {case}"
+                );
+                // The source has the file, the destination the directory:
+                // what it holds is the destination's own, not asked about
+                // with `one_way`.
+                assert_eq!(
+                    compared(&file_side, &dir_side, one_way),
+                    (
+                        mismatch(),
+                        if one_way { none() } else { below() },
+                        none(),
+                        0
+                    ),
+                    "file to directory: {case}"
+                );
+            }
         }
     }
 

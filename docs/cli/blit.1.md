@@ -169,7 +169,9 @@ file is refused.
 Nothing is changed and nothing is sent. It looks at regular files only:
 symbolic links, special files and empty directories are passed over, so two
 trees that differ only in those are reported the same. A file at a path
-where the other side has a directory is reported as a difference.
+where the other side has a directory is reported as a difference, `type
+mismatch`, whichever side has which and with `--one-way` too; what the
+directory holds is reported missing on the other side, file by file.
 
 A file matches when its size is the same and its modification time is the
 same, counted in whole seconds — the rule `copy` uses (HOW A FILE IS JUDGED
