@@ -525,7 +525,7 @@ pub fn print_deferred_push_result(
 /// `end_of_operation_summary` then returns `None`). Extraction is
 /// split from the printing so the chain-walking is unit-pinned
 /// (review otp-10a F7).
-fn session_fault_summary(err: &eyre::Report) -> Option<String> {
+fn session_fault_summary(err: &eyre::Report, resume: bool) -> Option<String> {
     use blit_core::remote::transfer::session_client::TransferOpenRefusal;
     use blit_core::transfer_session::SessionFault;
     err.chain()
@@ -534,11 +534,13 @@ fn session_fault_summary(err: &eyre::Report) -> Option<String> {
                 .downcast_ref::<SessionFault>()
                 .or_else(|| cause.downcast_ref::<TransferOpenRefusal>().map(|r| &r.0))
         })
-        .and_then(|fault| fault.end_of_operation_summary())
+        .and_then(|fault| fault.end_of_operation_summary_for(resume))
 }
 
-fn emit_session_fault_summary(err: &eyre::Report) {
-    if let Some(line) = session_fault_summary(err) {
+/// resume-push-cut-leaves-no-partial (a pull): said as the run's
+/// `--resume` makes it true (`SessionFault::end_of_operation_summary_for`).
+fn emit_session_fault_summary(err: &eyre::Report, resume: bool) {
+    if let Some(line) = session_fault_summary(err, resume) {
         eprintln!("{line}");
     }
 }
@@ -656,7 +658,7 @@ async fn run_remote_push_transfer_inner(
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(err) => {
-            emit_session_fault_summary(&err);
+            emit_session_fault_summary(&err, args.resume);
             return Err(err);
         }
     };
@@ -837,7 +839,7 @@ async fn run_remote_pull_transfer_inner(
         Err(err) => {
             // otp-10a Q2 parity: a failed session names the file the
             // fault touched before the error propagates.
-            emit_session_fault_summary(&err);
+            emit_session_fault_summary(&err, args.resume);
             return Err(err);
         }
     };
@@ -1388,7 +1390,7 @@ mod session_fault_summary_tests {
     fn names_the_file_and_suggests_a_rerun_through_context_layers() {
         let err = eyre::Report::new(fault_with_path("big.bin"))
             .wrap_err("pushing to 127.0.0.1:9031:/test/");
-        let line = session_fault_summary(&err).expect("fault with a path yields a summary");
+        let line = session_fault_summary(&err, false).expect("fault with a path yields a summary");
         assert!(line.contains("affected file: big.bin"), "got: {line}");
         assert!(line.contains("re-run"), "got: {line}");
     }
@@ -1401,7 +1403,7 @@ mod session_fault_summary_tests {
         let mut fault = fault_with_path("x");
         fault.relative_path = None;
         let err = eyre::Report::new(TransferOpenRefusal(fault)).wrap_err("pushing to host:/mod/");
-        assert!(session_fault_summary(&err).is_none());
+        assert!(session_fault_summary(&err, false).is_none());
     }
 
     /// A refusal whose inner fault DOES name a file still summarizes —
@@ -1410,7 +1412,7 @@ mod session_fault_summary_tests {
     fn open_refusal_with_a_file_summarizes_through_the_wrapper() {
         let err = eyre::Report::new(TransferOpenRefusal(fault_with_path("nested/f.txt")))
             .wrap_err("pushing");
-        let line = session_fault_summary(&err).expect("inner fault names a file");
+        let line = session_fault_summary(&err, true).expect("inner fault names a file");
         assert!(line.contains("affected file: nested/f.txt"), "got: {line}");
     }
 
@@ -1418,6 +1420,6 @@ mod session_fault_summary_tests {
     /// transfer-abort block.
     #[test]
     fn plain_errors_yield_no_summary() {
-        assert!(session_fault_summary(&eyre::eyre!("connection refused")).is_none());
+        assert!(session_fault_summary(&eyre::eyre!("connection refused"), true).is_none());
     }
 }

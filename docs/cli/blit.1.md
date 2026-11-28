@@ -717,7 +717,10 @@ contents match.
   only as far as it was written (Linux). Between local paths on Linux a
   resume is first a clone where the filesystem makes one (Btrfs, XFS):
   nothing is copied. A write that
-  fails leaves its incomplete copy in place for the next `--resume` run.
+  fails, is cut off or is cancelled leaves its incomplete copy in place,
+  one byte longer than its source, for the next `--resume` run, which
+  sends only what is missing (not under `--ignore-existing`; and small
+  files sent batched together start again).
   It works between local paths, to and from a daemon, and between
   daemons. On Linux and macOS, with `--resume` a destination
   file that has a second name (a hard link) is not written through: it is

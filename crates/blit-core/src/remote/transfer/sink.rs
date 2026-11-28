@@ -2766,13 +2766,14 @@ impl TransferSink for FsTransferSink {
         // writer returned for a contained failure DISCARDS the body and
         // reports the failure at commit (A16). A fatal class ends the
         // session here; there is no next record to stay aligned with.
+        // resume-push-cut-leaves-no-partial: whether this write, ended early,
+        // keeps what it wrote for the next `--resume` run — decided as the
+        // local route decides it, before the claim goes to the creation.
+        let claimer = self.config.claimer(header);
+        let keeps_unfinished =
+            self.config.resume && !self.config.ignore_existing && !claimer.must_make();
         let prepared = self
-            .create_stream_destination(
-                &dst,
-                header.size,
-                header.windows_metadata.as_ref(),
-                self.config.claimer(header),
-            )
+            .create_stream_destination(&dst, header.size, header.windows_metadata.as_ref(), claimer)
             .await;
         // cr-ecm18-1: claimed, with nothing awaited between, by the writer
         // whose guard removes what it made — the file it made, by which
@@ -2796,6 +2797,7 @@ impl TransferSink for FsTransferSink {
         };
         let mut writer = FsRecordWriter::new(self, header.clone(), dst, mode);
         writer.own = own;
+        writer.keeps_unfinished = keeps_unfinished;
         Ok(Box::new(writer))
     }
 
@@ -2852,6 +2854,15 @@ struct FsRecordWriter<'a> {
     /// without the handle — and (cr-ecm16-2, cr-ecm19-2) it lands only
     /// while that file is what the name holds.
     own: Option<(u64, u64)>,
+    /// resume-push-cut-leaves-no-partial: a write of a `--resume` session
+    /// (not under `--ignore-existing`, nor a retry's that must make its
+    /// name) that ends early — the session cancelled, its connection lost,
+    /// its source failing the file, a write or the tail failing — keeps
+    /// what it wrote in place for the next `--resume` run, marked
+    /// unfinished, as the local route keeps it (`OnFailure::KeepUnfinished`)
+    /// and as a resumed record's partial is kept. Every other write removes
+    /// what it made, as before.
+    keeps_unfinished: bool,
 }
 
 impl<'a> FsRecordWriter<'a> {
@@ -2866,7 +2877,31 @@ impl<'a> FsRecordWriter<'a> {
             reported: 0,
             guard_armed,
             own: None,
+            keeps_unfinished: false,
         }
+    }
+
+    /// Settle the target of a record that failed after creating it: kept,
+    /// marked unfinished, for a write that keeps what it wrote
+    /// ([`Self::keeps_unfinished`]); otherwise removed
+    /// ([`Self::remove_partial`]).
+    fn settle_failed(&mut self) -> Settled {
+        if !self.keeps_unfinished {
+            return self.remove_partial();
+        }
+        let handle = match &mut self.mode {
+            FsRecordMode::Real { file } => file.take().and_then(|file| file.try_into_std().ok()),
+            _ => None,
+        };
+        // Kept as a resume keeps it: no warning — the failure, where one is
+        // reported, says what was left.
+        keep_own_partial(
+            &self.dst,
+            self.sink.within.as_deref(),
+            handle,
+            self.header.size,
+            self.own,
+        )
     }
 
     /// Settle the target of a record that failed after creating it
@@ -2919,7 +2954,7 @@ impl<'a> FsRecordWriter<'a> {
             use tokio::io::AsyncWriteExt as _;
             let _ = file.flush().await;
         }
-        let settled = self.remove_partial();
+        let settled = self.settle_failed();
         self.withdraw_reported();
         self.guard_armed = false;
         self.mode = FsRecordMode::Failed { error, settled };
@@ -2931,7 +2966,7 @@ impl Drop for FsRecordWriter<'_> {
     fn drop(&mut self) {
         if self.guard_armed {
             self.guard_armed = false;
-            self.remove_partial();
+            self.settle_failed();
             self.withdraw_reported();
         }
     }
@@ -3076,7 +3111,7 @@ impl RecordWriter for FsRecordWriter<'_> {
             // The callers enforce the ok-requires-size rule
             // before committing; reaching here is a caller bug,
             // never a file the destination may finalise.
-            self.remove_partial();
+            self.settle_failed();
             self.withdraw_reported();
             self.guard_armed = false;
             eyre::bail!(
@@ -3142,6 +3177,7 @@ impl RecordWriter for FsRecordWriter<'_> {
         };
         self.guard_armed = false;
         let own = self.own;
+        let keeps_unfinished = self.keeps_unfinished;
         let stamped = written
             .and_then(|()| {
                 #[cfg(test)]
@@ -3157,16 +3193,15 @@ impl RecordWriter for FsRecordWriter<'_> {
                 still_its_own(&dst, own, sink.config.ignore_existing).map(|()| windows_bytes)
             });
         let stamped = stamped.map_err(|error| {
-            FailedWrite::settled(
-                error,
-                settle_own_target(
-                    &dst,
-                    sink.within.as_deref(),
-                    Some(std_file),
-                    header.size,
-                    own,
-                ),
-            )
+            // resume-push-cut-leaves-no-partial: a resume's write whose tail
+            // fails keeps its partial marked, as a resumed record's does.
+            let within = sink.within.as_deref();
+            let settled = if keeps_unfinished {
+                keep_own_partial(&dst, within, Some(std_file), header.size, own)
+            } else {
+                settle_own_target(&dst, within, Some(std_file), header.size, own)
+            };
+            FailedWrite::settled(error, settled)
         });
         match stamped {
             Ok(windows_bytes) => Ok(SinkOutcome::written(
@@ -3181,7 +3216,10 @@ impl RecordWriter for FsRecordWriter<'_> {
                 // the live lane never claims work the
                 // authoritative summary denies.
                 self.withdraw_reported();
-                failed_write_outcome(&sink.dst_root, &header.relative_path, error)
+                // By the exact name the record was written by: the flag
+                // of a partial kept (or removed) is that entry's, not its
+                // text's (manifest-key-display-text).
+                failed_write_outcome(&sink.dst_root, EntryName::of_header(&header), error)
             }
         }
     }
@@ -3196,7 +3234,7 @@ impl RecordWriter for FsRecordWriter<'_> {
             let _ = file.flush().await;
         }
         let settled = match &self.mode {
-            FsRecordMode::Real { .. } => self.remove_partial(),
+            FsRecordMode::Real { .. } => self.settle_failed(),
             // write-failure-ends-pull: its target was settled when the
             // write failed.
             FsRecordMode::Failed { .. } => {
@@ -3718,6 +3756,47 @@ fn settle_own_target(
     settle_failed_target_known(dst, within, handle, source_size, OnFailure::Remove, made)
 }
 
+/// resume-push-cut-leaves-no-partial: [`settle_own_target`] for a write
+/// that keeps what it wrote: the partial is left in place for the next
+/// `--resume` run, marked unfinished — one byte longer than its source, so
+/// no comparison takes it for a finished copy, and private to its owner
+/// again — through the write's own handle, as the local route keeps one
+/// (`OnFailure::KeepUnfinished`). Only the file this write made is kept
+/// so: one put at the name since is somebody's, and is left as it is;
+/// with no handle, the name is marked only while it holds the file made.
+///
+/// TREE_FIDELITY slice 2: with a root, `within`, the name is looked at in
+/// the directory that holds it, reached beneath the root and held
+/// ([`HeldName`]), and a name with no handle is opened to be marked
+/// beneath the root, never by a path looked up again.
+fn keep_own_partial(
+    dst: &Path,
+    within: Option<&crate::copy::Within>,
+    handle: Option<std::fs::File>,
+    source_size: u64,
+    made: Option<(u64, u64)>,
+) -> Settled {
+    let place = HeldName::of(dst, within);
+    let its_own = match made {
+        // The name, or a link at it, leads to the file this write made.
+        Some(own) => place.identity(dst) == Some(own) || place.followed(dst) == Some(own),
+        // Where the system does not say which file is which, the handle
+        // is the write's own file, and nothing else is.
+        None => handle.is_some(),
+    };
+    if !its_own {
+        return Settled::default();
+    }
+    settle_failed_target_known(
+        dst,
+        within,
+        handle,
+        source_size,
+        OnFailure::KeepUnfinished { created: true },
+        made,
+    )
+}
+
 /// cr-ecm18-1: a file a record made, from inside the step that made it,
 /// until its writer claims it ([`Self::claim`]). Unclaimed — the record
 /// cancelled while it was being made — it is settled as any failed write
@@ -3841,6 +3920,34 @@ fn before_a_settled_target_is_removed(_dst: &Path) {
     #[cfg(test)]
     {
         let hooks: Vec<AfterSourceOpenHook> = BEFORE_A_SETTLED_TARGET_IS_REMOVED
+            .lock()
+            .map(|hooks| {
+                hooks
+                    .iter()
+                    .filter(|(at, _)| at == _dst)
+                    .map(|(_, hook)| Arc::clone(hook))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for hook in hooks {
+            hook(_dst);
+        }
+    }
+}
+
+/// Test seam (resume-push-cut-leaves-no-partial): runs just before a failed
+/// write's target is opened to be marked unfinished where its handle is
+/// gone — after the look that found it the write's own. Keyed by exact
+/// path. Production never sets it.
+#[cfg(test)]
+pub(super) static BEFORE_A_SETTLED_TARGET_IS_MARKED: std::sync::Mutex<
+    Vec<(std::path::PathBuf, AfterSourceOpenHook)>,
+> = std::sync::Mutex::new(Vec::new());
+
+fn before_a_settled_target_is_marked(_dst: &Path) {
+    #[cfg(test)]
+    {
+        let hooks: Vec<AfterSourceOpenHook> = BEFORE_A_SETTLED_TARGET_IS_MARKED
             .lock()
             .map(|hooks| {
                 hooks
@@ -4534,9 +4641,12 @@ fn settle_failed_target_known(
     let place = HeldName::of(dst, within);
     let mark = |handle: Option<&std::fs::File>| match handle {
         Some(file) => mark_unfinished(file, source_size),
-        None => place
-            .open_to_mark(dst, within)
-            .and_then(|file| mark_unfinished(&file, source_size)),
+        None => {
+            before_a_settled_target_is_marked(dst);
+            place
+                .open_to_mark(dst, within)
+                .and_then(|file| mark_unfinished(&file, source_size))
+        }
     };
     let remove = || {
         before_a_settled_target_is_removed(dst);
@@ -14058,5 +14168,332 @@ mod cr_win_1_tests {
             outcome.failures
         );
         assert_eq!(std::fs::read(dst.join("a.bin/inner.txt")).unwrap(), b"kept");
+    }
+}
+
+/// resume-push-cut-leaves-no-partial: a wire write of a `--resume` session
+/// keeps what it wrote when it ends early, marked unfinished — one byte
+/// longer than its source — on every way it can end early, as the local
+/// route keeps a resume's partial; without `--resume`, or under
+/// `--ignore-existing`, it still removes what it made. The writer is the
+/// one every wire destination uses for a file it makes — the daemon's of a
+/// push, the command's of a pull, either carrier.
+#[cfg(test)]
+mod resume_cut_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    const SIZE: u64 = 1 << 20;
+
+    fn header() -> FileHeader {
+        FileHeader {
+            relative_path: "big.bin".into(),
+            size: SIZE,
+            permissions: 0o644,
+            ..FileHeader::default()
+        }
+    }
+
+    fn sink(dst: &std::path::Path, resume: bool, ignore_existing: bool) -> FsTransferSink {
+        FsTransferSink::new(
+            dst.join("..").join("src"),
+            dst.to_path_buf(),
+            FsSinkConfig {
+                resume,
+                ignore_existing,
+                ..FsSinkConfig::default()
+            },
+        )
+    }
+
+    fn half() -> Vec<u8> {
+        (0..SIZE as usize / 2).map(|i| (i % 251) as u8).collect()
+    }
+
+    /// The record's writer is dropped in mid-file — its session cancelled,
+    /// its connection lost, its stall limit crossed: under `--resume` the
+    /// half it wrote stays, the file one byte longer than its source. It
+    /// was removed, and the next `--resume` sent the whole file again.
+    #[tokio::test]
+    async fn a_resumed_write_ended_early_keeps_its_partial_marked_unfinished() {
+        let tmp = tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let sink = sink(&dst, true, false);
+        let mut writer = sink.begin_record(&header()).await.unwrap();
+        writer.write(&half()).await.unwrap();
+        drop(writer);
+        // A write the file's handle still had in flight lands on its own.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let left = loop {
+            let left = std::fs::read(dst.join("big.bin")).expect("the partial stays");
+            if left[..half().len()] == half()[..] || std::time::Instant::now() > deadline {
+                break left;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        assert_eq!(left.len() as u64, SIZE + 1, "marked unfinished");
+        assert_eq!(&left[..half().len()], &half()[..], "what it wrote");
+    }
+
+    /// The source fails the file in mid-record (its read failed): under
+    /// `--resume` the partial stays, marked, and the failure says so by its
+    /// flag — the file is reported left in place, for the next run.
+    #[tokio::test]
+    async fn a_resumed_write_the_source_failed_keeps_its_partial_and_says_so() {
+        let tmp = tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let sink = sink(&dst, true, false);
+        let mut writer = sink.begin_record(&header()).await.unwrap();
+        writer.write(&half()).await.unwrap();
+        let outcome = writer.abort("source: read error").await.unwrap();
+        assert_eq!(outcome.files_failed_total, 1, "{outcome:?}");
+        assert!(
+            outcome.left_in_place.contains(b"big.bin".as_slice()),
+            "{outcome:?}"
+        );
+        assert!(!outcome.removed_incomplete().contains(b"big.bin".as_slice()));
+        assert_eq!(
+            std::fs::metadata(dst.join("big.bin")).unwrap().len(),
+            SIZE + 1
+        );
+    }
+
+    /// The write's metadata tail fails after its last byte: under
+    /// `--resume` the partial stays marked, as a resumed record's does
+    /// (cr-win-1); without, it is removed, as before.
+    #[tokio::test]
+    async fn a_resumed_write_whose_tail_fails_keeps_its_partial_marked() {
+        for resume in [true, false] {
+            let tmp = tempdir().unwrap();
+            let dst = tmp.path().join("dst");
+            std::fs::create_dir_all(&dst).unwrap();
+            METADATA_TAIL_FAULT_PREFIXES
+                .lock()
+                .unwrap()
+                .push(dst.clone());
+            let sink = sink(&dst, resume, false);
+            let mut writer = sink.begin_record(&header()).await.unwrap();
+            writer.write(&half()).await.unwrap();
+            writer.write(&half()).await.unwrap();
+            let outcome = writer.commit().await.unwrap();
+            METADATA_TAIL_FAULT_PREFIXES
+                .lock()
+                .unwrap()
+                .retain(|p| p != &dst);
+            assert_eq!(
+                outcome.files_failed_total, 1,
+                "resume {resume}: {outcome:?}"
+            );
+            let left = std::fs::metadata(dst.join("big.bin")).ok().map(|m| m.len());
+            if resume {
+                assert_eq!(left, Some(SIZE + 1), "kept, marked");
+                assert!(
+                    outcome.left_in_place.contains(b"big.bin".as_slice()),
+                    "{outcome:?}"
+                );
+            } else {
+                assert_eq!(left, None, "removed");
+            }
+        }
+    }
+
+    /// Without `--resume` nothing changes: a write ended early removes what
+    /// it made. Nor under `--ignore-existing`, `--resume` or not
+    /// (D-2026-11-27-4 (7)): a retry starts that file again.
+    #[tokio::test]
+    async fn without_resume_or_under_ignore_existing_a_write_ended_early_removes_what_it_made() {
+        for (resume, ignore_existing) in [(false, false), (true, true), (false, true)] {
+            let tmp = tempdir().unwrap();
+            let dst = tmp.path().join("dst");
+            std::fs::create_dir_all(&dst).unwrap();
+            let sink = sink(&dst, resume, ignore_existing);
+            let mut writer = sink.begin_record(&header()).await.unwrap();
+            writer.write(&half()).await.unwrap();
+            drop(writer);
+            assert!(
+                !dst.join("big.bin").exists(),
+                "resume {resume}, ignore_existing {ignore_existing}: removed"
+            );
+            let mut writer = sink.begin_record(&header()).await.unwrap();
+            writer.write(&half()).await.unwrap();
+            let outcome = writer.abort("source: read error").await.unwrap();
+            assert!(!dst.join("big.bin").exists());
+            assert!(outcome.removed_incomplete().contains(b"big.bin".as_slice()));
+        }
+    }
+
+    /// A file put at the name while the write was under way is somebody's:
+    /// a resumed write ended early — dropped, or failed by its source —
+    /// leaves it exactly as it is, and says nothing of its own was left.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_resumed_write_ended_early_leaves_a_file_put_at_its_name_alone() {
+        for failed_by_the_source in [false, true] {
+            let tmp = tempdir().unwrap();
+            let dst = tmp.path().join("dst");
+            std::fs::create_dir_all(&dst).unwrap();
+            let sink = sink(&dst, true, false);
+            let mut writer = sink.begin_record(&header()).await.unwrap();
+            writer.write(&half()).await.unwrap();
+            std::fs::write(dst.join("theirs"), b"somebody's").unwrap();
+            std::fs::rename(dst.join("theirs"), dst.join("big.bin")).unwrap();
+            if failed_by_the_source {
+                let outcome = writer.abort("source: read error").await.unwrap();
+                assert!(
+                    !outcome.left_in_place.contains(b"big.bin".as_slice()),
+                    "{outcome:?}"
+                );
+            } else {
+                drop(writer);
+            }
+            assert_eq!(std::fs::read(dst.join("big.bin")).unwrap(), b"somebody's");
+        }
+    }
+
+    /// A kept partial whose handle is gone is marked beneath the root its
+    /// sink holds, never through a path looked up again (TREE_FIDELITY slice
+    /// 2): the directory on its way exchanged for a link out, between the
+    /// look that found it the write's own and the open that marks it, marks
+    /// nothing outside. Each way a destination reaches a place.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_partial_is_marked_beneath_its_held_root_never_through_a_link() {
+        for &(way, off) in crate::copy::EACH_WAY {
+            let dir = tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let _switched = crate::copy::kernel_walk_switched(&base, off);
+            let (root, outside) = (base.join("dst"), base.join("outside"));
+            std::fs::create_dir_all(root.join("d")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(outside.join("f.bin"), b"theirs").unwrap();
+            let dest = root.join("d/f.bin");
+            std::fs::write(&dest, b"half").unwrap();
+            let made = identity_at(&dest);
+            let within = crate::copy::Within::hold(&root);
+            let (d, saved, out) = (root.join("d"), root.join("d.saved"), outside.clone());
+            BEFORE_A_SETTLED_TARGET_IS_MARKED.lock().unwrap().push((
+                dest.clone(),
+                Arc::new(move |_: &Path| {
+                    if std::fs::symlink_metadata(&d).is_ok_and(|d| d.is_dir()) {
+                        std::fs::rename(&d, &saved).unwrap();
+                        std::os::unix::fs::symlink(&out, &d).unwrap();
+                    }
+                }),
+            ));
+            let settled = keep_own_partial(&dest, Some(&within), None, 10, made);
+            BEFORE_A_SETTLED_TARGET_IS_MARKED
+                .lock()
+                .unwrap()
+                .retain(|(at, _)| at != &dest);
+            assert!(
+                std::fs::symlink_metadata(root.join("d")).is_ok_and(|d| d.is_symlink()),
+                "{way}: the seam ran"
+            );
+            assert_eq!(
+                std::fs::read(outside.join("f.bin")).unwrap(),
+                b"theirs",
+                "{way}: nothing outside is marked: {settled:?}"
+            );
+            assert_eq!(
+                std::fs::read(root.join("d.saved/f.bin")).unwrap(),
+                b"half",
+                "{way}: the write's own file is as it was"
+            );
+        }
+    }
+
+    /// manifest-key-display-text: two names that show as one text are two
+    /// entries, and each write of a `--resume` session that ends early keeps
+    /// ITS OWN partial — its own bytes, marked unfinished — and its failure
+    /// is reported left in place by its own exact name, never by the text
+    /// or its twin's: one dropped (its session cut), one failed by its
+    /// source, two whose tail fails. Linux, where a name is bytes.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[tokio::test]
+    async fn two_names_of_one_text_each_keep_their_own_partial() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let twin = |byte: u8| FileHeader {
+            relative_path: "x\u{FFFD}".into(),
+            raw_relative_path: Some(vec![b'x', byte]),
+            size: SIZE,
+            permissions: 0o644,
+            ..FileHeader::default()
+        };
+        let at =
+            |dst: &std::path::Path, byte: u8| dst.join(std::ffi::OsStr::from_bytes(&[b'x', byte]));
+        let half_of = |fill: u8| vec![fill; SIZE as usize / 2];
+        // Wait out a write the file's handle still had in flight.
+        async fn settled(path: &std::path::Path, prefix: &[u8]) -> Vec<u8> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let held = std::fs::read(path).expect("the partial stays");
+                if held[..prefix.len()] == *prefix || std::time::Instant::now() > deadline {
+                    return held;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        let tmp = tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        let first = sink(&dst, true, false);
+        let (a, b) = (twin(0x80), twin(0x81));
+        let mut wa = first.begin_record(&a).await.unwrap();
+        let mut wb = first.begin_record(&b).await.unwrap();
+        wa.write(&half_of(0xAA)).await.unwrap();
+        wb.write(&half_of(0xBB)).await.unwrap();
+        drop(wa);
+        let outcome = wb.abort("source: read error").await.unwrap();
+        for (byte, fill) in [(0x80, 0xAA), (0x81, 0xBB)] {
+            let held = settled(&at(&dst, byte), &half_of(fill)).await;
+            assert_eq!(
+                held.len() as u64,
+                SIZE + 1,
+                "x{byte:02x}: marked unfinished"
+            );
+            assert_eq!(
+                &held[..SIZE as usize / 2],
+                &half_of(fill)[..],
+                "x{byte:02x}: its own bytes"
+            );
+        }
+        assert!(outcome.left_in_place_holds(&b), "{outcome:?}");
+        assert!(!outcome.left_in_place_holds(&a), "{outcome:?}");
+        assert!(!outcome.left_in_place_holds("x\u{FFFD}"), "{outcome:?}");
+
+        // Their tails fail: each says left, by its own exact name.
+        let tmp = tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        METADATA_TAIL_FAULT_PREFIXES
+            .lock()
+            .unwrap()
+            .push(dst.clone());
+        let second = sink(&dst, true, false);
+        let mut outcomes = Vec::new();
+        for (header, fill) in [(&a, 0xAA), (&b, 0xBB)] {
+            let mut writer = second.begin_record(header).await.unwrap();
+            writer.write(&half_of(fill)).await.unwrap();
+            writer.write(&half_of(fill)).await.unwrap();
+            outcomes.push(writer.commit().await.unwrap());
+        }
+        METADATA_TAIL_FAULT_PREFIXES
+            .lock()
+            .unwrap()
+            .retain(|p| p != &dst);
+        for (outcome, (mine, theirs)) in outcomes.iter().zip([(&a, &b), (&b, &a)]) {
+            assert!(outcome.left_in_place_holds(mine), "{outcome:?}");
+            assert!(!outcome.left_in_place_holds(theirs), "{outcome:?}");
+        }
+        for byte in [0x80, 0x81] {
+            assert_eq!(
+                std::fs::metadata(at(&dst, byte)).unwrap().len(),
+                SIZE + 1,
+                "x{byte:02x}: kept, marked"
+            );
+        }
     }
 }

@@ -785,7 +785,31 @@ impl SessionFault {
     /// (nothing to converge on; the plain fault line suffices). The
     /// otp-10 verb switch prints this; until then the session-client
     /// tests pin its content.
+    ///
+    /// resume-push-cut-leaves-no-partial (a pull): it says nothing of the
+    /// file's incomplete copy, which this fault does not know the fate of;
+    /// a front end that knows the run's `--resume` says it with
+    /// [`Self::end_of_operation_summary_for`]. It said "partial data at the
+    /// destination is preserved" of every fault, and a write without
+    /// `--resume` — or, until that fix, any wire write — had removed it.
     pub fn end_of_operation_summary(&self) -> Option<String> {
+        self.summary_with("re-run the same command to converge")
+    }
+
+    /// [`Self::end_of_operation_summary`] for a run whose `--resume` is
+    /// `resume` — what it says of the file is true whatever became of its
+    /// incomplete copy: with `--resume` the same command sends only what is
+    /// still missing of it (all of it, if nothing was kept); without, the
+    /// same command copies it again.
+    pub fn end_of_operation_summary_for(&self, resume: bool) -> Option<String> {
+        self.summary_with(if resume {
+            "the same command with --resume sends only what is still missing of it"
+        } else {
+            "re-run the same command to copy it again"
+        })
+    }
+
+    fn summary_with(&self, next: &str) -> Option<String> {
         let path = self.relative_path.as_deref()?;
         // "" is the single-file-root transfer's identity (the root IS
         // the file) — render it as such rather than a blank name
@@ -794,9 +818,7 @@ impl SessionFault {
         // message as every message for people shows them.
         let shown = crate::transfers::failures::failed_name(path, None);
         Some(format!(
-            "transfer aborted: {}\naffected file: {shown} — partial data at the \
-             destination is preserved; re-run the same command to converge \
-             (resume transfers only what is still missing)",
+            "transfer aborted: {}\naffected file: {shown} — {next}",
             crate::shown::text(&self.message)
         ))
     }
@@ -14782,6 +14804,22 @@ mod tests {
             None,
             "no file identity, no summary block"
         );
+        // resume-push-cut-leaves-no-partial (a pull): what it says of the
+        // file holds whatever became of its incomplete copy — it claims
+        // none was kept, or not.
+        for resume in [true, false] {
+            let said = fault
+                .end_of_operation_summary_for(resume)
+                .expect("a summary");
+            assert!(!said.contains("preserved"), "{said}");
+            assert_eq!(
+                said.contains("--resume sends only what is still missing"),
+                resume,
+                "{said}"
+            );
+            assert_eq!(said.contains("copy it again"), !resume, "{said}");
+        }
+        assert!(!summary.contains("preserved"), "{summary}");
 
         // Wire round trip: the path rides SessionError.relative_path.
         let restored = SessionFault::from_wire(fault.to_wire());

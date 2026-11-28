@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- Under `--resume`, a new file whose transfer to or from a daemon was cut
+  off or cancelled was removed, so the next `--resume` sent it whole. It
+  is kept, marked unfinished, and resumed. A cut's message no longer says
+  a partial file was preserved where it was not.
 - A transfer with `--force-grpc` over a connection that went silent never
   ended. It ends as stalled after 30 seconds where data is owed — and
   `--retry` acts on it — and after about two minutes elsewhere.
