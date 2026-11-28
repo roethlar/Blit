@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::{cli_bin, pick_unused_port, run_with_timeout, TestContext};
+use common::{cli_bin, run_with_timeout, TestContext};
 
 /// The command's way to the daemon, and the daemon's way back.
 #[derive(Clone, Copy)]
@@ -41,29 +41,51 @@ struct Ways {
 struct HoldingRelay {
     port: u16,
     ways: Arc<Ways>,
+    /// No daemon answers here yet: each connection is closed as it comes.
+    gone: Arc<AtomicBool>,
     /// Both ends of every connection it carries, for a cut.
     carried: Arc<std::sync::Mutex<Vec<TcpStream>>>,
 }
 
 impl HoldingRelay {
     fn to(upstream: u16) -> Self {
-        Self::listening(TcpListener::bind("127.0.0.1:0").unwrap(), upstream)
+        Self::listening(upstream, false)
     }
 
-    /// One on `port`: a daemon that is there again where it was gone.
-    fn at(port: u16, upstream: u16) -> Self {
-        Self::listening(TcpListener::bind(("127.0.0.1", port)).unwrap(), upstream)
+    /// One whose daemon is gone: every connection to it is closed as it
+    /// comes, until [`Self::back`]. Its port is held from the first.
+    ///
+    /// retry-test-port-taken: the guard that needs a daemon gone picked a
+    /// port, let it go, and ran its command against it. The system gives a
+    /// port let go to the next that asks for any — another test's relay
+    /// ([`Self::to`]) now and then — and the command that should have found
+    /// no daemon reached that test's, and ended well.
+    fn gone(upstream: u16) -> Self {
+        Self::listening(upstream, true)
     }
 
-    fn listening(listener: TcpListener, upstream: u16) -> Self {
+    /// The daemon is there again, at the same port.
+    fn back(&self) {
+        self.gone.store(false, Ordering::SeqCst);
+    }
+
+    fn listening(upstream: u16, gone: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let ways = Arc::new(Ways::default());
         let shared = Arc::clone(&ways);
+        let gone = Arc::new(AtomicBool::new(gone));
+        let answering = Arc::clone(&gone);
         let carried: Arc<std::sync::Mutex<Vec<TcpStream>>> = Arc::default();
         let kept = Arc::clone(&carried);
         std::thread::spawn(move || {
             for client in listener.incoming() {
                 let Ok(client) = client else { continue };
+                if answering.load(Ordering::SeqCst) {
+                    // Gone: closed as it comes, nothing read, nothing said.
+                    drop(client);
+                    continue;
+                }
                 let Ok(daemon) = TcpStream::connect(("127.0.0.1", upstream)) else {
                     continue;
                 };
@@ -84,6 +106,7 @@ impl HoldingRelay {
         Self {
             port,
             ways,
+            gone,
             carried,
         }
     }
@@ -493,13 +516,15 @@ fn the_retry_of_a_cancelled_mirror_copies_and_deletes_nothing() {
 
 /// retry-of-unfinished-run-noop: a run whose daemon was not there stopped
 /// before it sent anything; its retry, once the daemon is back, is the run
-/// again.
+/// again. retry-test-port-taken: the port the daemon is gone from is held by
+/// this test throughout ([`HoldingRelay::gone`]).
 #[test]
 fn the_retry_of_a_run_whose_daemon_was_gone_runs_it_again() {
     let ctx = TestContext::new();
     let src = ctx.workspace.join("src");
     let files = tree(&src);
-    let gone = pick_unused_port();
+    let daemon = HoldingRelay::gone(ctx.daemon_port);
+    let gone = daemon.port;
     let first = blit(
         &ctx,
         &[
@@ -511,7 +536,7 @@ fn the_retry_of_a_run_whose_daemon_was_gone_runs_it_again() {
     assert_eq!(first.status.code(), Some(1), "{}", said(&first));
     let run_id = jobs(&ctx)[0]["run_id"].as_str().unwrap().to_string();
 
-    let _back = HoldingRelay::at(gone, ctx.daemon_port);
+    daemon.back();
     let retried = blit(&ctx, &["jobs", "retry", &run_id]);
     assert_eq!(retried.status.code(), Some(0), "{}", said(&retried));
     assert!(
