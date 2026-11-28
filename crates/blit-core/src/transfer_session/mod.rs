@@ -972,6 +972,11 @@ type OpenValidator = dyn Fn(&SessionOpen) -> std::result::Result<(), SessionFaul
 pub struct ResolvedEndpoint {
     /// Absolute local root this end targets.
     pub root: PathBuf,
+    /// TREE_FIDELITY D12 (slice 2): that root as the resolver reached it, by
+    /// descriptor and held, for this end to read beneath when it is the
+    /// SOURCE — never by `root`'s path looked up again. `None`: held from
+    /// `root` when the source is made.
+    pub source_root: Option<std::sync::Arc<crate::rooted::SourceRoot>>,
     /// Whether the resolved module forbids writes. A DESTINATION
     /// responder refuses `READ_ONLY`; a SOURCE responder (otp-5,
     /// daemon-send) does not care — reading a read-only module is fine.
@@ -1119,6 +1124,9 @@ struct Negotiated {
     /// received open, if one was supplied; `None` for an Initiator or a
     /// fixed-root Responder (the caller supplies the root then).
     resolved_root: Option<PathBuf>,
+    /// TREE_FIDELITY D12: the resolver's own hold of that root, for a
+    /// SOURCE Responder to read beneath ([`ResolvedEndpoint::source_root`]).
+    resolved_source: Option<std::sync::Arc<crate::rooted::SourceRoot>>,
     /// The bound data-plane listener + credentials a DESTINATION
     /// Responder prepared before its `SessionAccept` (otp-4b). `None`
     /// on an Initiator, or when the responder granted no data plane
@@ -1306,7 +1314,7 @@ async fn responder_finish(
     // (never follows it). The resolver is caller-supplied
     // (daemon module lookup); a fixed-root responder passes
     // None and resolves nothing here.
-    let resolved_root = match resolve_open {
+    let (resolved_root, resolved_source) = match resolve_open {
         Some(resolve) => match resolve(&open).await {
             Ok(resolved) => {
                 // A read-only module is fatal here only for a
@@ -1322,11 +1330,11 @@ async fn responder_finish(
                     )
                     .await);
                 }
-                Some(resolved.root)
+                (Some(resolved.root), resolved.source_root)
             }
             Err(fault) => return Err(notify_and_wrap(transport, fault).await),
         },
-        None => None,
+        None => (None, None),
     };
     // Data plane (otp-4b/5b): a responder binds a TCP listener and grants
     // it, unless the initiator requested the in-stream carrier or the bind
@@ -1381,6 +1389,7 @@ async fn responder_finish(
         open,
         accept,
         resolved_root,
+        resolved_source,
         responder_data_plane,
     })
 }
@@ -1423,6 +1432,7 @@ async fn establish(
                 open,
                 accept,
                 resolved_root: None,
+                resolved_source: None,
                 responder_data_plane: None,
             })
         }
@@ -4950,7 +4960,12 @@ pub async fn run_responder(
                             "resolver target produced no source root",
                         ))
                     })?;
-                    Arc::new(FsTransferSource::new(root))
+                    // TREE_FIDELITY D12: read beneath the root as the
+                    // resolver reached and held it.
+                    match negotiated.resolved_source.clone() {
+                        Some(held) => Arc::new(FsTransferSource::rooted(root, held)),
+                        None => Arc::new(FsTransferSource::new(root)),
+                    }
                 }
             };
             // The SOURCE owns its planner knobs; a daemon-served source
@@ -13959,6 +13974,82 @@ mod tests {
             }
             assert_destination_receive_tasks_stopped(&events);
         }
+    }
+
+    /// TREE_FIDELITY D12 (slice 2): a served SOURCE reads beneath the root its
+    /// resolver reached and held ([`ResolvedEndpoint::source_root`]), never
+    /// beneath what the resolved path names later. The resolver holds the
+    /// root, and before the session reads, another directory — the same
+    /// names, the same sizes, other bytes — is put at its path. What arrives
+    /// is what the held root holds. Made again from the path, the other
+    /// directory's bytes arrived.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_served_source_reads_beneath_the_root_its_resolver_held() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().canonicalize().expect("canonical tempdir");
+        let (src_root, dst_root) = (root.join("src"), root.join("dst"));
+        std::fs::create_dir_all(&src_root).unwrap();
+        std::fs::create_dir_all(&dst_root).unwrap();
+        std::fs::write(src_root.join("f.txt"), b"inside").unwrap();
+        let resolver: Box<OpenResolver> = {
+            let (src_root, root) = (src_root.clone(), root.clone());
+            Box::new(move |_open: &SessionOpen| {
+                let (src_root, root) = (src_root.clone(), root.clone());
+                Box::pin(async move {
+                    let held = crate::rooted::SourceRoot::reach_within(&src_root, &root)
+                        .expect("held")
+                        .expect("there");
+                    std::fs::rename(&src_root, root.join("src.held")).unwrap();
+                    std::fs::create_dir_all(&src_root).unwrap();
+                    std::fs::write(src_root.join("f.txt"), b"SECRET").unwrap();
+                    Ok(ResolvedEndpoint {
+                        root: src_root,
+                        read_only: false,
+                        source_root: Some(Arc::new(held)),
+                    })
+                })
+            })
+        };
+        let open = SessionOpen {
+            initiator_role: TransferRole::Destination as i32,
+            compare_mode: ComparisonMode::SizeMtime as i32,
+            in_stream_bytes: true,
+            ..Default::default()
+        };
+        let (initiator_transport, responder_transport) = transport::in_process_pair();
+        let responder = run_responder(
+            HelloConfig::default(),
+            responder_transport,
+            SourceResponderTarget::Resolve(resolver),
+            DestinationTarget::Fixed(dst_root.clone()),
+            ResponderInstruments::default(),
+            ResponderPolicy::default(),
+        );
+        let cfg = DestinationSessionConfig {
+            hello: HelloConfig::default(),
+            endpoint: SessionEndpoint::initiator(open),
+            data_plane_host: None,
+            receiver_capacity: None,
+            instruments: Default::default(),
+            local_apply: None,
+        };
+        let (initiator, responder) = tokio::join!(
+            run_destination(
+                cfg,
+                initiator_transport,
+                DestinationTarget::Fixed(dst_root.clone())
+            ),
+            responder
+        );
+        let outcome = initiator.expect("destination initiator succeeds");
+        responder.expect("source responder succeeds");
+        assert_eq!(
+            outcome.summary.files_transferred, 1,
+            "{:?}",
+            outcome.summary
+        );
+        assert_eq!(std::fs::read(dst_root.join("f.txt")).unwrap(), b"inside");
     }
 
     /// One served session over the in-process transport: `run_responder`

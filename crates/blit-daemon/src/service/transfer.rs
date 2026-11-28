@@ -399,6 +399,34 @@ async fn refuse_source_not_as_typed(
     Ok(())
 }
 
+/// TREE_FIDELITY D12 (slice 2): the root a served SOURCE reads, reached
+/// beneath the module's canonical root and held
+/// ([`blit_core::rooted::SourceRoot::reach_within`]) — or nothing, where it
+/// is not there (the scan says so) or the system cannot hold it so (off
+/// Unix, read by its path as before). One that leads out of the module is
+/// refused as the containment check refuses it.
+fn hold_the_source(
+    root: &std::path::Path,
+    module_root: &std::path::Path,
+) -> Result<Option<Arc<blit_core::rooted::SourceRoot>>, SessionFault> {
+    #[cfg(unix)]
+    {
+        blit_core::rooted::SourceRoot::reach_within(root, module_root)
+            .map(|held| held.map(Arc::new))
+            .map_err(|error| {
+                SessionFault::refusal(
+                    Code::ProtocolViolation,
+                    format!("path containment: {error}"),
+                )
+            })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, module_root);
+        Ok(None)
+    }
+}
+
 /// Build the daemon's [`OpenResolver`]: given a received `SessionOpen`,
 /// resolve its module + path to an absolute local root and report the
 /// module's read-only flag. Mirrors the push Header sequence
@@ -451,9 +479,18 @@ pub(crate) fn make_open_resolver(
             if read_from {
                 refuse_source_not_as_typed(&wire_path, &root, removed_after).await?;
             }
+            // TREE_FIDELITY D12 (slice 2): a root this end reads is reached
+            // by descriptor and held now — where the check judged it, never
+            // what its path names by the time it is read.
+            let source_root = if read_from {
+                hold_the_source(&root, &config.canonical_root)?
+            } else {
+                None
+            };
             Ok(ResolvedEndpoint {
                 root,
                 read_only: config.read_only,
+                source_root,
             })
         })
     })
@@ -688,6 +725,62 @@ mod tests {
         assert!(refuse_source_not_as_typed("missing/", &missing, false)
             .await
             .is_ok());
+    }
+
+    /// TREE_FIDELITY D12 (slice 2): the root a pull reads is the one the
+    /// resolver checked, held — a directory of the module that is exchanged
+    /// for a link out of it after the open resolved is not read through:
+    /// what is read is what the module held. Read by the resolved path, the
+    /// other tree's file was read.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_served_source_is_read_beneath_the_root_the_resolver_held() {
+        use std::io::Read as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().canonicalize().unwrap();
+        let (module, outside) = (base.join("module"), base.join("outside"));
+        std::fs::create_dir_all(module.join("d")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(module.join("d/f.txt"), b"inside").unwrap();
+        std::fs::write(outside.join("f.txt"), b"SECRET").unwrap();
+        let modules = Arc::new(Mutex::new(HashMap::from([(
+            "m".to_string(),
+            ModuleConfig {
+                name: "m".into(),
+                path: module.clone(),
+                canonical_root: module.clone(),
+                read_only: false,
+                _comment: None,
+                delegation_allowed: true,
+            },
+        )])));
+        let resolver = make_open_resolver(modules, None);
+        let open = SessionOpen {
+            module: "m".into(),
+            path: "d/".into(),
+            initiator_role: TransferRole::Destination as i32,
+            ..Default::default()
+        };
+        let resolved = resolver(&open).await.expect("the open resolves");
+        // After the open resolved: `d` exchanged for a link out.
+        std::fs::rename(module.join("d"), module.join("d.saved")).unwrap();
+        std::os::unix::fs::symlink(&outside, module.join("d")).unwrap();
+        let held = resolved.source_root.expect("a served source is held");
+        let mut bytes = Vec::new();
+        held.open_regular(std::path::Path::new("f.txt"))
+            .expect("read beneath the root held")
+            .read_to_end(&mut bytes)
+            .unwrap();
+        assert_eq!(bytes, b"inside");
+
+        // And a root that leads out of the module is refused at the open.
+        let escaping = SessionOpen {
+            module: "m".into(),
+            path: "d".into(),
+            initiator_role: TransferRole::Destination as i32,
+            ..Default::default()
+        };
+        assert!(resolver(&escaping).await.is_err());
     }
 
     #[test]

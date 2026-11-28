@@ -29,8 +29,13 @@ use crate::generated::FileHeader;
 /// A transfer's source root, held (Unix) — see the module.
 pub struct SourceRoot {
     path: PathBuf,
+    /// The root's directory, held — or, for a root that is one file held
+    /// as such ([`Self::reach_within`]), the directory that holds it.
     #[cfg(unix)]
     held: std::sync::OnceLock<std::os::unix::io::OwnedFd>,
+    /// A root that is one file: its name in the directory held.
+    #[cfg(unix)]
+    leaf: Option<std::ffi::CString>,
 }
 
 impl std::fmt::Debug for SourceRoot {
@@ -79,6 +84,8 @@ impl SourceRoot {
             path: path.into(),
             #[cfg(unix)]
             held: std::sync::OnceLock::new(),
+            #[cfg(unix)]
+            leaf: None,
         };
         #[cfg(unix)]
         let _ = root.directory();
@@ -94,6 +101,50 @@ impl SourceRoot {
         Self {
             path: path.into(),
             held,
+            leaf: None,
+        }
+    }
+
+    /// TREE_FIDELITY D12 (slice 2): the source root at `path`, reached by a
+    /// resolver that keeps it inside `within` — a daemon's module root,
+    /// canonical. Where it leads, through every link, must lie in `within`;
+    /// that place, a path with no link in it, is then opened from `/` one
+    /// name at a time and never through a link, and held: the root is the
+    /// directory the check judged, never what its path names later. A root
+    /// that is one file is held as its directory and its name there. Not
+    /// there: `None` — the scan says so, as of any path. Leading out of
+    /// `within`: an error of kind `PermissionDenied`.
+    #[cfg(unix)]
+    pub fn reach_within(path: &Path, within: &Path) -> io::Result<Option<Self>> {
+        let canonical = match std::fs::canonicalize(path) {
+            Ok(canonical) => canonical,
+            Err(missing) if missing.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !canonical.starts_with(within) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("{} leads out of the module", path.display()),
+            ));
+        }
+        match crate::held::directory_unlinked(&canonical) {
+            Ok(directory) => Ok(Some(Self::held(path, directory))),
+            // No directory at its last name: a file, held by its directory.
+            // (A link come there since is refused when it is opened.)
+            Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) => {
+                let (Some(parent), Some(name)) = (canonical.parent(), canonical.file_name()) else {
+                    return Err(error);
+                };
+                let directory = crate::held::directory_unlinked(parent)?;
+                let held = std::sync::OnceLock::new();
+                let _ = held.set(directory);
+                Ok(Some(Self {
+                    path: path.to_path_buf(),
+                    held,
+                    leaf: Some(unix::c_name(name)?),
+                }))
+            }
+            Err(error) => Err(error),
         }
     }
 
@@ -137,6 +188,10 @@ impl SourceRoot {
     /// it is empty — opened to be read without waiting, whatever it is
     /// ([`crate::copy::open_to_read`]); on Unix never through a link.
     pub fn open_to_read(&self, relative: &Path) -> io::Result<File> {
+        #[cfg(unix)]
+        if let Some(leaf) = &self.leaf {
+            return self.open_leaf(leaf, relative);
+        }
         if relative.as_os_str().is_empty() {
             return crate::copy::open_to_read(&self.path);
         }
@@ -202,6 +257,28 @@ impl SourceRoot {
             unix::Walked::ThroughALink => self.through_a_link(relative),
             unix::Walked::Failed(error) => error,
         })
+    }
+
+    /// A root that is one file, held by its directory: the file itself,
+    /// opened by its name there, never through a link; nothing is below it.
+    #[cfg(unix)]
+    fn open_leaf(&self, leaf: &std::ffi::CStr, relative: &Path) -> io::Result<File> {
+        if !relative.as_os_str().is_empty() {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        before_a_rooted_read(&self.path);
+        let directory = self.directory()?;
+        match unix::open_at(
+            directory,
+            leaf,
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW,
+        ) {
+            Ok(opened) => Ok(File::from(opened)),
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => Err(self.through_a_link(
+                Path::new(self.path.file_name().unwrap_or(self.path.as_os_str())),
+            )),
+            Err(error) => Err(error),
+        }
     }
 
     #[cfg(unix)]
@@ -289,7 +366,7 @@ pub(crate) fn exchange_for_a_link_before_its_read(root: &Path, name: &str, to: &
 
 #[cfg(unix)]
 mod unix {
-    use std::ffi::{CString, OsStr};
+    use std::ffi::{CStr, CString, OsStr};
     use std::io;
     use std::os::unix::ffi::OsStrExt as _;
     use std::os::unix::io::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
@@ -309,7 +386,7 @@ mod unix {
     )))]
     pub(super) const TO_SEARCH: libc::c_int = libc::O_RDONLY;
 
-    fn c_name(name: &OsStr) -> io::Result<CString> {
+    pub(super) fn c_name(name: &OsStr) -> io::Result<CString> {
         CString::new(name.as_bytes())
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
     }
@@ -328,7 +405,7 @@ mod unix {
         opened(unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC) })
     }
 
-    fn open_at(at: RawFd, name: &CString, flags: libc::c_int) -> io::Result<OwnedFd> {
+    pub(super) fn open_at(at: RawFd, name: &CStr, flags: libc::c_int) -> io::Result<OwnedFd> {
         // SAFETY: `at` is open for the call; `name` is NUL-terminated and
         // outlives it.
         opened(unsafe { libc::openat(at, name.as_ptr(), flags | libc::O_CLOEXEC) })
@@ -527,6 +604,35 @@ mod tests {
                 "{way}"
             );
         });
+    }
+
+    /// TREE_FIDELITY D12: a root reached within a module — a directory, or
+    /// one file held by its directory — is read where it was judged; one
+    /// that leads out of the module is refused; one not there is nothing.
+    #[test]
+    fn a_root_reached_within_a_module_is_held_where_it_was_judged() {
+        let (tmp, src, outside) = tree();
+        let within = std::fs::canonicalize(&src).unwrap();
+        // One file, held by its directory: exchanged for a link since, it
+        // is not read through.
+        let file = SourceRoot::reach_within(&src.join("d/f.txt"), &within)
+            .unwrap()
+            .expect("there");
+        assert_eq!(read(file.open_regular(Path::new(""))).unwrap(), b"inside");
+        assert!(file.open_regular(Path::new("below")).is_err());
+        std::fs::rename(src.join("d/f.txt"), src.join("d/f.saved")).unwrap();
+        symlink(outside.join("f.txt"), src.join("d/f.txt")).unwrap();
+        let refused = read(file.open_regular(Path::new(""))).unwrap_err();
+        assert!(is_through_a_link(&refused), "{refused}");
+        // A link out of the module.
+        symlink(&outside, src.join("out")).unwrap();
+        let out = SourceRoot::reach_within(&src.join("out"), &within).unwrap_err();
+        assert_eq!(out.kind(), io::ErrorKind::PermissionDenied);
+        // Not there.
+        assert!(SourceRoot::reach_within(&src.join("missing"), &within)
+            .unwrap()
+            .is_none());
+        drop(tmp);
     }
 
     /// What is no regular file is refused, as the opener always refused it.

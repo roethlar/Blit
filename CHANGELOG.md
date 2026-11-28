@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- A daemon checked the path a request named and then read by that path: a
+  directory in a module exchanged for a symbolic link in between had what
+  the link pointed to served. A served file is read beneath the directory
+  the check judged (Linux and macOS).
 - `mirror` checked each entry it deleted by its whole path and then deleted
   by that path: a directory on the way exchanged for a symbolic link
   between the two had what the link pointed to deleted. Each entry is now
