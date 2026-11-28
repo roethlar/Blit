@@ -859,6 +859,17 @@ impl RunLog {
             .map_or(0, |totals| totals.files_failed)
     }
 
+    /// TREE_FIDELITY D9 (slice 4): what the source did not carry, by the
+    /// noted summary — none where no summary was noted.
+    pub fn noted_not_carried(&self) -> crate::not_carried::NotCarriedCounts {
+        self.state()
+            .run
+            .totals
+            .as_ref()
+            .map(|totals| totals.not_carried)
+            .unwrap_or_default()
+    }
+
     /// The run's own failure message, kept over the closer's.
     pub fn note_error(&self, message: String) {
         self.state().run.error = Some(message);

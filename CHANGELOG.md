@@ -715,7 +715,8 @@ it.
   after the summary (`Not carried: 3 (1 link, 1 FIFO, 1 socket)`), each
   named with `-v`; `--json` gives `not_carried`. The exit status is 2 on
   every route, a dry run too; `move` keeps its own (1). The run's record,
-  `blit jobs` and a daemon's record keep the counts; the log of the run
+  `blit jobs` and a daemon's record tell the run as its exit status does
+  (`failed`, with what was not carried as its detail); the log of the run
   names every one. Until links are carried a symbolic link is one of them;
   on Windows a junction is read as a link.
 - `mirror` never deletes what stands at such a name, under either delete
@@ -732,6 +733,9 @@ it.
 - A file copied between two local paths to a place whose directories are not
   there counts the directories it makes, as through a daemon; they are made
   beneath the deepest of them that stands, which the run holds.
+- `blit jobs retry` of a run that failed nothing and left what it did not
+  carry says so, and that a retry cannot carry it (exit 0); `blit jobs
+  watch` of such a job exits 1.
 - **Both ends must be this build or later.** The wire contract is 40 and
   the daemon-to-daemon request is version 20: an older or newer peer is
   refused before anything changes.

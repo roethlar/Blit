@@ -536,6 +536,9 @@ size.
   each as a directory the source carries is kept — what is in it is judged
   by the scope — and refuses, as a `PROTOCOL_VIOLATION`, `kept_directories`
   on a session that does not mirror.
+- A daemon's `TransferComplete` event carries `not_carried` (7), as
+  `TransferRecord` does (21); a job that ran to its end (`ok`) with any not
+  carried did not succeed, as one whose files failed did not.
 - Spec version 20 carries the same to a daemon-to-daemon request.
 
 ### `TransferSummary` per-file failure report (contract v6)

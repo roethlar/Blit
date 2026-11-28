@@ -404,7 +404,20 @@ pub(crate) async fn job_to_retry(target: &str) -> Result<Option<JobToRun>> {
     // words; its retry is the run again.
     let unfinished = !record.reached_its_end();
     if !unfinished && record.files_failed == 0 && record.failures.is_empty() {
-        outln!("Job {} failed no files; nothing to retry.", record.run_id);
+        if record.not_carried.is_empty() {
+            outln!("Job {} failed no files; nothing to retry.", record.run_id);
+        } else {
+            // TREE_FIDELITY D9 (slice 4): a run that left what its source
+            // held and it did not carry did not succeed, and its retry says
+            // so — what was left, and that no retry carries it — with the
+            // status of a retry with nothing to retry.
+            outln!(
+                "Job {} failed no files; not carried: {} — a retry cannot carry them; nothing to \
+                 retry.",
+                record.run_id,
+                record.not_carried.said()
+            );
+        }
         return Ok(None);
     }
     let (mut args, list) = spec_args(&config_dir, &spec)?;
@@ -1661,12 +1674,13 @@ fn local_row(record: &RunRecord) -> String {
             } else {
                 String::new()
             };
-            // TREE_FIDELITY D9 (slice 4): and what was not carried, where
-            // anything was not.
+            // TREE_FIDELITY D9 (slice 4): and how many were not carried,
+            // where any were — beside the failed files' count, as the run's
+            // outcome says what they were (`Outcome::of_an_ended_run`).
             let not_carried = if record.not_carried.is_empty() {
                 String::new()
             } else {
-                format!(", not carried: {}", record.not_carried.said())
+                format!(", {} not carried", record.not_carried.total())
             };
             status.push_str(&format!(
                 " ({} copied{made}, {} deleted, {} failed{not_carried})",
@@ -1776,6 +1790,7 @@ impl ActiveSnapshot {
             error_message: String::new(),
             files_failed: c.files_failed,
             run_id: String::new(),
+            not_carried: c.not_carried.clone(),
             ..Default::default()
         }
     }
@@ -1909,7 +1924,7 @@ async fn run_jobs_watch(args: JobsWatchArgs) -> Result<ExitCode> {
                     eprintln!("{note}");
                 }
             }
-            return Ok(finished_exit(r.ok, r.files_failed));
+            return Ok(finished_exit(r));
         }
         WatchSnapshot::NotFound => {
             if args.json {
@@ -2011,7 +2026,7 @@ async fn run_jobs_watch(args: JobsWatchArgs) -> Result<ExitCode> {
                         let merged = active_snapshot.to_finished_complete(&c);
                         print_watch_json(&WatchSnapshot::Finished(merged));
                     } else {
-                        emit_human_complete(&c);
+                        emit_human_complete(&c, &active_snapshot.to_finished_complete(&c));
                         if c.files_failed > 0 {
                             print_failed_files(
                                 &remote,
@@ -2023,7 +2038,7 @@ async fn run_jobs_watch(args: JobsWatchArgs) -> Result<ExitCode> {
                         }
                         print_other_passes(&remote, &args.remote, &c.transfer_id).await;
                     }
-                    return Ok(finished_exit(true, c.files_failed));
+                    return Ok(finished_exit(&active_snapshot.to_finished_complete(&c)));
                 }
                 Some(daemon_event::Payload::TransferError(e)) => {
                     if args.json {
@@ -2092,7 +2107,7 @@ async fn reconcile_via_get_state(
                     eprintln!("{note}");
                 }
             }
-            Ok(finished_exit(r.ok, r.files_failed))
+            Ok(finished_exit(&r))
         }
         WatchSnapshot::Active(a) => {
             if !args.json {
@@ -2146,26 +2161,47 @@ fn emit_human_active(a: &blit_core::generated::ActiveTransfer, note: Option<&str
 }
 
 /// How a finished job ended, in words: a job whose files failed on their
-/// own ran to its end but did not succeed (jl-1c).
+/// own ran to its end but did not succeed (jl-1c) — nor did one whose source
+/// held what it did not carry (TREE_FIDELITY D9), by the one rule every
+/// record of a run is told by ([`finished_ok`]).
 fn finished_status(r: &blit_core::generated::TransferRecord) -> String {
+    if finished_ok(r) {
+        return "ok".to_string();
+    }
     // cancel-has-no-kind: by its kind, in its own word.
-    let status = if r.cancelled {
-        "CANCELLED".to_string()
+    let ended = if r.cancelled {
+        Some("CANCELLED".to_string())
     } else if !r.ok {
         // jobs-daemon-words-raw: a daemon's words can hold a file's name.
-        format!("FAILED: {}", shown_text(&r.error_message))
+        Some(format!("FAILED: {}", shown_text(&r.error_message)))
     } else if r.files_failed > 0 {
-        format!("FAILED: {} file(s) did not land", r.files_failed)
+        Some(format!("FAILED: {} file(s) did not land", r.files_failed))
     } else {
-        "ok".to_string()
+        None
     };
-    // TREE_FIDELITY D9 (slice 4): and what its source did not carry.
     let not_carried = blit_core::not_carried::NotCarriedCounts::from_wire(&r.not_carried);
-    if not_carried.is_empty() {
-        status
-    } else {
-        format!("{status}; not carried: {}", not_carried.said())
+    let left = (!not_carried.is_empty()).then(|| format!("not carried: {}", not_carried.said()));
+    match (ended, left) {
+        (Some(ended), Some(left)) => format!("{ended}; {left}"),
+        (Some(ended), None) => ended,
+        // It ran to its end and no file failed: what its source did not
+        // carry is why it did not succeed.
+        (None, Some(left)) => format!("FAILED: {left}"),
+        (None, None) => "FAILED".to_string(),
     }
+}
+
+/// Whether a finished job succeeded: it ran to its end (`ok`, which stays
+/// true for a job whose files failed on their own), and by the one rule a
+/// run's record is told by ([`Outcome::of_an_ended_run`]) nothing failed and
+/// its source held nothing it did not carry.
+fn finished_ok(r: &blit_core::generated::TransferRecord) -> bool {
+    r.ok && !r.cancelled
+        && Outcome::of_an_ended_run(
+            r.files_failed,
+            &blit_core::not_carried::NotCarriedCounts::from_wire(&r.not_carried),
+        )
+        .0 == Outcome::Ok
 }
 
 /// TREE_FIDELITY D9 (slice 4): what a daemon's record says was not carried,
@@ -2182,8 +2218,8 @@ fn not_carried_json(r: &blit_core::generated::TransferRecord) -> serde_json::Val
 /// `jobs watch`'s exit for a finished job: 0 only when it ran to its end
 /// with no file failed; 1 otherwise (jl-1c — before, a job whose files
 /// failed one by one exited 0, defect (c) of 2026-10-07).
-fn finished_exit(ok: bool, files_failed: u64) -> ExitCode {
-    if ok && files_failed == 0 {
+fn finished_exit(r: &blit_core::generated::TransferRecord) -> ExitCode {
+    if finished_ok(r) {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
@@ -2326,12 +2362,13 @@ fn format_progress_pair(completed: u64, total: u64) -> String {
     }
 }
 
-fn emit_human_complete(c: &blit_core::generated::TransferComplete) {
-    let status = if c.files_failed > 0 {
-        format!("FAILED: {} file(s) did not land", c.files_failed)
-    } else {
-        "ok".to_string()
-    };
+/// A job seen to complete: `finished` is the record it makes, whose status
+/// is told by the one rule ([`finished_status`]).
+fn emit_human_complete(
+    c: &blit_core::generated::TransferComplete,
+    finished: &blit_core::generated::TransferRecord,
+) {
+    let status = finished_status(finished);
     eprintln!(
         "[done] transfer {} bytes={} files={} carrier={} duration={} {status}",
         c.transfer_id,
@@ -4565,9 +4602,15 @@ mod tests {
             duration_ms: 1200,
             tcp_fallback_used: true,
             files_failed: 2,
+            not_carried: vec![blit_core::generated::NotCarriedCount {
+                kind: blit_core::generated::NotCarriedKind::Fifo as i32,
+                count: 3,
+            }],
         };
         let merged = snap.to_finished_complete(&complete);
         assert_eq!(merged.files_failed, 2);
+        // TREE_FIDELITY D9 (slice 4): and what its source did not carry.
+        assert_eq!(merged.not_carried, complete.not_carried);
         assert_eq!(merged.transfer_id, "t1-7");
         assert_eq!(merged.kind, snap.kind);
         assert_eq!(merged.peer, snap.peer);

@@ -1462,8 +1462,12 @@ pub fn settle(
             ended.ended_ms = Some(job.start_unix_ms.saturating_add(job.duration_ms));
             ended.state = RunState::Finished;
             let (outcome, detail) = match (job.ok, job.files_failed) {
-                (true, 0) => (Outcome::Ok, None),
-                (true, failed) => (Outcome::Failed, Some(format!("{failed} file(s) failed"))),
+                // TREE_FIDELITY D9 (slice 4): by the one rule, what its
+                // source did not carry among what it failed.
+                (true, failed) => Outcome::of_an_ended_run(
+                    failed,
+                    &crate::not_carried::NotCarriedCounts::from_wire(&job.not_carried),
+                ),
                 // cancel-has-no-kind: by its kind, which needs no words.
                 (false, _) if job.cancelled => (Outcome::Cancelled, None),
                 (false, _) => (Outcome::Failed, Some(job.error_message.clone())),
@@ -2307,6 +2311,53 @@ mod tests {
                 assert!(ended.failures.is_empty(), "{:?}", ended.failures);
             }
             DaemonAnswer::Going => panic!("the job finished"),
+        }
+    }
+
+    /// TREE_FIDELITY D9 (slice 4, mend 1): a waiting run whose log is not
+    /// whole is settled from its daemon's record of the job by the one rule:
+    /// a job that ran to its end and left what its source did not carry did
+    /// not succeed, as one whose file failed did not.
+    #[test]
+    fn a_waiting_run_whose_job_left_what_it_did_not_carry_did_not_succeed() {
+        use crate::admin::jobs::WatchSnapshot;
+        let read = LogRead::default();
+        assert!(!read.complete());
+        let mut waiting = RunRecord::starting(RUN, &spec());
+        waiting.state = RunState::Waiting {
+            daemon: "server:9031".into(),
+            job_id: "t1-0".into(),
+        };
+        let job = |not_carried: Vec<crate::generated::NotCarriedCount>| {
+            crate::generated::TransferRecord {
+                transfer_id: "t1-0".into(),
+                ok: true,
+                files: 3,
+                not_carried,
+                ..crate::generated::TransferRecord::default()
+            }
+        };
+        let fifo = crate::generated::NotCarriedCount {
+            kind: crate::generated::NotCarriedKind::Fifo as i32,
+            count: 2,
+        };
+        for (not_carried, outcome, detail) in [
+            (vec![fifo], Outcome::Failed, Some("not carried: 2 (2 FIFO)")),
+            (Vec::new(), Outcome::Ok, None),
+        ] {
+            match settle(
+                &waiting,
+                &read,
+                Some(&WatchSnapshot::Finished(job(not_carried))),
+            )
+            .unwrap()
+            {
+                DaemonAnswer::Ended(ended) => {
+                    assert_eq!(ended.outcome, Some(outcome), "{ended:?}");
+                    assert_eq!(ended.detail.as_deref(), detail, "{ended:?}");
+                }
+                DaemonAnswer::Going => panic!("the job finished"),
+            }
         }
     }
 

@@ -821,12 +821,15 @@ Between two local paths, to a daemon and from one:
   `fifo`, `socket`, `char_device`, `block_device`, `other`), the names it
   carries (`entries`, each with its `kind`, and `bytes` for a name that is
   not text) and whether that list was cut (`truncated`). The exit status is
-  2, on every route; a dry run says the same. The run's record keeps the
-  counts, and `blit jobs` shows them, as does a daemon's record of its job.
-  A size or age limit takes none of these entries: only the filters that
-  read a name do. A directory that holds only what is not carried is not
-  made. (A source that is itself such an entry is passed over as before: the
-  source is said to be empty.)
+  2, on every route; a dry run says the same. The run's record tells the run
+  as its exit status does: `failed`, with what was not carried as its detail
+  (`not carried: 3 (1 link, 1 FIFO, 1 socket)`, after the failed files where
+  files failed too), the counts beside it; `blit jobs` shows it so, and a
+  daemon's record of its job (`FAILED: not carried: …`). A size or age limit
+  takes none of these entries: only the filters that read a name do. A
+  directory that holds only what is not carried is not made. (A source that
+  is itself such an entry is passed over as before: the source is said to be
+  empty.)
 - A file is read from where the source was found to hold it. A file, or a
   directory on the way to it, that is replaced by a symbolic link while
   the run is reading is not read through: that file fails, by its name,
@@ -957,9 +960,14 @@ job.json` looks for a saved job called `job.json`.
 `blit jobs list [--recent-limit N] [--json] [HOST]`
 
 Without HOST: the runs made here, newest first, each with how it ended,
-then the saved jobs. A run that did not carry everything says
-`not carried: N (…)` beside its counts, by kind; with HOST, a daemon's job
-says it after how it ended. `--json` gives the counts (`not_carried`). A `--detach` run's outcome is asked of its daemon.
+then the saved jobs. A run whose source held what it did not carry ended
+`failed`, as one whose files failed did — `failed: not carried: 4 (2 link,
+2 FIFO)`, and `1 file(s) failed; not carried: …` where both happened —
+with `, 4 not carried` beside its counts; `--json` gives it as the
+`outcome` and `detail`, and the counts (`not_carried`). With HOST, such a
+job says `FAILED: not carried: 4 (…)`; its record's `ok` stays true, as a
+job's whose files failed does — it ran to its end — and `not_carried`
+says why it did not succeed. A `--detach` run's outcome is asked of its daemon.
 Under a saved job that has a note, the note, on a line of its own after
 `note:`; a line break, a tab, or any other character that would move the
 line or the text around it is shown as `\n`, `\t` or `\u{…}`. `--json`
@@ -1050,7 +1058,9 @@ the move again: it sends what has not landed and removes the source only
 once everything has. A directory the run could not read is asked for as
 itself: nothing in it is sent, and it fails again — run the transfer again
 to read it. A run that reached its end and failed no files is said so,
-and nothing is done. A run that did not reach its end — cancelled, its
+and nothing is done — exit status 0; where its source held what it did
+not carry, that is said too, and that a retry cannot carry it. A run
+that did not reach its end — cancelled, its
 command stopped, its connection or its daemon lost — is run again, with
 its options, and that is said first; its compare sends what did not
 land. For a `mirror` that is a copy: it deletes nothing, says that the
@@ -1129,8 +1139,9 @@ was not removed. `rm` exits 0 only when every path is gone. `find`: `0`;
 `1` something could not be read or removed; `141` the reader of its output
 went away.
 
-`jobs watch`: `0` the transfer ended with every file landed; `1` it failed,
-or files did not land; `2` the daemon does not have that transfer; `3` the
+`jobs watch`: `0` the transfer ended with every file landed and its source
+held nothing it did not carry; `1` it failed, files did not land, or its
+source held what it did not carry; `2` the daemon does not have that transfer; `3` the
 time given by `--timeout-secs` ran out, or the daemon stopped answering
 while the transfer was still active.
 

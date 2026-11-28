@@ -152,6 +152,12 @@ impl JobLog {
         self.log.noted_files_failed()
     }
 
+    /// TREE_FIDELITY D9 (slice 4): what the job's source did not carry, by
+    /// the noted summary.
+    pub(crate) fn noted_not_carried(&self) -> blit_core::not_carried::NotCarriedCounts {
+        self.log.noted_not_carried()
+    }
+
     /// The job's own failure message, kept over the dispatcher's detail.
     pub(crate) fn note_error(&self, message: String) {
         self.log.note_error(message);
@@ -203,15 +209,17 @@ impl JobEnd {
     }
 }
 
-/// How a job ended, for its log: how its dispatcher saw it end, and how
-/// many files failed on their own.
-pub(crate) fn job_outcome(end: &JobEnd, files_failed: u64) -> (Outcome, Option<String>) {
+/// How a job ended, for its log: how its dispatcher saw it end, and — for
+/// one that ran to its end — by the one rule every record of a run is told
+/// by ([`Outcome::of_an_ended_run`]): how many files failed on their own,
+/// and what its source did not carry (TREE_FIDELITY D9).
+pub(crate) fn job_outcome(
+    end: &JobEnd,
+    files_failed: u64,
+    not_carried: &blit_core::not_carried::NotCarriedCounts,
+) -> (Outcome, Option<String>) {
     match end {
-        JobEnd::Done if files_failed > 0 => (
-            Outcome::Failed,
-            Some(format!("{files_failed} file(s) failed")),
-        ),
-        JobEnd::Done => (Outcome::Ok, None),
+        JobEnd::Done => Outcome::of_an_ended_run(files_failed, not_carried),
         // cancel-has-no-kind: its kind says it; no words are added.
         JobEnd::Cancelled => (Outcome::Cancelled, None),
         JobEnd::ClientHungUp => (
@@ -475,18 +483,41 @@ mod tests {
     #[test]
     fn a_cancel_is_told_by_its_kind() {
         assert_eq!(
-            job_outcome(&JobEnd::Cancelled, 0),
+            job_outcome(&JobEnd::Cancelled, 0, &Default::default()),
             (Outcome::Cancelled, None)
         );
         let words = JobEnd::Cancelled.message().unwrap();
         assert!(!words.contains("CancelJob"), "{words}");
         assert_eq!(
-            job_outcome(&JobEnd::Failed(CLIENT_HUNG_UP.into()), 0).0,
+            job_outcome(
+                &JobEnd::Failed(CLIENT_HUNG_UP.into()),
+                0,
+                &Default::default()
+            )
+            .0,
             Outcome::Failed,
             "a failure whose words are a hang-up's is a failure"
         );
-        assert_eq!(job_outcome(&JobEnd::ClientHungUp, 0).0, Outcome::Cancelled);
-        assert_eq!(job_outcome(&JobEnd::Done, 2).0, Outcome::Failed);
+        assert_eq!(
+            job_outcome(&JobEnd::ClientHungUp, 0, &Default::default()).0,
+            Outcome::Cancelled
+        );
+        assert_eq!(
+            job_outcome(&JobEnd::Done, 2, &Default::default()).0,
+            Outcome::Failed
+        );
+        // TREE_FIDELITY D9 (slice 4): a job that ran to its end and left what
+        // its source did not carry ended as one whose file failed did.
+        let mut fifo = blit_core::not_carried::NotCarriedCounts::default();
+        fifo.add(blit_core::not_carried::NotCarriedKind::Fifo);
+        assert_eq!(
+            job_outcome(&JobEnd::Done, 0, &fifo),
+            (Outcome::Failed, Some("not carried: 1 (1 FIFO)".to_string()))
+        );
+        assert_eq!(
+            job_outcome(&JobEnd::Done, 0, &Default::default()),
+            (Outcome::Ok, None)
+        );
 
         let table = crate::active_jobs::ActiveJobs::new();
         let guard = table.register(

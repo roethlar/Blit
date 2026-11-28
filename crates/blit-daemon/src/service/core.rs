@@ -420,6 +420,9 @@ pub(crate) fn build_transfer_finished_event(
                 duration_ms: guard.elapsed_ms(),
                 tcp_fallback_used: progress.tcp_fallback_used,
                 files_failed: progress.files_failed,
+                // TREE_FIDELITY D9 (slice 4): and what its source did not
+                // carry, which a watcher reads as it reads the failures.
+                not_carried: progress.not_carried.to_wire(),
             })),
         }
     } else {
@@ -640,6 +643,12 @@ impl Blit for BlitService {
             let (outcome, detail) = crate::job_logs::job_outcome(
                 &end,
                 summary.as_ref().map_or(0, |summary| summary.files_failed),
+                &summary
+                    .as_ref()
+                    .map(|summary| {
+                        blit_core::not_carried::NotCarriedCounts::from_wire(&summary.not_carried)
+                    })
+                    .unwrap_or_default(),
             );
             job_log.close(outcome, detail, summary).await;
         });
@@ -970,8 +979,11 @@ impl Blit for BlitService {
             metrics_for_log.log_completion("delegated_pull", started.elapsed(), ok);
             // jl-1b: close the log last (see `transfer`); the summary and
             // the real failure message were noted from inside the handler.
-            let (outcome, detail) =
-                crate::job_logs::job_outcome(&end, job_log.noted_files_failed());
+            let (outcome, detail) = crate::job_logs::job_outcome(
+                &end,
+                job_log.noted_files_failed(),
+                &job_log.noted_not_carried(),
+            );
             job_log.close(outcome, detail, None).await;
         });
 
@@ -2540,6 +2552,15 @@ mod tests {
         guard.progress().finish(3, 2048, true);
         // jl-1c: a job that ran to its end with files failed says so.
         guard.progress().note_files_failed(2);
+        // TREE_FIDELITY D9 (slice 4, mend 1): and what its source did not
+        // carry, which a watcher reads as it reads the failures.
+        let fifo = blit_core::generated::NotCarriedCount {
+            kind: blit_core::generated::NotCarriedKind::Fifo as i32,
+            count: 3,
+        };
+        guard
+            .progress()
+            .note_not_carried(std::slice::from_ref(&fifo));
 
         let ev = build_transfer_finished_event(&guard, true, None);
         match ev.payload.unwrap() {
@@ -2548,6 +2569,7 @@ mod tests {
                 assert_eq!(c.bytes, 2048);
                 assert_eq!(c.files, 3);
                 assert_eq!(c.files_failed, 2);
+                assert_eq!(c.not_carried, vec![fifo]);
                 // duration_ms is `unix_ms_now() - start_unix_ms`
                 // — small (test runs fast) but not negative.
                 let _ = c.duration_ms;

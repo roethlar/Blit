@@ -505,10 +505,13 @@ impl CommandRun {
                 (Outcome::Cancelled, None)
             }
             (None, Err(error)) => (Outcome::Failed, Some(format!("{error:#}"))),
-            (None, Ok(_)) => match self.inner.log.noted_files_failed() {
-                0 => (Outcome::Ok, None),
-                failed => (Outcome::Failed, Some(format!("{failed} file(s) failed"))),
-            },
+            // TREE_FIDELITY D9 (slice 4): told as its exit status tells it —
+            // a run that left what its source held and it did not carry is
+            // not `ok`, as one whose file failed is not.
+            (None, Ok(_)) => Outcome::of_an_ended_run(
+                self.inner.log.noted_files_failed(),
+                &self.inner.log.noted_not_carried(),
+            ),
         };
         let closing = self
             .inner

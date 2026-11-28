@@ -1523,7 +1523,9 @@ message TransferRecord {
   bool tcp_fallback_used = 12;
   // Contract 7 (JOB_LOGS jl-1c): files that failed on their own while
   // the job went on. `ok` stays true for such a job — it ran to its
-  // end — so a reader checks this too; `GetJobLog` names the files.
+  // end — so a reader checks this too, and `not_carried` (21: a job whose
+  // source held what it did not carry did not succeed either);
+  // `GetJobLog` names the files.
   uint64 files_failed = 13;
   // Contract 7 (JOB_LOGS jl-2): the run the job belonged to, the ID every
   // machine involved logged it under; empty when its initiator made none.
@@ -1710,6 +1712,10 @@ message TransferComplete {
   bool tcp_fallback_used = 5;
   // Contract 7 (JOB_LOGS jl-1c): as `TransferRecord.files_failed`.
   uint64 files_failed = 6;
+  // Contract 40 (TREE_FIDELITY D9): as `TransferRecord.not_carried` — a job
+  // that ran to its end and left what its source did not carry did not
+  // succeed, as one whose files failed did not.
+  repeated NotCarriedCount not_carried = 7;
 }
 
 // Fired when a transfer drains in a failure state

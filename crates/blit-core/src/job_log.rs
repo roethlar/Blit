@@ -505,9 +505,10 @@ pub enum PhaseState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Outcome {
-    /// Everything landed.
+    /// Everything landed, and the source held nothing that was not carried.
     Ok,
-    /// The run finished with failures, or stopped on an error.
+    /// The run finished with failures — a file that did not land, or what
+    /// its source held and it did not carry — or stopped on an error.
     Failed,
     /// Cancelled on request.
     Cancelled,
@@ -527,6 +528,26 @@ impl Outcome {
             Outcome::Cancelled => "cancelled",
             Outcome::Interrupted => "interrupted",
             Outcome::Detached => "detached",
+        }
+    }
+
+    /// How a run that reached its end ended, by its account — the one rule
+    /// every record of a run is told by, as its exit status is (TREE_FIDELITY
+    /// D9): [`Outcome::Ok`] only when every file landed and its source held
+    /// nothing it did not carry; else [`Outcome::Failed`], with what happened
+    /// as its detail — the files that failed, what was not carried, both
+    /// where both happened.
+    pub fn of_an_ended_run(
+        files_failed: u64,
+        not_carried: &crate::not_carried::NotCarriedCounts,
+    ) -> (Outcome, Option<String>) {
+        let failed = (files_failed > 0).then(|| format!("{files_failed} file(s) failed"));
+        let left =
+            (!not_carried.is_empty()).then(|| format!("not carried: {}", not_carried.said()));
+        match (failed, left) {
+            (None, None) => (Outcome::Ok, None),
+            (Some(failed), Some(left)) => (Outcome::Failed, Some(format!("{failed}; {left}"))),
+            (failed, left) => (Outcome::Failed, failed.or(left)),
         }
     }
 }
@@ -2319,6 +2340,37 @@ mod tests {
     }
 
     use super::*;
+
+    /// TREE_FIDELITY D9 (slice 4, mend 1): the one rule a run that reached
+    /// its end is told by, as its exit status is: `ok` only when nothing
+    /// failed and nothing was left not carried; else `failed`, with what
+    /// happened — both, where both did.
+    #[test]
+    fn a_run_is_ok_only_when_everything_landed_and_was_carried() {
+        let none = crate::not_carried::NotCarriedCounts::default();
+        let mut left = crate::not_carried::NotCarriedCounts::default();
+        left.add(crate::not_carried::NotCarriedKind::Link);
+        left.add(crate::not_carried::NotCarriedKind::Fifo);
+        assert_eq!(Outcome::of_an_ended_run(0, &none), (Outcome::Ok, None));
+        assert_eq!(
+            Outcome::of_an_ended_run(2, &none),
+            (Outcome::Failed, Some("2 file(s) failed".to_string()))
+        );
+        assert_eq!(
+            Outcome::of_an_ended_run(0, &left),
+            (
+                Outcome::Failed,
+                Some("not carried: 2 (1 link, 1 FIFO)".to_string())
+            )
+        );
+        assert_eq!(
+            Outcome::of_an_ended_run(1, &left),
+            (
+                Outcome::Failed,
+                Some("1 file(s) failed; not carried: 2 (1 link, 1 FIFO)".to_string())
+            )
+        );
+    }
     use filetime::FileTime;
     use tempfile::TempDir;
 

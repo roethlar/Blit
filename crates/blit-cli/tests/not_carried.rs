@@ -105,17 +105,20 @@ fn what_is_not_carried_is_counted_by_kind_said_and_exits_2_on_every_route() {
             );
         }
         // `blit jobs` says them, of this machine's run and of the daemon's.
+        // (mend 1: as a run that did not succeed — what was not carried
+        // its detail, its count beside the failed files'.)
         let listed = rig.blit(&["jobs", "list"]);
         let listed = String::from_utf8_lossy(&listed.stdout).to_string();
         assert!(
-            listed.contains("0 failed, not carried: 4 (1 link, 2 FIFO, 1 socket))"),
+            listed.contains("failed: not carried: 4 (1 link, 2 FIFO, 1 socket) (")
+                && listed.contains("0 failed, 4 not carried)"),
             "{route:?}: {listed}"
         );
         if let Some(host) = rig.destination_daemon() {
             let listed = rig.blit(&["jobs", "list", &host]);
             let listed = String::from_utf8_lossy(&listed.stdout).to_string();
             assert!(
-                listed.contains("ok; not carried: 4 (1 link, 2 FIFO, 1 socket)"),
+                listed.contains("FAILED: not carried: 4 (1 link, 2 FIFO, 1 socket)"),
                 "{route:?}: {listed}"
             );
         }
@@ -230,6 +233,159 @@ fn a_source_of_only_what_is_not_carried_is_not_empty() {
         assert!(!said.contains("Source is empty"), "{what}");
         assert!(said.contains("Not carried: 1 (1 FIFO)"), "{what}");
     }
+}
+
+/// D9 (slice 4, mend 1): a run that left what its source held and it did not
+/// carry is recorded as its exit status tells it — as a run whose file
+/// failed is, what was not carried its detail, both said where both
+/// happened — by this machine (`blit jobs list`, its `--json`), by the
+/// destination daemon (`blit jobs list HOST`, the job's log), and of a dry
+/// run; and its retry says what was left and that no retry carries it,
+/// with the status of a retry with nothing to retry (0) — on every route.
+#[test]
+fn a_run_that_did_not_carry_everything_is_recorded_as_it_exits_on_every_route() {
+    for route in ROUTES {
+        let rig = Rig::new(route);
+        let (src, dst, src_arg, dst_arg) = rig.case("left");
+        fs::write(src.join("a.txt"), b"a").unwrap();
+        fifo(&src.join("p"));
+        let output = rig.run("copy", &[], &src_arg, &dst_arg);
+        let what = rig.said(&output);
+        assert_eq!(output.status.code(), Some(EXIT_PARTIAL_FAILURE), "{what}");
+        let record = rig.local_records().remove(0);
+        assert_eq!(record["outcome"], "failed", "{route:?}: {record}");
+        assert_eq!(
+            record["detail"], "not carried: 1 (1 FIFO)",
+            "{route:?}: {record}"
+        );
+        let run_id = record["run_id"].as_str().unwrap().to_string();
+        let listed = rig.blit(&["jobs", "list"]);
+        let listed = String::from_utf8_lossy(&listed.stdout).to_string();
+        let row = listed
+            .lines()
+            .find(|line| line.trim_start().starts_with(&run_id))
+            .unwrap_or_else(|| panic!("{route:?}: no row for {run_id}:\n{listed}"));
+        assert!(
+            row.contains("  failed: not carried: 1 (1 FIFO) (1 copied")
+                && row.ends_with(", 0 failed, 1 not carried)"),
+            "{route:?}: {row}"
+        );
+        if let Some(host) = rig.destination_daemon() {
+            let listed = rig.blit(&["jobs", "list", &host]);
+            let listed = String::from_utf8_lossy(&listed.stdout).to_string();
+            assert!(
+                listed.contains("FAILED: not carried: 1 (1 FIFO)"),
+                "{route:?}: {listed}"
+            );
+            assert!(!listed.contains(" ok"), "{route:?}: {listed}");
+        }
+        let logged = rig.destination_log(&run_id);
+        assert!(
+            logged.contains("end      failed: not carried: 1 (1 FIFO)"),
+            "{route:?}: {logged}"
+        );
+
+        // Its retry: nothing failed to send again, and it says what was
+        // left, and that no retry carries it.
+        let retried = rig.blit(&["jobs", "retry", &run_id]);
+        let what = rig.said(&retried);
+        assert_eq!(retried.status.code(), Some(0), "{what}");
+        assert!(
+            String::from_utf8_lossy(&retried.stdout).contains(&format!(
+                "Job {run_id} failed no files; not carried: 1 (1 FIFO) — a retry cannot carry \
+                 them; nothing to retry."
+            )),
+            "{what}"
+        );
+
+        // A file that failed, and what was not carried: both said.
+        fs::remove_file(dst.join("a.txt")).unwrap();
+        fs::create_dir_all(dst.join("a.txt")).unwrap();
+        let output = rig.run("copy", &[], &src_arg, &dst_arg);
+        let what = rig.said(&output);
+        assert_eq!(output.status.code(), Some(EXIT_PARTIAL_FAILURE), "{what}");
+        let record = rig.local_records().remove(0);
+        assert_eq!(record["outcome"], "failed", "{route:?}: {record}");
+        assert_eq!(
+            record["detail"], "1 file(s) failed; not carried: 1 (1 FIFO)",
+            "{route:?}: {record}"
+        );
+        if let Some(host) = rig.destination_daemon() {
+            let listed = rig.blit(&["jobs", "list", &host]);
+            let listed = String::from_utf8_lossy(&listed.stdout).to_string();
+            assert!(
+                listed.contains("FAILED: 1 file(s) did not land; not carried: 1 (1 FIFO)"),
+                "{route:?}: {listed}"
+            );
+        }
+
+        // A dry run's record follows its exit status (a dry run is a local
+        // copy's alone).
+        if route == rig::Route::Local {
+            let (src, _, src_arg, dst_arg) = rig.case("dry");
+            fifo(&src.join("p"));
+            let output = rig.run("copy", &["--dry-run"], &src_arg, &dst_arg);
+            let what = rig.said(&output);
+            assert_eq!(output.status.code(), Some(EXIT_PARTIAL_FAILURE), "{what}");
+            let record = rig.local_records().remove(0);
+            assert_eq!(record["outcome"], "failed", "{route:?}: {record}");
+        }
+
+        // And one that carried everything is ok, by every account.
+        let (src, _, src_arg, dst_arg) = rig.case("whole");
+        fs::write(src.join("a.txt"), b"a").unwrap();
+        let output = rig.run("copy", &[], &src_arg, &dst_arg);
+        let what = rig.said(&output);
+        assert_eq!(output.status.code(), Some(0), "{what}");
+        let record = rig.local_records().remove(0);
+        assert_eq!(record["outcome"], "ok", "{route:?}: {record}");
+    }
+}
+
+/// D9 (slice 4, mend 1): a detached daemon-to-daemon job that left what its
+/// source did not carry is watched to an end that did not succeed (exit 1,
+/// as a job whose file failed), and this machine's record of the run,
+/// settled from what its daemon says, tells it as its exit status would.
+#[test]
+fn a_detached_job_that_did_not_carry_everything_did_not_succeed() {
+    let rig = Rig::new(rig::Route::DaemonToDaemon);
+    let (src, _, src_arg, dst_arg) = rig.case("detached");
+    fs::write(src.join("a.txt"), b"a").unwrap();
+    fifo(&src.join("p"));
+    let output = rig.blit(&["copy", "--detach", "--json", &src_arg, &dst_arg]);
+    let what = rig.said(&output);
+    assert!(output.status.success(), "{what}");
+    let detached = rig.json(&output);
+    let transfer_id = detached["transfer_id"].as_str().unwrap().to_string();
+    let host = rig.destination_daemon().unwrap();
+    let watched = rig.blit(&["jobs", "watch", &host, &transfer_id, "--timeout-secs", "30"]);
+    let what = rig.said(&watched);
+    assert_eq!(watched.status.code(), Some(1), "{what}");
+    assert!(
+        String::from_utf8_lossy(&watched.stderr).contains("FAILED: not carried: 1 (1 FIFO)"),
+        "{what}"
+    );
+    let watched = rig.blit(&[
+        "jobs",
+        "watch",
+        &host,
+        &transfer_id,
+        "--timeout-secs",
+        "30",
+        "--json",
+    ]);
+    assert_eq!(watched.status.code(), Some(1), "{}", rig.said(&watched));
+    let started = std::time::Instant::now();
+    let record = loop {
+        let record = rig.local_records().remove(0);
+        if record["outcome"] != "detached" || started.elapsed() > std::time::Duration::from_secs(60)
+        {
+            break record;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    assert_eq!(record["outcome"], "failed", "{record}");
+    assert_eq!(record["detail"], "not carried: 1 (1 FIFO)", "{record}");
 }
 
 /// D9: a dry run says what a run would — the same counts, the same exit —
