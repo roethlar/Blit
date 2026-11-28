@@ -159,10 +159,10 @@ on.
   directory of the user the daemon runs as, as `blit(1)` FILES names it.
   It holds `jobs/logs/` (a log for each part the daemon played in each
   transfer; `[jobs] keep` of them), `perf_local.jsonl` (the daemon's
-  performance history) and `machine-id`.
-- `recents.jsonl`, in the configuration directory of the user the daemon
-  runs as, even when `$STATE_DIRECTORY` is set — the recent transfers that
-  `blit jobs list HOST` shows, kept across restarts.
+  performance history), `recents.jsonl` (the recent transfers that `blit
+  jobs list HOST` shows, kept across restarts) and `machine-id`. A
+  `recents.jsonl` an earlier blit kept in the configuration directory is
+  not read.
 
 ## ENVIRONMENT
 - `STATE_DIRECTORY` — where the daemon keeps its state; see FILES.

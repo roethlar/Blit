@@ -154,9 +154,11 @@ pub fn load_settings(dir: &Path) -> Result<Settings> {
     })
 }
 
-/// Where a daemon keeps its own state (performance history, job logs):
-/// systemd's `$STATE_DIRECTORY` when the unit sets `StateDirectory=` (the
-/// explicitly writable service data directory under
+/// Where a daemon keeps everything it keeps — its performance history and
+/// dial seeds, its job logs and machine ID, and its recent transfers
+/// (tests-write-real-config: those went to [`config_dir`] whatever this
+/// was): systemd's `$STATE_DIRECTORY` when the unit sets `StateDirectory=`
+/// (the explicitly writable service data directory under
 /// `ProtectSystem=strict`), else [`config_dir`] (foreground and dev runs,
 /// where it is writable).
 pub fn daemon_state_dir() -> Result<PathBuf> {
@@ -178,6 +180,18 @@ pub fn daemon_state_dir() -> Result<PathBuf> {
 pub fn config_dir() -> Result<PathBuf> {
     if let Some(path) = CONFIG_DIR_OVERRIDE.read().clone() {
         return Ok(path);
+    }
+
+    // tests-write-real-config: this crate's own tests have no per-user
+    // folder unless one names it ([`set_config_dir`]). A local run made with
+    // the default options records its performance there, and the tests'
+    // runs went into the developer's own history — on Windows, the first
+    // look would also have moved their roaming folder. Nothing is recorded
+    // instead: recording never fails a transfer.
+    if cfg!(test) {
+        return Err(eyre!(
+            "no per-user folder in blit-core's own tests unless one is set"
+        ));
     }
 
     if let Some(dir) = platform_config_dir() {
@@ -213,6 +227,22 @@ mod tests {
         std::fs::write(dir.path().join("config.toml"), "[jobs]\nkeep = \"many\"\n").unwrap();
         let error = load_settings(dir.path()).unwrap_err().to_string();
         assert!(error.contains("config.toml"), "{error}");
+    }
+
+    /// tests-write-real-config: a test of this crate that names no folder
+    /// has none — what it would record is not recorded, never put in the
+    /// developer's own folder. (No test of this crate sets one; a test that
+    /// does must hold it only while it runs.)
+    #[test]
+    fn a_test_has_no_per_user_folder_unless_it_names_one() {
+        assert_eq!(
+            config_dir_override(),
+            None,
+            "no test of this crate sets one"
+        );
+        assert!(config_dir().is_err(), "{:?}", config_dir());
+        let store = crate::perf_history::HistoryStore::user();
+        assert!(store.is_err(), "{store:?}");
     }
 
     #[test]

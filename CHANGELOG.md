@@ -672,6 +672,10 @@ holding one entry.
 
 ### Fixes
 
+- A daemon given a state directory kept its list of recent transfers in
+  the configuration folder of the user it ran as all the same. It keeps it
+  in the state directory with the rest; a list at the old place is not
+  read, so `blit jobs list HOST` starts afresh after the upgrade.
 - `blit df` gave no reason when a daemon could not be reached.
 - A daemon started on an address already in use said it was listening and
   then failed. It now says so only once it is, and otherwise prints one

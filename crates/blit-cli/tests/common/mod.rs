@@ -342,6 +342,10 @@ pub struct DaemonOptions {
     /// returns its error) — one file the daemon receives can then fail to
     /// be written. Unix only.
     pub file_size_limit: Option<u64>,
+    /// Extra environment for the daemon's process (tests-write-real-config:
+    /// a per-user folder of the test's own, to see that the daemon keeps
+    /// nothing there).
+    pub envs: Vec<(String, PathBuf)>,
 }
 
 /// One spawned daemon: its port, its module directory, and the child
@@ -479,6 +483,7 @@ pub fn spawn_daemon(
         module_dir,
         &opts.extra_args,
         opts.file_size_limit,
+        &opts.envs,
         config_text,
     )
 }
@@ -495,17 +500,27 @@ pub fn spawn_daemon_with_config(
     extra_args: &[String],
     config_text: impl Fn(u16) -> String,
 ) -> SpawnedDaemon {
-    spawn_daemon_with_config_limited(workspace, name, module_dir, extra_args, None, config_text)
+    spawn_daemon_with_config_limited(
+        workspace,
+        name,
+        module_dir,
+        extra_args,
+        None,
+        &[],
+        config_text,
+    )
 }
 
 /// [`spawn_daemon_with_config`], with no file the daemon writes allowed to
-/// grow past `file_size_limit` bytes ([`DaemonOptions::file_size_limit`]).
+/// grow past `file_size_limit` bytes ([`DaemonOptions::file_size_limit`])
+/// and `envs` added to its environment ([`DaemonOptions::envs`]).
 pub fn spawn_daemon_with_config_limited(
     workspace: &Path,
     name: &str,
     module_dir: &Path,
     extra_args: &[String],
     file_size_limit: Option<u64>,
+    envs: &[(String, PathBuf)],
     config_text: impl Fn(u16) -> String,
 ) -> SpawnedDaemon {
     ensure_daemon_built();
@@ -539,9 +554,11 @@ pub fn spawn_daemon_with_config_limited(
         for arg in extra_args {
             cmd.arg(arg);
         }
-        // The daemon's own state (job logs, perf history) stays in this
-        // test's workspace, never the developer's config folder.
-        cmd.env("STATE_DIRECTORY", workspace.join(format!("{name}-state")));
+        // Everything the daemon keeps (job logs, performance history,
+        // recent transfers) stays in this test's workspace, never the
+        // developer's config folder (tests-write-real-config).
+        cmd.env("STATE_DIRECTORY", state_directory(workspace, name));
+        cmd.envs(envs.iter().map(|(key, value)| (key, value)));
         if let Some(limit) = file_size_limit {
             limit_file_size(&mut cmd, limit);
         }
@@ -595,6 +612,12 @@ pub fn spawn_daemon_with_config_limited(
     }
 
     unreachable!("daemon startup loop always returns or panics")
+}
+
+/// Where the daemon `name` spawned under `workspace` keeps its state
+/// (`$STATE_DIRECTORY`).
+pub fn state_directory(workspace: &Path, name: &str) -> PathBuf {
+    workspace.join(format!("{name}-state"))
 }
 
 /// No file `cmd`'s process writes may grow past `limit` bytes: a write
@@ -705,6 +728,16 @@ impl TestContext {
     /// test config in the workspace could express a read-only module.
     pub fn new_read_only() -> Self {
         Self::builder().read_only(true).build()
+    }
+
+    /// `blit` with this context's own per-user folder (`config_dir`):
+    /// what it keeps — job logs, performance history — stays in this
+    /// test's workspace, never the developer's folder
+    /// (tests-write-real-config).
+    pub fn cli(&self) -> Command {
+        let mut cmd = Command::new(&self.cli_bin);
+        cmd.arg("--config-dir").arg(&self.config_dir);
+        cmd
     }
 
     /// Spawn an additional daemon in this context's workspace with its

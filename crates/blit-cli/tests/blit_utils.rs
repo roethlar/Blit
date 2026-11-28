@@ -1,6 +1,5 @@
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::time::Duration;
 
 mod common;
@@ -63,7 +62,7 @@ fn test_utils_scan() {
 
     // Run with a very short wait so the test completes quickly.
     // Test daemon has no_mdns: true, so we expect no results — just a clean exit.
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("scan").arg("--wait").arg("1");
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -89,7 +88,7 @@ fn test_utils_list_modules() {
     let ctx = TestContext::new();
 
     let remote = format!("127.0.0.1:{}", ctx.daemon_port);
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("list-modules").arg(&remote);
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -112,7 +111,7 @@ fn test_utils_list_modules_json() {
     let ctx = TestContext::new();
 
     let remote = format!("127.0.0.1:{}", ctx.daemon_port);
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("list-modules").arg(&remote).arg("--json");
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -139,7 +138,7 @@ fn test_utils_ls_remote() {
     fs::create_dir(ctx.module_dir.join("subdir")).expect("create subdir");
 
     let remote = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("ls").arg(&remote);
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -163,7 +162,7 @@ fn test_utils_ls_local() {
     let tmp = tempfile::tempdir().expect("tempdir");
     fs::write(tmp.path().join("local.txt"), "data").expect("write");
 
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("ls").arg(tmp.path());
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -188,7 +187,7 @@ fn test_utils_ls_json() {
     fs::write(ctx.module_dir.join("j.txt"), "json").expect("write");
 
     let remote = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("ls").arg(&remote).arg("--json");
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -220,7 +219,7 @@ fn test_utils_du() {
     fs::write(ctx.module_dir.join("sub/inner.bin"), vec![0u8; 512]).expect("write");
 
     let remote = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("du").arg(&remote);
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -247,7 +246,7 @@ fn test_utils_du_json() {
     fs::write(ctx.module_dir.join("f.txt"), "hello").expect("write");
 
     let remote = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("du").arg(&remote).arg("--json");
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -272,7 +271,7 @@ fn test_utils_df() {
     let ctx = TestContext::new();
 
     let remote = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("df").arg(&remote);
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -303,7 +302,7 @@ fn test_utils_df_json() {
     let ctx = TestContext::new();
 
     let remote = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("df").arg(&remote).arg("--json");
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -335,7 +334,7 @@ fn test_utils_rm_file() {
     fs::write(&file, "bye").expect("write");
 
     let remote = format!("127.0.0.1:{}:/test/doomed.txt", ctx.daemon_port);
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("rm").arg("--yes").arg(&remote);
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -364,7 +363,7 @@ fn test_utils_rm_directory() {
     fs::write(ctx.module_dir.join("rmdir/child/f.txt"), "x").expect("write");
 
     let remote = format!("127.0.0.1:{}:/test/rmdir", ctx.daemon_port);
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("rm").arg("-r").arg("--yes").arg(&remote);
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -382,7 +381,7 @@ fn test_utils_rm_refuses_module_root() {
 
     // Attempt to delete the module root — should be refused
     let remote = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("rm").arg("--yes").arg(&remote);
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -404,7 +403,7 @@ fn test_utils_completions() {
     fs::write(ctx.module_dir.join("baz.txt"), "b").expect("write");
 
     let remote = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("completions")
         .arg("remote")
         .arg(&remote)
@@ -438,7 +437,7 @@ fn test_utils_completions_dirs_only() {
     fs::create_dir(ctx.module_dir.join("dirname")).expect("mkdir");
 
     let remote = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("completions")
         .arg("remote")
         .arg(&remote)
@@ -466,7 +465,7 @@ fn test_utils_completions_shell_bash_emits_script() {
     // defines `_blit` and references known subcommands.
     let ctx = TestContext::new();
 
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("completions").arg("shell").arg("bash");
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -492,7 +491,7 @@ fn test_utils_completions_shell_bash_emits_script() {
 fn test_utils_profile() {
     let ctx = TestContext::new();
 
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("profile");
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));
@@ -518,7 +517,7 @@ fn test_utils_profile() {
 fn test_utils_profile_json() {
     let ctx = TestContext::new();
 
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("profile").arg("--json");
 
     let output = run_with_timeout(cmd, Duration::from_secs(10));

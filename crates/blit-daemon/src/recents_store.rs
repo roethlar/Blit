@@ -24,14 +24,18 @@ use crate::active_jobs::TransferRecord;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Filename of the recents store, inside [`blit_core::config::config_dir`]
-/// next to `perf_local.jsonl`.
+/// Filename of the recents store, inside the daemon's state directory
+/// ([`blit_core::config::daemon_state_dir`]) next to `perf_local.jsonl`.
 const RECENTS_FILE: &str = "recents.jsonl";
 
-/// Absolute path to the recents store — `config_dir()/recents.jsonl`.
-/// Same directory as the planner's `perf_local.jsonl`, separate file.
+/// Absolute path to the recents store — `daemon_state_dir()/recents.jsonl`.
+/// Same directory as the daemon's `perf_local.jsonl` and job logs, separate
+/// file. tests-write-real-config (H16): it was the user's configuration
+/// folder whatever state directory the daemon had — a daemon given one kept
+/// everything there but this, and every test daemon wrote its transfers
+/// into the developer's own folder.
 pub fn recents_path() -> eyre::Result<PathBuf> {
-    Ok(blit_core::config::config_dir()?.join(RECENTS_FILE))
+    Ok(blit_core::config::daemon_state_dir()?.join(RECENTS_FILE))
 }
 
 /// Load up to `limit` most-recent records from `path`, oldest first.

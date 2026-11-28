@@ -5,15 +5,13 @@
 //! load-bearing ones.
 
 use std::fs;
-use std::process::Command;
 use std::time::Duration;
 
 mod common;
-use common::{cli_bin, run_with_timeout};
+use common::{cli_command, run_with_timeout};
 
 fn run_dump(args: &[&str]) -> std::process::Output {
-    let bin = cli_bin();
-    let mut cmd = Command::new(&bin);
+    let mut cmd = cli_command();
     cmd.arg("diagnostics").arg("dump");
     cmd.args(args);
     run_with_timeout(cmd, Duration::from_secs(10))

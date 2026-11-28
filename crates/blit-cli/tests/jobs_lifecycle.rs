@@ -33,7 +33,7 @@ fn jobs_list_on_idle_daemon_exits_zero_with_empty_active() {
     let ctx = TestContext::new();
     let remote = format!("127.0.0.1:{}", ctx.daemon_port);
 
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("jobs").arg("list").arg(&remote).arg("--json");
     let output = run_with_timeout(cmd, Duration::from_secs(30));
 
@@ -65,7 +65,7 @@ fn jobs_cancel_unknown_id_exits_one() {
     let ctx = TestContext::new();
     let remote = format!("127.0.0.1:{}", ctx.daemon_port);
 
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("jobs")
         .arg("cancel")
         .arg(&remote)
@@ -86,7 +86,7 @@ fn jobs_watch_unknown_id_exits_two() {
     let ctx = TestContext::new();
     let remote = format!("127.0.0.1:{}", ctx.daemon_port);
 
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("jobs")
         .arg("watch")
         .arg(&remote)
@@ -102,6 +102,69 @@ fn jobs_watch_unknown_id_exits_two() {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// tests-write-real-config (H16): a daemon given a state directory keeps
+/// its recent transfers there, with its job logs and performance history,
+/// and nothing in the per-user folder of the user it runs as. They went to
+/// that folder whatever the state directory was: every daemon the test
+/// suites start wrote its transfers into the developer's own.
+#[test]
+fn a_daemon_keeps_its_recent_transfers_in_its_state_directory() {
+    let work = tempfile::tempdir().expect("tempdir");
+    let workspace = work.path();
+    // The daemon's per-user folder, where this test can look: Linux finds
+    // it from XDG_CONFIG_HOME, macOS from the home folder. Windows asks the
+    // system, so there only the state directory is looked at.
+    let (home, xdg) = (workspace.join("home"), workspace.join("xdg-config"));
+    let opts = DaemonOptions {
+        envs: vec![
+            ("HOME".into(), home.clone()),
+            ("XDG_CONFIG_HOME".into(), xdg.clone()),
+        ],
+        ..Default::default()
+    };
+    let daemon = common::spawn_daemon(workspace, "blitd", &workspace.join("module"), &opts);
+    let src = workspace.join("src");
+    fs::create_dir_all(&src).expect("src");
+    fs::write(src.join("a.txt"), b"one").expect("write");
+
+    let mut push = Command::new(common::cli_bin());
+    push.arg("--config-dir")
+        .arg(workspace.join("cli-config"))
+        .arg("copy")
+        .arg(format!("{}/", src.display()))
+        .arg(format!("127.0.0.1:{}:/test/", daemon.port));
+    let output = run_with_timeout(push, Duration::from_secs(60));
+    assert!(
+        output.status.success(),
+        "push: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    // The record is written a moment after the transfer ends.
+    let recents = common::state_directory(workspace, "blitd").join("recents.jsonl");
+    let pushes = || -> usize {
+        fs::read_to_string(&recents)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .filter(|record| record["kind"] == "push")
+            .count()
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while pushes() == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(pushes(), 1, "{} holds the push", recents.display());
+    drop(daemon);
+
+    let kept: Vec<PathBuf> = [&home, &xdg]
+        .into_iter()
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
+        .collect();
+    assert!(kept.is_empty(), "the per-user folder holds {kept:?}");
 }
 
 // ---------------------------------------------------------------

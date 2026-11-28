@@ -222,7 +222,7 @@ fn test_admin_complete_path() {
     fs::create_dir(ctx.module_dir.join("alpha_dir")).expect("create alpha_dir");
 
     let remote_path = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
-    let mut cmd = Command::new(&ctx.cli_bin);
+    let mut cmd = ctx.cli();
     cmd.arg("completions")
         .arg("remote")
         .arg(&remote_path)
