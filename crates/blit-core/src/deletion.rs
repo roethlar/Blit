@@ -1867,7 +1867,13 @@ fn remove_operand(
             return Ok(());
         }
     }
-    let metadata = match std::fs::symlink_metadata(target) {
+    // ci-win-trailing-separator: what stands there is looked at as the entry
+    // itself, by the path without the marks it was typed with: Windows
+    // refuses a look at `src\` where `src` is a file (os error 267), and a
+    // move's removal of a source put in its place then failed with that
+    // error, never asking the move's account what stands there.
+    // `as_directory` says how it was typed.
+    let metadata = match std::fs::symlink_metadata(crate::path_posix::entry_itself(target)) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && options.force => {
             return Ok(());

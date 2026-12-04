@@ -102,6 +102,61 @@ pub fn typed_as_directory(path: &Path) -> bool {
     }
 }
 
+/// ci-win-trailing-separator: the entry a path typed on this machine names —
+/// the path with what [`typed_as_directory`] reads set aside: the
+/// separators after its last name, and a `.` typed as its last name with
+/// the separators before it. A root keeps its own separator (`/`, `C:\`),
+/// and a path that is `.` alone stays `.`; nothing is resolved.
+///
+/// What stands at a path typed as a directory is looked at by this: the
+/// path as typed is not always the same path without its separator. Asked
+/// of `src\` where `src` is a file, Windows refuses the look itself (`The
+/// directory name is invalid`, os error 267), where Unix, asked of `src/`,
+/// says what it is not; whether it was typed as a directory is read from
+/// [`typed_as_directory`].
+pub fn entry_itself(path: &Path) -> &Path {
+    let typed = path.as_os_str().as_encoded_bytes();
+    let kept = entry_itself_len(typed, cfg!(windows));
+    // SAFETY: `typed` is this path's own encoding, and `kept` is its length
+    // or the place of a separator or a `.` in it — an ASCII byte, before
+    // which the encoding may be split (`OsStr::from_encoded_bytes_unchecked`).
+    Path::new(unsafe { std::ffi::OsStr::from_encoded_bytes_unchecked(&typed[..kept]) })
+}
+
+/// [`entry_itself`]'s rule, on a path's bytes: how many of them name the
+/// entry itself. `windows`: `\` separates as `/` does, a name ending in `:`
+/// is a drive whose separator is its root, and a verbatim path (`\\?\`)
+/// keeps a `.` as the name it is there.
+fn entry_itself_len(typed: &[u8], windows: bool) -> usize {
+    let is_separator = |byte: u8| byte == b'/' || (windows && byte == b'\\');
+    let verbatim = windows && typed.starts_with(br"\\?\");
+    let mut end = typed.len();
+    loop {
+        // The separators after the last name; a path of separators alone is
+        // a root, and so is a drive's own separator.
+        let named = typed[..end]
+            .iter()
+            .rposition(|&byte| !is_separator(byte))
+            .map_or(0, |last| last + 1);
+        if named == 0 {
+            return end;
+        }
+        if windows && typed[named - 1] == b':' {
+            return (named + 1).min(end);
+        }
+        end = named;
+        // A `.` typed as the last name, with something before it.
+        let start = typed[..end]
+            .iter()
+            .rposition(|&byte| is_separator(byte))
+            .map_or(0, |separator| separator + 1);
+        if verbatim || start == 0 || &typed[start..end] != b"." {
+            return end;
+        }
+        end = start;
+    }
+}
+
 /// A transfer's SOURCE path for the wire (cr-uv2-1):
 /// [`relative_path_to_posix`], with a `/` after it when the path was typed
 /// as a directory. The end that holds the source then knows what was
@@ -169,6 +224,80 @@ mod tests {
         assert_eq!(
             source_path_to_posix(Path::new("dir\\")),
             if cfg!(windows) { "dir/" } else { "dir\\" }
+        );
+    }
+
+    /// ci-win-trailing-separator: the entry a typed path names, by the rule
+    /// of each system — run here for both, so that Windows' is proved where
+    /// it cannot be run.
+    #[test]
+    fn the_entry_a_typed_path_names_is_the_path_without_its_directory_marks() {
+        fn named(typed: &str, windows: bool) -> &str {
+            &typed[..entry_itself_len(typed.as_bytes(), windows)]
+        }
+        // Both systems.
+        for windows in [false, true] {
+            for (typed, entry) in [
+                ("src", "src"),
+                ("src/", "src"),
+                ("src//", "src"),
+                ("src/.", "src"),
+                ("src/./", "src"),
+                ("src/./.", "src"),
+                ("a/b/", "a/b"),
+                ("/abs/src/", "/abs/src"),
+                ("dir/..", "dir/.."),
+                ("dir/../", "dir/.."),
+                ("x.", "x."),
+                ("dir/.x/", "dir/.x"),
+                (".", "."),
+                ("./", "."),
+                ("./.", "."),
+                ("/", "/"),
+                ("//", "//"),
+                ("/.", "/"),
+                ("", ""),
+            ] {
+                assert_eq!(
+                    named(typed, windows),
+                    entry,
+                    "{typed:?}, windows: {windows}"
+                );
+            }
+        }
+        // Unix: a `\` is a letter of a name, and `:` nothing.
+        for (typed, entry) in [("src\\", "src\\"), ("src\\.", "src\\."), ("C:/", "C:")] {
+            assert_eq!(named(typed, false), entry, "{typed:?}");
+        }
+        // Windows: a `\` separates, a drive's separator is its root, and a
+        // verbatim path keeps `.` as a name.
+        for (typed, entry) in [
+            (r"C:\Users\me\src\", r"C:\Users\me\src"),
+            (r"C:\Users\me\src\\", r"C:\Users\me\src"),
+            (r"C:\Users\me\src\.", r"C:\Users\me\src"),
+            (r"C:\Users\me\src/", r"C:\Users\me\src"),
+            (r"src\", "src"),
+            (r".\", "."),
+            (r".\.\", "."),
+            (r"C:\", r"C:\"),
+            (r"C:\\", r"C:\"),
+            (r"C:\.", r"C:\"),
+            ("C:", "C:"),
+            ("C:.", "C:."),
+            (r"C:src\", "C:src"),
+            (r"\", r"\"),
+            (r"\\server\share\dir\", r"\\server\share\dir"),
+            (r"\\?\C:\dir\", r"\\?\C:\dir"),
+            (r"\\?\C:\", r"\\?\C:\"),
+            (r"\\?\C:\dir\.", r"\\?\C:\dir\."),
+        ] {
+            assert_eq!(named(typed, true), entry, "{typed:?}");
+        }
+        // On this machine, by its own rule.
+        assert_eq!(entry_itself(Path::new("a/b/./")), Path::new("a/b"));
+        assert_eq!(
+            entry_itself(Path::new("dir\\")).as_os_str(),
+            if cfg!(windows) { "dir" } else { "dir\\" }
         );
     }
 
