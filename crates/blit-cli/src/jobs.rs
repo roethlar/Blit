@@ -1116,6 +1116,8 @@ fn spec_args(
         detach: o.detach,
         null: o.null,
         yes: o.yes,
+        // LIST_JOBS "Running": a list's job runs its entries.
+        selection: spec.selection.clone().map(std::sync::Arc::new),
         ..Default::default()
     };
     Ok((args, list))
@@ -1545,6 +1547,14 @@ fn write_local_list(
             "source": job.spec.source.as_arg(),
             "destination": job.spec.destination.as_arg(),
             "note": job.note,
+            // LIST_JOBS "The saved selection": for people, what list it was
+            // made from.
+            "list": job.spec.selection.as_ref().map(|selection| serde_json::json!({
+                "name": selection.list,
+                "lines": selection.lines,
+                "skipped": selection.skipped,
+                "entries": selection.entries.len(),
+            })),
             "file": saved.dir().join(format!("{name}.json")).display().to_string(),
         }),
         Err(error) => serde_json::json!({ "name": name, "error": error.to_string() }),
@@ -1605,6 +1615,11 @@ fn write_local_list(
                         if let Some(note) = &job.note {
                             writeln!(out, "    note: {}", shown_text(note))?;
                         }
+                        // LIST_JOBS "The saved selection": the list it was
+                        // made from, for people.
+                        if let Some(selection) = &job.spec.selection {
+                            writeln!(out, "    list: {}", list_said(selection))?;
+                        }
                     }
                     Err(error) => writeln!(
                         out,
@@ -1618,6 +1633,23 @@ fn write_local_list(
     }
     out.flush()?;
     Ok(())
+}
+
+/// LIST_JOBS: what a saved job's list was, in words — its file's name, how
+/// many lines it had, the entries it made and the lines skipped.
+pub(crate) fn list_said(selection: &blit_core::list_jobs::Selection) -> String {
+    format!(
+        "{} ({} line(s): {} entr{}, {} skipped)",
+        shown_text(&selection.list),
+        selection.lines,
+        selection.entries.len(),
+        if selection.entries.len() == 1 {
+            "y"
+        } else {
+            "ies"
+        },
+        selection.skipped
+    )
 }
 
 /// This machine's own log of the run, if it kept one.

@@ -764,6 +764,25 @@ impl FileEnumerator {
         }
 
         let mut walk = Walk::new(self, root, visit);
+        self.walk_by_path_below(&mut walk, root, held, Path::new(""), &mut leave)?;
+        Ok(walk.outcome)
+    }
+
+    /// The walk by path of `root`, or (LIST_JOBS "Running") of the listed
+    /// folder `start` below it, which the caller has given already: what is
+    /// below it is named by its path below `root`.
+    fn walk_by_path_below<F, L>(
+        &self,
+        walk: &mut Walk<'_, F>,
+        root: &Path,
+        held: Option<&SourceRoot>,
+        start: &Path,
+        leave: &mut L,
+    ) -> Result<()>
+    where
+        F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+        L: FnMut(DirectoryLeft<'_>) -> Result<()>,
+    {
         // TREE_FIDELITY D2 (slice 5): where links are given as links (Unix;
         // this walk runs there only where a guard asks it to), the root held
         // for what each one leads to, as the walk by descriptor holds it.
@@ -774,7 +793,14 @@ impl FileEnumerator {
             None
         };
 
-        let mut walker = WalkDir::new(root)
+        // `root` itself, never `root/`: a root that is one file is no
+        // directory to be read through.
+        let from = if start.as_os_str().is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(start)
+        };
+        let mut walker = WalkDir::new(from)
             .follow_links(self.follow_symlinks)
             .into_iter();
 
@@ -851,6 +877,12 @@ impl FileEnumerator {
 
             let path = entry.path();
 
+            if entry.depth() == 0 && !start.as_os_str().is_empty() {
+                // LIST_JOBS "Running": a listed folder, given by the caller
+                // already, is walked beneath and left last.
+                open.push(PathOpen::of(0, start.to_path_buf(), path.to_path_buf()));
+                continue;
+            }
             if entry.depth() == 0 {
                 // If the root is itself a regular file (not a directory),
                 // emit it as an entry — otherwise single-file sources get
@@ -959,7 +991,7 @@ impl FileEnumerator {
         }
         leave_to(&mut open, 0)?;
 
-        Ok(walk.outcome)
+        Ok(())
     }
 
     /// TREE_FIDELITY D2 (slice 2): the walk by descriptor (Unix) — see the
@@ -980,7 +1012,6 @@ impl FileEnumerator {
         L: FnMut(DirectoryLeft<'_>) -> Result<()>,
     {
         use crate::held::Directory;
-        use crate::listing::Kind;
         use std::collections::VecDeque;
 
         let owned;
@@ -1034,19 +1065,52 @@ impl FileEnumerator {
             }
         };
 
-        let holds = self.holds();
         let listing = Directory::of_held_root(root_fd, root.to_path_buf())
             .map_err(|error| RootUnread::at(root, error))?;
-        let mut frames = vec![Frame {
-            rel: PathBuf::new(),
-            path: root.to_path_buf(),
-            open: Some(listing),
-            reading: true,
-            rest: VecDeque::new(),
-            identity: None,
-            listed: false,
-            whole: true,
-        }];
+        self.walk_held_below(
+            &mut walk,
+            root_fd,
+            root_fd,
+            Frame {
+                rel: PathBuf::new(),
+                path: root.to_path_buf(),
+                open: Some(listing),
+                reading: true,
+                rest: VecDeque::new(),
+                identity: None,
+                listed: false,
+                whole: true,
+            },
+            &mut leave,
+        )?;
+        Ok(walk.outcome)
+    }
+
+    /// The walk by descriptor below `first` — the root's own frame, or
+    /// (LIST_JOBS "Running") a listed folder's, reached beneath the root
+    /// and held as `base`: every directory below it entered in the one
+    /// above, never through a link, and reached again from `base` when it
+    /// was let go. `root` is the source's root, held, for what a link leads
+    /// to beneath it.
+    #[cfg(unix)]
+    fn walk_held_below<F, L>(
+        &self,
+        walk: &mut Walk<'_, F>,
+        root_fd: std::os::unix::io::RawFd,
+        base: std::os::unix::io::RawFd,
+        first: Frame,
+        leave: &mut L,
+    ) -> Result<()>
+    where
+        F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+        L: FnMut(DirectoryLeft<'_>) -> Result<()>,
+    {
+        use crate::held::Directory;
+        use crate::listing::Kind;
+        use std::collections::VecDeque;
+
+        let holds = self.holds();
+        let mut frames = vec![first];
 
         let mut open = 1usize;
 
@@ -1100,7 +1164,7 @@ impl FileEnumerator {
             // root if it was let go, and only while it is still the one that
             // was being read.
             if frames[at].open.is_none() {
-                let reached = reach_again(root_fd, &mut frames, at, holds);
+                let reached = reach_again(base, &mut frames, at, holds);
                 open = frames.iter().filter(|frame| frame.open.is_some()).count();
                 if let Err(error) = reached {
                     let frame = &frames[at];
@@ -1298,6 +1362,76 @@ impl FileEnumerator {
             }
         }
 
+        Ok(())
+    }
+
+    /// LIST_JOBS "Running": the walk of a list's selection. Its entries ARE
+    /// the manifest — nothing else of the source is looked at, and only
+    /// listed folders are walked. Each entry is reached beneath the root, a
+    /// name at a time from it and never through a link (on Unix by
+    /// descriptor, as the walk is), and taken only as what it was when the
+    /// list was resolved: a file as a file, a folder — and everything in it,
+    /// as it stands now — as a folder, a link as the link. One that is gone,
+    /// or is no longer that, or lies inside the destination, is told to
+    /// `skipped` and the rest is taken. What is taken passes this walk's
+    /// filter as anything any walk gives does (LIST_JOBS rule 2): an
+    /// excluded entry, a listed one too, is left out.
+    pub(crate) fn walk_selected<F, L>(
+        &self,
+        root: &Path,
+        held: Option<&SourceRoot>,
+        selection: Option<(
+            &[crate::list_jobs::RunEntry],
+            &mut dyn FnMut(&crate::list_jobs::RunEntry, crate::list_jobs::RunSkip),
+        )>,
+        visit: F,
+        leave: L,
+    ) -> Result<EnumerationOutcome>
+    where
+        F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+        L: FnMut(DirectoryLeft<'_>) -> Result<()>,
+    {
+        match selection {
+            None => self.walk_leaving(root, held, visit, leave),
+            Some((entries, skipped)) => {
+                self.walk_selection(root, held, entries, skipped, visit, leave)
+            }
+        }
+    }
+
+    /// [`Self::walk_selected`] of a selection.
+    pub(crate) fn walk_selection<F, L>(
+        &self,
+        root: &Path,
+        held: Option<&SourceRoot>,
+        entries: &[crate::list_jobs::RunEntry],
+        mut skipped: impl FnMut(&crate::list_jobs::RunEntry, crate::list_jobs::RunSkip),
+        visit: F,
+        mut leave: L,
+    ) -> Result<EnumerationOutcome>
+    where
+        F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+        L: FnMut(DirectoryLeft<'_>) -> Result<()>,
+    {
+        let mut walk = Walk::new(self, root, visit);
+        #[cfg(unix)]
+        if !self.follow_symlinks && !walked_by_path_in_tests(root) {
+            let owned;
+            let rooted = match held {
+                Some(held) => held,
+                None => {
+                    owned = SourceRoot::hold(root);
+                    &owned
+                }
+            };
+            for entry in entries {
+                self.take_held(&mut walk, root, rooted, entry, &mut skipped, &mut leave)?;
+            }
+            return Ok(walk.outcome);
+        }
+        for entry in entries {
+            self.take_by_path(&mut walk, root, held, entry, &mut skipped, &mut leave)?;
+        }
         Ok(walk.outcome)
     }
 
@@ -1360,6 +1494,440 @@ impl FileEnumerator {
             _ => Ok(()),
         }
     }
+
+    /// The source itself as a selection's entry ([`Self::take_held`]), as
+    /// the transfer holds it (TREE_FIDELITY D3, `tf-5e`): a folder is walked
+    /// beneath its hold; a root that is the operand itself and no folder — a
+    /// file, or a link typed with nothing after its name — is looked at in
+    /// the directory that holds its name (`fstatat`, `AT_SYMLINK_NOFOLLOW`)
+    /// and taken only as what it was: a file read later by its name there, a
+    /// link's target read there (`readlinkat`) and nothing it points to
+    /// looked at ([`Self::walk_the_operand_itself`] for any walk).
+    #[cfg(unix)]
+    fn take_the_root_held<F, L>(
+        &self,
+        walk: &mut Walk<'_, F>,
+        root: &Path,
+        rooted: &SourceRoot,
+        entry: &crate::list_jobs::RunEntry,
+        skipped: &mut impl FnMut(&crate::list_jobs::RunEntry, crate::list_jobs::RunSkip),
+        leave: &mut L,
+    ) -> Result<()>
+    where
+        F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+        L: FnMut(DirectoryLeft<'_>) -> Result<()>,
+    {
+        use crate::held::Directory;
+        use crate::list_jobs::{NowIs, RunSkip, Was};
+        use std::collections::VecDeque;
+
+        let now_at_its_name = |rooted: &SourceRoot| match rooted.look_at_itself() {
+            Some(Ok(now)) => RunSkip::NowA(now_is(&EntryMetadata::of_stat(&now).looked_kind())),
+            Some(Err(error)) => gone_or(&error),
+            None => RunSkip::Gone,
+        };
+        if let Some(looked) = rooted.look_at_itself() {
+            let looked = match looked {
+                Ok(found) => EntryMetadata::of_stat(&found),
+                Err(error) => {
+                    skipped(entry, gone_or(&error));
+                    return Ok(());
+                }
+            };
+            match (entry.was, looked.looked_kind()) {
+                (Was::File, LookedKind::File) => {
+                    walk.root_file(root, looked, &EntryOpener::root(rooted))?
+                }
+                (Was::Link, LookedKind::Symlink) if self.gives_links() => {
+                    match rooted.read_itself_as_a_link() {
+                        Some(Ok(target)) => {
+                            walk.root_link(root, looked, target, &EntryOpener::root(rooted))?
+                        }
+                        // No link by the time it is read: nothing of it is
+                        // read, and what stands there is said.
+                        _ => skipped(entry, now_at_its_name(rooted)),
+                    }
+                }
+                (_, now) => skipped(entry, RunSkip::NowA(now_is(&now))),
+            }
+            return Ok(());
+        }
+        match (entry.was, rooted.held_directory()) {
+            (Was::Folder, Ok(root_fd)) => {
+                let listing = Directory::of_held_root(root_fd, root.to_path_buf())
+                    .map_err(|error| RootUnread::at(root, error))?;
+                self.walk_held_below(
+                    walk,
+                    root_fd,
+                    root_fd,
+                    Frame {
+                        rel: PathBuf::new(),
+                        path: root.to_path_buf(),
+                        open: Some(listing),
+                        reading: true,
+                        rest: VecDeque::new(),
+                        identity: None,
+                        listed: false,
+                        whole: true,
+                    },
+                    leave,
+                )
+            }
+            (_, Ok(_)) => {
+                skipped(entry, RunSkip::NowA(NowIs::Folder));
+                Ok(())
+            }
+            // Typed as a folder (`x/`, `.`) and not held: what its path names
+            // now, a link at it followed as the hold follows it — looked at to
+            // be said, nothing of it read. A folder that cannot be held is
+            // read no more than a walk of it is: the walk's own error.
+            (was, Err(not_held)) => {
+                match fs::metadata(root) {
+                    Ok(found) if was == Was::Folder && found.is_dir() => {
+                        return Err(RootUnread::at(root, not_held).into());
+                    }
+                    Ok(found) => skipped(entry, RunSkip::NowA(now_is(&found.into()))),
+                    Err(error) => skipped(entry, gone_or(&error)),
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// One entry of a selection, beneath the root `rooted` holds, by
+    /// descriptor ([`Self::walk_selection`]).
+    #[cfg(unix)]
+    fn take_held<F, L>(
+        &self,
+        walk: &mut Walk<'_, F>,
+        root: &Path,
+        rooted: &SourceRoot,
+        entry: &crate::list_jobs::RunEntry,
+        skipped: &mut impl FnMut(&crate::list_jobs::RunEntry, crate::list_jobs::RunSkip),
+        leave: &mut L,
+    ) -> Result<()>
+    where
+        F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+        L: FnMut(DirectoryLeft<'_>) -> Result<()>,
+    {
+        use crate::held::Directory;
+        use crate::list_jobs::{RunSkip, Was};
+        use std::collections::VecDeque;
+        use std::os::unix::io::AsRawFd as _;
+
+        let Some((last, way)) = entry.names.split_last() else {
+            return self.take_the_root_held(walk, root, rooted, entry, skipped, leave);
+        };
+        let rel = entry.relative();
+        let path = root.join(&rel);
+        if walk.in_excluded_subtree(&rel) {
+            skipped(entry, RunSkip::InsideTheDestination);
+            return Ok(());
+        }
+        let root_fd = match rooted.held_directory() {
+            Ok(fd) => fd,
+            Err(error) => {
+                // The source, held as typed (`tf-5e`), is no folder now: a
+                // link standing at its name is on the entry's way.
+                let through = matches!(
+                    rooted.look_at_itself(),
+                    Some(Ok(found))
+                        if matches!(EntryMetadata::of_stat(&found).looked_kind(), LookedKind::Symlink)
+                );
+                skipped(
+                    entry,
+                    if through {
+                        RunSkip::ThroughALink
+                    } else {
+                        gone_or(&error)
+                    },
+                );
+                return Ok(());
+            }
+        };
+        // Each name on the way: a directory, entered in the one before,
+        // never through a link.
+        let mut here: Option<std::os::unix::io::OwnedFd> = None;
+        for name in way {
+            let at = here.as_ref().map_or(root_fd, |fd| fd.as_raw_fd());
+            let name = name.to_path().into_os_string();
+            match crate::held::search_in(at, &name) {
+                Ok(next) => here = Some(next),
+                Err(error) => {
+                    skipped(entry, on_the_way(at, &name, &error));
+                    return Ok(());
+                }
+            }
+        }
+        let parent = here.as_ref().map_or(root_fd, |fd| fd.as_raw_fd());
+        let last = last.to_path().into_os_string();
+        let found = match crate::held::stat_in(parent, &last) {
+            Ok(found) => EntryMetadata::of_stat(&found),
+            Err(error) => {
+                skipped(entry, gone_or(&error));
+                return Ok(());
+            }
+        };
+        let c_last = std::ffi::CString::new(last.as_encoded_bytes())
+            .map_err(|_| eyre::eyre!("a listed name holds a NUL"))?;
+        let opener = EntryOpener::named(parent, &c_last);
+        match (entry.was, found.looked_kind()) {
+            (Was::File, LookedKind::File) => walk.file(rel, path, || Ok(found), &opener)?,
+            (Was::Link, LookedKind::Symlink) if self.gives_links() => {
+                let target = read_link_named(parent, &c_last);
+                walk.link(
+                    rel,
+                    path,
+                    || Ok(found),
+                    || target,
+                    |below, target| crate::link::points_to_beneath(root_fd, below, target),
+                    &opener,
+                )?;
+            }
+            (Was::Folder, LookedKind::Directory) => {
+                if !walk.directory(rel.clone(), path.clone(), || Ok(found), &opener)? {
+                    return Ok(());
+                }
+                // Held as the very directory the look found: entered once,
+                // never through a link, and compared.
+                let looked = (found.dev(), found.ino());
+                crate::held::before_holding(&path);
+                let listing = crate::held::search_in(parent, &last).and_then(|base| {
+                    let listing = Directory::of_held_root(base.as_raw_fd(), path.clone())?;
+                    Ok((base, listing))
+                });
+                match listing {
+                    Ok((base, listing))
+                        if listing
+                            .itself()
+                            .is_ok_and(|now| now.identity == Some(looked)) =>
+                    {
+                        self.walk_held_below(
+                            walk,
+                            root_fd,
+                            base.as_raw_fd(),
+                            Frame {
+                                rel,
+                                path,
+                                open: Some(listing),
+                                reading: true,
+                                rest: VecDeque::new(),
+                                identity: Some(looked),
+                                listed: false,
+                                whole: true,
+                            },
+                            leave,
+                        )?;
+                    }
+                    failed => {
+                        // Given, and not read: not carried.
+                        leave(DirectoryLeft {
+                            rel: &rel,
+                            physically_empty: false,
+                            read_whole: false,
+                        })?;
+                        skipped(
+                            entry,
+                            match failed {
+                                Err(error) => on_the_way(parent, &last, &error),
+                                Ok(_) => RunSkip::Gone,
+                            },
+                        );
+                    }
+                }
+            }
+            (_, now) => skipped(entry, RunSkip::NowA(now_is(&now))),
+        }
+        Ok(())
+    }
+
+    /// One entry of a selection by its path — off Unix, where nothing is
+    /// held, and where a guard asks for it ([`Self::walk_selection`]): each
+    /// name on the way looked at itself and never followed, the entry
+    /// itself looked at and taken only as what it was.
+    fn take_by_path<F, L>(
+        &self,
+        walk: &mut Walk<'_, F>,
+        root: &Path,
+        held: Option<&SourceRoot>,
+        entry: &crate::list_jobs::RunEntry,
+        skipped: &mut impl FnMut(&crate::list_jobs::RunEntry, crate::list_jobs::RunSkip),
+        leave: &mut L,
+    ) -> Result<()>
+    where
+        F: FnMut(EnumeratedEntry, &EntryOpener<'_>) -> Result<()>,
+        L: FnMut(DirectoryLeft<'_>) -> Result<()>,
+    {
+        use crate::list_jobs::{RunSkip, Was};
+        let rel = entry.relative();
+        let path = root.join(&rel);
+        if !entry.names.is_empty() && walk.in_excluded_subtree(&rel) {
+            skipped(entry, RunSkip::InsideTheDestination);
+            return Ok(());
+        }
+        let mut way = root.to_path_buf();
+        for name in entry.names.iter().rev().skip(1).rev() {
+            way.push(name.to_path());
+            match fs::symlink_metadata(&way) {
+                Ok(found) if found.is_dir() => {}
+                Ok(found) if found.file_type().is_symlink() => {
+                    skipped(entry, RunSkip::ThroughALink);
+                    return Ok(());
+                }
+                Ok(_) => {
+                    skipped(entry, RunSkip::Gone);
+                    return Ok(());
+                }
+                Err(error) => {
+                    skipped(entry, gone_or(&error));
+                    return Ok(());
+                }
+            }
+        }
+        // The source itself is the operand as typed: a link at it followed.
+        let found = if entry.names.is_empty() {
+            fs::metadata(&path)
+        } else {
+            fs::symlink_metadata(&path)
+        };
+        let found = match found {
+            Ok(found) => found,
+            Err(error) => {
+                skipped(entry, gone_or(&error));
+                return Ok(());
+            }
+        };
+        let metadata = EntryMetadata::from(&found);
+        let opener = EntryOpener::by_path();
+        match (entry.was, metadata.kind) {
+            (Was::File, LookedKind::File) if entry.names.is_empty() => {
+                self.walk_by_path_below(walk, root, held, Path::new(""), leave)?;
+            }
+            (Was::File, LookedKind::File) => walk.file(rel, path, || Ok(metadata), &opener)?,
+            (Was::Folder, LookedKind::Directory) if entry.names.is_empty() => {
+                self.walk_by_path_below(walk, root, held, Path::new(""), leave)?;
+            }
+            (Was::Folder, LookedKind::Directory) => {
+                if walk.directory(rel.clone(), path.clone(), || Ok(metadata), &opener)? {
+                    self.walk_by_path_below(walk, root, held, &rel, leave)?;
+                }
+            }
+            #[cfg(unix)]
+            (Was::Link, LookedKind::Symlink) if self.gives_links() => {
+                use std::os::unix::ffi::OsStringExt as _;
+                let root_held = fs::File::open(root).ok();
+                walk.link(
+                    rel,
+                    path.clone(),
+                    || Ok(metadata),
+                    || fs::read_link(&path).map(|target| target.into_os_string().into_vec()),
+                    |below, target| match &root_held {
+                        Some(held) => crate::link::points_to_beneath(
+                            std::os::unix::io::AsRawFd::as_raw_fd(held),
+                            below,
+                            target,
+                        ),
+                        None => crate::generated::LinkPointsTo::NotKnown,
+                    },
+                    &opener,
+                )?;
+            }
+            (_, now) => skipped(entry, RunSkip::NowA(now_is(&now))),
+        }
+        Ok(())
+    }
+}
+
+/// LIST_JOBS "Running": what stands where an entry was, as said.
+fn now_is(kind: &LookedKind) -> crate::list_jobs::NowIs {
+    use crate::list_jobs::NowIs;
+    match kind {
+        LookedKind::File => NowIs::File,
+        LookedKind::Directory => NowIs::Folder,
+        LookedKind::Symlink => NowIs::Link,
+        LookedKind::Other => NowIs::Other,
+    }
+}
+
+impl From<fs::Metadata> for LookedKind {
+    fn from(found: fs::Metadata) -> Self {
+        EntryMetadata::from(&found).kind
+    }
+}
+
+/// LIST_JOBS "Running": an entry that could not be looked at — gone, where
+/// nothing stands there (or a file stands where the path goes on).
+fn gone_or(error: &io::Error) -> crate::list_jobs::RunSkip {
+    use crate::list_jobs::RunSkip;
+    #[cfg(unix)]
+    if matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) {
+        return RunSkip::Gone;
+    }
+    if error.kind() == io::ErrorKind::NotFound {
+        return RunSkip::Gone;
+    }
+    RunSkip::NotLookedAt(error.kind())
+}
+
+/// LIST_JOBS "Running": a directory on an entry's way, `name` in `at`, could
+/// not be entered — a link stands there (the open refuses to follow it), or
+/// nothing.
+#[cfg(unix)]
+fn on_the_way(
+    at: std::os::unix::io::RawFd,
+    name: &std::ffi::OsStr,
+    error: &io::Error,
+) -> crate::list_jobs::RunSkip {
+    let a_link = matches!(
+        error.raw_os_error(),
+        Some(libc::ELOOP | libc::ENOTDIR | libc::EMLINK)
+    ) && crate::held::stat_in(at, name)
+        .is_ok_and(|found| EntryMetadata::of_stat(&found).is_symlink());
+    if a_link {
+        crate::list_jobs::RunSkip::ThroughALink
+    } else {
+        gone_or(error)
+    }
+}
+
+/// What the link `name` in the directory `at` holds, as bytes — read there
+/// (`readlinkat`), never through a link on the way.
+#[cfg(unix)]
+fn read_link_named(at: std::os::unix::io::RawFd, name: &std::ffi::CStr) -> io::Result<Vec<u8>> {
+    let mut held = vec![0u8; libc::PATH_MAX as usize + 1];
+    // SAFETY: `at` is open for the call, `name` is NUL-terminated and `held`
+    // a buffer of the length given, each outliving it.
+    let read = unsafe { libc::readlinkat(at, name.as_ptr(), held.as_mut_ptr().cast(), held.len()) };
+    if read < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    held.truncate(read as usize);
+    Ok(held)
+}
+
+/// The entry `name` in the directory `at`, opened there with `flags`, never
+/// through a link standing at its name (`O_NOFOLLOW`).
+#[cfg(unix)]
+fn open_named(
+    at: std::os::unix::io::RawFd,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> io::Result<fs::File> {
+    use std::os::unix::io::FromRawFd as _;
+    // SAFETY: `at` is open for the call and `name` NUL-terminated, both
+    // outliving it.
+    let fd = unsafe {
+        libc::openat(
+            at,
+            name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is an open descriptor nothing else owns.
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
 }
 
 /// TREE_FIDELITY D2 (slice 5): what the link `listed` holds, read in the
@@ -1674,6 +2242,10 @@ pub(crate) struct EntryOpener<'a> {
 enum OpenAt<'a> {
     #[cfg(unix)]
     Held(&'a crate::held::Directory, &'a crate::held::Listed),
+    /// LIST_JOBS "Running": by its name in the directory a selection's walk
+    /// reached it in, held.
+    #[cfg(unix)]
+    Named(std::os::unix::io::RawFd, &'a std::ffi::CStr),
     /// The root, which is one file: as the source holds it.
     Root(&'a SourceRoot),
     Path,
@@ -1690,6 +2262,13 @@ impl<'a> EntryOpener<'a> {
     fn root(root: &'a SourceRoot) -> Self {
         Self {
             at: OpenAt::Root(root),
+        }
+    }
+
+    #[cfg(unix)]
+    fn named(directory: std::os::unix::io::RawFd, name: &'a std::ffi::CStr) -> Self {
+        Self {
+            at: OpenAt::Named(directory, name),
         }
     }
 
@@ -1716,6 +2295,17 @@ impl<'a> EntryOpener<'a> {
                 }
                 Ok(file)
             }
+            #[cfg(unix)]
+            OpenAt::Named(directory, name) => {
+                let file = open_named(directory, name, libc::O_RDONLY | libc::O_NONBLOCK)?;
+                if !file.metadata()?.is_file() {
+                    return Err(io::Error::other(format!(
+                        "{} is not a regular file",
+                        path.display()
+                    )));
+                }
+                Ok(file)
+            }
             OpenAt::Root(root) => root.open_regular(Path::new("")),
             OpenAt::Path => crate::copy::open_regular(path),
         }
@@ -1729,6 +2319,9 @@ impl<'a> EntryOpener<'a> {
             OpenAt::Held(directory, listed) => Ok(fs::File::from(
                 directory.open_entry(listed, libc::O_RDONLY | libc::O_NONBLOCK)?,
             )),
+            OpenAt::Named(directory, name) => {
+                open_named(directory, name, libc::O_RDONLY | libc::O_NONBLOCK)
+            }
             OpenAt::Root(_) | OpenAt::Path => {
                 use std::os::unix::fs::OpenOptionsExt as _;
                 fs::OpenOptions::new()

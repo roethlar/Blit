@@ -1045,10 +1045,12 @@ async fn run_transfer_inner(
                 return Ok(ExitCode::from(retry::INTERRUPTED_EXIT));
             }
             // TREE_FIDELITY D9 (slice 4): and 2 when anything was not
-            // carried.
+            // carried — LIST_JOBS rule 5: or an entry of a list's job was
+            // skipped.
+            let skipped = summary.selection.as_ref().map_or(0, |run| run.skipped);
             Ok(exit_for_outcome(
                 summary.files_failed,
-                summary.not_carried.total(),
+                summary.not_carried.total().saturating_add(skipped),
             ))
         }
         TransferRoute::LocalToRemote { src, dst, mirror } => {
@@ -2074,6 +2076,7 @@ mod tests {
             delete_scope: "subset".into(),
             run: None,
             files_from_text: None,
+            selection: None,
             exclude_from: Vec::new(),
             include_from: Vec::new(),
             resolved_excludes: None,
@@ -2158,6 +2161,7 @@ mod tests {
             delete_scope: "subset".into(),
             run: None,
             files_from_text: None,
+            selection: None,
             exclude_from: Vec::new(),
             include_from: Vec::new(),
             resolved_excludes: None,
@@ -2248,6 +2252,7 @@ mod tests {
             delete_scope: "subset".into(),
             run: None,
             files_from_text: None,
+            selection: None,
             exclude_from: Vec::new(),
             include_from: Vec::new(),
             resolved_excludes: None,

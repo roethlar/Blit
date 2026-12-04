@@ -508,9 +508,12 @@ impl CommandRun {
             // TREE_FIDELITY D9 (slice 4): told as its exit status tells it —
             // a run that left what its source held and it did not carry is
             // not `ok`, as one whose file failed is not.
-            (None, Ok(_)) => Outcome::of_an_ended_run(
-                self.inner.log.noted_files_failed(),
-                &self.inner.log.noted_not_carried(),
+            (None, Ok(_)) => skipped_too(
+                Outcome::of_an_ended_run(
+                    self.inner.log.noted_files_failed(),
+                    &self.inner.log.noted_not_carried(),
+                ),
+                self.inner.log.noted_entries_skipped(),
             ),
         };
         let closing = self
@@ -668,6 +671,23 @@ impl CommandRun {
     }
 }
 
+/// LIST_JOBS "Running": a run that skipped entries of its list did not
+/// succeed, whatever else it did — told by the count, as its exit status is.
+fn skipped_too(
+    (outcome, detail): (Outcome, Option<String>),
+    entries_skipped: u64,
+) -> (Outcome, Option<String>) {
+    if entries_skipped == 0 {
+        return (outcome, detail);
+    }
+    let skipped = format!("{entries_skipped} listed entries skipped");
+    let detail = match detail {
+        Some(detail) => format!("{detail}; {skipped}"),
+        None => skipped,
+    };
+    (Outcome::Failed, Some(detail))
+}
+
 /// A sentence after `blit: `, which starts in lower case.
 fn lower_first(sentence: &str) -> String {
     let mut chars = sentence.chars();
@@ -807,6 +827,8 @@ fn finish_record(
         record.directories_made = totals.directories_made;
         // TREE_FIDELITY D9 (slice 5): and the links made.
         record.links_made = totals.links_made;
+        // LIST_JOBS "Running": and the entries of its list it skipped.
+        record.entries_skipped = totals.entries_skipped;
         // Each failed file once, by its identity — review cr-jl3afix1-1: by
         // its own bytes when it has them, else the bytes the log knows for its
         // text — from the one join the log uses too (cr-ecm35-3).
@@ -931,7 +953,7 @@ fn job_spec(verb: &str, args: &TransferArgs, machine: &str) -> Result<JobSpec, S
         }
         (None, _) => None,
     };
-    Ok(JobSpec::new(
+    let mut spec = JobSpec::new(
         machine,
         verb,
         cwd_text,
@@ -939,7 +961,11 @@ fn job_spec(verb: &str, args: &TransferArgs, machine: &str) -> Result<JobSpec, S
         endpoint(&args.destination)?,
         spec_options(args),
         files_from,
-    ))
+    );
+    // LIST_JOBS rule 7: a list's job keeps its entries — and so does each
+    // run of it, for `blit jobs save` and `blit jobs retry`.
+    spec.selection = args.selection.as_deref().cloned();
+    Ok(spec)
 }
 
 /// Every option of `args` that changes what the transfer does.
@@ -1047,6 +1073,7 @@ pub fn totals_from_local(summary: &blit_core::transfer_session::LocalMirrorSumma
         failed_paths_kind: summary.failed_paths_kind.clone(),
         not_carried: summary.not_carried,
         links_made: summary.links_made,
+        entries_skipped: summary.selection.as_ref().map_or(0, |run| run.skipped),
     }
 }
 
@@ -1118,6 +1145,7 @@ pub fn totals_from_delegated(summary: &blit_core::generated::DelegatedPullSummar
         failed_paths_kind: summary.failed_paths_kind.clone(),
         not_carried: blit_core::not_carried::NotCarriedCounts::from_wire(&summary.not_carried),
         links_made: summary.links_made,
+        entries_skipped: 0,
     }
 }
 

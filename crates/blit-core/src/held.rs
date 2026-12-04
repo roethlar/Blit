@@ -93,6 +93,14 @@ type BeforeEnteringUnder = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
 static BEFORE_ENTERING_UNDER: std::sync::Mutex<Vec<(std::path::PathBuf, BeforeEnteringUnder)>> =
     std::sync::Mutex::new(Vec::new());
 
+/// LIST_JOBS "Running": the moment between a selection's look at a listed
+/// folder and its hold on it — the seam a walk's entering has, for a test to
+/// exchange the folder in.
+#[cfg(unix)]
+pub(crate) fn before_holding(path: &Path) {
+    before_entering(path);
+}
+
 /// Test seam: the moment before a walk enters a directory, by the path it
 /// would have by name — for a test to replace it. Production never sets
 /// it.

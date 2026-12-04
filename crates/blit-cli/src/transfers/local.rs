@@ -145,6 +145,8 @@ fn emit_summary(
     } else if let Some(clashes) = nothing_left {
         outln!("{}", super::retry::nothing_left_line(clashes));
         print_local_not_carried(options, summary, log);
+        // LIST_JOBS "Running": and what became of a list's entries.
+        print_local_selection(summary);
         crate::transfers::failures::print_failure_block_of(
             summary.dry_run,
             crate::transfers::failures::Failed::of(
@@ -166,6 +168,8 @@ fn emit_summary(
         // TREE_FIDELITY D9 (slice 4): what was not carried, after the
         // summary — the same in a dry run.
         print_local_not_carried(options, summary, log);
+        // LIST_JOBS "Running": and what became of a list's entries.
+        print_local_selection(summary);
         // TRANSFER_RULINGS T2 (a dry run): said as what a run would do.
         crate::transfers::failures::print_failure_block_of(
             summary.dry_run,
@@ -192,6 +196,60 @@ fn emit_summary(
             "blit: {}",
             crate::transfers::failures::unseen_clash_note(clash)
         );
+    }
+}
+
+/// LIST_JOBS "Running": what a list's job made of its entries, for `--json`
+/// — how many it held, and each it skipped by its number, its names (bytes
+/// where a name is not text), what it was and the kind of why; the list
+/// kept bounded, and said so when cut.
+pub(crate) fn selection_json(
+    selection: &blit_core::transfer_session::local::SelectionRun,
+) -> serde_json::Value {
+    serde_json::json!({
+        "entries": selection.entries,
+        "entries_skipped": selection.skipped,
+        "skipped": selection.skipped_named.iter().map(|skipped| {
+            serde_json::json!({
+                "number": skipped.number,
+                "path": blit_core::list_jobs::shown_names(&skipped.names),
+                "names": skipped.names.iter().map(|name| match name {
+                    blit_core::list_jobs::Name::Text(text) => serde_json::json!(text),
+                    blit_core::list_jobs::Name::Bytes(bytes) => serde_json::json!({ "bytes": bytes }),
+                }).collect::<Vec<_>>(),
+                "was": skipped.was.word(),
+                "why": skipped.why.word(),
+            })
+        }).collect::<Vec<_>>(),
+        "skipped_cut": selection.skipped > selection.skipped_named.len() as u64,
+    })
+}
+
+/// LIST_JOBS "Running": what a list's job made of its entries, for people,
+/// after the summary — each entry it skipped said (the first of them, and
+/// how many more), and a job that held no entry said as one.
+fn print_local_selection(summary: &LocalMirrorSummary) {
+    let Some(selection) = &summary.selection else {
+        return;
+    };
+    if selection.entries == 0 {
+        outln!("The job's list resolved to no entry: nothing was copied, nothing deleted.");
+        return;
+    }
+    if selection.skipped == 0 {
+        return;
+    }
+    outln!(
+        "{} of the job's {} listed entries skipped:",
+        selection.skipped,
+        selection.entries
+    );
+    for skipped in &selection.skipped_named {
+        outln!("  {}", skipped.said());
+    }
+    let more = selection.skipped - selection.skipped_named.len() as u64;
+    if more > 0 {
+        outln!("  … and {more} more");
     }
 }
 
@@ -1376,6 +1434,9 @@ fn build_local_options(
         // TRANSFER_RULINGS T2 (a later retry): what the run this one retries
         // left of each retried entry's place, for the destination to obey.
         retry_places: args.retry_places.clone(),
+        // LIST_JOBS "Running": a list's job gives the session its entries as
+        // the manifest.
+        selection: selection_of(args)?,
         ..LocalMirrorOptions::default()
     };
     if let Some(workers) = args.workers {
@@ -1383,6 +1444,20 @@ fn build_local_options(
         options.debug_mode = true;
     }
     Ok(options)
+}
+
+/// LIST_JOBS "Running": the entries of the job's selection, as the session
+/// takes them — none for a command with no list.
+fn selection_of(
+    args: &TransferArgs,
+) -> Result<Option<std::sync::Arc<Vec<blit_core::list_jobs::RunEntry>>>> {
+    let Some(selection) = &args.selection else {
+        return Ok(None);
+    };
+    let entries = selection
+        .run_entries()
+        .map_err(|refused| eyre::eyre!("{refused}"))?;
+    Ok(Some(std::sync::Arc::new(entries)))
 }
 
 /// TRANSFER_RULINGS T2: the claims of the one run this process is — its main
@@ -1729,7 +1804,11 @@ fn print_summary_json(
         "files_not_retried": unretried,
         "files_repaired": summary.files_repaired,
     });
-    let output = super::left_at_source::with_move_fields(output, move_fields);
+    let mut output = super::left_at_source::with_move_fields(output, move_fields);
+    // LIST_JOBS "Running": a list's job says what became of its entries.
+    if let (Some(selection), Some(document)) = (&summary.selection, output.as_object_mut()) {
+        document.insert("selection".into(), selection_json(selection));
+    }
     outln!("{}", serde_json::to_string_pretty(&output).unwrap());
 }
 

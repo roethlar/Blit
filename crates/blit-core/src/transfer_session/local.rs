@@ -264,6 +264,11 @@ pub struct LocalMirrorOptions {
     /// the destination holds each to it (`claims::place_verdict`). `None`
     /// for a run that retries none.
     pub retry_places: Option<Arc<crate::claims::RetryPlaces>>,
+    /// LIST_JOBS "Running": a list's selection — its entries ARE the
+    /// manifest: each reached beneath the source's root as what it was when
+    /// the list was resolved, only listed folders walked, nothing else of
+    /// the source looked at. `None`: the source is walked whole.
+    pub selection: Option<Arc<Vec<crate::list_jobs::RunEntry>>>,
 }
 
 impl LocalMirrorOptions {
@@ -343,6 +348,7 @@ impl Default for LocalMirrorOptions {
             phase_probe: LocalPhaseProbe::default(),
             claims: None,
             retry_places: None,
+            selection: None,
         }
     }
 }
@@ -484,6 +490,22 @@ pub struct LocalMirrorSummary {
     /// whether it could not hold them all.
     pub not_carried_named: Vec<crate::not_carried::NamedNotCarried>,
     pub not_carried_named_truncated: bool,
+    /// LIST_JOBS "Running": a run given a list's selection — how many
+    /// entries it held, and those it skipped (gone, or no longer what they
+    /// were, or inside the destination); `None` for a run of the whole
+    /// source.
+    pub selection: Option<SelectionRun>,
+}
+
+/// LIST_JOBS "Running": what a run made of a list's selection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SelectionRun {
+    /// How many entries the selection held.
+    pub entries: u64,
+    /// How many it skipped, and the first [`crate::list_jobs::resolve::KEPT`]
+    /// of them.
+    pub skipped: u64,
+    pub skipped_named: Vec<crate::list_jobs::EntrySkipped>,
 }
 
 /// Process-local destination extension: apply needed files in-process
@@ -852,6 +874,14 @@ pub async fn run_local_session(
     if options.mirror && options.filter.files_from.is_some() {
         return Err(eyre::Report::new(super::MirrorListRefusal));
     }
+    // A list's selection is a copy's: a mirror would delete what it does not
+    // name (slice 4 builds that), and a move takes no list.
+    if options.selection.is_some() && options.mirror {
+        return Err(eyre::Report::new(super::MirrorListRefusal));
+    }
+    if options.selection.is_some() && options.source_removed_after {
+        return Err(eyre!("a move takes no list: a list's job is a copy"));
+    }
     let started = Instant::now();
     // ls-1: resolve the probe once, here, so every phase folds into one
     // accumulator and the environment is read exactly once per session.
@@ -940,10 +970,21 @@ pub async fn run_local_session(
     // lines that would fight the caller's live row. `prepare_source`
     // shares this instance and never scans, so the handle is inert
     // there.
+    // LIST_JOBS "Running": a list's entries, and where the scan says each it
+    // could not take.
+    let selected =
+        options
+            .selection
+            .as_ref()
+            .map(|entries| crate::remote::transfer::source::Selected {
+                entries: Arc::clone(entries),
+                skips: Arc::default(),
+            });
     // TREE_FIDELITY D3 (`tf-5e`): the operand as it was typed — `link`, the
     // link itself; `link/`, what it points to.
     let fs_source: Arc<dyn TransferSource> = Arc::new(
         FsTransferSource::of_operand(src_root.to_path_buf())
+            .with_selection(selected.clone())
             .with_excluded_subtree(nested_dest_rel.clone())
             // A handle that only feeds a job log draws nothing, so the
             // source keeps its plain heartbeat (JOB_LOGS jl-2).
@@ -1233,6 +1274,14 @@ pub async fn run_local_session(
         not_carried,
         not_carried_named: crate::not_carried::named_from_wire(&outcome.summary.not_carried_named),
         not_carried_named_truncated: outcome.summary.not_carried_named_truncated,
+        selection: selected.map(|selected| {
+            let (skipped, skipped_named) = selected.skips.take();
+            SelectionRun {
+                entries: selected.entries.len() as u64,
+                skipped,
+                skipped_named,
+            }
+        }),
     };
 
     record_local_history(&summary, &options, dst_root, checker_pool.settled_limit());

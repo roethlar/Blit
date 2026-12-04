@@ -523,6 +523,17 @@ pub struct FsTransferSource {
     /// this source reads is opened beneath it, never through a link
     /// (`crate::rooted`).
     rooted: Arc<crate::rooted::SourceRoot>,
+    /// LIST_JOBS "Running": a list's selection — the entries that ARE the
+    /// manifest, and where the scan says each it could not take. `None`:
+    /// the source is walked whole.
+    selection: Option<Selected>,
+}
+
+/// LIST_JOBS "Running": a selection a source's scan is given.
+#[derive(Clone)]
+pub struct Selected {
+    pub entries: Arc<Vec<crate::list_jobs::RunEntry>>,
+    pub skips: Arc<crate::list_jobs::SelectionSkips>,
 }
 
 impl FsTransferSource {
@@ -553,7 +564,15 @@ impl FsTransferSource {
             verbose: false,
             hydrator: crate::remote::transfer::payload::default_hydrator(),
             excluded_subtree: None,
+            selection: None,
         }
+    }
+
+    /// LIST_JOBS "Running": scan `selected`'s entries as the manifest, and
+    /// nothing else of the source.
+    pub fn with_selection(mut self, selected: Option<Selected>) -> Self {
+        self.selection = selected;
+        self
     }
 
     /// Exclude a relative subtree (such as a nested local destination) from
@@ -618,6 +637,7 @@ impl TransferSource for FsTransferSource {
             None,
             Some(Arc::clone(&seen)),
             Some(Arc::clone(&passed_over)),
+            self.selection.clone(),
         );
         (
             headers,
@@ -647,6 +667,7 @@ impl TransferSource for FsTransferSource {
             None,
             Some(Arc::clone(&seen)),
             Some(Arc::clone(&passed_over)),
+            self.selection.clone(),
         );
         (
             headers,
@@ -717,6 +738,7 @@ impl TransferSource for FsTransferSource {
             Some(Arc::clone(&sightings)),
             Some(Arc::clone(&seen)),
             Some(Arc::clone(&passed_over)),
+            self.selection.clone(),
         );
         (
             headers,
@@ -886,6 +908,7 @@ fn spawn_manifest_task(
         None,
         None,
         None,
+        None,
     )
 }
 
@@ -1006,6 +1029,7 @@ fn spawn_manifest_task_with(
     sightings: Option<Arc<crate::moved::Sightings>>,
     reread_seen: Option<RereadSeen>,
     passed_over: Option<Arc<crate::not_carried::PassedOver>>,
+    selection: Option<Selected>,
 ) -> (
     mpsc::Receiver<FileHeader>,
     tokio::task::JoinHandle<Result<u64>>,
@@ -1093,9 +1117,30 @@ fn spawn_manifest_task_with(
             }
             Ok(())
         };
-        let scan_outcome = enumerator.walk_leaving(
+        // LIST_JOBS "Running": a list's entries are the manifest — each
+        // reached beneath the root as what it was, only listed folders
+        // walked — and an entry that is not that is said, by its number.
+        let mut skipped = |entry: &crate::list_jobs::RunEntry, why: crate::list_jobs::RunSkip| {
+            if let Some(selected) = &selection {
+                selected.skips.skip(crate::list_jobs::EntrySkipped {
+                    number: entry.number,
+                    names: entry.names.clone(),
+                    was: entry.was,
+                    why,
+                });
+            }
+        };
+        let selected = selection.as_ref().map(|selected| {
+            (
+                selected.entries.as_slice(),
+                &mut skipped
+                    as &mut dyn FnMut(&crate::list_jobs::RunEntry, crate::list_jobs::RunSkip),
+            )
+        });
+        let scan_outcome = enumerator.walk_selected(
             &root,
             rooted.as_deref(),
+            selected,
             |entry, opener| {
                 if matches!(entry.kind, EntryKind::Directory) {
                     open.borrow_mut().entered(&entry.relative_path);
@@ -2247,6 +2292,7 @@ mod scan_open_tests {
             EnumerationHeartbeat::new(None, false),
             LocalPhaseProbe::disabled(),
             scan_open,
+            None,
             None,
             None,
             None,

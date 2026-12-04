@@ -8,8 +8,13 @@
 //!   Windows', on any system (rule 3).
 //! - [`resolve`]: the lines looked up beneath the source and accounted for
 //!   (rules 4, 5; "Resolving").
+//! - [`selection`]: what the job holds, and what its run says of an entry
+//!   it could not take (rules 7, 9, 14; "The saved selection", "Running").
 
 pub mod resolve;
+#[cfg(test)]
+mod run_tests;
+pub mod selection;
 pub mod syntax;
 pub mod text;
 
@@ -17,4 +22,5 @@ pub use resolve::{
     resolve, shown_names, Entry, Name, Report, Resolution, ResolveError, ResolveRequest,
     SkipReason, Skipped, Was,
 };
+pub use selection::{EntrySkipped, NowIs, RunEntry, RunSkip, Selection, SelectionSkips};
 pub use text::{ListRefusal, ListRefusalKind};

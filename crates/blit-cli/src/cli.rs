@@ -656,6 +656,11 @@ pub struct TransferArgs {
     /// overwrite. Never a flag.
     #[arg(skip)]
     pub files_from_text: Option<std::sync::Arc<Result<String, String>>>,
+    /// LIST_JOBS internal: the entries a list resolved to — the job's
+    /// selection, which its run is given as the manifest. Set from a saved
+    /// job, never by a flag.
+    #[arg(skip)]
+    pub selection: Option<std::sync::Arc<blit_core::list_jobs::Selection>>,
     /// Re-run the WHOLE transfer up to N times on a transient failure
     /// (network drop, stall timeout). Each retry re-runs destination
     /// comparison, so normal comparison skips files now complete; flags that

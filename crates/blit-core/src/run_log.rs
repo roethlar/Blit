@@ -119,6 +119,10 @@ pub struct RunTotals {
     pub failed_paths_kind: Vec<i32>,
     /// TREE_FIDELITY D9 (slice 4): what the source did not carry, by kind.
     pub not_carried: crate::not_carried::NotCarriedCounts,
+    /// LIST_JOBS "Running": how many of a list's entries the run did not
+    /// take as what they were — gone, or no longer that. Such a run did not
+    /// succeed.
+    pub entries_skipped: u64,
 }
 
 impl RunTotals {
@@ -132,6 +136,7 @@ impl RunTotals {
         self.bytes_copied += other.bytes_copied;
         self.files_resumed += other.files_resumed;
         self.not_carried.add_all(&other.not_carried);
+        self.entries_skipped += other.entries_skipped;
         self.in_stream_carrier = match (self.in_stream_carrier, other.in_stream_carrier) {
             (Some(a), Some(b)) => Some(a || b),
             (a, b) => a.or(b),
@@ -341,6 +346,8 @@ impl From<&TransferSummary> for RunTotals {
             failed_paths_place: summary.failed_paths_place.clone(),
             failed_paths_kind: summary.failed_paths_kind.clone(),
             not_carried: crate::not_carried::NotCarriedCounts::from_wire(&summary.not_carried),
+            // LIST_JOBS: a list's job runs between two local paths only.
+            entries_skipped: 0,
         }
     }
 }
@@ -870,6 +877,16 @@ impl RunLog {
             .as_ref()
             .map(|totals| totals.not_carried)
             .unwrap_or_default()
+    }
+
+    /// LIST_JOBS "Running": how many of a list's entries the run skipped, by
+    /// the noted summary.
+    pub fn noted_entries_skipped(&self) -> u64 {
+        self.state()
+            .run
+            .totals
+            .as_ref()
+            .map_or(0, |totals| totals.entries_skipped)
     }
 
     /// The run's own failure message, kept over the closer's.

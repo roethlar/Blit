@@ -475,6 +475,7 @@ mod delegated_options_tests {
             delete_scope: "subset".into(),
             run: None,
             files_from_text: None,
+            selection: None,
             exclude_from: Vec::new(),
             include_from: Vec::new(),
             resolved_excludes: None,

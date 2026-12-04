@@ -59,9 +59,19 @@ pub struct JobSpec {
     pub source: SpecEndpoint,
     pub destination: SpecEndpoint,
     pub options: SpecOptions,
-    /// The `--files-from` list's lines, as read when the job was made.
+    /// The `--files-from` list's lines, as an earlier blit kept them. Read so
+    /// that such a job is known, and refused when it is run (LIST_JOBS rule
+    /// 14): nothing of the old reading of a list is kept. This blit writes
+    /// none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub files_from: Option<Vec<String>>,
+    /// LIST_JOBS rule 7: the entries the job's list resolved to — blit's
+    /// own form, never the list's lines. Checked as it is read
+    /// ([`crate::list_jobs::Selection::check`]). A blit from before lists
+    /// refuses a job that holds one (this document denies fields it does not
+    /// know).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<crate::list_jobs::Selection>,
 }
 
 /// One end of a job's transfer.
@@ -290,6 +300,12 @@ pub struct RunRecord {
     /// daemon whose connection was lost — so its counts are no account.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub counts_not_known: bool,
+    /// LIST_JOBS "Running": how many of a list's entries the run did not
+    /// take as what they were when the list was resolved — gone, or no
+    /// longer that — each said as the run ended. Such a run did not succeed.
+    /// A record from before this field reads as none.
+    #[serde(default, skip_serializing_if = "crate::job_log::is_zero")]
+    pub entries_skipped: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,6 +407,7 @@ impl RunRecord {
             // Not until it has: a command that dies leaves it so.
             reached_end: Some(false),
             counts_not_known: false,
+            entries_skipped: 0,
         }
     }
 
@@ -436,8 +453,31 @@ impl JobSpec {
             destination,
             options,
             files_from,
+            selection: None,
         }
     }
+
+    /// LIST_JOBS rule 14: the job was saved with a list by an earlier blit,
+    /// which kept the list's lines — refused when it is run, in words that
+    /// say to give the list to the command again.
+    pub fn holds_an_earlier_list(&self) -> bool {
+        self.files_from.is_some()
+    }
+}
+
+/// LIST_JOBS rule 14: why a job saved with a list by an earlier blit is not
+/// run.
+pub const EARLIER_LIST_REFUSAL: &str = "this job was saved with a --files-from list by an \
+     earlier blit, which kept the list's lines to read again at each run; this blit reads a list \
+     once, when the command is given, and keeps what it resolved to. Nothing was run. Give the \
+     list to the command again: `blit copy --files-from LIST SOURCE DESTINATION` saves a job \
+     that runs (add `--save NAME` to keep this job's name)";
+
+/// LIST_JOBS rule 9: the name a job is saved under when none is given — the
+/// verb and the local time it was saved, `copy_2026-11-27_15-22-08` (a job's
+/// name holds no `:`, and neither does a Windows file name).
+pub fn generated_name(verb: &str, at: chrono::DateTime<chrono::Local>) -> String {
+    format!("{verb}_{}", at.format("%Y-%m-%d_%H-%M-%S"))
 }
 
 /// This machine's host name, or empty when it has none to give.
@@ -581,6 +621,7 @@ pub fn read_job_file(bytes: &[u8]) -> io::Result<JobFile> {
         Ok(())
     };
     inner(&file.spec.format, file.spec.version, SPEC_FORMAT)?;
+    check_selection(&file.spec)?;
     if let Some(run) = &file.run {
         inner(&run.format, run.version, RECORD_FORMAT)?;
     }
@@ -700,6 +741,52 @@ impl SavedJobs {
             note: NoteChanged::between(before, now),
             unread,
         })
+    }
+
+    /// LIST_JOBS rule 9: keep `spec` under the first of `stem`, `stem_2`,
+    /// `stem_3`, … that no saved job has, with the note `note` asks for.
+    /// The name is RESERVED as the job is saved — chosen and written under
+    /// the folder's lock, which every save holds — so two commands at one
+    /// moment get two names. The name it was saved under.
+    pub fn save_new(
+        &self,
+        stem: &str,
+        spec: &JobSpec,
+        note: NoteChange,
+    ) -> io::Result<(String, Saved)> {
+        if let NoteChange::Set(text) = &note {
+            if let Some(problem) = note_problem(text) {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
+            }
+        }
+        fs::create_dir_all(&self.dir)?;
+        let _held = self.hold()?;
+        for n in 1u32.. {
+            let name = if n == 1 {
+                stem.to_string()
+            } else {
+                format!("{stem}_{n}")
+            };
+            let path = self.path(&name)?;
+            match fs::symlink_metadata(&path) {
+                Ok(_) => continue,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+            let mut file = JobFile::new(Some(name.clone()), spec.clone(), None);
+            file.note = match note {
+                NoteChange::Set(text) if !text.is_empty() => Some(text),
+                _ => None,
+            };
+            write_document(&path, &file)?;
+            let saved = Saved {
+                replaced: false,
+                note: NoteChanged::between(None, file.note),
+                unread: None,
+            };
+            return Ok((name, saved));
+        }
+        unreachable!("a free name is found before the numbers end")
     }
 
     /// Give the saved job `name` the note `note` — an empty one removes it
@@ -830,7 +917,20 @@ fn read_versioned<T: for<'de> Deserialize<'de>>(bytes: &[u8], format: &str) -> i
 
 /// A job spec from a document's bytes.
 pub fn read_spec(bytes: &[u8]) -> io::Result<JobSpec> {
-    read_versioned(bytes, SPEC_FORMAT)
+    let spec = read_versioned(bytes, SPEC_FORMAT)?;
+    check_selection(&spec)?;
+    Ok(spec)
+}
+
+/// LIST_JOBS "The saved selection": a list's selection is checked as its
+/// job is read — a job file is text anyone can edit.
+fn check_selection(spec: &JobSpec) -> io::Result<()> {
+    match &spec.selection {
+        Some(selection) => selection
+            .check()
+            .map_err(|refused| io::Error::new(io::ErrorKind::InvalidData, refused)),
+        None => Ok(()),
+    }
 }
 
 /// A run record from a document's bytes.
@@ -2944,6 +3044,95 @@ mod tests {
         // Upper-case hex, or another length, is a name like any other.
         assert!(valid_job_name("0123456789ABCDEF0123456789ABCDEF"));
         assert!(valid_job_name("0123456789abcdef"));
+    }
+
+    /// LIST_JOBS rule 9: a name made for a job is the verb and the local
+    /// time, and is RESERVED as the job is saved: three saves at one moment,
+    /// from three threads, get three names — the time, then `_2`, `_3` —
+    /// and none replaces another.
+    #[test]
+    fn a_generated_name_is_the_verb_and_the_time_and_three_at_one_moment_get_three() {
+        use chrono::TimeZone as _;
+        let at = chrono::Local
+            .with_ymd_and_hms(2026, 11, 27, 15, 22, 8)
+            .single()
+            .expect("a local time");
+        let stem = generated_name("copy", at);
+        assert_eq!(stem, "copy_2026-11-27_15-22-08");
+        assert!(valid_job_name(&stem));
+        let dir = tempfile::tempdir().unwrap();
+        let saved = std::sync::Arc::new(SavedJobs::new(dir.path().join("saved")));
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let threads: Vec<_> = (0..3)
+            .map(|n| {
+                let (saved, barrier, stem) = (saved.clone(), barrier.clone(), stem.clone());
+                std::thread::spawn(move || {
+                    let mut job = spec();
+                    job.cwd = format!("/run/{n}");
+                    barrier.wait();
+                    let (name, done) = saved.save_new(&stem, &job, NoteChange::Keep).unwrap();
+                    assert!(!done.replaced);
+                    (name, n)
+                })
+            })
+            .collect();
+        let mut names: Vec<(String, i32)> =
+            threads.into_iter().map(|t| t.join().unwrap()).collect();
+        names.sort();
+        assert_eq!(
+            names
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "copy_2026-11-27_15-22-08",
+                "copy_2026-11-27_15-22-08_2",
+                "copy_2026-11-27_15-22-08_3"
+            ]
+        );
+        // Each name holds its own job.
+        for (name, n) in &names {
+            assert_eq!(saved.load(name).unwrap().spec.cwd, format!("/run/{n}"));
+        }
+    }
+
+    /// LIST_JOBS "The saved selection": a job's selection is written and
+    /// read back exactly, and one whose names are not plain names is refused
+    /// as the job is read — from a job file and from a run's spec alike.
+    #[test]
+    fn a_jobs_selection_is_kept_exactly_and_checked_as_it_is_read() {
+        use crate::list_jobs::selection::{SavedEntry, SavedName, SavedWas};
+        let mut job = spec();
+        job.files_from = None;
+        job.selection = Some(crate::list_jobs::Selection {
+            format: crate::list_jobs::selection::SELECTION_FORMAT.into(),
+            version: crate::list_jobs::selection::SELECTION_VERSION,
+            list: "list.txt".into(),
+            lines: 2,
+            skipped: 1,
+            entries: vec![SavedEntry {
+                number: 1,
+                line: 1,
+                was: SavedWas::Folder,
+                names: vec![SavedName::Text("photos".into())],
+            }],
+        });
+        let file = JobFile::new(Some("photos".into()), job.clone(), None);
+        let bytes = serde_json::to_vec(&file).unwrap();
+        assert_eq!(read_job_file(&bytes).unwrap().spec, job);
+        assert_eq!(read_spec(&serde_json::to_vec(&job).unwrap()).unwrap(), job);
+        let mut bad = job.clone();
+        bad.selection.as_mut().unwrap().entries[0].names = vec![SavedName::Text("..".into())];
+        let refused = read_job_file(
+            &serde_json::to_vec(&JobFile::new(Some("x".into()), bad.clone(), None)).unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+        assert!(refused.to_string().contains("no plain name"), "{refused}");
+        assert!(read_spec(&serde_json::to_vec(&bad).unwrap()).is_err());
+        // A job of an earlier blit, which kept a list's lines, is known.
+        assert!(spec().holds_an_earlier_list());
+        assert!(!job.holds_an_earlier_list());
     }
 
     /// LIST_JOBS rule 12: a note given with a save is kept; a save without
