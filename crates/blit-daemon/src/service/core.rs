@@ -1445,9 +1445,14 @@ impl Blit for BlitService {
                 .map_err(|e| Status::permission_denied(format!("path containment: {e:#}")))?;
             path
         };
-        let reply = tokio::task::spawn_blocking(move || filesystem_space_for_path(&path))
-            .await
-            .map_err(|err| internal_err("df worker failed", err))??;
+        // TREE_FIDELITY D12 (`tf-5h`): what is measured is the place reached
+        // beneath the module's root held — never this path again.
+        let module_root = module.path.clone();
+        let reply = tokio::task::spawn_blocking(move || {
+            filesystem_space_for_path(&path, Some(&module_root))
+        })
+        .await
+        .map_err(|err| internal_err("df worker failed", err))??;
         Ok(Response::new(reply))
     }
 }

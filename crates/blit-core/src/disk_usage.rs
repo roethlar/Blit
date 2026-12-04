@@ -273,6 +273,48 @@ pub struct FilesystemSpace {
     pub available_bytes: u64,
 }
 
+/// What the system says of a filesystem (`statvfs`), as `df` reports it.
+#[cfg(unix)]
+fn space_of(stats: &libc::statvfs) -> FilesystemSpace {
+    // Counts are in units of the fragment size, as `df` reads them.
+    // The fields' integer types differ by platform (64-bit here,
+    // 32-bit on macOS), so each is widened where it is read.
+    #[allow(clippy::unnecessary_cast)]
+    let (unit, blocks, free, available) = (
+        stats.f_frsize as u64,
+        stats.f_blocks as u64,
+        stats.f_bfree as u64,
+        stats.f_bavail as u64,
+    );
+    FilesystemSpace {
+        total_bytes: blocks.saturating_mul(unit),
+        used_bytes: blocks.saturating_sub(free).saturating_mul(unit),
+        available_bytes: available.saturating_mul(unit),
+    }
+}
+
+/// TREE_FIDELITY D12 (`tf-5h`): [`filesystem_space`] of what `start` leads
+/// to, read in `root` (a path with no link in it) and never out of it — the
+/// place reached by one walk beneath the root held, every link on the way
+/// and at its last name followed there, and the system asked of that place
+/// itself (`fstatvfs`), never of a path looked up again. Asked by its path
+/// once the path had been judged to lie in the module, a name on the way
+/// exchanged for a link out between the two had another filesystem's space
+/// answered as the module's.
+#[cfg(unix)]
+pub fn filesystem_space_within(start: &Path, root: &Path) -> io::Result<FilesystemSpace> {
+    use std::os::unix::io::AsRawFd as _;
+    let reached = crate::held::Start::at(start, Some(root))?.measured()?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `reached` is open for the length of the call and `stats` is a
+    // writable `statvfs`; the call writes it only on success.
+    if unsafe { libc::fstatvfs(reached.as_raw_fd(), stats.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call returned 0, so the structure is initialized.
+    Ok(space_of(&unsafe { stats.assume_init() }))
+}
+
 /// Ask the operating system about the filesystem that holds `path` — the
 /// path given, whatever is mounted above or below it.
 pub fn filesystem_space(path: &Path) -> io::Result<FilesystemSpace> {
@@ -288,22 +330,7 @@ pub fn filesystem_space(path: &Path) -> io::Result<FilesystemSpace> {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: the call returned 0, so the structure is initialized.
-        let stats = unsafe { stats.assume_init() };
-        // Counts are in units of the fragment size, as `df` reads them.
-        // The fields' integer types differ by platform (64-bit here,
-        // 32-bit on macOS), so each is widened where it is read.
-        #[allow(clippy::unnecessary_cast)]
-        let (unit, blocks, free, available) = (
-            stats.f_frsize as u64,
-            stats.f_blocks as u64,
-            stats.f_bfree as u64,
-            stats.f_bavail as u64,
-        );
-        Ok(FilesystemSpace {
-            total_bytes: blocks.saturating_mul(unit),
-            used_bytes: blocks.saturating_sub(free).saturating_mul(unit),
-            available_bytes: available.saturating_mul(unit),
-        })
+        Ok(space_of(&unsafe { stats.assume_init() }))
     }
     #[cfg(windows)]
     {

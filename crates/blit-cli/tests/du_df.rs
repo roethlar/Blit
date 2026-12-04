@@ -535,6 +535,19 @@ fn df_reports_the_filesystem_that_holds_the_path() {
         ran.stderr.trim_end(),
         format!("blit df: {missing}: {words}")
     );
+
+    // As typed (cr-uv1-1): a file typed as a directory is `Not a
+    // directory` — also measured beneath the module's root held (`tf-5h`).
+    if cfg!(unix) {
+        let file = format!("{}/", remote(&ctx, "t/a/five-k.bin"));
+        let ran = blit(&ctx, &["df", &file]);
+        assert_eq!(ran.code, Some(1), "{}", ran.stderr);
+        assert!(ran.stdout.is_empty());
+        assert_eq!(
+            ran.stderr.trim_end(),
+            format!("blit df: {file}: Not a directory")
+        );
+    }
 }
 
 /// df-drops-reason, on every OS: a daemon that is not there is said in one

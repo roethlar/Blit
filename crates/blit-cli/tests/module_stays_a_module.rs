@@ -1519,3 +1519,36 @@ fn a_listing_of_a_name_exchanged_for_a_link_out_lists_nothing_outside() {
         "{answered_inside} answered inside, {refused} refused"
     );
 }
+
+/// AC-10 (5), the same race for what a daemon MEASURES for a client: `df`
+/// of `HOST:/m/race/flip/` while that name is exchanged with a link out of
+/// the module to another filesystem (`/proc`, which holds no blocks). No
+/// answer may be that filesystem's.
+#[test]
+fn df_of_a_name_exchanged_for_a_link_out_measures_nothing_outside() {
+    let served = Served::new(false);
+    let (flip, flip_out) = a_name_to_exchange(&served, Path::new("/proc"));
+    let start = format!("{}race/flip/", served.at(End::A));
+    let module_total = {
+        let output = served.blit(&["df", "--json", &start]);
+        assert_eq!(output.status.code(), Some(0), "{}", said("df", &output));
+        json(&output)["total_bytes"].as_u64().expect("a total")
+    };
+    assert_ne!(module_total, 0, "the module's filesystem holds blocks");
+    let exchanging = Exchanging::start(&flip, &flip_out);
+    let mut measured_outside = Vec::new();
+    for attempt in 0..ATTEMPTS * 2 {
+        let output = served.blit(&["df", "--json", &start]);
+        if output.status.success() && json(&output)["total_bytes"].as_u64() != Some(module_total) {
+            measured_outside.push(said(&format!("attempt {attempt}"), &output));
+            break;
+        }
+    }
+    let exchanges = exchanging.stop();
+    assert!(exchanges > 0, "the names were exchanged");
+    assert!(
+        measured_outside.is_empty(),
+        "df answered for a filesystem outside the module ({exchanges} exchanges): \
+         {measured_outside:#?}"
+    );
+}

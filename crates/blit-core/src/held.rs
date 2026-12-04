@@ -1082,6 +1082,48 @@ mod imp {
             }
         }
 
+        /// TREE_FIDELITY D12 (`tf-5h`): the directory that answers for the
+        /// filesystem of what the start leads to (`df`) — every link on the
+        /// way and at its last name followed beneath the root held, never
+        /// out of it: that place itself where it is a directory, else the
+        /// directory that holds it, once it is seen to be there. Held to be
+        /// searched and no more; never a path looked up again. Without a
+        /// root held — none, or the root itself — the root, a name at a time
+        /// from `/` and never through a link.
+        pub(crate) fn measured(&self) -> io::Result<OwnedFd> {
+            // What is no directory is answered for by the one that holds it
+            // — the same filesystem but where it is itself a mount — once it
+            // is seen to be there; typed as a directory, it is none.
+            let holding = |dir: &OwnedFd, name: &CStr| -> io::Result<OwnedFd> {
+                let looked = look_at(dir.as_raw_fd(), name, false)?;
+                if self.through && !looked.is_dir() {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+                dir.try_clone()
+            };
+            if let Some(within) = &self.within {
+                return match self.led(within)? {
+                    crate::copy::Led::Directory { directory, .. } => directory.try_clone(),
+                    crate::copy::Led::Entry { directory, name } => holding(directory, name),
+                };
+            }
+            match &self.place {
+                Place::In(dir, name) => holding(dir, name),
+                Place::Whole(path) => match directory_unlinked(path) {
+                    // A module that is one file.
+                    Err(error) if error.raw_os_error() == Some(libc::ENOTDIR) => {
+                        match (path.parent(), path.file_name()) {
+                            (Some(parent), Some(name)) => {
+                                holding(&directory_unlinked(parent)?, &c_name(name)?)
+                            }
+                            _ => Err(error),
+                        }
+                    }
+                    held => held,
+                },
+            }
+        }
+
         /// The identity of a start that is a file of several names.
         pub(crate) fn several_names(&self, looked: &Looked) -> Option<(u64, u64)> {
             several(looked)

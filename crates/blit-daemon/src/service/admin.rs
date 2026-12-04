@@ -1293,8 +1293,28 @@ impl FoundBatch<'_> {
 /// A failure crosses with the operating system's words alone
 /// (`No such file or directory`): the asker prints them after the path
 /// it was given, as `df` does, and this daemon's own path stays here.
-pub(crate) fn filesystem_space_for_path(path: &Path) -> Result<DfReply, Status> {
-    match blit_core::disk_usage::filesystem_space(path) {
+///
+/// TREE_FIDELITY D12 (`tf-5h`): with the module's root, the path is read in
+/// it and never out of it — the place reached beneath the root held, and the
+/// system asked of that place itself
+/// ([`blit_core::disk_usage::filesystem_space_within`]); it was asked of the
+/// path, once judged, and a name exchanged for a link out between the two
+/// had another filesystem's space answered. Off Unix, by its path as before.
+pub(crate) fn filesystem_space_for_path(
+    path: &Path,
+    module_root: Option<&Path>,
+) -> Result<DfReply, Status> {
+    #[cfg(unix)]
+    let space = match module_root {
+        Some(root) => blit_core::disk_usage::filesystem_space_within(path, root),
+        None => blit_core::disk_usage::filesystem_space(path),
+    };
+    #[cfg(not(unix))]
+    let space = {
+        let _ = module_root;
+        blit_core::disk_usage::filesystem_space(path)
+    };
+    match space {
         Ok(space) => Ok(DfReply {
             total_bytes: space.total_bytes,
             used_bytes: space.used_bytes,
@@ -2554,6 +2574,42 @@ mod completion_tests {
             }
         }
     }
+
+    /// TREE_FIDELITY D12 (`tf-5h`): what `df` measures is the place beneath
+    /// the module's root held — a directory of the module exchanged, after
+    /// its path was judged to lie in the module (as the handler judges it),
+    /// for a link out of it to another filesystem (`/proc`, which holds no
+    /// blocks) is not measured through. The control, nothing exchanged,
+    /// measures the module's. Asked by its path, `/proc`'s space was
+    /// answered.
+    #[test]
+    fn df_measures_nothing_through_a_directory_exchanged_after_it_was_judged() {
+        for exchanged in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let module = base.join("module");
+            std::fs::create_dir_all(module.join("d")).unwrap();
+            let at = TypedOperand {
+                rel: PathBuf::from("d"),
+                as_directory: true,
+            }
+            .below(&module);
+            // As the handler judges it.
+            blit_core::path_safety::verify_contained(&module, &at)
+                .expect("judged to lie in the module");
+            if exchanged {
+                std::fs::rename(module.join("d"), base.join("d.saved")).unwrap();
+                std::os::unix::fs::symlink("/proc", module.join("d")).unwrap();
+            }
+            let answered = filesystem_space_for_path(&at, Some(&module));
+            if exchanged {
+                let refused = answered.expect_err("a way out is refused");
+                assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused:?}");
+            } else {
+                assert!(answered.unwrap().total_bytes > 0, "the module's filesystem");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2565,25 +2621,28 @@ mod status_mapping_tests {
     #[test]
     fn missing_filesystem_paths_cross_as_not_found() {
         let temp = tempdir().expect("tempdir");
-        let missing = temp.path().join("missing");
-
         let root = std::fs::canonicalize(temp.path()).expect("canonical tempdir");
         let completion_error = list_completions(&root, Path::new("missing"), "", "", true, true)
             .expect_err("missing completion root");
         assert_eq!(completion_error.code(), Code::NotFound);
 
-        let space_error =
-            filesystem_space_for_path(&missing).expect_err("a path that is not there");
-        assert_eq!(space_error.code(), Code::NotFound);
-        assert!(
-            !space_error.message().contains(&*missing.to_string_lossy())
-                && !space_error.message().contains("os error"),
-            "the system's words alone, and no path of this daemon's: {}",
-            space_error.message()
-        );
-        // The filesystem that holds a path that IS there has a size.
-        let space = filesystem_space_for_path(temp.path()).expect("the temp folder's filesystem");
-        assert!(space.total_bytes > 0 && space.used_bytes <= space.total_bytes);
+        // By its path, and read in a module's root (`tf-5h`): the same.
+        for module_root in [None, Some(root.as_path())] {
+            let missing = root.join("missing");
+            let space_error = filesystem_space_for_path(&missing, module_root)
+                .expect_err("a path that is not there");
+            assert_eq!(space_error.code(), Code::NotFound);
+            assert!(
+                !space_error.message().contains(&*missing.to_string_lossy())
+                    && !space_error.message().contains("os error"),
+                "the system's words alone, and no path of this daemon's: {}",
+                space_error.message()
+            );
+            // The filesystem that holds a path that IS there has a size.
+            let space = filesystem_space_for_path(&root, module_root)
+                .expect("the temp folder's filesystem");
+            assert!(space.total_bytes > 0 && space.used_bytes <= space.total_bytes);
+        }
     }
 
     #[test]
