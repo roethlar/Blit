@@ -408,7 +408,14 @@ fn create_regular_with(
     let checked = looked.and_then(|_| file.set_len(0));
     if let Err(error) = checked {
         if let Some(at) = made {
+            // ci-claim-outlives-file: the file made, its one name removed, is
+            // claimed by nobody any more — the system may give its number to
+            // the next file made. Its names counted before the removal.
+            let had = file.metadata().map(|found| found.nlink());
             let removed = at.remove_if_mine(mine, within);
+            if removed.is_ok() && had.is_ok_and(|had| had <= 1) {
+                claim.release(mine);
+            }
             drop(file);
             if let Err(unremoved) = removed {
                 return Err(std::io::Error::other(

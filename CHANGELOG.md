@@ -936,6 +936,12 @@ gives the same as fields.
 
 ### Fixes
 
+- On ext4 and XFS, when one file's write failed and its partial was removed,
+  another file of the same run could fail with a false reason — `not copied:
+  B is the same file as A at the destination` — and be left empty at its
+  name, not retried. (A run remembers each file it writes by the file's
+  number, and those filesystems give a removed file's number to the next one
+  made; the memory now ends with the file.)
 - On Windows, under `--resume`, a write cut while bytes were still on their
   way — cancelled, the connection lost, a stall — could leave its partial
   file unmarked, so that a later run had nothing to tell it from a finished

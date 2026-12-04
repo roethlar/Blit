@@ -2316,6 +2316,7 @@ impl FsTransferSink {
                         within,
                         identity,
                         source_size,
+                        claim,
                     };
                     while_a_file_is_made(&made.dst);
                     Ok(made)
@@ -2435,6 +2436,7 @@ impl FsTransferSink {
                 Some(std_file),
                 total_size,
                 OnFailure::KeepUnfinished { created: false },
+                &crate::claims::Claimer::none(),
             );
             with_settle_note(error, settled.note, settled.left)
         })?;
@@ -3176,6 +3178,7 @@ impl TransferSink for FsTransferSink {
                                     Some(held.file),
                                     total_size,
                                     OnFailure::KeepUnfinished { created: false },
+                                    &crate::claims::Claimer::none(),
                                 );
                             }
                         }
@@ -3190,6 +3193,7 @@ impl TransferSink for FsTransferSink {
                                     None,
                                     total_size,
                                     OnFailure::KeepUnfinished { created: false },
+                                    &crate::claims::Claimer::none(),
                                 );
                             }
                         }
@@ -3587,6 +3591,7 @@ impl<'a> FsRecordWriter<'a> {
             handle,
             self.header.size,
             self.own,
+            &self.sink.config.claimer(&self.header),
         );
         if let Some(note) = &settled.note {
             log::warn!("{}: {note}", self.dst.display());
@@ -3869,7 +3874,8 @@ impl RecordWriter for FsRecordWriter<'_> {
             let settled = if keeps_unfinished {
                 keep_own_partial(&dst, within, Some(std_file), header.size, own)
             } else {
-                settle_own_target(&dst, within, Some(std_file), header.size, own)
+                let claim = sink.config.claimer(&header);
+                settle_own_target(&dst, within, Some(std_file), header.size, own, &claim)
             };
             FailedWrite::settled(error, settled)
         });
@@ -4368,6 +4374,32 @@ impl HeldName {
         }
     }
 
+    /// ci-claim-outlives-file: which file stands at the name — a link being a
+    /// link — and how many names it has, from one look, where the system
+    /// says.
+    fn names(&self, dst: &Path) -> Option<((u64, u64), u64)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            match self {
+                Self::ByPath => std::fs::symlink_metadata(dst)
+                    .ok()
+                    .and_then(|found| Some((file_identity(&found)?, found.nlink()))),
+                Self::Held(held) => held
+                    .look()
+                    .ok()
+                    .flatten()
+                    .map(|entry| (entry.identity, entry.links)),
+                Self::Unreachable(_) => None,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = dst;
+            None
+        }
+    }
+
     /// What stands at the name removed — gone already, nothing.
     fn remove(&self, dst: &Path) -> std::io::Result<()> {
         match self {
@@ -4442,10 +4474,19 @@ fn settle_own_target(
     handle: Option<std::fs::File>,
     source_size: u64,
     made: Option<(u64, u64)>,
+    claim: &crate::claims::Claimer,
 ) -> Settled {
     // cr-ecm18-1: by the file noted, when the handle is gone — the same
     // three cases as with it (cr-ecm17-2: a link to it is reported left).
-    settle_failed_target_known(dst, within, handle, source_size, OnFailure::Remove, made)
+    settle_failed_target_known(
+        dst,
+        within,
+        handle,
+        source_size,
+        OnFailure::Remove,
+        made,
+        claim,
+    )
 }
 
 /// resume-push-cut-leaves-no-partial: [`settle_own_target`] for a write
@@ -4479,6 +4520,7 @@ fn keep_own_partial(
     if !its_own {
         return Settled::default();
     }
+    // Kept, never removed: its claim stands with it.
     settle_failed_target_known(
         dst,
         within,
@@ -4486,6 +4528,7 @@ fn keep_own_partial(
         source_size,
         OnFailure::KeepUnfinished { created: true },
         made,
+        &crate::claims::Claimer::none(),
     )
 }
 
@@ -4504,6 +4547,9 @@ struct Made {
     /// takes it for a copy. Settled as of no size, a record of one byte
     /// was left as one byte, and skipped by the next run as copied.
     source_size: u64,
+    /// ci-claim-outlives-file: what it was claimed with as it was made — a
+    /// claim that ends where its removal leaves it no name.
+    claim: crate::claims::Claimer,
 }
 
 impl Made {
@@ -4523,6 +4569,7 @@ impl Drop for Made {
                 self.source_size,
                 OnFailure::Remove,
                 self.identity,
+                &self.claim,
             );
         }
     }
@@ -5330,8 +5377,29 @@ fn settle_failed_target(
     handle: Option<std::fs::File>,
     source_size: u64,
     on_failure: OnFailure,
+    claim: &crate::claims::Claimer,
 ) -> Settled {
-    settle_failed_target_known(dst, within, handle, source_size, on_failure, None)
+    settle_failed_target_known(dst, within, handle, source_size, on_failure, None, claim)
+}
+
+/// ci-claim-outlives-file (TRANSFER_RULINGS T2: a claim lasts as long as the
+/// file it names): how many names the file `file` is open on has, where the
+/// system says. Asked before a removal — one name, and the removal takes the
+/// last — never after it: a filesystem that keeps an open file's name until
+/// it is closed (NFS), or cannot look at a file with no name, does not say
+/// "none" then.
+fn names_of(file: &std::fs::File) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        file.metadata().ok().map(|found| found.nlink())
+    }
+    // Nothing is claimed where no look gives a file's identity.
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        None
+    }
 }
 
 /// [`settle_failed_target`] for a write that knows which file it made,
@@ -5343,6 +5411,13 @@ fn settle_failed_target(
 /// held to the last removal; never through a link. By its path, a
 /// directory on the way exchanged between the look and the removal led
 /// both wherever it pointed.
+///
+/// ci-claim-outlives-file: where the removal leaves the file this write held
+/// with no name, its claim under `claim`'s name ends with it. Kept, the run
+/// held a number the system had given back: ext4 and XFS give it to the next
+/// file made, and that file — another entry's, in the same run — failed as
+/// "the same file as" this one, never retried, an empty file left at its
+/// name.
 fn settle_failed_target_known(
     dst: &Path,
     within: Option<&crate::copy::Within>,
@@ -5350,6 +5425,7 @@ fn settle_failed_target_known(
     source_size: u64,
     on_failure: OnFailure,
     known: Option<(u64, u64)>,
+    claim: &crate::claims::Claimer,
 ) -> Settled {
     let place = HeldName::of(dst, within);
     let mark = |handle: Option<&std::fs::File>| match handle {
@@ -5390,6 +5466,21 @@ fn settle_failed_target_known(
                 .or(known);
             let followed_to_held = || held.is_some_and(|held| place.followed(dst) == Some(held));
             let not_its_own = || held.is_some_and(|held| identity_at(dst) != Some(held));
+            // ci-claim-outlives-file: what a removal takes — which file, and
+            // how many names it has as it goes: the file held, through its
+            // handle; else the file at the name, looked at.
+            let going = |handle: Option<&std::fs::File>| match handle {
+                Some(file) => held.zip(names_of(file)),
+                None => place.names(dst),
+            };
+            // Its last name removed, the file is claimed by nobody any more.
+            let ended = |gone: Option<((u64, u64), u64)>| {
+                if let Some((which, had)) = gone {
+                    if had <= 1 {
+                        claim.release(Some(which));
+                    }
+                }
+            };
             let left_through_a_link = |marked: std::io::Result<()>| {
                 let note = match marked {
                     Ok(()) => format!(
@@ -5409,11 +5500,17 @@ fn settle_failed_target_known(
             };
             if not_its_own() {
                 if !followed_to_held() {
+                    // Gone from the name already: claimed while it has none.
+                    if handle.as_ref().and_then(names_of) == Some(0) {
+                        claim.release(held);
+                    }
                     return REMOVED;
                 }
                 return left_through_a_link(mark(handle.as_ref()));
             }
+            let gone = going(handle.as_ref());
             if remove().is_ok() {
+                ended(gone);
                 return REMOVED;
             }
             let marked = mark(handle.as_ref());
@@ -5428,8 +5525,12 @@ fn settle_failed_target_known(
                 }
                 return left_through_a_link(marked);
             }
+            let gone = going(None);
             let remove_error = match remove() {
-                Ok(()) => return REMOVED,
+                Ok(()) => {
+                    ended(gone);
+                    return REMOVED;
+                }
                 Err(error) => error,
             };
             let note = Some(match marked {
@@ -5570,10 +5671,18 @@ struct PartialTarget<'a> {
     /// as an ordinary copy's does: the name may be a link that leads to
     /// `made`. An exclusive creation's never does.
     follows: bool,
+    /// ci-claim-outlives-file: what the write claims with — a claim that
+    /// ends where settling leaves the file held with no name.
+    claim: crate::claims::Claimer,
 }
 
 impl<'a> PartialTarget<'a> {
-    fn new(dst: &'a Path, source_size: u64, within: Option<&'a crate::copy::Within>) -> Self {
+    fn new(
+        dst: &'a Path,
+        source_size: u64,
+        within: Option<&'a crate::copy::Within>,
+        claim: crate::claims::Claimer,
+    ) -> Self {
         Self {
             dst,
             within,
@@ -5582,6 +5691,15 @@ impl<'a> PartialTarget<'a> {
             made: None,
             held: None,
             follows: false,
+            claim,
+        }
+    }
+
+    /// ci-claim-outlives-file: its file is gone from the name; with no name
+    /// left at all, the claim on it ends.
+    fn gone(&self) {
+        if self.held.as_ref().and_then(names_of) == Some(0) {
+            self.claim.release(self.made);
         }
     }
 
@@ -5668,6 +5786,7 @@ impl<'a> PartialTarget<'a> {
             // Its copy is gone from the name: nothing of this run's is
             // left there, and nothing there is removed.
             self.armed = None;
+            self.gone();
             return FailedWrite::settled(error, REMOVED);
         }
         match self.armed.take() {
@@ -5679,6 +5798,7 @@ impl<'a> PartialTarget<'a> {
                     self.held.take(),
                     self.source_size,
                     on_failure,
+                    &self.claim,
                 ),
             ),
             None => FailedWrite::from(error),
@@ -5690,6 +5810,7 @@ impl Drop for PartialTarget<'_> {
     fn drop(&mut self) {
         if let Some(on_failure) = self.armed.take() {
             if self.no_longer_its_own() {
+                self.gone();
                 return;
             }
             let _ = settle_failed_target(
@@ -5698,6 +5819,7 @@ impl Drop for PartialTarget<'_> {
                 self.held.take(),
                 self.source_size,
                 on_failure,
+                &self.claim,
             );
         }
     }
@@ -5792,7 +5914,7 @@ fn copy_resolved_file_payload(
         config.ignore_existing || config.claimer(header).must_make(),
     )?;
 
-    let mut partial = PartialTarget::new(dst, header.size, within);
+    let mut partial = PartialTarget::new(dst, header.size, within, config.claimer(header));
     let landed = copy_and_stamp_opened(
         &mut src_file,
         &src_meta,
@@ -6410,8 +6532,9 @@ fn write_tar_shard_payload(
                     .and_then(|()| stamp_shard_member_metadata(&f, held.as_ref()))
                     .and_then(|bytes| still_its_own(&f.dest_path, own, new_only).map(|()| bytes));
                 let metadata = metadata_started.elapsed();
-                let windows_bytes = landed
-                    .map_err(|error| discard_failed_member(&f, within, error, held.take(), own))?;
+                let windows_bytes = landed.map_err(|error| {
+                    discard_failed_member(&f, within, error, held.take(), own, &claim)
+                })?;
                 let close_started = std::time::Instant::now();
                 drop(held);
                 let close = closing + close_started.elapsed();
@@ -6501,7 +6624,7 @@ fn write_shard_member(
         .and_then(|()| stamp_shard_member_metadata(file, held.as_ref()))
         .and_then(|bytes| still_its_own(&file.dest_path, own, new_only).map(|()| bytes))
         .map(|windows_bytes| file.size.saturating_add(windows_bytes))
-        .map_err(|error| discard_failed_member(file, within, error, held, own))
+        .map_err(|error| discard_failed_member(file, within, error, held, own, claim))
 }
 
 /// Settle a shard member that failed after its target was created
@@ -6513,10 +6636,11 @@ fn discard_failed_member(
     error: eyre::Report,
     held: Option<std::fs::File>,
     made: Option<(u64, u64)>,
+    claim: &crate::claims::Claimer,
 ) -> FailedWrite {
     FailedWrite::settled(
         error,
-        settle_own_target(&file.dest_path, within, held, file.size, made),
+        settle_own_target(&file.dest_path, within, held, file.size, made, claim),
     )
 }
 
@@ -11275,6 +11399,99 @@ mod cr_win_1_tests {
         assert!(outcome.failures[0].reason.starts_with("source: read error"));
     }
 
+    /// A sink that claims for its run, and those claims.
+    #[cfg(unix)]
+    fn sink_with_claims(
+        src: &Path,
+        dst: &Path,
+    ) -> (FsTransferSink, Arc<crate::claims::DestinationClaims>) {
+        let claims = Arc::new(crate::claims::DestinationClaims::new());
+        let sink = FsTransferSink::new(
+            src.to_path_buf(),
+            dst.to_path_buf(),
+            FsSinkConfig {
+                claims: Some(Arc::clone(&claims)),
+                ..FsSinkConfig::default()
+            },
+        );
+        (sink, claims)
+    }
+
+    /// ci-claim-outlives-file: a record the source retracted, written in place
+    /// over the file that stood at its name, removes that file — and its claim
+    /// on it ends with it. Kept, the run held a number the system had given
+    /// back: ext4 and XFS give it to the next file made, and that file, another
+    /// entry's, failed as "the same file as" this one, never retried, an empty
+    /// file left at its name (CI's Linux runner, 2026-11-29: `sub/ok2.bin`
+    /// after a retracted `locked.bin`). Asked here as that next file's writer
+    /// asks, which a filesystem that never gives a number back cannot show.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_retracted_record_gives_its_files_number_back_with_the_file() {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("locked.bin"), b"stale").unwrap();
+        let stood = std::fs::metadata(dst.join("locked.bin")).unwrap();
+        let number = (stood.dev(), stood.ino());
+        let (sink, claims) = sink_with_claims(&tmp.path().join("src"), &dst);
+        let mut record = sink
+            .begin_record(&make_file_header("locked.bin", 10))
+            .await
+            .unwrap();
+        record.write(b"12345").await.unwrap();
+        let outcome = record.abort("source: read error: injected").await.unwrap();
+        assert!(
+            outcome
+                .removed_incomplete()
+                .contains("locked.bin".as_bytes()),
+            "{outcome:?}"
+        );
+        assert!(!dst.join("locked.bin").exists());
+        let next = EntryName::of("sub/ok2.bin", None);
+        assert_eq!(
+            claims.claim(Some(number), &next),
+            Ok(()),
+            "the next file given the removed file's number is its own name's"
+        );
+    }
+
+    /// ci-claim-outlives-file: the same for a local copy whose metadata tail
+    /// failed — written in place over the file at its name, then removed (CI's
+    /// Linux runner, 2026-11-29: 26 of 70 such files failed so).
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_local_copy_removed_after_its_tail_failed_gives_its_files_number_back() {
+        use std::os::unix::fs::MetadataExt as _;
+        let tmp = tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.bin"), b"new content").unwrap();
+        std::fs::write(dst.join("a.bin"), b"stale").unwrap();
+        let stood = std::fs::metadata(dst.join("a.bin")).unwrap();
+        let number = (stood.dev(), stood.ino());
+        let _fault = TailFaultGuard::install(&dst);
+        let (sink, claims) = sink_with_claims(&src, &dst);
+        let outcome = sink
+            .write_payload(PreparedPayload::File(make_file_header("a.bin", 11)))
+            .await
+            .unwrap();
+        assert!(
+            outcome.removed_incomplete().contains("a.bin".as_bytes()),
+            "{outcome:?}"
+        );
+        assert!(!dst.join("a.bin").exists());
+        let next = EntryName::of("b.bin", None);
+        assert_eq!(
+            claims.claim(Some(number), &next),
+            Ok(()),
+            "the next file given the removed file's number is its own name's"
+        );
+    }
+
     /// The local route's resume copy keeps its partial for the next run,
     /// one byte longer than the source so no compare can match it. A file
     /// that did not exist before says so in its reason, which is how the
@@ -14814,8 +15031,14 @@ mod cr_win_1_tests {
                 }
                 Unhooked(dest.clone())
             };
-            let settled =
-                settle_failed_target(&dest, Some(&within), Some(held), 10, OnFailure::Remove);
+            let settled = settle_failed_target(
+                &dest,
+                Some(&within),
+                Some(held),
+                10,
+                OnFailure::Remove,
+                &crate::claims::Claimer::none(),
+            );
             assert!(
                 std::fs::symlink_metadata(root.join("d")).is_ok_and(|d| d.is_symlink()),
                 "{way}: the seam ran"
@@ -14888,7 +15111,14 @@ mod cr_win_1_tests {
                 ));
                 Hooked(dest.clone(), folder.clone())
             };
-            let settled = settle_failed_target(&dest, None, Some(held), 10, OnFailure::Remove);
+            let settled = settle_failed_target(
+                &dest,
+                None,
+                Some(held),
+                10,
+                OnFailure::Remove,
+                &crate::claims::Claimer::none(),
+            );
             if link_to_it {
                 assert!(!settled.removed, "the partial is reachable at the name");
                 assert!(settled.left, "{settled:?}");
@@ -15065,7 +15295,8 @@ mod cr_win_1_tests {
         let theirs = tmp.path().join("theirs");
         std::fs::write(&theirs, b"somebody's").unwrap();
         std::fs::rename(&theirs, &dest).unwrap();
-        let settled = settle_own_target(&dest, None, None, 10, noted);
+        let none = crate::claims::Claimer::none();
+        let settled = settle_own_target(&dest, None, None, 10, noted, &none);
         assert!(settled.removed, "nothing of the write's is at the name");
         assert_eq!(std::fs::read(&dest).unwrap(), b"somebody's");
 
@@ -15074,7 +15305,7 @@ mod cr_win_1_tests {
         let made = std::fs::File::create(&own).unwrap();
         let noted = made.metadata().ok().as_ref().and_then(file_identity);
         drop(made);
-        assert!(settle_own_target(&own, None, None, 10, noted).removed);
+        assert!(settle_own_target(&own, None, None, 10, noted, &none).removed);
         assert!(!own.exists());
     }
 
@@ -15495,8 +15726,16 @@ mod cr_win_1_tests {
         // Root unlinks through a read-only directory; nothing to prove there.
         let probe = dir.join("probe");
         let privileged = std::fs::write(&probe, b"").is_ok();
-        let note = (!privileged)
-            .then(|| settle_failed_target(&dst, None, Some(handle), 5, OnFailure::Remove));
+        let note = (!privileged).then(|| {
+            settle_failed_target(
+                &dst,
+                None,
+                Some(handle),
+                5,
+                OnFailure::Remove,
+                &crate::claims::Claimer::none(),
+            )
+        });
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let Some(note) = note else {
             eprintln!("skipped: privileged user unlinks through a read-only directory");

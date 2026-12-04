@@ -3094,6 +3094,54 @@ mod tests {
         assert!(summary.left_in_place.is_empty());
     }
 
+    /// ci-claim-outlives-file: a run whose every write failed and was removed
+    /// holds no claim on any file — each claim ends with the file it names.
+    /// Kept, the run held numbers the system had given back: ext4 and XFS give
+    /// each to the next file made, which failed as "the same file as" one
+    /// removed before it — on CI's Linux runner (2026-11-29) 26 of the 70
+    /// above, an empty file left at each name and none retried. A filesystem
+    /// that never gives a number back (tmpfs, btrfs) cannot show that; the
+    /// claims left behind it can, on any.
+    #[tokio::test]
+    async fn a_run_holds_no_claim_on_a_file_it_removed() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let src_root = tmp.path().join("src");
+        let dst_root = tmp.path().join("dst");
+        std::fs::create_dir_all(&src_root).unwrap();
+        std::fs::create_dir_all(&dst_root).unwrap();
+        let body = vec![5u8; 1_048_577];
+        for i in 0..8 {
+            std::fs::write(src_root.join(format!("h{i}.bin")), &body).unwrap();
+        }
+        let claims = Arc::new(crate::claims::DestinationClaims::new());
+        crate::remote::transfer::sink::METADATA_TAIL_FAULT_PREFIXES
+            .lock()
+            .unwrap()
+            .push(dst_root.clone());
+        let summary = run_local_session(
+            &src_root,
+            &dst_root,
+            LocalMirrorOptions {
+                perf_history: false,
+                claims: Some(Arc::clone(&claims)),
+                ..LocalMirrorOptions::default()
+            },
+        )
+        .await;
+        crate::remote::transfer::sink::METADATA_TAIL_FAULT_PREFIXES
+            .lock()
+            .unwrap()
+            .retain(|p| p != &dst_root);
+        let summary = summary.expect("per-file failures never fault the session");
+        assert_eq!(summary.files_failed, 8);
+        assert_eq!(summary.removed_incomplete.len(), 8, "every write removed");
+        assert_eq!(
+            claims.len(),
+            0,
+            "a file the run removed is still claimed: the next file given its number fails"
+        );
+    }
+
     /// The same failure in a mirror is contained the same way, and the
     /// delete phase still runs (Q1(a)): the session completes and the rest
     /// of the manifest lands.
