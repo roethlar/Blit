@@ -1017,6 +1017,7 @@ Owner goal 2026-11-20: "continue all work until 100% complete. review with codex
 | tf-5k | Ledger F104: a dry run's note of source names that differ only in case did not count links | `[~]` LOW; fixed (a dry run's note of names that fold together covers links); awaiting review | `.review/findings/tf-5k.md` |
 | tf-5l | Ledger F105: a making refused by a filesystem that makes no links stopped every later link of the run, on the destination's other filesystems too | `[~]` LOW; fixed (what is known of a filesystem is kept by the device of the held directory); awaiting review | `.review/findings/tf-5l.md` |
 | tf-5m | Ledger F107: `check link other` followed a link named as an operand, on both sides — a dangling one "does not exist"; `check link-to-file its-own-target` said "Missing on source: link" — where `copy` takes such an operand as the link | `[~]` LOW; fixed (check link other compares the link; link/ what it points to); awaiting review | `.review/findings/tf-5m.md` |
+| ci-win-stack-budget | CI, Windows: `tests/stack_budget.rs` — `thread 'stack-budget' has overflowed its stack`, `STATUS_STACK_OVERFLOW`. The session's poll frames had grown with slices 3 to 5 until a debug build no longer fit the 256 KiB the guard holds | `[~]` MEDIUM; fixed (the session's larger frames each in a boxed future of their own; the budget unchanged); awaiting review | `.review/findings/ci-win-stack-budget.md` |
 
 ## Reconciled legacy finding groups
 

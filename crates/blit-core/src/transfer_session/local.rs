@@ -1149,13 +1149,12 @@ pub async fn run_local_session(
     let (a, b) = in_process_pair();
     // win-1: both roles are polled from this one future, so each is boxed
     // — the join then holds two pointers instead of two whole sessions.
+    // ci-win-stack-budget: and each is built apart, so that this frame does
+    // not hold the two sessions on their way to the heap either.
+    let dst_target = DestinationTarget::Fixed(dst_root.to_path_buf());
     let (source_result, dest_result) = tokio::join!(
-        Box::pin(run_source(source_cfg, a, scan_source)),
-        Box::pin(run_destination(
-            dest_cfg,
-            b,
-            DestinationTarget::Fixed(dst_root.to_path_buf())
-        )),
+        super::boxed_apart(|| run_source(source_cfg, a, scan_source)),
+        super::boxed_apart(|| run_destination(dest_cfg, b, dst_target)),
     );
     // ls-1: emit before the fault match, so a failed session still yields its
     // breakdown — a run that died slowly is exactly the one worth timing.

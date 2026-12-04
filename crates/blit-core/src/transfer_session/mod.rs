@@ -1868,6 +1868,21 @@ async fn peer_fault_signalled(signal: &mut watch::Receiver<Option<SessionFault>>
     }
 }
 
+/// ci-win-stack-budget: the future `make` builds, built in this function's
+/// own frame and boxed there, so that the caller's poll frame holds a pointer
+/// to it and not the future itself (tests/stack_budget.rs).
+///
+/// A debug build gives every temporary of a function a place of its own in
+/// that function's frame. `Box::pin(callee(..)).await` written in a caller
+/// lays the whole of `callee`'s future out in the CALLER's frame before it is
+/// moved to the heap — and `callee(..).await`, twice over (the future, then
+/// what `IntoFuture` makes of it) — and the caller's frame is on the stack
+/// for as long as the caller is polled, under every frame below it. Built
+/// here, the future's bytes are on the stack only while this call lasts.
+pub(crate) fn boxed_apart<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
+
 /// Run the SOURCE role of one transfer session over `transport`.
 /// Returns the destination-computed `TransferSummary` (contract: the
 /// end that wrote the bytes is the end that attests to them).
@@ -1918,14 +1933,20 @@ pub async fn run_source(
 
     // win-1: the session body is boxed so a caller polling `run_source`
     // (a push, or one role of a local session) holds a pointer to it.
-    let result = Box::pin(drive_source(
-        cfg.plan_options,
-        cfg.data_plane_host,
-        cfg.instruments,
-        negotiated,
-        transport,
-        source,
-    ))
+    // ci-win-stack-budget: and built apart, so that this frame does not hold
+    // it either.
+    let (plan_options, data_plane_host, instruments) =
+        (cfg.plan_options, cfg.data_plane_host, cfg.instruments);
+    let result = boxed_apart(|| {
+        drive_source(
+            plan_options,
+            data_plane_host,
+            instruments,
+            negotiated,
+            transport,
+            source,
+        )
+    })
     .await;
     lifecycle_trace.record(
         "session_body_return",
@@ -2403,21 +2424,26 @@ async fn drive_source(
         },
     )));
 
-    let send_result = source_send_half(
-        plan_options,
-        data_plane_host.as_deref(),
-        instruments,
-        &negotiated,
-        responder_data_plane,
-        &mut tx,
-        source,
-        sent,
-        &manifest_sent,
-        event_rx,
-        fault_rx,
-        phase_trace.clone(),
-        small_file_probe,
-    )
+    // ci-win-stack-budget: the send half built apart and boxed, out of this
+    // frame and out of this future (tests/stack_budget.rs).
+    let traced = phase_trace.clone();
+    let send_result = boxed_apart(|| {
+        source_send_half(
+            plan_options,
+            data_plane_host.as_deref(),
+            instruments,
+            &negotiated,
+            responder_data_plane,
+            &mut tx,
+            source,
+            sent,
+            &manifest_sent,
+            event_rx,
+            fault_rx,
+            traced,
+            small_file_probe,
+        )
+    })
     .await;
     let mut result = match send_result {
         Ok(summary) => Ok(summary),
@@ -2976,7 +3002,13 @@ async fn source_send_half(
             && !negotiated.open.mirror_enabled
             && !negotiated.open.require_complete_scan;
         let mut planner_batch_seq = 0u64;
-        let scan_result: Result<u64> = async {
+        // ci-win-stack-budget: the walk's loop, the manifest's end, the
+        // payload phase and the close each run in a future of their own,
+        // boxed, so that this send half's poll frame holds none of their
+        // temporaries: a debug build lays every temporary of a function out
+        // side by side, and this frame is on the stack under every read and
+        // send the session makes (tests/stack_budget.rs).
+        let scan_result: Result<u64> = Box::pin(async {
             loop {
                 // NeedBatch can arrive while enumeration is blocked between
                 // entries. Service the SOURCE controller independently of
@@ -3109,8 +3141,9 @@ async fn source_send_half(
                 tx.send(frame(Frame::ManifestEntry(header))).await?;
             }
             scan.finish().await
-        }
+        })
         .await;
+        let move_ticket: Result<Vec<u8>> = Box::pin(async {
         let scanned = match scan_result {
             Ok(scanned) => scanned,
             Err(error) => {
@@ -3243,7 +3276,12 @@ async fn source_send_half(
         if let Some(gate) = &instruments.dial_terminal_test_gate {
             gate.hold().await;
         }
+        Ok(move_ticket)
+        })
+        .await;
+        let move_ticket = move_ticket?;
 
+        let paid: Result<()> = Box::pin(async {
         // Payload phase. The byte carrier is either the TCP data plane
         // (dialed above) or the in-stream record grammar (fallback). Any TCP
         // needs not already queued during the scan, plus every in-stream need,
@@ -3468,7 +3506,12 @@ async fn source_send_half(
             )
             .await?;
         }
+        Ok(())
+        })
+        .await;
+        paid?;
 
+        Box::pin(async {
         // Demand is complete. Stop sampling and decline a proposal that was
         // claimed locally but never sent; then seal payload admission. A request
         // already on the wire still settles through ldt-1's terminal membership
@@ -3614,6 +3657,8 @@ async fn source_send_half(
                 "source receive half ended before TransferSummary",
             ))),
         }
+        })
+        .await
     } => Some(result),
     };
     // cr-r49-3: the send half stopped where it waited because a send worker
@@ -5475,15 +5520,20 @@ pub async fn run_destination(
     // win-1: the session body is boxed so a caller polling
     // `run_destination` (a pull, or one role of a local session) holds a
     // pointer to it — the destination routes are the ones that overflowed
-    // Windows' 1 MiB main thread in debug builds.
-    let result = Box::pin(drive_destination(
-        &mut transport,
-        negotiated,
-        &dst_root,
-        cfg.data_plane_host.as_deref(),
-        cfg.instruments,
-        cfg.local_apply,
-    ))
+    // Windows' 1 MiB main thread in debug builds. ci-win-stack-budget: and
+    // built apart, so that this frame does not hold it either.
+    let data_plane_host = cfg.data_plane_host.as_deref();
+    let (instruments, local_apply) = (cfg.instruments, cfg.local_apply);
+    let result = boxed_apart(|| {
+        drive_destination(
+            &mut transport,
+            negotiated,
+            &dst_root,
+            data_plane_host,
+            instruments,
+            local_apply,
+        )
+    })
     .await;
     // ph-1c: graceful close for a DESTINATION initiator (the pull
     // client, incl. the delegated dst daemon). Its terminal summary is
@@ -5533,16 +5583,19 @@ async fn drive_destination(
     instruments: DestinationInstruments,
     local_apply: Option<local::LocalApply>,
 ) -> Result<DestinationOutcome> {
-    match destination_session(
-        transport,
-        negotiated,
-        dst_root,
-        data_plane_host,
-        instruments,
-        local_apply,
-    )
-    .await
-    {
+    // ci-win-stack-budget: the session built apart and boxed, out of this
+    // frame and out of this future (tests/stack_budget.rs).
+    let session = boxed_apart(|| {
+        destination_session(
+            transport,
+            negotiated,
+            dst_root,
+            data_plane_host,
+            instruments,
+            local_apply,
+        )
+    });
+    match session.await {
         Ok(outcome) => Ok(outcome),
         Err(report) => {
             let mut fault = fault_from_report(report);
@@ -6200,16 +6253,21 @@ async fn destination_session(
         &negotiated,
         SessionPhaseRole::Destination,
     );
-    let result = destination_session_inner(
-        transport,
-        negotiated,
-        dst_root,
-        data_plane_host,
-        instruments,
-        local_apply,
-        phase_trace.clone(),
-        small_file_probe.clone(),
-    )
+    // ci-win-stack-budget: built apart and boxed, out of this frame and out
+    // of this future (tests/stack_budget.rs).
+    let (traced, probed) = (phase_trace.clone(), small_file_probe.clone());
+    let result = boxed_apart(|| {
+        destination_session_inner(
+            transport,
+            negotiated,
+            dst_root,
+            data_plane_host,
+            instruments,
+            local_apply,
+            traced,
+            probed,
+        )
+    })
     .await;
     flush_session_phase_trace(phase_trace.as_ref()).await;
     finish_small_file_probe(small_file_probe.as_ref()).await;
@@ -6839,6 +6897,12 @@ async fn destination_session_inner(
         };
         match received.frame {
             Some(Frame::ManifestEntry(header)) => {
+                // ci-win-stack-budget: each of the larger frames is handled in
+                // a future of its own, boxed, so that the driver's poll frame
+                // holds none of its temporaries (see `SourceDone` below). An
+                // entry passed over ends its future (`return Ok(())`), as it
+                // ended the loop's turn.
+                let taken: Result<()> = Box::pin(async {
                 if manifest_complete {
                     return Err(violation(format!(
                         "manifest entry '{}' after ManifestComplete",
@@ -6922,7 +6986,7 @@ async fn destination_session_inner(
                         header.raw_relative_path.clone(),
                         reason,
                     );
-                    continue;
+                    return Ok(());
                 }
                 // json-progress-not-json: the entry's size, for a display —
                 // a file's (a directory has none, nor has a link).
@@ -6939,7 +7003,7 @@ async fn destination_session_inner(
                         header.raw_relative_path.clone(),
                         crate::raw_name::DESTINATION_CANNOT_STORE_REASON.to_string(),
                     );
-                    continue;
+                    return Ok(());
                 }
                 // TREE_FIDELITY D6, D12 (slice 5): a link this destination
                 // cannot make — on a system links are not carried to yet, or
@@ -6958,7 +7022,7 @@ async fn destination_session_inner(
                             failure,
                             crate::link::reason(failure),
                         );
-                        continue;
+                        return Ok(());
                     }
                 }
                 pending.push(header);
@@ -7005,6 +7069,10 @@ async fn destination_session_inner(
                         .await?;
                     }
                 }
+                Ok(())
+                })
+                .await;
+                taken?;
             }
             Some(Frame::ManifestPruned(pruned)) => {
                 if manifest_complete {
@@ -7019,6 +7087,7 @@ async fn destination_session_inner(
                 pruned_paths.extend(pruned.paths);
             }
             Some(Frame::ManifestNotCarried(names)) => {
+                let handled: Result<()> = Box::pin(async {
                 // TREE_FIDELITY D9, D10 (slice 4): what the source's walk did
                 // not carry, before its manifest's end, on any session: each
                 // counted by its kind, named on this end's lane for the run's
@@ -7044,8 +7113,13 @@ async fn destination_session_inner(
                         p.report_not_carried(path, raw, kind).await;
                     }
                 }
+                Ok(())
+                })
+                .await;
+                handled?;
             }
             Some(Frame::ManifestComplete(complete)) => {
+                let handled: Result<()> = Box::pin(async {
                 if let Some(trace) = &phase_trace {
                     trace.event("manifest_complete_received", SessionPhaseFields::default());
                 }
@@ -7193,8 +7267,13 @@ async fn destination_session_inner(
                     trace.event("need_complete_sent", SessionPhaseFields::default());
                 }
                 manifest_complete = true;
+                Ok(())
+                })
+                .await;
+                handled?;
             }
             Some(Frame::FileBegin(header)) => {
+                let handled: Result<()> = Box::pin(async {
                 // Payload records ride the control lane only under the
                 // in-stream carrier; with a TCP data plane active they
                 // flow over the sockets, so one here is a violation.
@@ -7297,8 +7376,13 @@ async fn destination_session_inner(
                     p.report_payload(0, outcome.bytes_written);
                     p.report_file_outcome(name, &outcome).await;
                 }
+                Ok(())
+                })
+                .await;
+                handled?;
             }
             Some(Frame::FileSkipped(skipped)) => {
+                let handled: Result<()> = Box::pin(async {
                 // Contract v7 (SOURCE_SIDE_CONTAINMENT D-A): the SOURCE
                 // will not deliver this granted file. Valid only on the
                 // carrier the payloads ride, after ManifestComplete, and
@@ -7327,8 +7411,13 @@ async fn destination_session_inner(
                         .await;
                 }
                 contained_failures.record_failure(name, skipped.reason);
+                Ok(())
+                })
+                .await;
+                handled?;
             }
             Some(Frame::Block(block)) => {
+                let handled: Result<()> = Box::pin(async {
                 // otp-7a: a resume block record opens with its first
                 // BlockTransfer (no begin frame). Claim the need and run
                 // the strictly-serialized record to its completion frame.
@@ -7363,8 +7452,13 @@ async fn destination_session_inner(
                     p.report_payload(0, outcome.bytes_written);
                     p.report_file_outcome(name, &outcome).await;
                 }
+                Ok(())
+                })
+                .await;
+                handled?;
             }
             Some(Frame::BlockComplete(complete)) => {
+                let handled: Result<()> = Box::pin(async {
                 // otp-7a: a zero-block record — every block matched
                 // (identical content, e.g. an mtime-only touch), so the
                 // completion frame arrives with no blocks before it and
@@ -7399,8 +7493,13 @@ async fn destination_session_inner(
                     }
                     p.report_file_outcome(name, &outcome).await;
                 }
+                Ok(())
+                })
+                .await;
+                handled?;
             }
             Some(Frame::TarShardHeader(shard)) => {
+                let handled: Result<()> = Box::pin(async {
                 if data_plane_recv.is_some() {
                     return Err(violation(
                         "tar shard record on the control lane while a TCP data plane is active"
@@ -7504,8 +7603,13 @@ async fn destination_session_inner(
                         p.report_file_outcome(path, &outcome).await;
                     }
                 }
+                Ok(())
+                })
+                .await;
+                handled?;
             }
             Some(Frame::Resize(resize)) => {
+                let handled: Result<()> = Box::pin(async {
                 let state = resize_state.as_mut().ok_or_else(|| {
                     violation("DataPlaneResize on a session with no data plane".into())
                 })?;
@@ -7617,8 +7721,13 @@ async fn destination_session_inner(
                         },
                     );
                 }
+                Ok(())
+                })
+                .await;
+                handled?;
             }
             Some(Frame::ResumeWindow(request)) => {
+                let handled: Result<()> = Box::pin(async {
                 // TRANSFER_RULINGS T3: the source's word on a file whose
                 // last window said there is more — the next window, hashed
                 // now and no further, or, at 0, that it has stopped
@@ -7650,7 +7759,7 @@ async fn destination_session_inner(
                         .lock()
                         .expect("need ledger lock poisoned")
                         .hashes_sent(&name);
-                    continue;
+                    return Ok(());
                 }
                 let blocks = u64::from(request.blocks).min(MAX_RESUME_BLOCK_HASHES);
                 let window = resume_hash_next_window(hasher, blocks).await?;
@@ -7665,8 +7774,20 @@ async fn destination_session_inner(
                     true,
                 )
                 .await?;
+                Ok(())
+                })
+                .await;
+                handled?;
             }
             Some(Frame::SourceDone(_)) => {
+                // ci-win-stack-budget: the session's close — the joins, the
+                // links, the mirror's pass, the summary — runs in a future of
+                // its own, boxed, so that the driver's poll frame holds none of
+                // its temporaries: a debug build lays every temporary of a
+                // function out side by side, and this driver's frame is on the
+                // stack under every write the session makes
+                // (tests/stack_budget.rs). Every way out of it ends the session.
+                let closed: Result<DestinationOutcome> = Box::pin(async {
                 if !manifest_complete {
                     return Err(violation("SourceDone before ManifestComplete".into()));
                 }
@@ -8154,9 +8275,9 @@ async fn destination_session_inner(
                 if let Some(trace) = &phase_trace {
                     trace.event("summary_sent", SessionPhaseFields::default());
                 }
-                return Ok(DestinationOutcome {
+                Ok(DestinationOutcome {
                     summary,
-                    needed_paths,
+                    needed_paths: std::mem::take(&mut needed_paths),
                     data_plane_streams,
                     files_repaired: attribute_repair.repaired.load(Ordering::Relaxed),
                     unseen_clash: attribute_repair.folds.as_ref().and_then(|folds| {
@@ -8165,7 +8286,10 @@ async fn destination_session_inner(
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .clash()
                     }),
-                });
+                })
+                })
+                .await;
+                return closed;
             }
             Some(Frame::Error(err)) => {
                 return Err(eyre::Report::new(SessionFault::from_wire(err)));

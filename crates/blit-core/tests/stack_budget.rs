@@ -29,6 +29,19 @@
 //! The pull shape's SOURCE runs on its own thread and runtime: in a real
 //! pull it is the daemon, and only the DESTINATION is on the caller's
 //! stack.
+//!
+//! ci-win-stack-budget (2026-12-04): this guard overflowed on Windows CI
+//! (`STATUS_STACK_OVERFLOW`, run 46295765580) while it passed on Linux,
+//! whose debug frames are smaller: x86_64 Linux debug needed 256 / 240 /
+//! 224 KiB (local mirror / pull in-stream / pull on the data plane) at
+//! `b9cf859c`, where `c8d5bbb5`, the last commit Windows passed, needed
+//! 224 / 224 / 208. A debug build gives every temporary of a function its
+//! own place in that function's frame, so a frame grows with the code in
+//! it, not with what is live: the destination's receive loop had reached
+//! 74 KB of frame and the source's send half 69 KB, each on the stack under
+//! every write and read of a session. Each part of them now runs in a boxed
+//! future of its own, and each session is built apart from the frame that
+//! polls it (`transfer_session::boxed_apart`): 164 / 152 / 152 KiB.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
