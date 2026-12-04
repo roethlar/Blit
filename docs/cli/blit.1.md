@@ -562,8 +562,8 @@ be given more than once; the others once.
   default; saying it only silences the note below. The two cannot be given
   together.
 - `--files-from FILE` — save a job of what FILE lists: `copy` copies nothing
-  until the job is run (`blit jobs run NAME`), or with `--now`. See A LIST OF
-  FILES. `mirror` and `move` refuse it; so does a daemon at either end, for
+  until the job is run (`blit jobs run NAME`), or with `--now`; `check`
+  compares what it lists. See A LIST OF FILES. `mirror` and `move` refuse it; so does a daemon at either end, for
   now.
 - `--min-size SIZE`, `--max-size SIZE` — take only files of at least, at
   most, SIZE.
@@ -806,6 +806,11 @@ When the job runs:
   file of a listed folder, not the folder — and deletes nothing, whatever a
   filter says of them by then. `--retry` runs the saved selection again, the
   folders walked again, writing where the first attempt settled.
+
+`blit check --files-from LIST SRC DST` resolves LIST by the same rules and
+compares the entries it resolved to; it says the skipped lines the same way,
+and the exit status is 2 where any was skipped. It saves no job and asks
+nothing.
 
 For now a list is taken between two local paths only: `copy --files-from`
 with a daemon at either end is refused before anything is read or saved.

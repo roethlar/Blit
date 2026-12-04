@@ -313,9 +313,15 @@ fn a_single_file_source_is_one_name_to_copy_and_to_check() {
     // A list that names another file: neither does.
     let unlisted = ["--retries", "0", "--files-from", other.to_str().unwrap()];
     reset();
+    // LIST_JOBS (`check` with a list): the line is skipped as the list is
+    // resolved, said, and the check ends with exit 2 (it was 0).
     let (code, said) = run("check", &unlisted[2..], &src, &dst);
-    assert_eq!(code, Some(0), "{said}");
+    assert_eq!(code, Some(2), "{said}");
     assert!(said.contains(same), "{said}");
+    assert!(
+        said.contains("skipped: line 1 `other.txt`: it names nothing in the source"),
+        "{said}"
+    );
     // LIST_JOBS rule 5: the line is skipped as the list is resolved — it
     // names nothing of a source that is one file — and the job, run at once
     // (`-y`: without the question of rule 10), copies nothing.

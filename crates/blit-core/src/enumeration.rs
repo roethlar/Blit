@@ -659,6 +659,49 @@ impl FileEnumerator {
         Ok((entries.into_inner(), outcome, carried.into_inner()))
     }
 
+    /// LIST_JOBS (`check --files-from`): [`Self::enumerate_carrying`] of a
+    /// list's selection — its entries alone, each reached beneath `root` as
+    /// what it was ([`Self::walk_selection`]); one that is not that is told to
+    /// `skipped`. The root is held as `link` says (TREE_FIDELITY D3,
+    /// `tf-5e`): [`crate::rooted::RootLink::Itself`], a link at it is the
+    /// root's one entry, never followed.
+    pub fn enumerate_selection_carrying(
+        &self,
+        root: &Path,
+        link: crate::rooted::RootLink,
+        entries: &[crate::list_jobs::RunEntry],
+        skipped: &mut dyn FnMut(&crate::list_jobs::RunEntry, crate::list_jobs::RunSkip),
+    ) -> Result<(Vec<EnumeratedEntry>, EnumerationOutcome, Vec<PathBuf>)> {
+        let found = std::cell::RefCell::new(Vec::new());
+        let decisions = std::cell::RefCell::new(CarriedDirectories::default());
+        let carried = std::cell::RefCell::new(Vec::new());
+        let held = SourceRoot::hold_as_typed(root, link);
+        let outcome = self.walk_selection(
+            root,
+            Some(&held),
+            entries,
+            skipped,
+            |entry, _| {
+                match entry.kind {
+                    EntryKind::Directory => decisions.borrow_mut().entered(&entry.relative_path),
+                    EntryKind::File { .. } | EntryKind::Link { .. } => {
+                        decisions.borrow_mut().carried_here()
+                    }
+                    EntryKind::Symlink { .. } => {}
+                }
+                found.borrow_mut().push(entry);
+                Ok(())
+            },
+            |left| {
+                if decisions.borrow_mut().left(left, &self.filter) {
+                    carried.borrow_mut().push(left.rel.to_path_buf());
+                }
+                Ok(())
+            },
+        )?;
+        Ok((found.into_inner(), outcome, carried.into_inner()))
+    }
+
     /// Enumerate entries and invoke `visit` for each discovered item.
     ///
     /// **Suppressed errors**: non-root WalkDir errors (e.g.

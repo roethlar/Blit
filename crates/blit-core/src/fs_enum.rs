@@ -981,33 +981,6 @@ impl FileFilter {
             && self.files_from.is_none()
     }
 
-    /// Load a `--files-from` list (one relative path per line, blank lines
-    /// and `#` comments skipped). Used by the orchestrator/CLI helper —
-    /// the leaf TransferSource code should not parse files itself.
-    pub fn load_files_from(path: &Path) -> Result<HashSet<PathBuf>> {
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("opening files-from list {}", path.display()))?;
-        let mut set = HashSet::new();
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            let Some(entry) = list_line(&line) else {
-                continue;
-            };
-            set.insert(PathBuf::from(entry));
-        }
-        Ok(set)
-    }
-
-    /// The names a `--files-from` list holds, from its content already
-    /// read ([`load_files_from`](Self::load_files_from) for a list whose
-    /// file was read earlier): the same line rule, line by line.
-    pub fn files_from_text(text: &str) -> HashSet<PathBuf> {
-        text.lines()
-            .filter_map(list_line)
-            .map(PathBuf::from)
-            .collect()
-    }
-
     /// EXCLUDE_CASE_MATCHING slice 3b (AC-8, AC-11): the patterns a
     /// pattern file holds, in order — what `--exclude-from FILE` and
     /// `--include-from FILE` read. One pattern per line, each line read by
@@ -2992,19 +2965,30 @@ mod tests {
         );
     }
 
-    /// Q5: the `--files-from` list and a pattern file read a LINE by one
-    /// rule, so the two cannot drift apart — and the list is not a pattern
-    /// file: a name that begins `- ` stays a name there.
+    /// Q5, changed by LIST_JOBS rule 1: a pattern file's line is trimmed at
+    /// both ends; a `--files-from` list's line is the path exactly as
+    /// written, spaces included (`crate::list_jobs::text`) — the owner's
+    /// ruling ("lines are literal, including spaces"). And the list is not a
+    /// pattern file: a name that begins `- ` stays a name there. (It was:
+    /// one rule for both, the list's lines trimmed.)
     #[test]
     fn the_files_from_list_and_a_pattern_file_read_a_line_alike() {
+        use crate::list_jobs::text::{lines, Line};
         let text = "  a.txt  \r\n\n# comment\n\tdir/b.txt\t\n   # indented\nc d.txt \n";
         let (_dir, path) = list_file(text.as_bytes());
         let patterns = FileFilter::load_pattern_file(&path).unwrap();
-        let listed = FileFilter::load_files_from(&path).unwrap();
         assert_eq!(patterns, ["a.txt", "dir/b.txt", "c d.txt"]);
+        let listed: Vec<Line<'_>> = lines(text).map(|(_, line)| line).collect();
         assert_eq!(
             listed,
-            patterns.iter().map(PathBuf::from).collect::<HashSet<_>>()
+            [
+                Line::Path("  a.txt  "),
+                Line::Empty,
+                Line::Comment,
+                Line::Path("\tdir/b.txt\t"),
+                Line::Path("   # indented"),
+                Line::Path("c d.txt "),
+            ]
         );
         for line in [
             "x",
@@ -3028,11 +3012,10 @@ mod tests {
         let (_dir, path) = list_file(b"- name\n+ other\n!\n");
         assert!(FileFilter::load_pattern_file(&path).is_err());
         assert_eq!(
-            FileFilter::load_files_from(&path).unwrap(),
-            ["- name", "+ other", "!"]
-                .into_iter()
-                .map(PathBuf::from)
-                .collect::<HashSet<_>>()
+            lines("- name\n+ other\n!\n")
+                .map(|(_, line)| line)
+                .collect::<Vec<_>>(),
+            [Line::Path("- name"), Line::Path("+ other"), Line::Path("!")]
         );
     }
 

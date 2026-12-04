@@ -4424,7 +4424,6 @@ mod retry_name_tests {
             blit_core::transfers::filter::build_spec(&blit_core::transfers::filter::FilterInputs {
                 include: &[],
                 exclude: &[],
-                files_from: None,
                 retry_only: Some(&names),
                 retry_left: false,
                 retry_only_raw: Some(&raw_names),
@@ -4435,7 +4434,6 @@ mod retry_name_tests {
                 min_age: None,
                 max_age: None,
                 resolved: None,
-                files_from_read: None,
                 retry_unread: None,
                 retry_unread_raw: None,
                 retry_directories: None,

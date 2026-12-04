@@ -249,6 +249,23 @@ pub(crate) fn document(
     replaced: bool,
     ran: bool,
 ) -> serde_json::Value {
+    serde_json::json!({
+        "list": list_facts(resolution),
+        "job": {
+            "saved": true,
+            "name": name,
+            "replaced": replaced,
+        },
+        "ran": ran,
+        "run_it": format!("blit jobs run {name}"),
+        "saved_jobs": "blit jobs list",
+    })
+}
+
+/// What the list became, as fields (`--json`): its counts, and each skipped
+/// line with its number, its text and the kind of its reason — kept bounded,
+/// and said so when cut.
+pub(crate) fn list_facts(resolution: &Resolution) -> serde_json::Value {
     let report = &resolution.report;
     let count = |was: Was| {
         resolution
@@ -258,7 +275,6 @@ pub(crate) fn document(
             .count()
     };
     serde_json::json!({
-        "list": {
             "file": report.list,
             "lines": report.lines,
             "entries": resolution.entries.len(),
@@ -285,15 +301,6 @@ pub(crate) fn document(
             }).collect::<Vec<_>>(),
             "skipped_cut": report.skipped_cut() > 0,
             "source_is_one": report.source_is_one.map(|was| was.word()),
-        },
-        "job": {
-            "saved": true,
-            "name": name,
-            "replaced": replaced,
-        },
-        "ran": ran,
-        "run_it": format!("blit jobs run {name}"),
-        "saved_jobs": "blit jobs list",
     })
 }
 

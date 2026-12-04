@@ -103,11 +103,6 @@ fn filter_inputs<'a>(args: &'a TransferArgs, source_root: Option<&'a Path>) -> F
     FilterInputs {
         include: &args.include,
         exclude: &args.exclude,
-        // LIST_JOBS slice 2: a transfer reads no list's lines — a list is
-        // resolved into a saved job's entries (`args.selection`), and the
-        // old reading of its lines over a walk of the source leaves.
-        files_from: None,
-        files_from_read: None,
         retry_only: args.retry_only.as_ref(),
         retry_left: args.retry_left,
         retry_only_raw: args.retry_only_raw.as_ref(),

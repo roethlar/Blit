@@ -900,3 +900,186 @@ fn a_retry_of_a_lists_job_sends_exactly_the_files_that_failed() {
     );
     assert!(dst.join("photos/added.jpg").exists(), "{}", said(&fresh));
 }
+
+/// AC-12, "`check` with a list": `blit check --files-from` resolves the
+/// list by the same rules and compares the entries it resolved to — a
+/// listed folder with everything in it, nothing the list does not name —
+/// says its skipped lines the same way, exit 2 where any was skipped; it
+/// saves no job and asks nothing.
+#[test]
+fn check_with_a_list_compares_its_entries_and_says_what_it_skipped() {
+    let ctx = TestContext::new();
+    let src = tree(&ctx);
+    let dst = ctx.workspace.join("dst");
+    let copied = blit_in(&ctx, &ctx.workspace, &["copy", "src/", "dst/"]);
+    assert!(copied.status.success(), "{}", said(&copied));
+    // Unlisted, and different: not compared.
+    fs::write(dst.join("b.txt"), b"other bytes").unwrap();
+    fs::write(ctx.workspace.join("list.txt"), "photos\na.txt\n").unwrap();
+    let check = |args: &[&str]| {
+        let mut all = vec!["check"];
+        all.extend(args);
+        blit_in(&ctx, &ctx.workspace, &all)
+    };
+    let same = check(&["--files-from", "list.txt", "src/", "dst/"]);
+    assert_eq!(same.status.code(), Some(0), "{}", said(&same));
+    assert!(
+        text(&same.stdout).contains("The list list.txt (2 lines): 2 entries (1 folder, 1 file)"),
+        "{}",
+        said(&same)
+    );
+    assert!(
+        text(&same.stdout).contains("no differences found"),
+        "{}",
+        said(&same)
+    );
+    // Inside the listed folder, a difference is one.
+    fs::write(dst.join("photos/trip/p2.jpg"), b"changed!").unwrap();
+    let differs = check(&["--files-from", "list.txt", "src/", "dst/"]);
+    assert_eq!(differs.status.code(), Some(1), "{}", said(&differs));
+    assert!(
+        text(&differs.stdout).contains("photos/trip/p2.jpg"),
+        "{}",
+        said(&differs)
+    );
+    fs::write(dst.join("photos/trip/p2.jpg"), b"p2").unwrap();
+    // A skipped line: said with its number and why, exit 2, nothing asked.
+    fs::write(ctx.workspace.join("list.txt"), "a.txt\nnope.txt\n").unwrap();
+    let skipped = check(&["--files-from", "list.txt", "src/", "dst/"]);
+    assert_eq!(skipped.status.code(), Some(2), "{}", said(&skipped));
+    assert!(
+        text(&skipped.stdout)
+            .contains("  skipped: line 2 `nope.txt`: it names nothing in the source"),
+        "{}",
+        said(&skipped)
+    );
+    assert!(
+        !text(&skipped.stderr).contains("did not match"),
+        "{}",
+        said(&skipped)
+    );
+    let json = check(&["--json", "--files-from", "list.txt", "src/", "dst/"]);
+    assert_eq!(json.status.code(), Some(2), "{}", said(&json));
+    let document: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(document["list"]["skipped"], 1, "{document}");
+    assert_eq!(
+        document["list"]["skipped_lines"][0]["reason"],
+        "names_nothing"
+    );
+    assert_eq!(document["matching"], 1, "{document}");
+    assert!(saved_names(&ctx).is_empty(), "check saves no job");
+    let _ = src;
+}
+
+/// TREE_FIDELITY D3 (`tf-5e`), by the real binary: a list given with a
+/// source typed `link`, nothing after its name, is resolved as the transfer
+/// holds that source — one entry, the link itself: the line naming it is the
+/// root, any other line is skipped (exit 2), and the job's run makes the
+/// link at the destination; `check` with the list compares it as a link.
+/// Typed `link/`, the list's lines are looked up in what it points to.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_list_given_with_a_source_typed_as_a_link_is_of_the_link_itself() {
+    let ctx = TestContext::new();
+    tree(&ctx);
+    let ws = &ctx.workspace;
+    std::os::unix::fs::symlink("src", ws.join("link")).unwrap();
+    fs::create_dir_all(ws.join("dst")).unwrap();
+    fs::write(ws.join("list.txt"), ".\na.txt\n").unwrap();
+    let copied = blit_in(
+        &ctx,
+        ws,
+        &[
+            "copy",
+            "--files-from",
+            "list.txt",
+            "./link",
+            "dst/",
+            "--now",
+            "-y",
+        ],
+    );
+    assert_eq!(copied.status.code(), Some(2), "{}", said(&copied));
+    let stdout = text(&copied.stdout);
+    assert!(
+        stdout.contains("The source is one link"),
+        "{}",
+        said(&copied)
+    );
+    assert!(
+        stdout.contains("  skipped: line 2 `a.txt`: it names nothing in the source"),
+        "{}",
+        said(&copied)
+    );
+    assert_eq!(
+        fs::read_link(ws.join("dst/link")).unwrap(),
+        Path::new("src")
+    );
+    assert_eq!(landed(&ws.join("dst")), ["link"]);
+
+    fs::write(ws.join("own.txt"), "link\n").unwrap();
+    let check = |dst: &str| {
+        blit_in(
+            &ctx,
+            ws,
+            &["check", "--files-from", "own.txt", "./link", dst],
+        )
+    };
+    let same = check("dst/");
+    assert_eq!(same.status.code(), Some(0), "{}", said(&same));
+    fs::remove_file(ws.join("dst/link")).unwrap();
+    std::os::unix::fs::symlink("elsewhere", ws.join("dst/link")).unwrap();
+    let differs = check("dst/");
+    assert_eq!(differs.status.code(), Some(1), "{}", said(&differs));
+
+    fs::write(ws.join("through.txt"), "a.txt\n").unwrap();
+    let through = blit_in(
+        &ctx,
+        ws,
+        &[
+            "copy",
+            "--files-from",
+            "through.txt",
+            "./link/",
+            "dst2/",
+            "--now",
+        ],
+    );
+    assert_eq!(through.status.code(), Some(0), "{}", said(&through));
+    assert_eq!(landed(&ws.join("dst2")), ["a.txt"]);
+
+    // A link to nothing is there as itself: the link, carried.
+    std::os::unix::fs::symlink("nowhere", ws.join("dangling")).unwrap();
+    let dangling = blit_in(
+        &ctx,
+        ws,
+        &[
+            "copy",
+            "--files-from",
+            "own.txt",
+            "./dangling",
+            "dst3/",
+            "--now",
+            "-y",
+        ],
+    );
+    assert_eq!(dangling.status.code(), Some(2), "{}", said(&dangling));
+    fs::write(ws.join("dangling.txt"), "dangling\n").unwrap();
+    let dangling = blit_in(
+        &ctx,
+        ws,
+        &[
+            "copy",
+            "--files-from",
+            "dangling.txt",
+            "./dangling",
+            "dst3/",
+            "--now",
+        ],
+    );
+    assert_eq!(dangling.status.code(), Some(0), "{}", said(&dangling));
+    assert_eq!(
+        fs::read_link(ws.join("dst3/dangling")).unwrap(),
+        Path::new("nowhere")
+    );
+}

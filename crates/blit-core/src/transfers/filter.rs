@@ -25,20 +25,12 @@ use std::time::SystemTime;
 pub struct FilterInputs<'a> {
     pub include: &'a [String],
     pub exclude: &'a [String],
-    pub files_from: Option<&'a PathBuf>,
-    /// cr-ecm6-4: the list's content, when the caller has read the file
-    /// already — `Ok` the text, `Err` why it could not be read. Then THAT
-    /// is the list, and `files_from` is not opened again: a front end
-    /// reads the list once, before it asks anything, for the job's record
-    /// (review cr-jl5-1), and the run must use what the record holds. Read
-    /// again when the filter was built, after the question, a list changed
-    /// meanwhile from `first.txt` to `second.txt` made the mirror copy
-    /// `second.txt` while its saved job replayed `first.txt`. `None`: the
-    /// file named by `files_from` is read here.
-    pub files_from_read: Option<std::result::Result<&'a str, &'a str>>,
     /// ssc-6: an in-memory exact-path set (the previous pass's failed
-    /// files) that overrides `files_from` for a retry pass. Never set by
-    /// a CLI flag — the orchestrator threads it between passes.
+    /// files) for a retry pass. Never set by a CLI flag — the orchestrator
+    /// threads it between passes. LIST_JOBS slice 2: it is the only list a
+    /// filter holds — a `--files-from` list is resolved into a saved job's
+    /// entries (`crate::list_jobs`), and its lines are never read over a
+    /// walk again.
     pub retry_only: Option<&'a std::collections::HashSet<PathBuf>>,
     /// JOB_LOGS review cr-jl4fix1-2: retry entries named by their exact
     /// bytes (`/`-separated) — names that are not UTF-8 — kept as bytes so
@@ -85,19 +77,6 @@ pub struct FilterInputs<'a> {
     /// `first/Keep`; the alias changed while the question was open, and
     /// the confirmed mirror copied `first/Keep`.
     pub resolved: Option<&'a ResolvedExcludes>,
-}
-
-/// The names of `inputs`' `--files-from` list, `None` when there is no
-/// list: from the content the caller read already when it gave it
-/// (cr-ecm6-4), else from the file. A list the caller could not read is
-/// the same error the file would give, and the file is not tried again.
-fn listed_names(inputs: &FilterInputs<'_>) -> Result<Option<std::collections::HashSet<PathBuf>>> {
-    match (inputs.files_from_read, inputs.files_from) {
-        (Some(Ok(text)), _) => Ok(Some(FileFilter::files_from_text(text))),
-        (Some(Err(why)), _) => Err(eyre!("opening files-from list {why}")),
-        (None, Some(path)) => Ok(Some(FileFilter::load_files_from(path)?)),
-        (None, None) => Ok(None),
-    }
 }
 
 /// cr-ecm7-1: the lines of a list of names, told apart — the ones that
@@ -210,10 +189,7 @@ pub fn build(inputs: &FilterInputs<'_>) -> Result<FileFilter> {
     }
     // cr-ecm7-1: in the one form a list has — the names, and apart from
     // them the lines that name nothing — here as at a peer.
-    for listed in [listed_names(inputs)?.as_ref(), inputs.retry_only]
-        .into_iter()
-        .flatten()
-    {
+    if let Some(listed) = inputs.retry_only {
         let (names, unnamed) = split_listed(listed);
         filter.files_from = Some(names.into_iter().cloned().collect());
         filter.files_from_unnamed = unnamed;
@@ -404,10 +380,7 @@ pub fn build_spec(inputs: &FilterInputs<'_>) -> Result<crate::generated::FilterS
         // with the patterns, so the peer reads them as this side does.
         ignore_case: inputs.ignore_case,
         // cr-ecm4-2: a list is in force even when it holds no name.
-        files_from_set: inputs.files_from.is_some()
-            || inputs.files_from_read.is_some()
-            || inputs.retry_only.is_some()
-            || inputs.retry_only_raw.is_some(),
+        files_from_set: inputs.retry_only.is_some() || inputs.retry_only_raw.is_some(),
         files_from_unread: Vec::new(),
         files_from_unread_raw: Vec::new(),
         files_from_directories: Vec::new(),
@@ -484,11 +457,8 @@ pub fn build_spec(inputs: &FilterInputs<'_>) -> Result<crate::generated::FilterS
                 .as_secs(),
         );
     }
-    // cr-ecm7-1: a retry's list replaces the list it retries from.
-    for listed in [listed_names(inputs)?.as_ref(), inputs.retry_only]
-        .into_iter()
-        .flatten()
-    {
+    // cr-ecm7-1: a retry's list, by its components.
+    if let Some(listed) = inputs.retry_only {
         let (names, unnamed) = split_listed(listed);
         // JOB_LOGS review cr-jl4-2: a name that is not UTF-8 travels as its
         // exact bytes; its lossy text would name no file at the origin.
@@ -2336,8 +2306,6 @@ mod tests {
         let filter = build(&FilterInputs {
             include: &[],
             exclude: &[],
-            files_from: None,
-            files_from_read: None,
             retry_only: Some(&names),
             retry_left: false,
             retry_only_raw: Some(&raw),
@@ -2433,21 +2401,10 @@ mod tests {
             );
         }
         retried.retry_left = false;
-        // A list a person wrote names a single-file source by its name.
-        let mut listed = inputs(&[], &[]);
-        listed.files_from_read = Some(Ok("Report.txt\n"));
-        for filter in [
-            build(&listed).unwrap(),
-            filter_from_spec(build_spec(&listed).unwrap()).unwrap(),
-        ] {
-            assert!(!filter.files_from_exact);
-            assert!(filter.allows_root_file(Some(Path::new("Report.txt")), root, 1, None));
-        }
+        // (LIST_JOBS slice 2: a list a person wrote is resolved into a job's
+        // entries — a single-file source by its name is its root entry,
+        // `list_jobs::resolve` — and no filter holds it.)
         retried.retry_only = Some(&alone);
-        // A list of names holds no such mark: a blank line is no line.
-        assert!(FileFilter::files_from_text("\n   \n\nname.txt\n")
-            .iter()
-            .all(|name| !name.as_os_str().is_empty()));
         let named: std::collections::HashSet<PathBuf> = [PathBuf::from("Report.txt")].into();
         retried.retry_only = Some(&named);
         let spec = build_spec(&retried).unwrap();
@@ -2455,12 +2412,18 @@ mod tests {
         assert!(!filter_from_spec(spec).unwrap().lists_the_source_itself());
     }
 
+    /// A list's lines as a set of paths, by the pattern files' line rule.
+    fn lines_of(text: &str) -> std::collections::HashSet<PathBuf> {
+        text.lines()
+            .filter_map(crate::fs_enum::list_line)
+            .map(PathBuf::from)
+            .collect()
+    }
+
     fn inputs<'a>(include: &'a [String], exclude: &'a [String]) -> FilterInputs<'a> {
         FilterInputs {
             include,
             exclude,
-            files_from: None,
-            files_from_read: None,
             retry_only: None,
             retry_left: false,
             retry_only_raw: None,
@@ -2537,15 +2500,14 @@ mod tests {
     /// does not look).
     #[test]
     fn validate_refuses_what_build_refuses_without_reading_a_list() {
-        let missing = PathBuf::from("no-such-list-for-validate.txt");
+        // (LIST_JOBS slice 2: no filter reads a list file any more.)
         let (include, exclude) = (["*.txt".to_string()], ["{a,é}.tmp".to_string()]);
         let mut good = inputs(&include, &exclude);
-        good.files_from = Some(&missing);
         good.ignore_case = true;
         good.min_size = Some("1K");
         good.max_age = Some("7d");
-        validate(&good).expect("nothing to refuse, and the list is not read");
-        assert!(build(&good).is_err(), "build does read the list");
+        validate(&good).expect("nothing to refuse");
+        build(&good).expect("and nothing to refuse in build");
 
         let class = ["[aé].txt".to_string()];
         let unclosed = ["[abc".to_string()];
@@ -4929,8 +4891,10 @@ mod tests {
         assert!(received.files_from.is_none());
         assert!(passes(&build(&given).unwrap(), "new.JPG") && passes(&received, "new.JPG"));
 
-        // The empty list: nothing passes, here and at a peer.
-        given.files_from = Some(&list);
+        // The empty list: nothing passes, here and at a peer. (LIST_JOBS
+        // slice 2: a retry's — the only list a filter holds.)
+        let listed = lines_of(&std::fs::read_to_string(&list).unwrap());
+        given.retry_only = Some(&listed);
         let local = build(&given).unwrap();
         assert_eq!(
             local.files_from.as_ref().map(|listed| listed.len()),
@@ -5125,63 +5089,6 @@ mod tests {
         assert!(validate(&given).is_err());
     }
 
-    /// cr-ecm6-4: the list a filter is built from is the one its caller
-    /// read, when it read one — the file is not opened again. The front
-    /// end reads the list once, before it asks anything, for the job's
-    /// record; read again after the question, a list that had changed
-    /// meanwhile gave a run that did one thing and a saved job that
-    /// replays another.
-    #[test]
-    fn a_list_is_built_from_what_its_caller_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let list = dir.path().join("list.txt");
-        // The file as it is NOW; the caller read it when it said `first`.
-        std::fs::write(&list, "second.txt\n").unwrap();
-        let read = "# picked\n first.txt \n\n";
-        let mut given = inputs(&[], &[]);
-        given.files_from = Some(&list);
-        let names = |listed: std::collections::HashSet<PathBuf>| {
-            let mut names: Vec<PathBuf> = listed.into_iter().collect();
-            names.sort();
-            names
-        };
-
-        // Nothing read by the caller: the file, as before.
-        assert_eq!(
-            names(build(&given).unwrap().files_from.unwrap()),
-            [PathBuf::from("second.txt")]
-        );
-        assert_eq!(build_spec(&given).unwrap().files_from, ["second.txt"]);
-
-        given.files_from_read = Some(Ok(read));
-        assert_eq!(
-            names(build(&given).unwrap().files_from.unwrap()),
-            [PathBuf::from("first.txt")],
-            "the list as read, by the list's own line rule"
-        );
-        let spec = build_spec(&given).unwrap();
-        assert_eq!(spec.files_from, ["first.txt"]);
-        assert!(spec.files_from_set);
-
-        // A list the caller could not read is not tried again.
-        given.files_from_read = Some(Err("list.txt: it was not there"));
-        for error in [
-            format!("{:#}", build(&given).unwrap_err()),
-            format!("{:#}", build_spec(&given).unwrap_err()),
-        ] {
-            assert!(
-                error.contains("opening files-from list list.txt: it was not there"),
-                "{error}"
-            );
-        }
-        // What was read stands on its own: a list that names nothing is a
-        // list, with no file named at all.
-        given.files_from = None;
-        given.files_from_read = Some(Ok("# nothing\n"));
-        assert_eq!(build(&given).unwrap().files_from.map(|l| l.len()), Some(0));
-        assert!(build_spec(&given).unwrap().files_from_set);
-    }
-
     /// cr-ecm7-1: a listed name reaches a peer by its components, and
     /// names there what it names here. It went as this host writes a
     /// path: a Windows `sub\name.txt` reached a Linux peer as one name,
@@ -5199,8 +5106,11 @@ mod tests {
             "sub//a.txt\nsub/./b.txt\ndir/c.txt/\ntop.txt\n./dot.txt\n../up.txt\n/abs.txt\n",
         )
         .unwrap();
+        // (LIST_JOBS slice 2: as a retry's list — the only list a filter
+        // holds.)
+        let listed = lines_of(&std::fs::read_to_string(&list).unwrap());
         let mut given = inputs(&[], &[]);
-        given.files_from = Some(&list);
+        given.retry_only = Some(&listed);
         let spec = build_spec(&given).unwrap();
         assert_eq!(
             spec.files_from,
@@ -5277,8 +5187,11 @@ mod tests {
     #[test]
     fn a_list_line_holding_a_nul_travels_apart_from_the_names() {
         use crate::remote::transfer::operation_spec::filter_from_spec;
+        // (LIST_JOBS slice 2: as a retry's list — the only list a filter
+        // holds.)
+        let listed = lines_of("bad\0name.txt\nsub/also\0bad.txt\nok.txt\n");
         let mut given = inputs(&[], &[]);
-        given.files_from_read = Some(Ok("bad\0name.txt\nsub/also\0bad.txt\nok.txt\n"));
+        given.retry_only = Some(&listed);
         let spec = build_spec(&given).unwrap();
         assert_eq!(spec.files_from, ["ok.txt"]);
         assert_eq!(

@@ -914,6 +914,11 @@ gives the same as fields.
   skipped and said by its number, exit status 2.
 - `blit jobs retry` of a list's run sends exactly the files that failed —
   one file of a listed folder, not the folder — and deletes nothing.
+- `blit check --files-from LIST SRC DST` resolves LIST by the same rules,
+  compares the entries it resolved to (a listed folder with everything in
+  it, nothing else — it ignored a folder line), says the skipped lines the
+  same way and exits 2 where any was skipped; it saves no job and asks
+  nothing.
 - Not yet: `copy --files-from` with a daemon at either end is refused,
   before anything is read or saved (it was read by the old rule). `mirror
   --files-from` stays refused; `move --files-from` is refused.

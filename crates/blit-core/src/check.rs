@@ -140,6 +140,47 @@ pub fn compare_trees(
     {
         return compare_a_link_operand(src_root, dst_root);
     }
+    compare_trees_of(src_root, dst_root, use_checksum, one_way, filter, None)
+}
+
+/// LIST_JOBS (`check --files-from`): [`compare_trees`] of a list's entries —
+/// each side read as a list's job reads its source: the entries alone, each
+/// reached beneath its root as what it was when the list was resolved, a
+/// listed folder with everything in it. An entry the source no longer holds
+/// as what it was is the source's error, said by its number (exit 2); one the
+/// destination lacks is missing there, as in any check.
+pub fn compare_selection(
+    src_root: &Path,
+    dst_root: &Path,
+    use_checksum: bool,
+    one_way: bool,
+    filter: FileFilter,
+    entries: &[crate::list_jobs::RunEntry],
+) -> Result<CheckResult> {
+    compare_trees_of(
+        src_root,
+        dst_root,
+        use_checksum,
+        one_way,
+        filter,
+        Some(entries),
+    )
+}
+
+fn compare_trees_of(
+    src_root: &Path,
+    dst_root: &Path,
+    use_checksum: bool,
+    one_way: bool,
+    filter: FileFilter,
+    selection: Option<&[crate::list_jobs::RunEntry]>,
+) -> Result<CheckResult> {
+    // LIST_JOBS slice 2: a list's lines are not read over a walk — a list is
+    // resolved into entries (`compare_selection`); a retry's exact paths are
+    // the only list a filter holds.
+    if filter.files_from.is_some() && !filter.files_from_exact {
+        return Err(eyre::Report::new(crate::transfer_session::ListLinesRefusal));
+    }
     // cr-ecm10-4: a source that is ONE FILE is one entry, named by the
     // source's name whatever the destination file is called — as the
     // copy that made the destination named it. Each side was asked about
@@ -147,15 +188,27 @@ pub fn compare_trees(
     // with `Report.txt` listed found the source's file and no
     // destination: "Missing on destination", after a copy that had
     // succeeded.
-    let source_name = src_root
-        .is_file()
-        .then(|| src_root.file_name().map(std::ffi::OsString::from))
-        .flatten();
+    // LIST_JOBS, TREE_FIDELITY D3 (`tf-5e`): under a list, a source that is
+    // one entry and no folder is what its resolution found it to be — a
+    // file, or a link typed with nothing after its name (the link itself,
+    // which `copy` puts at the destination under the link's name).
+    let listed_root = |was: crate::list_jobs::Was| {
+        selection.is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|entry| entry.names.is_empty() && entry.was == was)
+        })
+    };
+    let listed_link = listed_root(crate::list_jobs::Was::Link);
+    let source_name =
+        (listed_link || listed_root(crate::list_jobs::Was::File) || src_root.is_file())
+            .then(|| src_root.file_name().map(std::ffi::OsString::from))
+            .flatten();
     // check-file-dir-empty-name: a directory is compared with a directory
     // only — no copy puts one where a file is — and is refused before
     // anything is read. It was compared with the file as with a tree whose
     // one entry had no name: missing on the source, `- ` and nothing after.
-    if src_root.is_dir() && !dst_root.is_dir() {
+    if source_name.is_none() && src_root.is_dir() && !dst_root.is_dir() {
         bail!(
             "the source {} is a directory and the destination {} is not: \
              give a directory to compare it with",
@@ -193,10 +246,33 @@ pub fn compare_trees(
     // what it could not read kept — it was dropped, and `check` vouched for
     // a directory it had never read. TREE_FIDELITY D11: and each directory
     // that walk carries, by the one rule a transfer's scan follows.
-    let (src_entries, src_outcome, src_directories) = enumerator
-        .enumerate_carrying(src_root)
-        .with_context(|| format!("enumerate source {}", src_root.display()))?;
-    let looked_at = source_name.as_ref().map(|_| std::fs::metadata(dst_root));
+    // LIST_JOBS: under a list, each side is its entries alone; what the
+    // source no longer holds as it was is the source's error.
+    let mut src_skipped: Vec<(String, String)> = Vec::new();
+    let (src_entries, src_outcome, src_directories) = match selection {
+        None => enumerator.enumerate_carrying(src_root),
+        // The source held as typed, as the list's resolution held it.
+        Some(entries) => enumerator.enumerate_selection_carrying(
+            src_root,
+            crate::rooted::RootLink::as_typed(src_root),
+            entries,
+            &mut |entry, why| {
+                src_skipped.push((
+                    entry.shown(),
+                    format!("source: listed entry {}: {}", entry.number, why.said()),
+                ))
+            },
+        ),
+    }
+    .with_context(|| format!("enumerate source {}", src_root.display()))?;
+    // A listed link is looked for at the destination as itself.
+    let looked_at = source_name.as_ref().map(|_| {
+        if listed_link {
+            std::fs::symlink_metadata(dst_root)
+        } else {
+            std::fs::metadata(dst_root)
+        }
+    });
     let (dst_entries, dst_outcome, dst_directories) = match looked_at {
         // check-file-dir-empty-name: nothing of the file's name where it
         // is looked for — the file is missing on the destination.
@@ -215,10 +291,27 @@ pub fn compare_trees(
             EnumerationOutcome::default(),
             Vec::new(),
         ),
-        _ => enumerator
-            .answering_to(source_name.clone())
-            .enumerate_carrying(dst_root)
-            .with_context(|| format!("enumerate destination {}", dst_root.display()))?,
+        _ => {
+            let enumerator = enumerator.answering_to(source_name.clone());
+            match selection {
+                None => enumerator.enumerate_carrying(dst_root),
+                // What the destination lacks of an entry is missing there.
+                // Its root is followed as a destination always is — except
+                // where it is the source's one entry, under its name: that
+                // is looked at itself.
+                Some(entries) => enumerator.enumerate_selection_carrying(
+                    dst_root,
+                    if source_name.is_some() {
+                        crate::rooted::RootLink::Itself
+                    } else {
+                        crate::rooted::RootLink::Followed
+                    },
+                    entries,
+                    &mut |_, _| {},
+                ),
+            }
+            .with_context(|| format!("enumerate destination {}", dst_root.display()))?
+        }
     };
     let unread_on = |outcome: &EnumerationOutcome, side| -> Vec<Unread> {
         outcome
@@ -492,6 +585,7 @@ pub fn compare_trees(
                 .map(|(unread, _)| unread),
         )
         .map(|unread| unread.reported)
+        .chain(src_skipped)
         .chain(compare_errors)
         .collect();
 
@@ -988,10 +1082,37 @@ mod tests {
         fs::write(&src, b"the same bytes").unwrap();
         fs::write(&same, b"the same bytes").unwrap();
         fs::write(&other, b"other bytes!!!").unwrap();
-        let listing = |name: &str| {
-            let mut filter = FileFilter::default();
-            filter.files_from = Some([PathBuf::from(name)].into());
-            filter
+        // LIST_JOBS (`check` with a list): a list is resolved into entries
+        // and those are compared — the line naming a single-file source by
+        // its own name is its root entry, any other names nothing.
+        let listed = |source: &Path, line: &str| {
+            let resolved = crate::list_jobs::resolve(&crate::list_jobs::ResolveRequest {
+                list: format!("{line}\n").as_bytes(),
+                list_name: "list.txt",
+                source,
+                destination_within: None,
+            })
+            .unwrap();
+            crate::list_jobs::Selection::of(&resolved)
+                .run_entries()
+                .unwrap()
+        };
+        let compared_listed = |dst: &Path, line: &str| {
+            let result = compare_selection(
+                &src,
+                dst,
+                true,
+                false,
+                FileFilter::default(),
+                &listed(&src, line),
+            )
+            .unwrap();
+            (
+                result.matching,
+                result.differing.len(),
+                result.missing_on_dest.len(),
+                result.missing_on_src.len(),
+            )
         };
         let excluding = |pattern: &str| {
             let mut filter = FileFilter::default();
@@ -1009,11 +1130,11 @@ mod tests {
         };
         // Listed by the source's name: compared, whatever the destination
         // is called.
-        assert_eq!(compared(&same, listing("Report.txt")), (1, 0, 0, 0));
-        assert_eq!(compared(&other, listing("Report.txt")), (0, 1, 0, 0));
+        assert_eq!(compared_listed(&same, "Report.txt"), (1, 0, 0, 0));
+        assert_eq!(compared_listed(&other, "Report.txt"), (0, 1, 0, 0));
         // Listed by the destination's name: the source is not that entry,
         // and nothing is compared — as a copy with that list copies nothing.
-        assert_eq!(compared(&same, listing("Saved.bin")), (0, 0, 0, 0));
+        assert_eq!(compared_listed(&same, "Saved.bin"), (0, 0, 0, 0));
         // A pattern naming the source leaves the entry out on both sides;
         // one naming the destination's own name names nothing.
         assert_eq!(compared(&same, excluding("Report.txt")), (0, 0, 0, 0));
@@ -1028,7 +1149,25 @@ mod tests {
             fs::create_dir_all(tree).unwrap();
             fs::write(tree.join("Report.txt"), b"x").unwrap();
         }
-        let result = compare_trees(&tree_a, &tree_b, true, false, listing("Report.txt")).unwrap();
+        let result = compare_selection(
+            &tree_a,
+            &tree_b,
+            true,
+            false,
+            FileFilter::default(),
+            &listed(&tree_a, "Report.txt"),
+        )
+        .unwrap();
         assert_eq!((result.matching, result.missing_on_dest.len()), (1, 0));
+        // And no list of names is read over a walk (LIST_JOBS slice 2).
+        let mut names = FileFilter::default();
+        names.files_from = Some([PathBuf::from("Report.txt")].into());
+        let refused = compare_trees(&tree_a, &tree_b, true, false, names).unwrap_err();
+        assert!(
+            refused
+                .downcast_ref::<crate::transfer_session::ListLinesRefusal>()
+                .is_some(),
+            "{refused:#}"
+        );
     }
 }
