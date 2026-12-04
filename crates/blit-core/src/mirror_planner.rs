@@ -98,19 +98,29 @@ pub(crate) fn the_way(
                 let Some(target) = read(&at).filter(|_| links <= MAX_LINKS_ON_A_WAY) else {
                     break;
                 };
-                let target = crate::raw_name::path_from_received_raw(&target, true)
-                    .unwrap_or_else(|| PathBuf::from(String::from_utf8_lossy(&target).as_ref()));
-                if target.is_absolute() {
-                    let Some(beneath) = root_names
-                        .iter()
-                        .find_map(|root| target.strip_prefix(root).ok())
-                    else {
-                        break;
-                    };
-                    here = PathBuf::new();
-                    push_front(&mut ahead, beneath);
-                } else {
-                    push_front(&mut ahead, &target);
+                // ci-win-absolute-link-way: a target with a root is read by
+                // the rule of the system that holds the link — on Windows a
+                // root of the link's own volume (`\dst`), a drive's (`C:\`, or
+                // `C:/`) or a verbatim one (`\\?\C:\`) alike.
+                match rooted(&target, cfg!(windows)) {
+                    Rooted::Relative => {
+                        let target = crate::raw_name::path_from_received_raw(&target, true)
+                            .unwrap_or_else(|| {
+                                PathBuf::from(String::from_utf8_lossy(&target).as_ref())
+                            });
+                        push_front(&mut ahead, &target);
+                    }
+                    Rooted::Root { .. } => {
+                        let Some(beneath) = beneath_a_root(&target, root_names, cfg!(windows))
+                        else {
+                            break;
+                        };
+                        here = PathBuf::new();
+                        for name in beneath.into_iter().rev() {
+                            ahead.push_front(name_of(name));
+                        }
+                    }
+                    Rooted::Unknown => break,
                 }
             }
             Some(Met::Directory) => {
@@ -129,6 +139,171 @@ pub(crate) fn the_way(
 
 /// The most links [`the_way`] goes through — the system's own bound.
 pub(crate) const MAX_LINKS_ON_A_WAY: usize = 40;
+
+/// ci-win-absolute-link-way: a path a link holds, read as the system that
+/// holds the link reads it ([`rooted`]).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Rooted<'a> {
+    /// No root: read from the directory that holds the link.
+    Relative,
+    /// From a root: of `volume` (Windows: `C:`, or `\\server\share`, folded
+    /// to one spelling), or — `None` — of the volume it is read on, by
+    /// `names` (empty names and `.` set aside).
+    Root {
+        volume: Option<String>,
+        names: Vec<&'a [u8]>,
+    },
+    /// Neither, as far as this reads it: a drive with no root after it
+    /// (`C:dst`, the drive's own current directory), a device.
+    Unknown,
+}
+
+/// ci-win-absolute-link-way: how `path` — a link's target, or a root's name,
+/// as bytes (Unix: its own; Windows: its text) — is read. Unix: rooted when
+/// it begins with `/`. `windows`: `\` and `/` both separate; `C:\`, `\\?\C:\`
+/// and `\\.\C:\` are the root of drive `C:`; `\\server\share\` and
+/// `\\?\UNC\server\share\` of that share; `\dst` the root of the volume it
+/// is read on; `C:dst` and other device paths are [`Rooted::Unknown`].
+pub(crate) fn rooted(path: &[u8], windows: bool) -> Rooted<'_> {
+    fn is_separator(byte: u8, windows: bool) -> bool {
+        byte == b'/' || (windows && byte == b'\\')
+    }
+    fn names(rest: &[u8], windows: bool) -> Vec<&[u8]> {
+        rest.split(|&byte| is_separator(byte, windows))
+            .filter(|name| !name.is_empty() && *name != b".")
+            .collect()
+    }
+    /// A drive (`C:`) and what follows it: its root, or nothing — `None`
+    /// for no drive.
+    fn drive(at: &[u8], windows: bool) -> Option<Rooted<'_>> {
+        let [letter, b':', rest @ ..] = at else {
+            return None;
+        };
+        if !letter.is_ascii_alphabetic() {
+            return None;
+        }
+        Some(match rest.first() {
+            None => Rooted::Root {
+                volume: Some(format!("{}:", letter.to_ascii_uppercase() as char)),
+                names: Vec::new(),
+            },
+            Some(&byte) if is_separator(byte, windows) => Rooted::Root {
+                volume: Some(format!("{}:", letter.to_ascii_uppercase() as char)),
+                names: names(rest, windows),
+            },
+            Some(_) => Rooted::Unknown,
+        })
+    }
+    /// `server\share` and what follows it.
+    fn share(rest: &[u8], windows: bool) -> Rooted<'_> {
+        let mut parts = rest.split(|&byte| is_separator(byte, windows));
+        match (parts.next(), parts.next()) {
+            (Some(server), Some(share)) if !server.is_empty() && !share.is_empty() => {
+                let volume = format!(
+                    r"\\{}\{}",
+                    String::from_utf8_lossy(server),
+                    String::from_utf8_lossy(share)
+                );
+                let skipped = server.len() + 1 + share.len();
+                Rooted::Root {
+                    volume: Some(volume.to_lowercase()),
+                    names: names(&rest[skipped..], windows),
+                }
+            }
+            _ => Rooted::Unknown,
+        }
+    }
+    let separator = |byte: &u8| is_separator(*byte, windows);
+    if !windows {
+        return match path.first() {
+            Some(b'/') => Rooted::Root {
+                volume: None,
+                names: names(path, false),
+            },
+            _ => Rooted::Relative,
+        };
+    }
+    match path {
+        // `\\?\` (verbatim) and `\\.\` (the device namespace).
+        [first, second, b'?' | b'.', fourth, rest @ ..]
+            if separator(first) && separator(second) && separator(fourth) =>
+        {
+            match (drive(rest, windows), rest) {
+                (Some(rooted), _) => rooted,
+                (None, [b'U' | b'u', b'N' | b'n', b'C' | b'c', after, at @ ..])
+                    if separator(after) =>
+                {
+                    share(at, windows)
+                }
+                (None, _) => Rooted::Unknown,
+            }
+        }
+        // `\\server\share`.
+        [first, second, rest @ ..] if separator(first) && separator(second) => share(rest, windows),
+        // `\dst`: the root of the volume it is read on.
+        [first, ..] if separator(first) => Rooted::Root {
+            volume: None,
+            names: names(path, windows),
+        },
+        _ => drive(path, windows).unwrap_or(Rooted::Relative),
+    }
+}
+
+/// ci-win-absolute-link-way: the names beneath one of `roots` (a root's
+/// names, as bytes) that the rooted `target` names — a root of no volume
+/// (Windows `\dst`) is the link's own, which is the root's; names compare
+/// as the system compares them (Windows: without case). `None`: it names
+/// no place beneath any of them.
+pub(crate) fn beneath_a_root<'a>(
+    target: &'a [u8],
+    roots: &[&Path],
+    windows: bool,
+) -> Option<Vec<&'a [u8]>> {
+    let Rooted::Root { volume, names } = rooted(target, windows) else {
+        return None;
+    };
+    let same = |a: &[u8], b: &[u8]| {
+        if windows {
+            String::from_utf8_lossy(a).to_lowercase() == String::from_utf8_lossy(b).to_lowercase()
+        } else {
+            a == b
+        }
+    };
+    roots.iter().find_map(|root| {
+        let Rooted::Root {
+            volume: root_volume,
+            names: root_names,
+        } = rooted(root.as_os_str().as_encoded_bytes(), windows)
+        else {
+            return None;
+        };
+        let one_volume = match (&volume, &root_volume) {
+            (Some(target), Some(root)) => target == root,
+            _ => true,
+        };
+        (one_volume
+            && root_names.len() <= names.len()
+            && root_names
+                .iter()
+                .zip(&names)
+                .all(|(root, name)| same(root, name)))
+        .then(|| names[root_names.len()..].to_vec())
+    })
+}
+
+/// A name of a link's target, as the system names an entry: Unix, its
+/// bytes; elsewhere its text (a target is read as text there).
+fn name_of(name: &[u8]) -> std::ffi::OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        std::ffi::OsStr::from_bytes(name).to_os_string()
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8_lossy(name).into_owned().into()
+    }
+}
 
 /// A manifest entry whose name is not valid UTF-8 (contract v7): the
 /// lossy text every map is keyed by, and the exact source bytes.
@@ -1868,6 +2043,133 @@ mod the_way_tests {
         let roots = [Path::new("/dst")];
         assert_eq!(walk(&tree, "in", &roots), paths(&["in", "real"]));
         assert_eq!(walk(&tree, "out", &roots), paths(&["out"]));
+    }
+
+    /// ci-win-absolute-link-way: a link's target with a root, read by each
+    /// system's rule — run here for both, so that Windows' is proved where it
+    /// cannot be run. On Windows `/dst/real` is rooted (`is_absolute` says it
+    /// is not: it has no drive), its root was dropped (it was rebuilt as a
+    /// wire name, split at `/`), and it was walked from the link's directory;
+    /// a drive's target did not match the root's verbatim name.
+    #[test]
+    fn a_rooted_target_names_a_place_beneath_the_root_by_each_systems_rule() {
+        use super::{beneath_a_root, rooted, Rooted};
+        let beneath = |target: &str, roots: &[&str], windows: bool| {
+            let roots: Vec<&Path> = roots.iter().map(Path::new).collect();
+            beneath_a_root(target.as_bytes(), &roots, windows).map(|names| {
+                names
+                    .iter()
+                    .map(|name| String::from_utf8_lossy(name).into_owned())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let names = |names: &[&str]| Some(names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
+        // Unix: `/` alone separates; `\` and `:` are letters of a name.
+        for (target, rooted_as) in [
+            ("/dst/real", true),
+            ("dst/real", false),
+            (r"\dst\real", false),
+            (r"C:\dst", false),
+        ] {
+            assert_eq!(
+                matches!(rooted(target.as_bytes(), false), Rooted::Root { .. }),
+                rooted_as,
+                "{target}"
+            );
+        }
+        let unix_roots = ["dst", "/dst"];
+        assert_eq!(beneath("/dst/real", &unix_roots, false), names(&["real"]));
+        assert_eq!(
+            beneath("/dst//./real/", &unix_roots, false),
+            names(&["real"])
+        );
+        assert_eq!(beneath("/DST/real", &unix_roots, false), None);
+        assert_eq!(beneath("/elsewhere/real", &unix_roots, false), None);
+        // As `Path::strip_prefix` gave it: the walk then ends at the `..`
+        // that climbs above the root.
+        assert_eq!(
+            beneath("/dst/../dst/real", &unix_roots, false),
+            names(&["..", "dst", "real"])
+        );
+        // Windows: the root as typed, and as `canonicalize` gives it.
+        let windows_roots = ["dst", r"\\?\C:\Users\me\dst"];
+        for (target, found) in [
+            (r"C:\Users\me\dst\real", names(&["real"])),
+            (r"c:\USERS\Me\DST\real", names(&["real"])),
+            ("C:/Users/me/dst/sub/real", names(&["sub", "real"])),
+            (r"\\?\C:\Users\me\dst\real", names(&["real"])),
+            (r"\\.\C:\Users\me\dst\real", names(&["real"])),
+            // The root of the link's own volume, which is the root's.
+            (r"\Users\me\dst\real", names(&["real"])),
+            (r"/Users/me/dst/.\real", names(&["real"])),
+            (r"C:\Users\me\dst", names(&[])),
+            // Another drive, a place above or beside the root, a drive's own
+            // current directory, a device.
+            (r"D:\Users\me\dst\real", None),
+            (r"C:\Users\me\elsewhere\real", None),
+            (r"C:\Users\me", None),
+            (r"C:Users\me\dst\real", None),
+            (r"\\?\Volume{0}\Users\me\dst\real", None),
+        ] {
+            assert_eq!(beneath(target, &windows_roots, true), found, "{target}");
+        }
+        assert_eq!(
+            rooted(br"C:Users\me", true),
+            Rooted::Unknown,
+            "a drive's own current directory"
+        );
+        assert_eq!(rooted(br"dst\real", true), Rooted::Relative);
+        assert_eq!(rooted(b"dst/real", true), Rooted::Relative);
+        // A share, plain and verbatim.
+        for root in [r"\\server\share\dst", r"\\?\UNC\server\share\dst"] {
+            for target in [
+                r"\\server\share\dst\real",
+                r"\\SERVER\Share\dst\real",
+                r"\\?\UNC\server\share\dst\real",
+                "//server/share/dst/real",
+            ] {
+                assert_eq!(
+                    beneath(target, &[root], true),
+                    names(&["real"]),
+                    "{target} under {root}"
+                );
+            }
+            assert_eq!(beneath(r"\\other\share\dst\real", &[root], true), None);
+            assert_eq!(beneath(r"C:\dst\real", &[root], true), None);
+        }
+    }
+
+    /// ci-win-absolute-link-way, on the system it is about: Windows' own
+    /// roots — as typed and as `canonicalize` gives them — and its spellings
+    /// of a target beneath them. Runs on Windows only; the rule itself is
+    /// proved everywhere above.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_link_is_walked_from_the_root_by_every_spelling_of_it() {
+        let tree = [
+            ("real", None, Met::Other),
+            ("in", Some(r"C:\Users\me\dst\real"), Met::Link),
+        ];
+        let roots = [
+            Path::new(r"C:\Users\me\dst"),
+            Path::new(r"\\?\C:\Users\me\dst"),
+        ];
+        for target in [
+            r"C:\Users\me\dst\real",
+            r"\\?\C:\Users\me\dst\real",
+            r"\Users\me\dst\real",
+            "C:/Users/me/dst/real",
+            "/Users/me/dst/real",
+        ] {
+            let tree = [tree[0], ("in", Some(target), Met::Link)];
+            assert_eq!(
+                walk(&tree, "in", &roots),
+                paths(&["in", "real"]),
+                "{target}"
+            );
+        }
+        let tree = [tree[0], ("in", Some(r"D:\Users\me\dst\real"), Met::Link)];
+        assert_eq!(walk(&tree, "in", &roots), paths(&["in"]));
     }
 
     #[test]
