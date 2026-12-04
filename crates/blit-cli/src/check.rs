@@ -22,10 +22,16 @@ use crate::cli::CheckArgs;
 pub async fn run_check(args: &CheckArgs) -> Result<ExitCode> {
     let src = PathBuf::from(&args.source);
     let dst = PathBuf::from(&args.destination);
-    if !src.exists() {
-        bail!("source path does not exist: {}", src.display());
-    }
-    if !dst.exists() {
+    // TREE_FIDELITY D3 (`tf-5m`, ledger F107): each operand is there as it
+    // was typed, as `copy` reads it — a link typed as itself is there,
+    // wherever it leads, to nothing too; typed with a `/` after it, what it
+    // points to. The source refused in the words every route refuses it in
+    // (`tf-5j`).
+    crate::transfers::refuse_a_source_not_as_typed(&src)?;
+    if blit_core::rooted::RootLink::as_typed(&dst)
+        .not_there(&dst)
+        .is_some()
+    {
         bail!("destination path does not exist: {}", dst.display());
     }
 

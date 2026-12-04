@@ -632,6 +632,50 @@ fn an_operand_not_there_as_it_was_typed_is_refused_alike_on_every_route() {
     }
 }
 
+/// `tf-5m` (ledger F107): `check` reads its operands as `copy` does — `link`
+/// the link itself, compared by the target it holds with what stands where
+/// `copy link other` would make it (`other` itself, a link or no directory;
+/// the entry of its name in `other`, a directory), a link to nothing among
+/// them; `link/` what it points to. `check` followed them: a dangling one
+/// "did not exist", exit 1, and a link to a file checked against that very
+/// file was "Missing on source".
+#[test]
+fn check_takes_a_link_operand_as_the_link_itself() {
+    let rig = Rig::new(Route::Local);
+    let (src, _dst, _, _) = rig.case("check-operands");
+    fs::write(src.join("file.txt"), b"file").unwrap();
+    symlink("file.txt", src.join("to-file")).unwrap();
+    symlink("nothing", src.join("dangling")).unwrap();
+    symlink("nothing", src.join("dangling-too")).unwrap();
+    symlink("elsewhere", src.join("other-target")).unwrap();
+    fs::create_dir_all(src.join("holder")).unwrap();
+    symlink("file.txt", src.join("holder/to-file")).unwrap();
+    let at = |name: &str| src.join(name).display().to_string();
+    for (source, destination, exit, said) in [
+        ("to-file", "file.txt", 1, "type mismatch"),
+        ("dangling", "dangling-too", 0, ""),
+        ("dangling", "other-target", 1, "link target differs"),
+        ("to-file", "holder", 0, ""),
+        ("to-file", "holder/", 0, ""),
+        ("dangling", "holder", 1, "dangling"),
+    ] {
+        let output = rig.blit(&["check", &at(source), &at(destination)]);
+        let what = format!("check {source} {destination}: {}", rig.said(&output));
+        assert_eq!(output.status.code(), Some(exit), "{what}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(said), "{what}");
+        assert!(!stdout.contains("Missing on source"), "{what}");
+    }
+    // Typed through: what it points to, as `copy link/` takes it.
+    let output = rig.blit(&["check", &format!("{}/", at("to-file")), &at("file.txt")]);
+    let what = rig.said(&output);
+    assert_eq!(output.status.code(), Some(1), "{what}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("to-file/': Not a directory"),
+        "{what}"
+    );
+}
+
 /// D3 under a dry run (local, where a dry run is had): the link it would
 /// make is said and counted, and nothing is made.
 #[test]

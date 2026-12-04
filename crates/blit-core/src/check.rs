@@ -133,6 +133,13 @@ pub fn compare_trees(
     one_way: bool,
     filter: FileFilter,
 ) -> Result<CheckResult> {
+    // Ledger F107 (`tf-5m`): the operands read as `copy` reads them.
+    #[cfg(unix)]
+    if crate::rooted::RootLink::as_typed(src_root) == crate::rooted::RootLink::Itself
+        && std::fs::symlink_metadata(src_root).is_ok_and(|found| found.file_type().is_symlink())
+    {
+        return compare_a_link_operand(src_root, dst_root);
+    }
     // cr-ecm10-4: a source that is ONE FILE is one entry, named by the
     // source's name whatever the destination file is called — as the
     // copy that made the destination named it. Each side was asked about
@@ -488,6 +495,76 @@ pub fn compare_trees(
         .chain(compare_errors)
         .collect();
 
+    Ok(result)
+}
+
+/// TREE_FIDELITY D3, D11 (`tf-5m`, ledger F107): a source operand typed as
+/// itself that is a link — `check link other` — is that link, as `copy link
+/// other` takes it (`tf-5e`): one entry, by the source's name, compared by
+/// what it holds (the one function a link made of it must hold by,
+/// [`crate::link::must_hold`]) with what stands where `copy` would make it —
+/// the destination operand itself where that is a link typed as itself, or
+/// no directory, and the entry of the source's name in it where it is a
+/// directory — looked at as itself, never followed. A link to nothing is a
+/// link too. Typed `link/`, it is what it points to, as before. `check`
+/// followed the operand: a dangling one "did not exist", exit 1, and a link
+/// to a file checked against that very file was "Missing on source".
+#[cfg(unix)]
+fn compare_a_link_operand(src: &Path, dst: &Path) -> Result<CheckResult> {
+    use std::os::unix::ffi::OsStringExt as _;
+    let name = src
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let typed_itself = crate::rooted::RootLink::as_typed(dst) == crate::rooted::RootLink::Itself;
+    let dst_is_a_link =
+        std::fs::symlink_metadata(dst).is_ok_and(|found| found.file_type().is_symlink());
+    let at = if typed_itself && dst_is_a_link {
+        dst.to_path_buf()
+    } else if std::fs::metadata(dst).is_ok_and(|found| found.is_dir()) {
+        dst.join(src.file_name().unwrap_or_default())
+    } else {
+        dst.to_path_buf()
+    };
+    let target = std::fs::read_link(src)
+        .with_context(|| format!("reading the link {}", src.display()))?
+        .into_os_string()
+        .into_vec();
+    let header = crate::link::header(
+        String::new(),
+        None,
+        target,
+        crate::generated::LinkPointsTo::NotKnown,
+    );
+    let wanted = crate::link::target_of(&header).map(crate::link::must_hold);
+    let mut result = CheckResult::default();
+    let entry = |reason: &str| DiffEntry {
+        path: name.clone(),
+        reason: reason.into(),
+        src_size: 0,
+        dst_size: 0,
+    };
+    match std::fs::symlink_metadata(&at) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            result.missing_on_dest.push(name.clone())
+        }
+        Err(error) => result.errors.push((
+            name.clone(),
+            format!("destination: {}", crate::disk_usage::os_reason(&error)),
+        )),
+        Ok(found) if found.file_type().is_symlink() => {
+            let held = std::fs::read_link(&at)
+                .with_context(|| format!("reading the link {}", at.display()))?
+                .into_os_string()
+                .into_vec();
+            match wanted {
+                Some(Ok(wanted)) if held.as_slice() == wanted => result.matching += 1,
+                Some(Err(failure)) => result.differing.push(entry(crate::link::reason(failure))),
+                _ => result.differing.push(entry("link target differs")),
+            }
+        }
+        Ok(_) => result.differing.push(entry("type mismatch")),
+    }
     Ok(result)
 }
 

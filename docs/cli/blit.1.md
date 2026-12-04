@@ -209,7 +209,10 @@ would carry that the destination lacks is missing on the destination, and
 one the destination has where the source has nothing is missing on the
 source. Symbolic links are compared by the target each holds, never
 followed: a link whose target differs is a difference (`link target
-differs`), and one only one side has is missing on the other. Special
+differs`), and one only one side has is missing on the other. A link named
+as SOURCE with nothing after it is the link itself, as `copy` takes it —
+compared by the target it holds; named with a `/` after it, it is what it
+points to. Special
 files are passed over, so two trees
 that differ only in those are reported the same. A file at a path
 where the other side has a directory is reported as a difference, `type

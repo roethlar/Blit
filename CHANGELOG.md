@@ -873,6 +873,8 @@ link points to; it now makes the link.
 
 ### Fixes
 
+- `check link other` takes the link itself, as `copy` does, compared by the
+  target it holds; `check link/ other` what it points to.
 - A filesystem that makes no links stops only its own links: a destination
   that spans filesystems gets its links on the others.
 - A dry run says a file and a link that differ only in case, as it says two
