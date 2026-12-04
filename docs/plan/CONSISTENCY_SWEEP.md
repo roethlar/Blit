@@ -561,6 +561,15 @@ The third pass is made (Intake 4). Owed before the sweep is called made: Windows
 | F112 | `blit check --files-from` says of a listed folder "(and everything in it, as it stands when the job runs)": `check` saves no job | LOW; the words, with slice 6's last reading |
 | F113 | the plan's AC-8 clause for `--retry` with a list — a fresh run of the saved selection that keeps the destination the first attempt settled on — has no guard: by reading only | with slice 3, where `--retry` can first arise (a connection lost) |
 
+### Met while five of CI's failures were fixed and landed (2026-12-04)
+
+| # | What | Becomes |
+|---|---|---|
+| C122 | the work of agents the owner stopped before they reported was landed from their commits: each commit's message carried its cause and proof, and the working agent checked each on a stack (lint at every landing point, the suite, mutations of its own) — which found a helper the Windows lint called dead code, and that two of its own first mutations proved nothing (one on a path with no guard, one on code that does not compile here) | the helper gated; the mutations made again where a guard can see them; what stayed green is said in the records as a gap |
+| C123 | `ci-win-stack-budget` boxes the session's larger frames — an allocation for each manifest entry among them: measured against master by the working agent before it landed. The stack fix's boxed frames were measured against master before it landed: at most about one in a hundred, inside the runs' spread (500,000 files with nothing to do: 1888 → 1907 ms local, 2374 → 2410 pushed, 2216 → 2222 pulled; a first copy 5082 → 5123, 5555 → 5597, 5577 → 5569). | as measured |
+| F114 | **the local gate's blind spot**: tmpfs and Btrfs never give a removed file's number to a new file; ext4 and XFS do. Every place blit keeps a file's device and number past one call (a run's claims, a move's account, "is it still the file I made") is untested for reuse here — `ci-claim-outlives-file` lived through two hundred gates | a filesystem that gives numbers back, in the gate beside the fold run (the agent's FUSE passthrough is the start); until then CI's Linux job is the only evidence |
+| F115 | two of the three places `ci-claim-outlives-file` ends a claim have no guard of their own: a file found already gone from its name, in the record's settling and in the write's | LOW; with the Linux agent's remaining work |
+
 ## For the owner — the batch (drafted; not yet asked; none blocks work in hand)
 
 In plain words, each with what the program does today and a recommendation. What is a fault is not here: it is fixed.
