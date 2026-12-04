@@ -558,6 +558,37 @@ fn the_line_is_due_for_any_letter_and_for_nothing_else() {
     }
 }
 
+/// One letter inside as many alternations as the binary takes as typed,
+/// found by asking it (bisection), and checked to be one the option cannot
+/// widen: widened, the letter is one alternation deeper, and the binary
+/// refuses it. ci-pattern-depth: found, never written down — the depth is
+/// the glob library's, and the one once written here stopped parsing even
+/// as typed in globset 0.4.22.
+fn nested_as_deep_as_taken(scratch: &Path, from: &str, to: &str) -> String {
+    let nested = |depth: usize| format!("{}s{}", "{".repeat(depth), "}".repeat(depth));
+    let taken = |pattern: &str, ignore_case: bool| {
+        let mut args = vec!["copy", "--dry-run"];
+        if ignore_case {
+            args.push("--ignore-case");
+        }
+        args.extend(["--exclude", pattern, from, to]);
+        blit(scratch, &args, None).code == Some(0)
+    };
+    let (mut takes, mut refuses) = (1usize, 4096usize);
+    assert!(taken(&nested(takes), false) && !taken(&nested(refuses), false));
+    while refuses - takes > 1 {
+        let middle = takes + (refuses - takes) / 2;
+        if taken(&nested(middle), false) {
+            takes = middle;
+        } else {
+            refuses = middle;
+        }
+    }
+    let deep = nested(takes);
+    assert!(!taken(&deep, true), "the option cannot widen {deep}");
+    deep
+}
+
 /// No pattern brings an example: every shape that once had one of its own
 /// — a spelling, a name checked against the filter, a class that "would"
 /// or "may" stop matching a letter, a count of the others — and one the
@@ -569,7 +600,7 @@ fn no_pattern_brings_an_example() {
     write(&src, "keep.txt");
     fs::create_dir_all(&dst).unwrap();
     let (from, to) = (with_slash(&src), with_slash(&dst));
-    let deep = format!("{}s{}", "{".repeat(249), "}".repeat(249));
+    let deep = nested_as_deep_as_taken(tmp.path(), &from, &to);
     let mut shapes: Vec<(&str, &str)> = [
         "*Cache",
         "photo[!x].jpg",

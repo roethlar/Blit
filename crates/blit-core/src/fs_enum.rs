@@ -513,7 +513,8 @@ fn read_pattern(pattern: &str, widen: Option<bool>) -> std::borrow::Cow<'_, str>
 /// filter will use it — parsed AND built into a matcher. Parsing is not
 /// enough: a pattern can parse and still be more than the compiler takes
 /// (alternations nested too deep), and a widened pattern is one level
-/// deeper than the one typed.
+/// deeper than the one typed. Which of the two refuses it is the glob
+/// library's to say, and moves between its versions (ci-pattern-depth).
 fn compile_error(pattern: &str, widen: Option<bool>) -> Option<globset::Error> {
     let glob = match globset::Glob::new(&read_pattern(pattern, widen)) {
         Ok(glob) => glob,
@@ -522,6 +523,36 @@ fn compile_error(pattern: &str, widen: Option<bool>) -> Option<globset::Error> {
     let mut builder = globset::GlobSetBuilder::new();
     builder.add(glob);
     builder.build().err()
+}
+
+/// ci-pattern-depth: a pattern the glob library linked PARSES and cannot
+/// compile, found from that library — never a depth taken for its limit.
+/// globset 0.4.20 parsed alternations nested to any depth, and the regex
+/// compiler refused them past its own nesting limit; 0.4.22 refuses them
+/// in its parser past 100, and a letter inside nested alternations then
+/// parses wherever it compiles. Each shape below nests the regex deeper
+/// per alternation than the one before it (`{a…a,b}` is a group, an
+/// alternation and a sequence for each level), and the first that parses
+/// and does not compile is returned. Panics when no shape gives one: what
+/// a guard built on it holds can then no longer be tested, and it says so.
+#[cfg(test)]
+pub(crate) fn a_pattern_that_parses_and_cannot_be_compiled() -> String {
+    let shapes: [fn(usize) -> String; 2] = [
+        |depth| format!("{}s{}", "{".repeat(depth), "}".repeat(depth)),
+        |depth| format!("{}s{}", "{a".repeat(depth), "a,b}".repeat(depth)),
+    ];
+    for shape in shapes {
+        for depth in 1..2000 {
+            let pattern = shape(depth);
+            if globset::Glob::new(&pattern).is_err() {
+                break;
+            }
+            if compile_error(&pattern, None).is_some() {
+                return pattern;
+            }
+        }
+    }
+    panic!("the glob library linked compiles every pattern of these shapes that it parses")
 }
 
 /// cr-g3fix-3: an `--exclude` pattern with every separator written `/`.
@@ -1100,22 +1131,36 @@ impl FileFilter {
         // the sets it had built into the filter's own cells, and a filter
         // validated, given other patterns and validated again then matched
         // with the first patterns' sets — the cells take a value once.
+        let named = |label: &str, pat: &str, error: Option<globset::Error>| match error {
+            Some(err) => format!("{label} pattern {pat:?} cannot be compiled{how}: {err}"),
+            None => format!("{label} pattern {pat:?} cannot be compiled{how}"),
+        };
         let refusal = |label: &str, patterns: &[String], error: globset::Error| match patterns
             .iter()
             .find_map(|pat| Some((pat, compile_error(pat, widen)?)))
         {
-            Some((pat, err)) => {
-                format!("{label} pattern {pat:?} cannot be compiled{how}: {err}")
-            }
+            Some((pat, err)) => named(label, pat, Some(err)),
             None => {
                 format!("the {label} patterns cannot be compiled together{how}: {error}")
             }
         };
-        if let Err(error) = compiled(&self.include_files, widen) {
-            return Err(refusal("--include", &self.include_files, error));
-        }
-        if let Err(error) = compiled(&self.exclude_files, widen) {
-            return Err(refusal("--exclude", &self.exclude_files, error));
+        // ci-pattern-depth: and a set that WAS built is not enough. A
+        // pattern the glob parser refuses alone is left out of its set as
+        // the set is built ([`CompiledPatterns::build`]) and compared as
+        // text, exactly as written; the set builds without it. Since
+        // globset 0.4.22 the parser itself refuses alternations nested
+        // past its limit, so a pattern at that limit parses as typed and,
+        // widened one level deeper, does not parse: it was accepted, and an
+        // `--include` under `--ignore-case` then named only names spelled
+        // like the pattern. Whatever stage refuses it, it is refused here.
+        for (label, patterns) in [
+            ("--include", &self.include_files),
+            ("--exclude", &self.exclude_files),
+        ] {
+            let set = compiled(patterns, widen).map_err(|error| refusal(label, patterns, error))?;
+            if let Some(pat) = set.refused.first() {
+                return Err(named(label, pat, compile_error(pat, widen)));
+            }
         }
         // cr-ecm9-1: and each RULE made from an exclude, as it is executed.
         // The any-depth and subtree rules do not match the pattern as
@@ -2366,9 +2411,11 @@ mod tests {
         }
     }
 
-    /// A pattern nested as deep as the glob compiler takes as typed: one
+    /// A pattern nested as deep as the glob library takes as typed: one
     /// letter inside `depth` alternations. Widened for `--ignore-case`, the
-    /// letter becomes one alternation more.
+    /// letter becomes one alternation more. The depth is found from the
+    /// library linked ([`deepest_that_compiles_as_typed`]): its compiler
+    /// set it before globset 0.4.22, its parser since (ci-pattern-depth).
     fn nested(depth: usize) -> String {
         format!("{}s{}", "{".repeat(depth), "}".repeat(depth))
     }
@@ -2386,12 +2433,16 @@ mod tests {
     }
 
     /// cr-ecm1-2: a pattern is refused unless it compiles as the filter
-    /// will use it. This one parses in both modes and compiles as typed,
-    /// but widened it is one level deeper than the compiler takes. Left to
-    /// run, the whole exclude set could not be built and every pattern in
-    /// it — `*.cfg` too — was compared as text exactly as written: with
-    /// `--ignore-case`, `SAVED.CFG` and `s` both fell out of the excludes,
-    /// and a mirror deleted them.
+    /// will use it. This one compiles as typed, but widened it is one level
+    /// deeper than the library takes. Left to run, the whole exclude set
+    /// could not be built and every pattern in it — `*.cfg` too — was
+    /// compared as text exactly as written: with `--ignore-case`,
+    /// `SAVED.CFG` and `s` both fell out of the excludes, and a mirror
+    /// deleted them. ci-pattern-depth: since globset 0.4.22 it is the
+    /// parser that refuses the widened pattern, the set was built without
+    /// it, and it alone was compared as text: as an include it was
+    /// accepted, as an exclude refused only by the rule read from it, in
+    /// that rule's words.
     #[test]
     fn a_pattern_that_cannot_be_compiled_as_it_will_be_read_is_refused() {
         let deep = nested(deepest_that_compiles_as_typed());
@@ -2413,7 +2464,10 @@ mod tests {
         );
 
         // The same holds for an include, and for a pattern past the limit
-        // as typed (no mode named in that refusal).
+        // as typed (no mode named in that refusal). ci-pattern-depth: the
+        // include once widened is refused by the glob PARSER since globset
+        // 0.4.22, and a pattern it parses and cannot compile is found from
+        // the library, never one level past a depth.
         let included = FileFilter {
             include_files: vec![deep.clone()],
             ignore_case: true,
@@ -2422,8 +2476,11 @@ mod tests {
         let error = included
             .validate_globs()
             .expect_err("an include is compiled too");
-        assert!(error.contains("--include pattern"), "{error}");
-        let error = excluding(&[&nested(deepest_that_compiles_as_typed() + 1)])
+        assert!(
+            error.contains("--include pattern") && error.contains("with --ignore-case"),
+            "{error}"
+        );
+        let error = excluding(&[&a_pattern_that_parses_and_cannot_be_compiled()])
             .validate_globs()
             .expect_err("too deep as typed");
         assert!(

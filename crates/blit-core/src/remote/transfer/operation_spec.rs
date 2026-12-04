@@ -1190,26 +1190,22 @@ mod tests {
     /// cr-ecm1-2, its known gap closed: a peer's pattern that PARSES and
     /// cannot be compiled is refused here too. Before, the receiving end
     /// only parsed, and a set that cannot be built is compared as text.
+    ///
+    /// ci-pattern-depth: the pattern is found from the glob library linked.
+    /// One level past the deepest nesting that compiles stopped parsing in
+    /// globset 0.4.22, whose parser now holds the limit its compiler held.
     #[test]
     fn a_peers_pattern_that_cannot_be_compiled_is_refused() {
-        let nested = |depth: usize| format!("{}s{}", "{".repeat(depth), "}".repeat(depth));
-        let accepted = |depth: usize| {
+        let accepted = |pattern: String| {
             filter_from_spec(ProtoFilterSpec {
-                exclude: vec!["*.cfg".to_string(), nested(depth)],
+                exclude: vec!["*.cfg".to_string(), pattern],
                 ..ProtoFilterSpec::default()
             })
         };
-        let deepest = (1..2000)
-            .take_while(|&depth| accepted(depth).is_ok())
-            .last()
-            .expect("one level compiles");
-        assert!(deepest < 1999, "the compiler has a nesting limit");
-        let too_deep = nested(deepest + 1);
-        globset::Glob::new(&too_deep).expect("one level deeper still parses");
-        let msg = format!(
-            "{:#}",
-            accepted(deepest + 1).expect_err("too deep to compile")
-        );
+        accepted("s".to_string()).expect("an ordinary pattern");
+        let too_deep = crate::fs_enum::a_pattern_that_parses_and_cannot_be_compiled();
+        globset::Glob::new(&too_deep).expect("it parses");
+        let msg = format!("{:#}", accepted(too_deep).expect_err("too deep to compile"));
         assert!(msg.contains("cannot be compiled"), "{msg}");
     }
 

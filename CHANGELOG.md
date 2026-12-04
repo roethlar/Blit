@@ -873,6 +873,11 @@ link points to; it now makes the link.
 
 ### Fixes
 
+- A pattern nested too deep for `--ignore-case` — it can be read as typed,
+  and not once widened to ignore case — was accepted with newer versions of
+  the pattern library: an `--include` of that shape then matched nothing
+  (`Source is empty`, exit status 0). It is refused before anything is
+  copied or deleted, as every pattern that cannot be compiled is.
 - `mirror` of one file to a name where nothing stood — `blit mirror a.txt
   dst/`, or `dst/new` — copied the file and then ended `INTERNAL`, exit 1,
   on every route (`mirror delete failed: … Not a directory`). A source that

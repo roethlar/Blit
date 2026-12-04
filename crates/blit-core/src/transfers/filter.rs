@@ -4986,7 +4986,26 @@ mod tests {
         let owned = |patterns: &[&str]| -> Vec<String> {
             patterns.iter().map(|pattern| pattern.to_string()).collect()
         };
-        let deep = format!("{}s{}", "{".repeat(249), "}".repeat(249));
+        // One the option cannot widen: as deep as the glob library takes
+        // as typed, and widened one level deeper. ci-pattern-depth: found
+        // from the library linked — the depth once written here stopped
+        // parsing even as typed in globset 0.4.22.
+        let nested = |depth: usize| format!("{}s{}", "{".repeat(depth), "}".repeat(depth));
+        let deepest = (1..2000)
+            .take_while(|&depth| validate(&inputs(&[], &[nested(depth)])).is_ok())
+            .last()
+            .expect("one level compiles");
+        let deep = nested(deepest);
+        let mut widened = inputs(&[], std::slice::from_ref(&deep));
+        widened.ignore_case = true;
+        let refusal = format!(
+            "{:#}",
+            validate(&widened).expect_err("the option cannot widen it")
+        );
+        assert!(
+            refusal.contains("cannot be compiled with --ignore-case"),
+            "{refusal}"
+        );
         let thousand: Vec<String> = (0..1000).map(|n| format!("name{n:04}.Dat")).collect();
         for (exclude, include) in [
             (owned(&["*Cache"]), vec![]),
