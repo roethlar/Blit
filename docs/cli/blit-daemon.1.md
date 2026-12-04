@@ -114,8 +114,16 @@ empty. A module's path must exist when the daemon starts, or the daemon
 does not start. `read_only = true` refuses every write, `rm` and
 `find -delete` in the module, and a `move` from it — before anything is
 copied, since a move removes its source. A client can never remove a module itself,
-and nothing it writes can reach outside the module's directory: a
-symbolic link that points out of it is refused — gone through. A link
+and nothing it reads, writes, lists, measures or removes can reach outside
+the module's directory: a path whose way leaves the module — through a
+symbolic link on it, or at its end when the request goes through that — is
+refused by a walk beneath the module's root that looks at nothing outside
+it, whether what the link points to is there or not, and always in the same
+words, naming the path as it was asked and nothing of the daemon's machine:
+`path containment: 'x': the path leaves the module`. A listing (`ls`,
+`find`, `du`, the completion of a path) and a measure (`df`) are made of the
+place reached beneath the module's root held, never of a path looked up
+again. A link
 asked for as itself (`HOST:/module/link`, nothing after it) is data: it is
 read by its name in the directory that holds it, and carried as the link;
 nothing it points to is looked at. A tree it serves is

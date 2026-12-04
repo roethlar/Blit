@@ -167,6 +167,13 @@ fn start_is_contained(module_root: &Path, start_abs: PathBuf) -> Result<Readable
             ))),
         };
     }
+    // TREE_FIDELITY D12 (`tf-5i`): a way out of the module is refused by a
+    // walk beneath its root that never looks outside it — first, so that
+    // what lies where a link out points, or does not, is never asked, nor
+    // where it leads said.
+    if let Ok(below) = start_abs.strip_prefix(module_root) {
+        super::util::refuse_a_way_out(module_root, &start_abs, &wire_path(below))?;
+    }
     let mut looked_up = start_abs.to_path_buf();
     while let Err(error) = fs::canonicalize(&looked_up) {
         // Not there: `verify_contained` judges that by its ancestors.

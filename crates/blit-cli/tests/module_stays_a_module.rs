@@ -1552,3 +1552,114 @@ fn df_of_a_name_exchanged_for_a_link_out_measures_nothing_outside() {
          {measured_outside:#?}"
     );
 }
+
+/// AC-10 (1) to (3) and (7), and the words: a refusal of a way out of a
+/// module tells nothing of what lies outside it. Each verb, at each daemon,
+/// is asked through a link out to a directory that is there and through one
+/// to a place outside where nothing is: the two are refused alike — the
+/// same exit status, the same words but for the link's own name — and no
+/// refusal names a path of the daemon's machine, neither its module's root
+/// nor where a link leads. Told apart, any client that may put a link in a
+/// module could ask the daemon whether a path on its machine exists, and
+/// where a link outside the module leads.
+#[test]
+fn a_refusal_through_a_link_out_tells_nothing_of_what_lies_outside() {
+    let served = Served::new(true);
+    for end in [End::A, End::B] {
+        let src = served.local("probes");
+        symlink(served.outside.join("dir"), src.join("to-there")).unwrap();
+        symlink(served.outside.join("not-there"), src.join("to-nothing")).unwrap();
+        let output = served.blit(&[
+            "copy",
+            "--yes",
+            "--json",
+            "--retries",
+            "0",
+            &format!("{}/", src.display()),
+            &format!("{}probe/", served.at(end)),
+        ]);
+        assert_eq!(output.status.code(), Some(0), "{}", said("probes", &output));
+        assert_eq!(
+            json(&output)["links_made"],
+            2,
+            "{}",
+            said("probes", &output)
+        );
+    }
+    fs::create_dir_all(served.module(End::A).join("probe-src")).unwrap();
+    fs::write(served.module(End::A).join("probe-src/s.txt"), b"s").unwrap();
+    let push_src = format!("{}/", a_tree_to_push(&served, "probe-push").display());
+    let pulled_to = format!("{}/", served.local("probe-pulled").display());
+    let (a, b) = (served.at(End::A), served.at(End::B));
+    let commands = |link: &str| -> Vec<Vec<String>> {
+        let through = |host: &str| format!("{host}probe/{link}/");
+        let run = |verb: &str, src: String, dst: String| {
+            vec![
+                verb.into(),
+                "--yes".into(),
+                "--retries".into(),
+                "0".into(),
+                src,
+                dst,
+            ]
+        };
+        vec![
+            vec!["ls".into(), through(&a)],
+            vec!["du".into(), through(&a)],
+            vec!["find".into(), through(&a)],
+            vec!["find".into(), through(&a), "-delete".into(), "-y".into()],
+            vec!["df".into(), through(&a)],
+            vec!["completions".into(), "remote".into(), through(&a)],
+            vec!["rm".into(), "-y".into(), format!("{}x", through(&a))],
+            run("copy", through(&a), pulled_to.clone()),
+            run("mirror", through(&a), pulled_to.clone()),
+            run("copy", push_src.clone(), through(&a)),
+            run("mirror", push_src.clone(), through(&a)),
+            run("copy", push_src.clone(), format!("{}new/", through(&a))),
+            run("copy", through(&a), format!("{b}probe-got/")),
+            run("copy", format!("{a}probe-src/"), through(&b)),
+        ]
+    };
+    let daemon_paths = [
+        served.module(End::A).display().to_string(),
+        served.module(End::B).display().to_string(),
+        served.outside.display().to_string(),
+    ];
+    let mut told_apart = Vec::new();
+    for (there, nothing) in commands("to-there").into_iter().zip(commands("to-nothing")) {
+        let ask = |args: &[String]| {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            served.blit(&args)
+        };
+        let (to_there, to_nothing) = (ask(&there), ask(&nothing));
+        let words = |output: &Output, link: &str| {
+            String::from_utf8_lossy(&output.stderr).replace(link, "LINK")
+        };
+        let what = format!(
+            "{}\n{}",
+            said(&format!("{there:?}"), &to_there),
+            said(&format!("{nothing:?}"), &to_nothing)
+        );
+        for output in [&to_there, &to_nothing] {
+            assert!(!output.status.success(), "refused: {what}");
+        }
+        let named = [&to_there, &to_nothing].iter().any(|output| {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            daemon_paths
+                .iter()
+                .any(|path| stderr.contains(path.as_str()))
+        });
+        if named
+            || to_there.status.code() != to_nothing.status.code()
+            || words(&to_there, "to-there") != words(&to_nothing, "to-nothing")
+        {
+            told_apart.push(what);
+        }
+    }
+    assert!(
+        told_apart.is_empty(),
+        "{} of the refusals tell what lies outside — by a path of the daemon's, or by \
+         telling the two links apart: {told_apart:#?}",
+        told_apart.len()
+    );
+}

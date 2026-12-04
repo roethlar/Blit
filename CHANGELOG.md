@@ -873,6 +873,17 @@ link points to; it now makes the link.
 
 ### Fixes
 
+- A daemon never answers for what lies outside a module. A path whose way
+  leaves the module is refused by a walk that looks at nothing outside it,
+  in one set of words that names the path as asked (`path containment: 'x':
+  the path leaves the module`) — the refusal used to name where a link led
+  and the module's own directory, and told a link to a place that is there
+  from one to a place where nothing is, so a client that could put a link in
+  a module could ask what exists on the daemon's machine. A path's
+  completion and `df` now read the place beneath the module's root as it is
+  held: a name exchanged for a link out of the module between the daemon's
+  check and its read had them answer for a directory, or a filesystem,
+  outside it.
 - A pattern nested too deep for `--ignore-case` — it can be read as typed,
   and not once widened to ignore case — was accepted with newer versions of
   the pattern library: an `--include` of that shape then matched nothing

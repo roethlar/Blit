@@ -937,10 +937,12 @@ mod tests {
         let Err(refused) = resolver(&open).await else {
             panic!("a directory out of the module is no source's");
         };
-        assert!(
-            refused.message.contains("escapes module root"),
-            "the resolver's own check: {}",
-            refused.message
+        // TREE_FIDELITY D12 (`tf-5i`): by the resolver's walk beneath the
+        // module, which looks at nothing outside it — in `rm`'s words, the
+        // path named as the request named it, and nothing of where it leads.
+        assert_eq!(
+            refused.message, "path containment: 'away': the path leaves the module",
+            "the resolver's own check"
         );
     }
 

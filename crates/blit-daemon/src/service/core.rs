@@ -1440,7 +1440,15 @@ impl Blit for BlitService {
         let path = if typed_path.is_empty() {
             module.path.clone()
         } else {
-            let path = read_start(typed_path)?.below(&module.path);
+            let start = read_start(typed_path)?;
+            let path = start.below(&module.path);
+            // TREE_FIDELITY D12 (`tf-5i`): a way out refused first, never
+            // looking outside the module.
+            super::util::refuse_a_way_out(
+                &module.path,
+                &path,
+                &blit_core::path_posix::request_path_to_posix(&start.rel),
+            )?;
             blit_core::path_safety::verify_contained(&module.path, &path)
                 .map_err(|e| Status::permission_denied(format!("path containment: {e:#}")))?;
             path
