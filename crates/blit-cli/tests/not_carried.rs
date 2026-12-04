@@ -382,7 +382,14 @@ fn a_detached_job_that_did_not_carry_everything_did_not_succeed() {
 /// that names one takes it, `links_carried.rs`) — is said once, as not carried,
 /// with its kind; it is no failed path, not "missing", and not retried. A
 /// name that is not there stays what it was: missing, and retried. Exit 2,
-/// on every route.
+/// TREE_FIDELITY D9 (slice 4), changed by LIST_JOBS slice 2 (rule 5): a
+/// line naming what no transfer carries (a FIFO) is skipped as the list is
+/// resolved, said once with its line number and why, and is no entry: the
+/// job, run at once, copies what was listed and retries nothing, exit 2; a
+/// line naming nothing likewise. With a daemon at either end, a list is
+/// refused. (It was: the FIFO said as not carried, and `gone` failed and was
+/// retried, on every route.)
+#[cfg(unix)]
 #[test]
 fn a_listed_name_that_is_not_carried_is_said_once_and_not_retried_on_every_route() {
     for route in ROUTES {
@@ -394,6 +401,7 @@ fn a_listed_name_that_is_not_carried_is_said_once_and_not_retried_on_every_route
         fs::write(&list, "a.txt\np\ngone\n").unwrap();
         let output = rig.blit(&[
             "copy",
+            "--now",
             "--yes",
             "--retries",
             "1",
@@ -405,30 +413,25 @@ fn a_listed_name_that_is_not_carried_is_said_once_and_not_retried_on_every_route
             &dst_arg,
         ]);
         let what = rig.said(&output);
+        if route != rig::Route::Local {
+            assert_eq!(output.status.code(), Some(1), "refused: {what}");
+            assert!(!dst.join("a.txt").exists(), "{what}");
+            continue;
+        }
         assert_eq!(output.status.code(), Some(EXIT_PARTIAL_FAILURE), "{what}");
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"a", "{what}");
         let said = String::from_utf8_lossy(&output.stdout);
         let warned = String::from_utf8_lossy(&output.stderr);
-        assert!(said.contains("Not carried: 1 (1 FIFO)"), "{what}");
-        for name in ["p"] {
-            for text in [&said, &warned] {
-                assert!(
-                    !text.contains(&format!("{name}: source: missing"))
-                        && !text.contains(&format!("{name} (source: missing")),
-                    "{name} is not missing: {what}"
-                );
-            }
-        }
-        // The one not there is missing, as before, and the only one retried.
         assert!(
-            said.contains("1 file(s) did not land at the destination:")
-                && said.contains("\n  gone: source: missing at retry"),
+            said.contains("skipped: line 2 `p`: it is a FIFO, which no transfer carries"),
             "{what}"
         );
         assert!(
-            warned.contains("retrying 1 file(s) (pass 1 of 1)"),
+            said.contains("skipped: line 3 `gone`: it names nothing in the source"),
             "{what}"
         );
+        assert!(!warned.contains("retrying"), "nothing is retried: {what}");
+        assert!(!said.contains("did not land"), "{what}");
     }
 }
 

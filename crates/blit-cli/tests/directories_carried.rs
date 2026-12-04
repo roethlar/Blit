@@ -431,15 +431,32 @@ fn a_filter_carries_the_directories_the_run_selects_on_every_route() {
             "{what}"
         );
 
-        // A list that names nothing sends nothing.
+        // A list that names nothing sends nothing — LIST_JOBS slice 2: its
+        // job, run at once, holds no entry; and a list through a daemon is
+        // refused (not taken there yet), nothing made.
         let (src, dst, src_arg, dst_arg) = rig.case("listed");
         tree(&src);
         let list = rig.config_dir.join("empty-list");
         fs::write(&list, b"").unwrap();
         let list = list.display().to_string();
-        let output = rig.run("copy", &["--files-from", &list], &src_arg, &dst_arg);
+        let output = rig.run(
+            "copy",
+            &["--now", "--files-from", &list],
+            &src_arg,
+            &dst_arg,
+        );
         let what = rig.said(&output);
-        assert_eq!(output.status.code(), Some(0), "{what}");
+        let refused = !matches!(route, Route::Local);
+        assert_eq!(
+            output.status.code(),
+            Some(if refused { 1 } else { 0 }),
+            "{what}"
+        );
+        assert_eq!(
+            what.contains("is taken between two local paths only"),
+            refused,
+            "{what}"
+        );
         assert!(directories_below(&dst).is_empty(), "{what}");
     }
 }

@@ -304,7 +304,9 @@ fn a_single_file_source_is_one_name_to_copy_and_to_check() {
     let (code, said) = run("check", &listed, &src, &dst);
     assert_eq!(code, Some(1), "an unequal pair is a difference\n{said}");
     assert!(said.contains(differs), "{said}");
-    let (code, said) = run("copy", &listed, &src, &dst);
+    // LIST_JOBS slice 2: a list's job, run at once.
+    let now_listed = ["--now", listed[0], listed[1]];
+    let (code, said) = run("copy", &now_listed, &src, &dst);
     assert_eq!(code, Some(0), "copied, and not reported missing\n{said}");
     assert!(!said.contains("did not land"), "{said}");
     assert_eq!(fs::read_to_string(&dst).unwrap(), "the new one, longer");
@@ -314,10 +316,17 @@ fn a_single_file_source_is_one_name_to_copy_and_to_check() {
     let (code, said) = run("check", &unlisted[2..], &src, &dst);
     assert_eq!(code, Some(0), "{said}");
     assert!(said.contains(same), "{said}");
-    let (code, said) = run("copy", &unlisted, &src, &dst);
+    // LIST_JOBS rule 5: the line is skipped as the list is resolved — it
+    // names nothing of a source that is one file — and the job, run at once
+    // (`-y`: without the question of rule 10), copies nothing.
+    let now_unlisted = ["--now", "-y", unlisted[2], unlisted[3]];
+    let (code, said) = run("copy", &now_unlisted, &src, &dst);
     assert_eq!(fs::read_to_string(&dst).unwrap(), "old", "{said}");
     assert_eq!(code, Some(2), "the name it lists was not found\n{said}");
-    assert!(said.contains("other.txt: source: missing"), "{said}");
+    assert!(
+        said.contains("skipped: line 1 `other.txt`: it names nothing in the source"),
+        "{said}"
+    );
 }
 
 /// cr-ecm10-4: a file copied under another name is still the one entry
@@ -353,7 +362,9 @@ fn a_file_copied_under_another_name_checks_under_the_sources() {
     fs::write(&list, "Report.txt\n").unwrap();
     let listed = ["--files-from", list.to_str().unwrap()];
 
-    let (code, said) = run("copy", &listed, &src, &dst);
+    // LIST_JOBS slice 2: a list's job, run at once — the root entry,
+    // delivered under the name the destination gives it.
+    let (code, said) = run("copy", &["--now", listed[0], listed[1]], &src, &dst);
     assert_eq!(code, Some(0), "{said}");
     assert_eq!(fs::read_to_string(&dst).unwrap(), "what the report says");
 

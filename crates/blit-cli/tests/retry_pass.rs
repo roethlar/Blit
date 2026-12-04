@@ -185,8 +185,9 @@ fn a_single_file_freed_during_the_wait_lands_on_the_retry_pass() {
         let mut cmd = cli_command();
         cmd.arg("--diagnostics-counter-file").arg(&counters);
         cmd.args(["copy", "--yes", "--retries", "1", "--retry-wait", "4"]);
+        // LIST_JOBS slice 2: a list's job, run at once.
         if listed {
-            cmd.arg("--files-from").arg(&list);
+            cmd.arg("--now").arg("--files-from").arg(&list);
         }
         cmd.arg(&src).arg(format!("{}/", out.display()));
         let child = cmd
@@ -224,37 +225,56 @@ fn a_single_file_freed_during_the_wait_lands_on_the_retry_pass() {
     }
 }
 
-/// cr-ecm38-1: a list entry that names no file of a single-file source —
-/// `.` — fails the first pass and every retry: a retry asks for the entry as
-/// the list gave it, never for the source by its bytes. Recorded by its
-/// bytes, the retry copied the source the list never selected and exited 0.
+/// cr-ecm38-1, changed by LIST_JOBS slice 2: of a source that is ONE FILE,
+/// the line `.` names the source itself (the root entry), and a line
+/// naming another file is skipped at once, its job holding no entry — the
+/// source the list never selected is not copied, by the first pass or any
+/// retry, and the run says so, exit 2. (It was: `.` named no file, failed
+/// the first pass and every retry.)
 #[test]
 fn a_list_entry_naming_no_file_is_never_retried_into_the_source() {
     let temp = tempfile::tempdir().expect("tempdir");
     let src = temp.path().join("Report.txt");
-    fs::write(&src, b"not selected").expect("write the source");
+    fs::write(&src, b"selected or not").expect("write the source");
     let out = temp.path().join("out");
     fs::create_dir_all(&out).expect("the destination");
     let list = temp.path().join("list.txt");
-    fs::write(&list, ".\n").expect("write the list");
-    let output = cli_command()
-        .args(["copy", "--yes", "--retries", "2", "--retry-wait", "0"])
-        .arg("--files-from")
-        .arg(&list)
-        .arg(&src)
-        .arg(format!("{}/", out.display()))
-        .output()
-        .expect("run blit");
-    let (stdout, stderr) = (stdout_of(&output), stderr_of(&output));
-    assert_ne!(
-        output.status.code(),
-        Some(0),
-        "the entry names no file\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
-    assert!(
-        !out.join("Report.txt").exists(),
-        "the source the list never selected is not copied\nstdout:\n{stdout}\nstderr:\n{stderr}"
-    );
+    for (line, copied, code) in [("other.txt\n", false, 2), (".\n", true, 0)] {
+        let _ = fs::remove_file(out.join("Report.txt"));
+        fs::write(&list, line).expect("write the list");
+        let output = cli_command()
+            .args([
+                "copy",
+                "--now",
+                "--yes",
+                "--retries",
+                "2",
+                "--retry-wait",
+                "0",
+            ])
+            .arg("--files-from")
+            .arg(&list)
+            .arg(&src)
+            .arg(format!("{}/", out.display()))
+            .stdin(Stdio::null())
+            .output()
+            .expect("run blit");
+        let (stdout, stderr) = (stdout_of(&output), stderr_of(&output));
+        assert_eq!(
+            output.status.code(),
+            Some(code),
+            "{line:?}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert_eq!(
+            out.join("Report.txt").exists(),
+            copied,
+            "{line:?}: the source is copied only where the list names it\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("retrying"),
+            "{line:?}: nothing to retry\n{stderr}"
+        );
+    }
 }
 
 /// cr-ecm11-1: the same within one command. The file that failed is

@@ -355,17 +355,18 @@ fn a_refused_mirror_saves_no_job_and_replaces_none() {
 }
 
 /// A job that holds `mirror` and a list — saved by an earlier build, or a
-/// job file edited by hand — is refused when it is run, in the same words,
-/// and nothing changes: locally, and pushed to a daemon. (This build saves
-/// no such job: the job is made here as a copy and then written as the
-/// earlier build wrote one.)
+/// job file edited by hand — is refused when it is run, and nothing
+/// changes: locally, and pushed to a daemon. LIST_JOBS slice 2: an earlier
+/// build's job kept the list's lines, and is refused as such (rule 14) —
+/// it was refused in the mirror's words; a job of this build's form, its
+/// selection edited into a mirror, is refused as it is read: a list's job
+/// is a copy. (This build saves no such job: each is made here from a job
+/// saved with no list, and written as the earlier build, or a hand, would.)
 #[test]
 fn a_mirror_job_that_holds_a_list_is_refused_when_run() {
     let ctx = TestContext::new();
     let src = ctx.workspace.join("src");
     let dst = ctx.workspace.join("dst");
-    let list = ctx.workspace.join("list.txt");
-    fs::write(&list, "a.txt\n").unwrap();
     for (name, to, destination) in [
         ("local", local_arg(&dst), dst.clone()),
         (
@@ -375,68 +376,70 @@ fn a_mirror_job_that_holds_a_list_is_refused_when_run() {
         ),
     ] {
         refill(&src, &[("a.txt", "alpha")], &[]);
-        let job = format!("legacy-{name}");
-        let saved = blit(
-            &ctx,
-            &[
-                "copy",
-                "--save",
-                &job,
-                "--files-from",
-                list.to_str().unwrap(),
-                &local_arg(&src),
-                &to,
-            ],
-        );
-        assert!(saved.status.success(), "{name}: {}", said(&saved));
-        refill(
-            &destination,
-            &[("a.txt", "old"), ("only.txt", "not listed")],
-            &["empty"],
-        );
-        let before = (tree(&src), tree(&destination));
-
-        // As an earlier build saved `mirror -y --delete-scope all
-        // --files-from list.txt`, the list's line written `./a.txt`: the
-        // measured wipe.
-        let path = ctx
-            .config_dir
-            .join("jobs")
-            .join("saved")
-            .join(format!("{job}.json"));
-        let mut file: serde_json::Value =
-            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        assert_eq!(
-            file["spec"]["files_from"],
-            serde_json::json!(["a.txt"]),
-            "{name}: {file}"
-        );
-        file["spec"]["files_from"] = serde_json::json!(["./a.txt"]);
-        file["spec"]["verb"] = "mirror".into();
-        file["spec"]["options"]["dry_run"] = false.into();
-        file["spec"]["options"]["delete_scope"] = "all".into();
-        file["spec"]["options"]["yes"] = true.into();
-        let edited = serde_json::to_vec_pretty(&file).unwrap();
-        fs::write(&path, &edited).unwrap();
-        let by_hand = ctx.workspace.join(format!("{job}.json"));
-        fs::write(&by_hand, &edited).unwrap();
-
-        for target in [job.clone(), format!("./{job}.json")] {
-            let ran = blit(&ctx, &["jobs", "run", &target]);
-            let case = format!("{name}: blit jobs run {target}");
-            assert_eq!(
-                (tree(&src), tree(&destination)),
-                before,
-                "{case}: nothing changes\n{}",
-                said(&ran)
+        for (form, words) in [
+            (
+                "earlier",
+                "saved with a --files-from list by an earlier blit",
+            ),
+            ("edited", "its list's selection is refused"),
+        ] {
+            let job = format!("{form}-{name}");
+            let saved = blit(&ctx, &["copy", "--save", &job, &local_arg(&src), &to]);
+            assert!(saved.status.success(), "{name}: {}", said(&saved));
+            refill(
+                &destination,
+                &[("a.txt", "old"), ("only.txt", "not listed")],
+                &["empty"],
             );
-            assert_eq!(
-                ran.status.code(),
-                Some(EXIT_REFUSED),
-                "{case}\n{}",
-                said(&ran)
-            );
-            assert!(said(&ran).contains(REFUSAL), "{case}\n{}", said(&ran));
+            let before = (tree(&src), tree(&destination));
+            let path = ctx
+                .config_dir
+                .join("jobs")
+                .join("saved")
+                .join(format!("{job}.json"));
+            let mut file: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            if form == "earlier" {
+                // As an earlier build saved `mirror -y --delete-scope all
+                // --files-from list.txt`, the list's line written `./a.txt`:
+                // the measured wipe.
+                file["spec"]["files_from"] = serde_json::json!(["./a.txt"]);
+            } else {
+                file["spec"]["selection"] = serde_json::json!({
+                    "format": "blit-selection",
+                    "version": 1,
+                    "list": "list.txt",
+                    "lines": 1,
+                    "skipped": 0,
+                    "entries": [{ "number": 1, "line": 1, "was": "file", "names": ["a.txt"] }],
+                });
+            }
+            file["spec"]["verb"] = "mirror".into();
+            file["spec"]["options"]["dry_run"] = false.into();
+            file["spec"]["options"]["delete_scope"] = "all".into();
+            file["spec"]["options"]["yes"] = true.into();
+            let edited = serde_json::to_vec_pretty(&file).unwrap();
+            fs::write(&path, &edited).unwrap();
+            let by_hand = ctx.workspace.join(format!("{job}.json"));
+            fs::write(&by_hand, &edited).unwrap();
+
+            for target in [job.clone(), format!("./{job}.json")] {
+                let ran = blit(&ctx, &["jobs", "run", &target]);
+                let case = format!("{name}, {form}: blit jobs run {target}");
+                assert_eq!(
+                    (tree(&src), tree(&destination)),
+                    before,
+                    "{case}: nothing changes\n{}",
+                    said(&ran)
+                );
+                assert_eq!(
+                    ran.status.code(),
+                    Some(EXIT_REFUSED),
+                    "{case}\n{}",
+                    said(&ran)
+                );
+                assert!(said(&ran).contains(words), "{case}\n{}", said(&ran));
+            }
         }
     }
 }

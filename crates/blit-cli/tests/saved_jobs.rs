@@ -56,7 +56,8 @@ fn a_saved_job_runs_again_exactly_from_anywhere() {
     fs::write(typed.join("src/b.txt"), b"beta").unwrap();
     fs::write(typed.join("list.txt"), "a.txt\n").unwrap();
 
-    // Relative paths, from the folder the command is typed in.
+    // Relative paths, from the folder the command is typed in. LIST_JOBS
+    // rule 8: a command with a list saves its job and copies nothing.
     let saved = blit_in(
         &ctx,
         &typed,
@@ -72,16 +73,15 @@ fn a_saved_job_runs_again_exactly_from_anywhere() {
     );
     assert!(saved.status.success(), "{}", text(&saved.stderr));
     assert!(
-        text(&saved.stderr).contains("saved job nightly"),
+        text(&saved.stdout).contains("Saved as job nightly. Nothing has been copied yet."),
         "{}",
-        text(&saved.stderr)
+        text(&saved.stdout)
     );
-    assert_eq!(names(&typed.join("dst")), ["a.txt"]);
+    assert!(!typed.join("dst").exists(), "nothing copied yet");
 
-    // The list changes, and the destination is emptied; the job runs from
-    // another folder and still does exactly what it did.
+    // The list changes; the job runs from another folder and does exactly
+    // what its list said when it was saved.
     fs::write(typed.join("list.txt"), "b.txt\n").unwrap();
-    fs::remove_dir_all(typed.join("dst")).unwrap();
     let elsewhere = ctx.workspace.join("elsewhere");
     fs::create_dir_all(&elsewhere).unwrap();
     let rerun = blit_in(&ctx, &elsewhere, &["jobs", "run", "nightly"]);
@@ -92,10 +92,12 @@ fn a_saved_job_runs_again_exactly_from_anywhere() {
     let listed = listing(&ctx);
     assert_eq!(listed["saved"][0]["name"], "nightly", "{listed}");
     assert_eq!(listed["saved"][0]["verb"], "copy", "{listed}");
-    // Newest first: the rerun, recorded as running the saved job.
+    // The run, recorded as running the saved job — the only run: saving
+    // was none.
+    assert_eq!(listed["jobs"].as_array().map(Vec::len), Some(1), "{listed}");
     assert_eq!(listed["jobs"][0]["saved_job"], "nightly", "{listed}");
     assert_eq!(listed["jobs"][0]["files_copied"], 1, "{listed}");
-    // The list written out for the rerun is gone again.
+    // No list is written out for the run (LIST_JOBS rule 7).
     assert!(
         !names(&ctx.config_dir.join("jobs"))
             .iter()
@@ -627,12 +629,12 @@ fn a_saved_jobs_name_means_the_saved_job_wherever_it_is_typed() {
     );
 }
 
-/// Review cr-jl5-1: a run whose `--files-from` list lives in its own
-/// destination, and is itself listed, overwrites that list as it copies;
-/// its job still keeps the list it ran with. This passes with the fix but
-/// cannot be made to fail without it on demand — the record's thread
-/// usually reads the list before the copy writes it — so the guard is
-/// `run_log::tests::the_spec_keeps_the_list_the_run_started_with`.
+/// Review cr-jl5-1, changed by LIST_JOBS rule 7: a list that lives in its
+/// own destination, and is itself listed, is read once, when the job is
+/// saved — before anything is copied — and the job keeps the entries it
+/// resolved to: the run that overwrites the list runs those, and its record
+/// keeps them, never the list's lines. (It was: the run's spec kept the
+/// lines as the command first read them.)
 #[test]
 fn a_job_keeps_the_list_its_run_overwrote() {
     let ctx = TestContext::new();
@@ -650,8 +652,9 @@ fn a_job_keeps_the_list_its_run_overwrote() {
         &ctx.workspace,
         &[
             "copy",
-            "--export",
-            "job.json",
+            "--now",
+            "--save",
+            "picked",
             "--files-from",
             "dst/list.txt",
             "src/",
@@ -659,14 +662,26 @@ fn a_job_keeps_the_list_its_run_overwrote() {
         ],
     );
     assert!(copied.status.success(), "{}", text(&copied.stderr));
-    // The copy ran the original list and overwrote it.
+    // The copy ran the list as it was read, and overwrote it.
     assert_eq!(names(&dst), ["a.txt", "list.txt"]);
     assert_eq!(fs::read_to_string(dst.join("list.txt")).unwrap(), "b.txt\n");
     let job: serde_json::Value =
-        serde_json::from_slice(&fs::read(ctx.workspace.join("job.json")).unwrap()).unwrap();
+        serde_json::from_slice(&fs::read(ctx.config_dir.join("jobs/saved/picked.json")).unwrap())
+            .unwrap();
+    assert_eq!(job["spec"]["files_from"], serde_json::Value::Null, "{job}");
+    let names_of = |entry: &serde_json::Value| entry["names"].clone();
+    let entries: Vec<serde_json::Value> = job["spec"]["selection"]["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(names_of)
+        .collect();
     assert_eq!(
-        job["spec"]["files_from"],
-        serde_json::json!(["a.txt", "list.txt"]),
+        entries,
+        [
+            serde_json::json!(["a.txt"]),
+            serde_json::json!(["list.txt"])
+        ],
         "{job}"
     );
 }

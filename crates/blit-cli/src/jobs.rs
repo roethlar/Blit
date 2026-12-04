@@ -179,10 +179,23 @@ pub(crate) fn refuse_unkept_note(args: &TransferArgs) -> Result<()> {
     Ok(())
 }
 
-/// Whether a transfer command saves a job: `--save NAME`. (LIST_JOBS slice
-/// 2: a command given a list saves one too, and is to be answered here.)
+/// Whether a transfer command saves a job: `--save NAME` — and (LIST_JOBS
+/// rule 8) a command given a list, which always saves one.
 fn saves_a_job(args: &TransferArgs) -> bool {
-    args.save.is_some()
+    args.save.is_some() || args.files_from.is_some()
+}
+
+/// LIST_JOBS rule 8: `--now` runs the job a list is saved as, at once —
+/// refused, with why and what to do, on a command with no list. Asked
+/// first, before anything is read, kept or transferred.
+pub(crate) fn refuse_now_without_a_list(args: &TransferArgs) -> Result<()> {
+    if args.now && args.files_from.is_none() {
+        eyre::bail!(
+            "--now runs at once the job a list is saved as, and this command gives no list: give \
+             --files-from FILE, or leave --now out (a command with no list runs at once)"
+        );
+    }
+    Ok(())
 }
 
 /// What a save said of the saved job's note (LIST_JOBS rule 12): what
@@ -287,23 +300,13 @@ async fn run_jobs_delete(args: JobsDeleteArgs) -> Result<()> {
     Ok(())
 }
 
-/// A job to run again (`blit jobs run`): the transfer command it is, the
-/// saved job's name, and its `--files-from` list written out for the run.
+/// A job to run again (`blit jobs run`): the transfer command it is, and
+/// the saved job's name. (LIST_JOBS rule 7: a list's job holds its entries;
+/// no list is written out for its run.)
 pub(crate) struct JobToRun {
     pub verb: String,
     pub args: crate::cli::TransferArgs,
     pub origin: RunOrigin,
-    /// Removes the written list when the run is done.
-    pub _list: Option<ListFile>,
-}
-
-/// A job's `--files-from` lines, written out for its run; removed on drop.
-pub(crate) struct ListFile(PathBuf);
-
-impl Drop for ListFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
 }
 
 /// `blit jobs run <name|file>` (JOB_LOGS jl-3b): a saved job, or a job file,
@@ -336,7 +339,7 @@ fn job_to_run_blocking(target: &str) -> Result<JobToRun> {
         eyre::bail!("{target} is not a saved job's name; give a job file as a path (./{target})");
     };
     check_machine(&config_dir, &job.spec)?;
-    let (args, list) = spec_args(&config_dir, &job.spec)?;
+    let args = spec_args(&config_dir, &job.spec)?;
     Ok(JobToRun {
         verb: job.spec.verb.clone(),
         args,
@@ -344,7 +347,6 @@ fn job_to_run_blocking(target: &str) -> Result<JobToRun> {
             saved_job: job.name.clone(),
             parent: None,
         },
-        _list: list,
     })
 }
 
@@ -420,7 +422,7 @@ pub(crate) async fn job_to_retry(target: &str) -> Result<Option<JobToRun>> {
         }
         return Ok(None);
     }
-    let (mut args, list) = spec_args(&config_dir, &spec)?;
+    let mut args = spec_args(&config_dir, &spec)?;
     // cr-ecm13-2: the retry writes where the run wrote. `copy src backup`
     // with no `backup` there made it and wrote into it; read again, the
     // same words put the files that failed under `backup/src/`.
@@ -565,7 +567,6 @@ pub(crate) async fn job_to_retry(target: &str) -> Result<Option<JobToRun>> {
             saved_job: record.saved_job.clone(),
             parent: Some((record.run_id.clone(), record.attempt)),
         },
-        _list: list,
     }))
 }
 
@@ -1062,30 +1063,20 @@ fn check_machine(config_dir: &Path, spec: &JobSpec) -> Result<()> {
     Ok(())
 }
 
-/// The command line a job's spec stands for, and its `--files-from` list
-/// written out for the run (removed when the returned guard drops).
-fn spec_args(
-    config_dir: &Path,
-    spec: &JobSpec,
-) -> Result<(crate::cli::TransferArgs, Option<ListFile>)> {
+/// The command line a job's spec stands for.
+fn spec_args(config_dir: &Path, spec: &JobSpec) -> Result<crate::cli::TransferArgs> {
     // cr-ecm1-4: the arguments below never pass the command line's parser,
     // which is what refuses two options that cannot be taken together.
     if let Some((one, other)) = spec.options.conflict() {
         eyre::bail!("this job asks for both {one} and {other}; a transfer takes only one of them");
     }
-    let list = match &spec.files_from {
-        Some(lines) => {
-            let dir = config_dir.join("jobs");
-            std::fs::create_dir_all(&dir)?;
-            let name = job_log::new_run_id().map_err(|error| eyre::eyre!("{error}"))?;
-            let path = dir.join(format!("files-from-{name}.txt"));
-            let mut text = lines.join("\n");
-            text.push('\n');
-            std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
-            Some(ListFile(path))
-        }
-        None => None,
-    };
+    // LIST_JOBS rule 14: a job an earlier blit saved with a list kept the
+    // list's lines, to read again at each run; nothing of that reading is
+    // kept. Refused, nothing run, in words that say what to give instead.
+    if spec.holds_an_earlier_list() {
+        eyre::bail!("{}", job_record::EARLIER_LIST_REFUSAL);
+    }
+    let _ = config_dir;
     let o = &spec.options;
     let args = crate::cli::TransferArgs {
         source: spec.source.as_arg().to_string(),
@@ -1107,7 +1098,6 @@ fn spec_args(
         include: o.include.clone(),
         match_case: o.match_case,
         ignore_case: o.ignore_case,
-        files_from: list.as_ref().map(|list| list.0.clone()),
         min_size: o.min_size.clone(),
         max_size: o.max_size.clone(),
         min_age: o.min_age.clone(),
@@ -1120,7 +1110,7 @@ fn spec_args(
         selection: spec.selection.clone().map(std::sync::Arc::new),
         ..Default::default()
     };
-    Ok((args, list))
+    Ok(args)
 }
 
 /// `blit jobs log` (JOB_LOGS jl-1b, jl-2): each log kept for the job — by
@@ -1639,9 +1629,10 @@ fn write_local_list(
 /// many lines it had, the entries it made and the lines skipped.
 pub(crate) fn list_said(selection: &blit_core::list_jobs::Selection) -> String {
     format!(
-        "{} ({} line(s): {} entr{}, {} skipped)",
+        "{} ({} line{}: {} entr{}, {} skipped)",
         shown_text(&selection.list),
         selection.lines,
+        if selection.lines == 1 { "" } else { "s" },
         selection.entries.len(),
         if selection.entries.len() == 1 {
             "y"
@@ -2985,7 +2976,7 @@ mod retry_name_tests {
                 },
                 None,
             );
-            let (args, _list) = spec_args(dir.path(), &spec).unwrap();
+            let args = spec_args(dir.path(), &spec).unwrap();
             assert_eq!(
                 (args.match_case, args.ignore_case),
                 (match_case, ignore_case)
@@ -3038,7 +3029,9 @@ mod retry_name_tests {
                 blit_core::job_record::SpecEndpoint::Local { path: "/a/".into() },
                 blit_core::job_record::SpecEndpoint::Local { path: "/b/".into() },
                 options,
-                Some(vec!["a.txt".to_string()]),
+                // LIST_JOBS rule 14: a spec of this blit keeps no list's
+                // lines (one that does is refused as an earlier blit's).
+                None,
             )
         };
         let typed = |id: &str| format!("--{}", id.replace('_', "-"));

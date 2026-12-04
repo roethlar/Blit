@@ -871,6 +871,64 @@ link points to; it now makes the link.
   the link), and `resolution::validate_local_transfer_roots` checks a link
   typed as itself by its own place.
 
+### A list saves a job, and copies nothing until it is run
+
+**What a typed command does changed.** `blit copy --files-from LIST SRC
+DST`, between two local paths, copied at once. It now reads LIST once,
+resolves every line on this machine, saves a job of the entries it resolved
+to and copies nothing. It says what the list became (its lines, its entries,
+each skipped line with its number and why), `Saved as job NAME. Nothing has
+been copied yet.`, and `Run it: blit jobs run NAME` / `Saved jobs: blit jobs
+list`. `blit jobs run NAME` runs the job, after LIST is gone too. `--json`
+gives the same as fields.
+
+- `--now` (new) runs the job at once. When a line was skipped it asks first
+  — `N lines did not match. Show list (l), Abort (A), or Continue (y)`; `-y`
+  runs without asking; with nobody to answer, the job is saved, not run,
+  exit status 1, naming `-y`.
+- The job's name is `--save NAME` (which keeps the job of that name until
+  every line is accounted for), or the verb and the local time,
+  `copy_2026-11-27_15-22-08`, with `_2` after it if taken. `--note TEXT` is
+  taken with a list.
+- A line is the path exactly as written, spaces included (they were
+  dropped): relative to the source, or a full path inside it (one failed
+  before); `#` starts a comment; an empty line is passed over. A folder is
+  the folder and everything in it, as it stands when the job runs (it copied
+  nothing); `.`, or the source's own path, is the whole source; a link is
+  taken as the link. A line that names nothing, lies outside the source or
+  inside the destination, climbs above it, goes through a link, or names a
+  FIFO, a socket or a device is skipped with its line number and why, and
+  the exit status is 2 (such a line used to fail as a file that did not
+  land, after a 30-second retry pass).
+- A list is UTF-8, or UTF-16 or UTF-8 with a byte-order mark (Windows
+  PowerShell 5.1's `>` writes UTF-16; it was refused with a raw error);
+  bytes that are not text, or a NUL, refuse the whole list, nothing saved.
+- The job's filters (`--exclude`, `--include`, sizes, ages) apply to what
+  the list names, a listed file too, as to any run (a list used to override
+  them).
+- Running: the entries are the manifest. Nothing is matched against a walk
+  of the source, and only listed folders are walked (a three-line list in a
+  tree of 500,000 files: 28 ms where the old reading took 1.4 s). Each entry
+  is reached beneath the source's root, never through a link, and taken only
+  as what it was when the list was resolved: one gone, or no longer that, is
+  skipped and said by its number, exit status 2.
+- `blit jobs retry` of a list's run sends exactly the files that failed —
+  one file of a listed folder, not the folder — and deletes nothing.
+- Not yet: `copy --files-from` with a daemon at either end is refused,
+  before anything is read or saved (it was read by the old rule). `mirror
+  --files-from` stays refused; `move --files-from` is refused.
+- A job a blit before this saved with a list — which kept the list's lines —
+  is refused when it is run, nothing changed, with the command to give
+  instead.
+- No wire change: a daemon refuses a session or a delegated request that
+  holds a list of names (a retry's exact paths are still taken).
+- For a program built on `blit-core`: the new module `list_jobs` (`resolve`,
+  `selection`, `syntax`, `text`); `check::compare_selection`;
+  `FileEnumerator::enumerate_selection_carrying`;
+  `FsTransferSource::with_selection`; `JobSpec.selection`;
+  `SavedJobs::save_new`. REMOVED: `FilterInputs.files_from` and
+  `files_from_read`, `FileFilter::load_files_from` and `files_from_text`.
+
 ### Fixes
 
 - `check link other` takes the link itself, as `copy` does, compared by the

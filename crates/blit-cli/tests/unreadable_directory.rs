@@ -622,11 +622,12 @@ fn a_directory_freed_during_the_wait_is_read_by_the_runs_own_rules() {
     }
 }
 
-/// cr-r49-1: a `--files-from` line that names a directory selects what the
-/// run's first pass selects for it — nothing below it: the directory is
-/// reported not found, exit 2 — and its retry does exactly the same, on
-/// every route. The retry's list took the directory whole: what it held
-/// landed, listed or not, and the run exited 0.
+/// cr-r49-1, changed by LIST_JOBS rules 4 and 8: a `--files-from` line that
+/// names a folder is the folder and everything in it — run at once with
+/// `--now`, between two local paths: what it holds lands, what the list
+/// does not name does not, exit 0, and no retry is made. With a daemon at
+/// either end, a list is refused and nothing is made. (It was: the folder
+/// reported not found, exit 2, on every route, and its retry the same.)
 #[test]
 fn a_listed_directory_is_retried_as_the_first_pass_read_it() {
     let routes = Routes::new();
@@ -638,9 +639,10 @@ fn a_listed_directory_is_retried_as_the_first_pass_read_it() {
         let list = routes.ctx.workspace.join(format!("{route}-list"));
         fs::write(&list, b"dir\n").unwrap();
         let list = list.display().to_string();
+        let _ = fs::remove_dir_all(dst.join("dir"));
         let output = blit(&[
             "copy",
-            "--json",
+            "--now",
             "--retries",
             "1",
             "--retry-wait",
@@ -650,27 +652,23 @@ fn a_listed_directory_is_retried_as_the_first_pass_read_it() {
             &src_named,
             &dst_named,
         ]);
+        let local = route == "local";
         assert_eq!(
             output.status.code(),
-            Some(EXIT_PARTIAL_FAILURE),
+            Some(if local { 0 } else { 1 }),
             "{route}: {}",
             said(&output)
         );
-        let summary = json_of(&output);
-        assert_eq!(summary["files_failed"], 1, "{route}: {summary}");
-        assert_eq!(failed_paths(&summary), ["dir"], "{route}: {summary}");
-        assert!(
-            !dst.join("dir/unlisted").exists(),
-            "{route}: nothing the list does not name lands\n{}",
+        assert_eq!(
+            dst.join("dir/unlisted").exists(),
+            local,
+            "{route}: the folder and everything in it\n{}",
             said(&output)
         );
         assert!(!dst.join("other").exists(), "{route}");
-        // LIST_JOBS rules 4 and 5: nor the directory — a line naming a
-        // folder is not acted on until a folder is "the folder and
-        // everything in it".
         assert!(
-            !dst.join("dir").exists(),
-            "{route}: the directory listed is not made\n{}",
+            !said(&output).contains("retrying"),
+            "{route}: {}",
             said(&output)
         );
     }

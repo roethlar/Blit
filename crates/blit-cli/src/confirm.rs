@@ -30,15 +30,18 @@ use std::io;
 pub(crate) struct NoAnswer {
     /// The option that skips the question.
     how_to_skip: String,
+    /// What had been done when the question was asked: nothing, or
+    /// (LIST_JOBS rule 10) the job saved and not run.
+    done: &'static str,
 }
 
 impl fmt::Display for NoAnswer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "nothing was done: the question got no answer (its input ended); pass {} to go \
+            "{}: the question got no answer (its input ended); pass {} to go \
              ahead without being asked",
-            self.how_to_skip
+            self.done, self.how_to_skip
         )
     }
 }
@@ -81,6 +84,7 @@ pub(crate) fn confirm(
         eprintln!();
         return Err(eyre::Report::new(NoAnswer {
             how_to_skip: how_to_skip.to_string(),
+            done: "nothing was done",
         }));
     }
     let decision = input.trim().to_ascii_lowercase();
@@ -89,4 +93,35 @@ pub(crate) fn confirm(
         eprintln!("Aborted.");
     }
     Ok(go_ahead)
+}
+
+/// LIST_JOBS rule 10: the question a command with a list and `--now` asks
+/// when lines of its list were skipped — `23 lines did not match. Show list
+/// (l), Abort (A), or Continue (y)` — by the rule of [`confirm`]: `l` shows
+/// the skipped lines (`show`) and asks again; `y` (or `yes`) runs what
+/// resolved, `Ok(true)`; anything else is no, `Ok(false)` — the job stays
+/// saved and is not run; and with nobody to answer, an error that names
+/// `-y` and says the job was saved and not run. Always `Ok(true)` when
+/// `skip` (`-y`). Said on standard error.
+pub(crate) fn ask_skipped(skipped: u64, mut show: impl FnMut(), skip: bool) -> Result<bool> {
+    if skip {
+        return Ok(true);
+    }
+    let lines = if skipped == 1 { "line" } else { "lines" };
+    loop {
+        eprint!("{skipped} {lines} did not match. Show list (l), Abort (A), or Continue (y): ");
+        let mut input = String::new();
+        if io::stdin().read_line(&mut input)? == 0 {
+            eprintln!();
+            return Err(eyre::Report::new(NoAnswer {
+                how_to_skip: "-y".to_string(),
+                done: "the job was saved and not run",
+            }));
+        }
+        match input.trim().to_ascii_lowercase().as_str() {
+            "l" => show(),
+            "y" | "yes" => return Ok(true),
+            _ => return Ok(false),
+        }
+    }
 }

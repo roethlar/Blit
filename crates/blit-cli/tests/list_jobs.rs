@@ -203,3 +203,700 @@ fn a_job_file_whose_selection_is_not_plain_names_is_refused_as_it_is_read() {
         assert!(landed(&ctx.workspace.join("dst")).is_empty(), "{bad}");
     }
 }
+
+/// `blit <args>` in `cwd` with `input` on its standard input (closed when
+/// `None`).
+fn blit_answering(ctx: &TestContext, cwd: &Path, args: &[&str], input: Option<&str>) -> Output {
+    use std::io::Write as _;
+    let mut cmd = Command::new(cli_bin());
+    cmd.current_dir(cwd)
+        .arg("--config-dir")
+        .arg(&ctx.config_dir)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn blit");
+    {
+        let mut stdin = child.stdin.take().expect("stdin");
+        if let Some(input) = input {
+            let _ = stdin.write_all(input.as_bytes());
+        }
+    }
+    child.wait_with_output().expect("blit ends")
+}
+
+/// The saved jobs' names, sorted.
+fn saved_names(ctx: &TestContext) -> Vec<String> {
+    let dir = ctx.config_dir.join("jobs").join("saved");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| {
+                    entry
+                        .file_name()
+                        .to_str()?
+                        .strip_suffix(".json")
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// How many runs this machine recorded.
+fn runs(ctx: &TestContext) -> usize {
+    let listed = blit_in(ctx, &ctx.workspace, &["jobs", "list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    listed["jobs"].as_array().map_or(0, Vec::len)
+}
+
+/// The name in `Saved as job NAME.`
+fn saved_as(output: &Output) -> String {
+    let out = text(&output.stdout);
+    let at = out
+        .find("Saved as job ")
+        .unwrap_or_else(|| panic!("no job saved: {}", said(output)));
+    out[at + "Saved as job ".len()..]
+        .split(". ")
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+/// LIST_JOBS rule 8, AC-5: a command with a list resolves it, saves a job
+/// and copies nothing — no run is recorded, the job is listed — and says so
+/// in rule 11's words and order; `blit jobs run NAME` then copies it, after
+/// the list file is gone, and a file added to a listed folder since is
+/// copied (AC-3).
+#[test]
+fn a_command_with_a_list_saves_a_job_copies_nothing_and_its_run_copies_it() {
+    let ctx = TestContext::new();
+    tree(&ctx);
+    let list = ctx.workspace.join("list.txt");
+    fs::write(&list, "# my picks\nphotos\n\na.txt \na.txt\n").unwrap();
+    fs::write(ctx.workspace.join("src/a.txt "), b"a with a space").unwrap();
+    let saved = blit_in(
+        &ctx,
+        &ctx.workspace,
+        &["copy", "--files-from", "list.txt", "src/", "dst/"],
+    );
+    assert_eq!(saved.status.code(), Some(0), "{}", said(&saved));
+    let out = text(&saved.stdout);
+    let name = saved_as(&saved);
+    let lines: Vec<&str> = out.lines().collect();
+    assert!(
+        lines[0].starts_with("The list list.txt (5 lines): 3 entries (1 folder, 2 files); 0 lines skipped; 1 comment; 1 empty."),
+        "{}",
+        said(&saved)
+    );
+    assert!(
+        out.contains("  folder photos (and everything in it"),
+        "{out}"
+    );
+    let at = lines
+        .iter()
+        .position(|line| line.starts_with("Saved as job "))
+        .unwrap();
+    assert_eq!(
+        lines[at],
+        format!("Saved as job {name}. Nothing has been copied yet.")
+    );
+    assert_eq!(lines[at + 1], format!("Run it: blit jobs run {name}"));
+    assert_eq!(lines[at + 2], "Saved jobs: blit jobs list");
+    // Rule 9: the verb and the local time.
+    assert!(
+        name.starts_with("copy_20") && name.len() == "copy_2026-11-27_15-22-08".len(),
+        "{name}"
+    );
+    assert!(
+        landed(&ctx.workspace.join("dst")).is_empty(),
+        "nothing copied"
+    );
+    assert_eq!(runs(&ctx), 0, "saving is not running");
+    assert_eq!(saved_names(&ctx), std::slice::from_ref(&name));
+
+    fs::remove_file(&list).unwrap();
+    fs::write(ctx.workspace.join("src/photos/added.jpg"), b"new").unwrap();
+    let ran = blit_in(&ctx, &ctx.workspace, &["jobs", "run", &name]);
+    assert_eq!(ran.status.code(), Some(0), "{}", said(&ran));
+    assert_eq!(
+        landed(&ctx.workspace.join("dst")),
+        [
+            "a.txt",
+            "a.txt ",
+            "photos",
+            "photos/added.jpg",
+            "photos/p1.jpg",
+            "photos/trip",
+            "photos/trip/p2.jpg"
+        ]
+    );
+    assert_eq!(
+        fs::read(ctx.workspace.join("dst/a.txt ")).unwrap(),
+        b"a with a space",
+        "the line is the path exactly as written"
+    );
+    assert_eq!(runs(&ctx), 1);
+}
+
+/// AC-2 (Unix): `find . > list` and `find "$PWD/src" > list`, resolved and
+/// run: the tree is copied, exit 0.
+#[cfg(unix)]
+#[test]
+fn a_find_list_relative_or_full_copies_the_tree() {
+    let ctx = TestContext::new();
+    let src = tree(&ctx);
+    for (case, from, shown) in [
+        ("relative", src.clone(), "find ."),
+        ("full", ctx.workspace.clone(), "find \"$PWD/src\""),
+    ] {
+        let target = if case == "relative" { "." } else { "src" };
+        let target = if case == "full" {
+            ctx.workspace.join(target).display().to_string()
+        } else {
+            target.to_string()
+        };
+        let found = Command::new("find")
+            .arg(&target)
+            .current_dir(&from)
+            .output()
+            .expect("find");
+        let list = ctx.workspace.join(format!("{case}.txt"));
+        fs::write(&list, &found.stdout).unwrap();
+        let dst = ctx.workspace.join(format!("dst-{case}"));
+        let ran = blit_in(
+            &ctx,
+            &ctx.workspace,
+            &[
+                "copy",
+                "--now",
+                "--files-from",
+                list.to_str().unwrap(),
+                "src/",
+                &format!("{}/", dst.display()),
+            ],
+        );
+        assert_eq!(ran.status.code(), Some(0), "{shown}: {}", said(&ran));
+        assert_eq!(landed(&dst), landed(&src), "{shown}: the tree");
+        assert!(
+            text(&ran.stdout).contains("1 entry (1 folder)"),
+            "{shown}: the root, every other line inside it: {}",
+            said(&ran)
+        );
+    }
+}
+
+/// AC-3: a line outside the source, one that names nothing, and one that
+/// climbs above it are each skipped with their line number and why, the
+/// rest saved, exit 2; `--json` carries each skipped line's number and the
+/// kind of its reason, and the job's facts (AC-5).
+#[test]
+fn a_line_that_cannot_be_acted_on_is_skipped_with_its_number_and_exits_2() {
+    let ctx = TestContext::new();
+    tree(&ctx);
+    fs::write(ctx.workspace.join("outside.txt"), b"o").unwrap();
+    let list = ctx.workspace.join("list.txt");
+    fs::write(
+        &list,
+        format!(
+            "a.txt\nnope.txt\n../outside.txt\n{}\n",
+            ctx.workspace.join("outside.txt").display()
+        ),
+    )
+    .unwrap();
+    let saved = blit_in(
+        &ctx,
+        &ctx.workspace,
+        &["copy", "--files-from", "list.txt", "src/", "dst/"],
+    );
+    assert_eq!(saved.status.code(), Some(2), "{}", said(&saved));
+    let out = text(&saved.stdout);
+    for line in [
+        "  skipped: line 2 `nope.txt`: it names nothing in the source",
+        "  skipped: line 3 `../outside.txt`: it climbs above the source with `..`",
+        "  skipped: line 4 `",
+    ] {
+        assert!(out.contains(line), "{line}: {out}");
+    }
+    assert!(out.contains("it lies outside the source"), "{out}");
+    assert!(landed(&ctx.workspace.join("dst")).is_empty());
+    let json = blit_in(
+        &ctx,
+        &ctx.workspace,
+        &["copy", "--json", "--files-from", "list.txt", "src/", "dst/"],
+    );
+    assert_eq!(json.status.code(), Some(2), "{}", said(&json));
+    let document: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(document["job"]["saved"], true, "{document}");
+    assert_eq!(document["ran"], false, "{document}");
+    assert_eq!(document["list"]["entries"], 1, "{document}");
+    assert_eq!(document["list"]["skipped"], 3, "{document}");
+    let reasons: Vec<(u64, String)> = document["list"]["skipped_lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| {
+            (
+                line["line"].as_u64().unwrap(),
+                line["reason"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reasons,
+        [
+            (2, "names_nothing".to_string()),
+            (3, "climbs_above_the_source".into()),
+            (4, "outside_the_source".into())
+        ]
+    );
+    let name = document["job"]["name"].as_str().unwrap();
+    assert!(saved_names(&ctx).contains(&name.to_string()));
+}
+
+/// AC-3, rule 13: a list holding a NUL, and one that is not text, are
+/// refused whole — nothing saved, an earlier job of the name kept — and
+/// say how to save the list; a UTF-16 list with its mark (Windows
+/// PowerShell 5.1's `>`) is read.
+#[test]
+fn a_list_that_is_not_plain_text_is_refused_whole_and_saves_nothing() {
+    let ctx = TestContext::new();
+    tree(&ctx);
+    let list = ctx.workspace.join("list.txt");
+    fs::write(&list, "a.txt\n").unwrap();
+    let first = blit_in(
+        &ctx,
+        &ctx.workspace,
+        &[
+            "copy",
+            "--save",
+            "kept",
+            "--files-from",
+            "list.txt",
+            "src/",
+            "dst/",
+        ],
+    );
+    assert!(first.status.success(), "{}", said(&first));
+    let before = fs::read(saved_file(&ctx, "kept")).unwrap();
+    for bad in [&b"a.txt\nb\0.txt\n"[..], b"a.txt\n\xff\xfe\xfdb\n"] {
+        fs::write(&list, bad).unwrap();
+        let refused = blit_in(
+            &ctx,
+            &ctx.workspace,
+            &[
+                "copy",
+                "--save",
+                "kept",
+                "--files-from",
+                "list.txt",
+                "src/",
+                "dst/",
+            ],
+        );
+        assert_eq!(refused.status.code(), Some(1), "{}", said(&refused));
+        assert!(
+            text(&refused.stderr).contains("the list is not plain text")
+                && text(&refused.stderr).contains("Save it as UTF-8"),
+            "{}",
+            said(&refused)
+        );
+        assert_eq!(
+            fs::read(saved_file(&ctx, "kept")).unwrap(),
+            before,
+            "kept as it was"
+        );
+        assert_eq!(saved_names(&ctx), ["kept"]);
+    }
+    let mut utf16 = vec![0xFF, 0xFE];
+    for unit in "a.txt\r\nphotos\r\n".encode_utf16() {
+        utf16.extend(unit.to_le_bytes());
+    }
+    fs::write(&list, utf16).unwrap();
+    let read = blit_in(
+        &ctx,
+        &ctx.workspace,
+        &["copy", "--now", "--files-from", "list.txt", "src/", "dst/"],
+    );
+    assert_eq!(read.status.code(), Some(0), "{}", said(&read));
+    assert!(
+        ctx.workspace.join("dst/a.txt").exists()
+            && ctx.workspace.join("dst/photos/p1.jpg").exists()
+    );
+}
+
+/// AC-6, rule 10: with a line skipped, `--now` asks; `l` shows the skipped
+/// lines and asks again; `y` runs what resolved, exit 2; any other answer
+/// leaves the job saved and not run, exit 2; `-y` runs without asking; with
+/// nobody to answer, saved, not run, exit 1, naming `-y`.
+#[test]
+fn now_with_a_skipped_line_asks_and_runs_only_on_yes() {
+    let ctx = TestContext::new();
+    tree(&ctx);
+    let list = ctx.workspace.join("list.txt");
+    fs::write(&list, "a.txt\nnope.txt\n").unwrap();
+    let args = ["copy", "--now", "--files-from", "list.txt", "src/", "dst/"];
+    let dst = ctx.workspace.join("dst");
+    for (input, code, ran) in [
+        (Some("l\ny\n"), Some(2), true),
+        (Some("n\n"), Some(2), false),
+        (Some("\n"), Some(2), false),
+        (None, Some(1), false),
+    ] {
+        let _ = fs::remove_dir_all(&dst);
+        let output = blit_answering(&ctx, &ctx.workspace, &args, input);
+        let case = format!("{input:?}");
+        assert_eq!(output.status.code(), code, "{case}: {}", said(&output));
+        let err = text(&output.stderr);
+        assert!(
+            err.contains("1 line did not match. Show list (l), Abort (A), or Continue (y): "),
+            "{case}: {}",
+            said(&output)
+        );
+        assert_eq!(dst.join("a.txt").exists(), ran, "{case}: {}", said(&output));
+        let out = text(&output.stdout);
+        let name = saved_as(&output);
+        if ran {
+            assert!(
+                err.contains("  skipped: line 2 `nope.txt`: it names nothing in the source"),
+                "{case}: `l` shows the list: {}",
+                said(&output)
+            );
+            assert_eq!(
+                err.matches("did not match").count(),
+                2,
+                "asked again: {err}"
+            );
+            assert!(
+                out.contains(&format!("Saved as job {name}. Running it now:")),
+                "{out}"
+            );
+        } else {
+            assert!(
+                out.contains(&format!("Saved as job {name}. Not run.")),
+                "{case}: {out}"
+            );
+        }
+        assert!(
+            out.contains(&format!("Run it: blit jobs run {name}")),
+            "{case}: {out}"
+        );
+        if input.is_none() {
+            assert!(err.contains("pass -y"), "{case}: {err}");
+            assert!(
+                err.contains("the job was saved and not run"),
+                "{case}: {err}"
+            );
+        }
+        // The skipped lines are a count until `l` is typed.
+        assert!(!out.contains("skipped: line 2"), "{case}: {out}");
+    }
+    let _ = fs::remove_dir_all(&dst);
+    let yes = blit_in(
+        &ctx,
+        &ctx.workspace,
+        &[
+            "copy",
+            "--now",
+            "-y",
+            "--files-from",
+            "list.txt",
+            "src/",
+            "dst/",
+        ],
+    );
+    assert_eq!(yes.status.code(), Some(2), "{}", said(&yes));
+    assert!(
+        !text(&yes.stderr).contains("did not match"),
+        "{}",
+        said(&yes)
+    );
+    assert!(dst.join("a.txt").exists());
+    assert!(
+        text(&yes.stdout).contains("skipped: line 2 `nope.txt`"),
+        "{}",
+        said(&yes)
+    );
+}
+
+/// AC-10, rule 9: three commands at one moment save three jobs, each under
+/// its own name (the time, `_2`, `_3`), each running its own selection; a
+/// `--note` with a list is the job's note.
+#[test]
+fn three_jobs_saved_at_one_moment_have_three_names_and_a_note_is_kept() {
+    let ctx = TestContext::new();
+    tree(&ctx);
+    for (n, line) in ["a.txt", "b.txt", "other"].iter().enumerate() {
+        fs::write(
+            ctx.workspace.join(format!("list{n}.txt")),
+            format!("{line}\n"),
+        )
+        .unwrap();
+    }
+    let children: Vec<_> = (0..3)
+        .map(|n| {
+            let mut cmd = Command::new(cli_bin());
+            cmd.current_dir(&ctx.workspace)
+                .arg("--config-dir")
+                .arg(&ctx.config_dir)
+                .args([
+                    "copy",
+                    "--note",
+                    &format!("job {n}"),
+                    "--files-from",
+                    &format!("list{n}.txt"),
+                    "src/",
+                    &format!("dst{n}/"),
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            cmd.spawn().expect("spawn")
+        })
+        .collect();
+    let outputs: Vec<Output> = children
+        .into_iter()
+        .map(|child| child.wait_with_output().unwrap())
+        .collect();
+    let mut names: Vec<String> = outputs.iter().map(saved_as).collect();
+    let all = names.clone();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 3, "three names: {all:?}");
+    for (n, name) in all.iter().enumerate() {
+        let job: serde_json::Value =
+            serde_json::from_slice(&fs::read(saved_file(&ctx, name)).unwrap()).unwrap();
+        assert_eq!(job["note"], format!("job {n}"), "{job}");
+        let ran = blit_in(&ctx, &ctx.workspace, &["jobs", "run", name]);
+        assert!(ran.status.success(), "{}", said(&ran));
+        let dst = ctx.workspace.join(format!("dst{n}"));
+        let want: Vec<String> = match n {
+            0 => vec!["a.txt".into()],
+            1 => vec!["b.txt".into()],
+            _ => vec!["other".into(), "other/o.txt".into()],
+        };
+        assert_eq!(landed(&dst), want, "{name} runs its own selection");
+    }
+    let listed = text(&blit_in(&ctx, &ctx.workspace, &["jobs", "list"]).stdout);
+    assert!(listed.contains("    note: job 1"), "{listed}");
+    assert!(
+        listed.contains("    list: list1.txt (1 line: 1 entry, 0 skipped)"),
+        "{listed}"
+    );
+}
+
+/// AC-11, rule 14: a job saved with a list by an earlier blit — which kept
+/// the list's lines — is refused when it is run, nothing changed, with the
+/// command to give instead; by its name and as a job file.
+#[test]
+fn a_job_an_earlier_blit_saved_with_a_list_is_refused_when_run() {
+    let ctx = TestContext::new();
+    tree(&ctx);
+    let made = blit_in(
+        &ctx,
+        &ctx.workspace,
+        &["copy", "--save", "old", "src/", "dst/"],
+    );
+    assert!(made.status.success(), "{}", said(&made));
+    fs::remove_dir_all(ctx.workspace.join("dst")).unwrap();
+    let path = saved_file(&ctx, "old");
+    let mut job: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    job["spec"]["files_from"] = serde_json::json!(["a.txt", "# a comment"]);
+    let edited = serde_json::to_vec_pretty(&job).unwrap();
+    fs::write(&path, &edited).unwrap();
+    fs::write(ctx.workspace.join("old.json"), &edited).unwrap();
+    for target in ["old", "./old.json"] {
+        let ran = blit_in(&ctx, &ctx.workspace, &["jobs", "run", target]);
+        assert_eq!(ran.status.code(), Some(1), "{target}: {}", said(&ran));
+        let err = text(&ran.stderr);
+        assert!(
+            err.contains("saved with a --files-from list by an earlier blit")
+                && err.contains("Give the list to the command again")
+                && err.contains("blit copy --files-from LIST SOURCE DESTINATION"),
+            "{target}: {err}"
+        );
+        assert!(
+            !ctx.workspace.join("dst").exists(),
+            "{target}: nothing changed"
+        );
+    }
+}
+
+/// Rule 8: `--now` is a list's; on a command that gives none it is refused
+/// before anything is done.
+#[test]
+fn now_without_a_list_is_refused() {
+    let ctx = TestContext::new();
+    tree(&ctx);
+    let refused = blit_in(&ctx, &ctx.workspace, &["copy", "--now", "src/", "dst/"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", said(&refused));
+    assert!(text(&refused.stderr).contains("--now runs at once the job a list is saved as"));
+    assert!(!ctx.workspace.join("dst").exists());
+}
+
+/// Slice 2's routes not built: `copy --files-from` with either end on a
+/// daemon is refused — at the command, before anything is read or saved —
+/// and never read by the old rule.
+#[test]
+fn a_list_with_a_daemon_at_either_end_is_refused_and_saves_nothing() {
+    let ctx = TestContext::new();
+    tree(&ctx);
+    fs::write(ctx.workspace.join("list.txt"), "a.txt\n").unwrap();
+    fs::write(ctx.module_dir.join("a.txt"), b"there").unwrap();
+    let remote = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
+    for (from, to) in [
+        ("src/".to_string(), remote.clone()),
+        (remote.clone(), "dst/".to_string()),
+        (
+            remote.clone(),
+            format!("127.0.0.1:{}:/test/copy/", ctx.daemon_port),
+        ),
+    ] {
+        let refused = blit_in(
+            &ctx,
+            &ctx.workspace,
+            &[
+                "copy",
+                "--now",
+                "-y",
+                "--files-from",
+                "list.txt",
+                &from,
+                &to,
+            ],
+        );
+        assert_eq!(
+            refused.status.code(),
+            Some(1),
+            "{from} -> {to}: {}",
+            said(&refused)
+        );
+        assert!(
+            text(&refused.stderr).contains("--files-from is taken between two local paths only"),
+            "{}",
+            said(&refused)
+        );
+        assert!(saved_names(&ctx).is_empty(), "nothing saved");
+        assert!(!ctx.workspace.join("dst").exists());
+        assert!(!ctx.module_dir.join("copy").exists());
+    }
+}
+
+/// AC-13: the help says what a list is and does, and offers `--now` where a
+/// list is taken.
+#[test]
+fn the_help_says_a_list_saves_a_job_and_offers_now_on_copy_only() {
+    let help = |verb: &str| {
+        let mut cmd = common::cli_command();
+        cmd.args([verb, "--help"])
+            .stdin(std::process::Stdio::null());
+        text(&run_with_timeout(cmd, Duration::from_secs(30)).stdout)
+    };
+    let copy = help("copy");
+    for said in [
+        "A list saves a job and copies nothing until it is run - with --now, at once.",
+        "--now",
+        "A line starting with # is a comment",
+        "anything else is refused whole",
+    ] {
+        assert!(copy.contains(said), "{said}: {copy}");
+    }
+    for verb in ["mirror", "move"] {
+        assert!(!help(verb).contains("--now"), "{verb}");
+    }
+}
+
+/// The newest run's record, from `blit jobs list --json`.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn newest_run(ctx: &TestContext) -> serde_json::Value {
+    let listed = blit_in(ctx, &ctx.workspace, &["jobs", "list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    listed["jobs"][0].clone()
+}
+
+/// AC-8, "Running": a folder entry of three files, one failing — `blit jobs
+/// retry` sends that one file, not the folder, and deletes nothing; a file
+/// added to the folder since is not sent by the retry, and is by a later
+/// fresh run. A failed file that has crossed the job's age bound since is
+/// still retried: a retry sends what failed whatever a filter says by then.
+#[cfg(unix)]
+#[test]
+fn a_retry_of_a_lists_job_sends_exactly_the_files_that_failed() {
+    let ctx = TestContext::new();
+    let src = tree(&ctx);
+    fs::write(src.join("photos/p3.jpg"), b"p3").unwrap();
+    let dst = ctx.workspace.join("dst");
+    // What stands in p1's way fails that file alone.
+    fs::create_dir_all(dst.join("photos/p1.jpg")).unwrap();
+    fs::write(dst.join("keep.txt"), b"mine").unwrap();
+    fs::write(ctx.workspace.join("list.txt"), "photos\nb.txt\n").unwrap();
+    let ran = blit_in(
+        &ctx,
+        &ctx.workspace,
+        &[
+            "copy",
+            "--now",
+            "--save",
+            "pics",
+            "--retries",
+            "0",
+            "--max-age",
+            "1h",
+            "--files-from",
+            "list.txt",
+            "src/",
+            "dst/",
+        ],
+    );
+    assert_eq!(ran.status.code(), Some(2), "{}", said(&ran));
+    assert!(dst.join("photos/p3.jpg").exists() && dst.join("photos/trip/p2.jpg").exists());
+    let run = newest_run(&ctx);
+    assert_eq!(run["saved_job"], "pics", "{run}");
+    assert_eq!(run["files_failed"], 1, "{run}");
+    let run_id = run["run_id"].as_str().unwrap().to_string();
+
+    fs::remove_dir(dst.join("photos/p1.jpg")).unwrap();
+    fs::write(src.join("photos/added.jpg"), b"new").unwrap();
+    // An entry that landed, gone from the source since: the retry asks for
+    // what failed and nothing else — it is not taken again, nor said.
+    fs::remove_file(src.join("b.txt")).unwrap();
+    // p1 crosses the job's age bound: the retry sends it all the same.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    fs::File::options()
+        .write(true)
+        .open(src.join("photos/p1.jpg"))
+        .and_then(|file| file.set_modified(old))
+        .unwrap();
+    let retried = blit_in(&ctx, &ctx.workspace, &["jobs", "retry", &run_id]);
+    assert_eq!(retried.status.code(), Some(0), "{}", said(&retried));
+    assert!(
+        !text(&retried.stdout).contains("b.txt"),
+        "{}",
+        said(&retried)
+    );
+    assert_eq!(fs::read(dst.join("photos/p1.jpg")).unwrap(), b"p1");
+    assert!(
+        !dst.join("photos/added.jpg").exists(),
+        "a retry sends what failed, not the folder: {}",
+        said(&retried)
+    );
+    assert!(dst.join("keep.txt").exists(), "a retry deletes nothing");
+    let retry = newest_run(&ctx);
+    assert_eq!(retry["files_copied"], 1, "{retry}");
+    assert_eq!(retry["parent"], run_id.as_str(), "{retry}");
+
+    // A fresh run walks the folder again, as it stands — and says the
+    // entry gone since (exit 2).
+    let fresh = blit_in(&ctx, &ctx.workspace, &["jobs", "run", "pics"]);
+    assert_eq!(fresh.status.code(), Some(2), "{}", said(&fresh));
+    assert!(
+        text(&fresh.stdout).contains("entry 2 `b.txt`"),
+        "{}",
+        said(&fresh)
+    );
+    assert!(dst.join("photos/added.jpg").exists(), "{}", said(&fresh));
+}

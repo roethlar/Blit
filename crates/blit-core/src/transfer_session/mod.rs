@@ -1008,6 +1008,46 @@ impl fmt::Display for MirrorListRefusal {
 
 impl std::error::Error for MirrorListRefusal {}
 
+/// LIST_JOBS slice 2: a transfer was asked to read a list of names — a
+/// `--files-from` list's lines — as its selection. A list is resolved now,
+/// once, on the machine that holds the source, into the exact entries of a
+/// saved job; the transfer is given those entries, and never reads a list's
+/// lines again. Between two local paths that is built; with a daemon at
+/// either end it is not yet (LIST_JOBS slice 3), and the old reading may not
+/// remain as a second way in. Refused wherever a transfer can be started —
+/// the local session, the client's push and pull, the delegated request, a
+/// daemon asked by any client — before anything is read or copied.
+///
+/// A retry's list is not this: it is exact paths that failed
+/// (`FilterSpec.files_from_exact`), as a retry has always been made.
+///
+/// Typed, so a caller tells the refusal by what it is. A daemon that
+/// refuses a session for it sends it as a `PROTOCOL_VIOLATION` at OPEN, in
+/// these words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListLinesRefusal;
+
+impl fmt::Display for ListLinesRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(
+            "--files-from is taken between two local paths only, for now: a list is resolved on \
+             the machine that holds the source into a saved job, and a daemon does not resolve \
+             one yet. Nothing was read or copied. Copy with the list between two local paths, \
+             or copy without a list.",
+        )
+    }
+}
+
+impl std::error::Error for ListLinesRefusal {}
+
+/// Whether `open` asks the transfer to read a list of names — a list that
+/// is not a retry's exact paths ([`ListLinesRefusal`]).
+fn open_lists_names(open: &SessionOpen) -> bool {
+    open.filter
+        .as_ref()
+        .is_some_and(crate::remote::transfer::operation_spec::spec_lists_names)
+}
+
 /// Whether `open` asks for a mirror together with a list of files — the
 /// combination [`MirrorListRefusal`] refuses. A mirror deletes only when
 /// `mirror_enabled` is set, whatever `mirror_kind` says.
@@ -1024,6 +1064,12 @@ fn refuse_a_listed_mirror(open: &SessionOpen) -> std::result::Result<(), Session
     if open_mirrors_a_list(open) {
         return Err(SessionFault::protocol_violation(
             MirrorListRefusal.to_string(),
+        ));
+    }
+    // LIST_JOBS slice 2: nor a list of names, on any verb.
+    if open_lists_names(open) {
+        return Err(SessionFault::protocol_violation(
+            ListLinesRefusal.to_string(),
         ));
     }
     Ok(())
@@ -1843,6 +1889,10 @@ pub async fn run_source(
         // mirror-list-deletes-unlisted: refused as itself, before any frame.
         if open_mirrors_a_list(open) {
             return Err(eyre::Report::new(MirrorListRefusal));
+        }
+        // LIST_JOBS slice 2: nor a list of names.
+        if open_lists_names(open) {
+            return Err(eyre::Report::new(ListLinesRefusal));
         }
         if let Err(fault) = source_open_validator(open) {
             eyre::bail!("run_source initiator config unsupported: {fault}");
@@ -5362,6 +5412,10 @@ pub async fn run_destination(
             // mirror-list-deletes-unlisted: refused as itself, before any frame.
             if open_mirrors_a_list(&open) {
                 return Err(eyre::Report::new(MirrorListRefusal));
+            }
+            // LIST_JOBS slice 2: nor a list of names.
+            if open_lists_names(&open) {
+                return Err(eyre::Report::new(ListLinesRefusal));
             }
             if let Err(fault) = destination_open_validator(&open) {
                 eyre::bail!("run_destination initiator config unsupported: {fault}");
@@ -11004,8 +11058,26 @@ mod tests {
                         MirrorListRefusal.to_string(),
                         "{role}, {kind:?}, {what}: in the refusal's words"
                     );
+                    // LIST_JOBS slice 2: a copy with a retry's exact paths
+                    // is taken; with a list of names it is refused at open,
+                    // in the refusal's own words.
+                    let exact = list.files_from_exact;
                     let copy = mirror_open(TransferRole::Source, MirrorMode::Off, Some(list));
-                    validate(&copy).unwrap_or_else(|f| panic!("{role}, {what}: a copy: {f}"));
+                    if exact {
+                        validate(&copy).unwrap_or_else(|f| panic!("{role}, {what}: a copy: {f}"));
+                    } else {
+                        let fault = validate(&copy).expect_err("a copy of a list of names");
+                        assert_eq!(
+                            fault.code,
+                            session_error::Code::ProtocolViolation,
+                            "{role}, {what}"
+                        );
+                        assert_eq!(
+                            fault.message,
+                            ListLinesRefusal.to_string(),
+                            "{role}, {what}: in the refusal's words"
+                        );
+                    }
                 }
                 let patterns = FilterSpec {
                     exclude: vec!["*.tmp".into()],
@@ -11093,6 +11165,79 @@ mod tests {
                     "destination, {kind:?}, {what}: no frame was sent"
                 );
             }
+        }
+    }
+
+    /// LIST_JOBS slice 2: an INITIATOR given a copy's open with a list of
+    /// NAMES — a SOURCE (push) or a DESTINATION (pull) — refuses it typed
+    /// ([`ListLinesRefusal`]) before it sends a frame; a list is resolved
+    /// into a saved job's entries, and no session reads its lines.
+    #[tokio::test]
+    async fn an_initiator_refuses_to_open_a_copy_of_a_list_of_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at_once = std::time::Duration::from_secs(10);
+        for (what, list) in every_kind_of_list() {
+            if list.files_from_exact {
+                continue;
+            }
+            let (ours, mut theirs) = loopback_pair();
+            let cfg = SourceSessionConfig {
+                hello: HelloConfig::default(),
+                endpoint: SessionEndpoint::initiator(mirror_open(
+                    TransferRole::Source,
+                    MirrorMode::Off,
+                    Some(list.clone()),
+                )),
+                plan_options: PlanOptions::default(),
+                data_plane_host: None,
+                instruments: SourceInstruments::default(),
+            };
+            let source: Arc<dyn TransferSource> =
+                Arc::new(FsTransferSource::new(tmp.path().to_path_buf()));
+            let refused = tokio::time::timeout(at_once, run_source(cfg, ours, source))
+                .await
+                .unwrap_or_else(|_| panic!("source, {what}: opened a session"))
+                .expect_err(what);
+            assert!(
+                refused.downcast_ref::<ListLinesRefusal>().is_some(),
+                "source, {what}: {refused:#}"
+            );
+            assert!(
+                theirs.recv().await.unwrap_or(None).is_none(),
+                "source, {what}: no frame was sent"
+            );
+            let (ours, mut theirs) = loopback_pair();
+            let cfg = DestinationSessionConfig {
+                hello: HelloConfig::default(),
+                endpoint: SessionEndpoint::initiator(mirror_open(
+                    TransferRole::Destination,
+                    MirrorMode::Off,
+                    Some(list.clone()),
+                )),
+                data_plane_host: None,
+                receiver_capacity: None,
+                instruments: DestinationInstruments::default(),
+                local_apply: None,
+            };
+            let refused = tokio::time::timeout(
+                at_once,
+                run_destination(
+                    cfg,
+                    ours,
+                    DestinationTarget::Fixed(tmp.path().to_path_buf()),
+                ),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("destination, {what}: opened a session"))
+            .expect_err(what);
+            assert!(
+                refused.downcast_ref::<ListLinesRefusal>().is_some(),
+                "destination, {what}: {refused:#}"
+            );
+            assert!(
+                theirs.recv().await.unwrap_or(None).is_none(),
+                "destination, {what}: no frame was sent"
+            );
         }
     }
 

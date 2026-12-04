@@ -1479,12 +1479,14 @@ fn the_filter_resolved_before_the_question_is_the_filter_that_runs() {
     );
 }
 
-/// cr-ecm3-5: no line when a list of names overrides the patterns. With
-/// `--files-from`, what is copied is what is listed, whatever a pattern
-/// says — the note described a `*.cfg` exclusion while the listed
-/// `picked.cfg` was copied.
+/// cr-ecm3-5, changed by LIST_JOBS rule 2: a list no longer overrides the
+/// patterns — the job's filter leaves out of its run what it leaves out of
+/// any, a listed file too — so the line about capital letters is said of a
+/// list's job run with `--now`, as of any run: the listed `picked.cfg` is
+/// left out by `*.cfg`, and `other.txt` is not listed. (It was: no line,
+/// and the listed file copied whatever the pattern said.)
 #[test]
-fn no_line_when_a_list_of_names_overrides_the_patterns() {
+fn the_line_is_said_of_a_lists_job_whose_patterns_apply_to_its_entries() {
     let tmp = tempdir().unwrap();
     let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
     write(&src, "picked.cfg");
@@ -1496,6 +1498,7 @@ fn no_line_when_a_list_of_names_overrides_the_patterns() {
         tmp.path(),
         &[
             "copy",
+            "--now",
             "--exclude",
             "*.cfg",
             "--files-from",
@@ -1507,12 +1510,12 @@ fn no_line_when_a_list_of_names_overrides_the_patterns() {
     );
     assert_eq!(ran.code, Some(0), "{}", ran.all());
     assert!(
-        dst.join("picked.cfg").exists(),
-        "the list decides: {}",
+        !dst.join("picked.cfg").exists(),
+        "the job's filter applies to its entries: {}",
         ran.all()
     );
     assert!(!dst.join("other.txt").exists());
-    assert!(!ran.all().contains(MARK), "{}", ran.all());
+    assert!(ran.all().contains(MARK), "{}", ran.all());
 }
 
 /// cr-ecm3-5: one line, whatever is typed. A pattern holding a line break

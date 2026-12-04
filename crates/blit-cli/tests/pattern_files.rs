@@ -312,7 +312,8 @@ fn an_rsync_rule_line_refuses_the_run_and_a_class_names_the_real_entry() {
         "the entry named, and only it"
     );
 
-    // `--files-from` holds names: `- name` there is a name.
+    // `--files-from` holds names: `- name` there is a name (LIST_JOBS
+    // slice 2: a list's job, run at once).
     let tmp = tempdir().unwrap();
     let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
     write(&src, "- name.txt");
@@ -322,6 +323,7 @@ fn an_rsync_rule_line_refuses_the_run_and_a_class_names_the_real_entry() {
     fs::write(&list, "- name.txt\n").unwrap();
     let ran = blit(&[
         "copy",
+        "--now",
         "--files-from",
         list.to_str().unwrap(),
         &with_slash(&src),

@@ -400,9 +400,11 @@ fn a_failed_link_is_said_as_one_and_retried_as_the_link_it_is() {
     }
 }
 
-/// TREE_FIDELITY D2, D4 (slice 5): under a list, a line that names a link
-/// takes the link itself — filtered by its name as a file is — where slice 4
-/// said it once as not carried. Exit 0, on every route; nothing is missing.
+/// TREE_FIDELITY D2, D4 (slice 5), and LIST_JOBS slice 2: under a list, a
+/// line that names a link takes the link itself — as the list is resolved,
+/// an entry of its own kind — and the job, run at once, makes it, exit 0;
+/// nothing is missing, nothing followed. With a daemon at either end a list
+/// is refused (slice 3 takes it there). (It was taken on every route.)
 #[cfg(target_os = "linux")]
 #[test]
 fn a_listed_link_is_taken_as_the_link_it_is_on_every_route() {
@@ -417,11 +419,16 @@ fn a_listed_link_is_taken_as_the_link_it_is_on_every_route() {
         fs::write(&list, "a.txt\nl\n").unwrap();
         let output = rig.run(
             "copy",
-            &["--json", "--files-from", list.to_str().unwrap()],
+            &["--json", "--now", "--files-from", list.to_str().unwrap()],
             &src_arg,
             &dst_arg,
         );
         let what = rig.said(&output);
+        if !matches!(route, Route::Local) {
+            assert_eq!(output.status.code(), Some(1), "refused: {what}");
+            assert!(fs::symlink_metadata(dst.join("l")).is_err(), "{what}");
+            continue;
+        }
         assert_eq!(output.status.code(), Some(0), "{what}");
         assert_eq!(
             fs::read_link(dst.join("l")).unwrap(),
@@ -433,7 +440,16 @@ fn a_listed_link_is_taken_as_the_link_it_is_on_every_route() {
             "{what}"
         );
         assert!(!dst.join("b.txt").exists(), "not followed: {what}");
-        let summary = rig.json(&output);
+        // `--json --now`: what the list became, then the run's own summary.
+        let documents: Vec<serde_json::Value> =
+            serde_json::Deserializer::from_slice(&output.stdout)
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|error| panic!("JSON documents ({error}): {what}"));
+        assert_eq!(documents.len(), 2, "{what}");
+        assert_eq!(documents[0]["list"]["links"], 1, "{what}");
+        assert_eq!(documents[0]["ran"], true, "{what}");
+        let summary = &documents[1];
         assert_eq!(summary["links_made"], 1, "{what}");
         assert_eq!(summary["files_failed"], 0, "{what}");
     }

@@ -59,6 +59,29 @@ PATTERNS (--exclude, --include, and the files of --exclude-from / --include-from
   \u{e9}.txt, and a class cannot hold such a letter - write {a,\u{e9}}.txt, not
   [a\u{e9}].txt.";
 
+/// LIST_JOBS rules 1-11, 13 (AC-13): what a list is and what a command
+/// given one does, in `copy --help`.
+const LIST_HELP: &str = "\
+A LIST OF FILES (--files-from FILE):
+  A list saves a job and copies nothing until it is run - with --now, at once.
+  The list is read once, on this machine, and each line looked up in the
+  source; the job keeps what it found, not the list, and runs the same after
+  the list is gone. The command says what the list became, the job's name
+  (--save NAME, or the verb and the time: copy_2026-11-27_15-22-08), the
+  command that runs it (blit jobs run NAME) and the one that lists jobs.
+  A line is a path exactly as written, spaces included: relative to the
+  source, or a full path inside it. A line starting with # is a comment
+  (name a file that starts with # as ./#name); an empty line is passed over.
+  A folder is the folder and everything in it, as it stands when the job
+  runs; a line inside a listed folder is part of it. A link is taken as the
+  link itself. A line that names nothing, lies outside the source or inside
+  the destination, climbs above it, or names what no transfer carries is
+  skipped with its line number and why, and the exit status is 2. With --now
+  and a line skipped, blit asks first (-y runs without asking). The job's
+  filters apply to what the list names. A list is UTF-8 text, or UTF-16 or
+  UTF-8 with a byte-order mark; anything else is refused whole. A name that
+  holds a line break cannot be listed. Between two local paths only, for now.";
+
 /// Appended to `blit check --help` so the equivalence model is
 /// discoverable. F12 of docs/reviews/codebase_review_2026-05-01.md.
 const CHECK_SEMANTICS_HELP: &str = "\
@@ -119,7 +142,7 @@ pub struct Cli {
 #[derive(Subcommand)]
 pub enum Commands {
     /// Copy files between local and/or remote locations (rsync-style slash semantics)
-    #[command(after_long_help = format!("{PATH_SEMANTICS_HELP}\n\n{WHICH_FILES_HELP}\n\n{PATTERN_HELP}"))]
+    #[command(after_long_help = format!("{PATH_SEMANTICS_HELP}\n\n{WHICH_FILES_HELP}\n\n{PATTERN_HELP}\n\n{LIST_HELP}"))]
     Copy(TransferArgs),
     /// Mirror a directory, deleting extraneous files at destination (rsync-style slash semantics)
     // mirror-list-deletes-unlisted: `mirror` takes no `--files-from` — a
@@ -129,6 +152,8 @@ pub enum Commands {
     // and what to use instead.
     #[command(after_long_help = format!("{PATH_SEMANTICS_HELP}\n\n{WHICH_FILES_HELP}\n\n{PATTERN_HELP}"))]
     #[command(mut_arg("files_from", |arg| arg.hide(true)))]
+    // LIST_JOBS slice 2: `--now` runs a list's job, and `mirror` takes no list.
+    #[command(mut_arg("now", |arg| arg.hide(true)))]
     Mirror(TransferArgs),
     /// Move files (copy, then remove from the source what was carried; rsync-style slash semantics)
     // TRANSFER_RULINGS T4 (D-2026-11-27-4): `move`'s help offers only what
@@ -156,6 +181,7 @@ pub enum Commands {
     #[command(mut_arg("ignore_times", |arg| arg.hide(true)))]
     #[command(mut_arg("size_only", |arg| arg.hide(true)))]
     #[command(mut_arg("delete_scope", |arg| arg.hide(true)))]
+    #[command(mut_arg("now", |arg| arg.hide(true)))]
     Move(TransferArgs),
     /// Discover daemons advertising via mDNS
     Scan(ScanArgs),
@@ -649,13 +675,6 @@ pub struct TransferArgs {
     /// and shared by every pass and rerun. Never a flag.
     #[arg(skip)]
     pub run: Option<crate::run_log::CommandRun>,
-    /// JOB_LOGS review cr-jl5-1 internal: the `--files-from` list as the
-    /// command read it before the transfer started — its text, or why it
-    /// could not be read — for the run's job record, which is written
-    /// beside the transfer and so must not read a file the transfer may
-    /// overwrite. Never a flag.
-    #[arg(skip)]
-    pub files_from_text: Option<std::sync::Arc<Result<String, String>>>,
     /// LIST_JOBS internal: the entries a list resolved to — the job's
     /// selection, which its run is given as the manifest. Set from a saved
     /// job, never by a flag.
@@ -712,7 +731,7 @@ pub struct TransferArgs {
     /// `None` until then; resolved on the spot where it is. Never a flag.
     #[arg(skip)]
     pub resolved_excludes: Option<std::sync::Arc<blit_core::transfers::filter::ResolvedExcludes>>,
-    /// Only transfer files listed in FILE (one relative path per line, # comments allowed)
+    /// Save a job of the paths listed in FILE, one per line; copies nothing until it is run (blit jobs run NAME), or with --now
     #[arg(long, value_name = "FILE", help_heading = "Filtering")]
     pub files_from: Option<PathBuf>,
     /// Minimum file size to transfer (e.g. 100K, 10M, 1G)
@@ -735,9 +754,13 @@ pub struct TransferArgs {
     #[arg(long, value_name = "NAME", value_parser = parse_job_name, help_heading = "Jobs")]
     pub save: Option<String>,
     /// Keep TEXT as the saved job's note: your own description of it (with
-    /// --save)
+    /// --save, or a list)
     #[arg(long, value_name = "TEXT", help_heading = "Jobs")]
     pub note: Option<String>,
+    /// With --files-from: run the job the list is saved as at once (asking
+    /// first when a line was skipped; -y does not ask)
+    #[arg(long, help_heading = "Jobs")]
+    pub now: bool,
     /// Also write this command's job, and how this run went, to FILE
     #[arg(long, value_name = "FILE", help_heading = "Jobs")]
     pub export: Option<PathBuf>,

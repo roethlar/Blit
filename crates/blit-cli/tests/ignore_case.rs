@@ -316,21 +316,19 @@ fn mirror_ignore_case_reaches_a_daemon_at_either_end() {
     }
 }
 
-/// cr-ecm4-2: a `--files-from` list that holds no name overrides the
-/// patterns at a daemon as it does here: nothing is copied. Sent as it
-/// once was, the list read as "no list" at the peer, which then applied
-/// the include — pushed, the daemon took `new.JPG`; pulled, it sent it.
-/// (This ran as a mirror, whose deletion scope the list also decided; a
-/// mirror takes no list since mirror-list-deletes-unlisted —
-/// `mirror_list_refusal.rs` — so the guard is a copy's.)
+/// cr-ecm4-2, changed by LIST_JOBS slice 2: a `--files-from` list with a
+/// daemon at either end is refused — a list is resolved on the machine that
+/// holds the source, and a daemon resolves none yet — before anything is
+/// read or copied: the destination as it was. (It was: a list that held no
+/// name overrode the patterns at the daemon as here, nothing copied.)
 #[test]
-fn a_list_that_holds_no_name_overrides_the_patterns_at_a_daemon_too() {
+fn a_list_through_a_daemon_is_refused_and_changes_nothing() {
     let ctx = common::TestContext::new();
     let remote = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
     let local = ctx.workspace.join("local");
     fs::create_dir_all(&local).unwrap();
     let list = ctx.workspace.join("list.txt");
-    fs::write(&list, "# nothing is listed\n").unwrap();
+    fs::write(&list, "# nothing is listed\nnew.JPG\n").unwrap();
     let here = with_slash(&local);
     for (route, from, to) in [
         ("push", here.as_str(), remote.as_str()),
@@ -347,6 +345,8 @@ fn a_list_that_holds_no_name_overrides_the_patterns_at_a_daemon_too() {
             &ctx,
             &[
                 "copy",
+                "--now",
+                "-y",
                 "--ignore-case",
                 "--include",
                 "*.jpg",
@@ -356,10 +356,14 @@ fn a_list_that_holds_no_name_overrides_the_patterns_at_a_daemon_too() {
                 to,
             ],
         );
-        assert!(ok, "{route}\n{said}");
+        assert!(!ok, "{route}: refused\n{said}");
+        assert!(
+            said.contains("--files-from is taken between two local paths only"),
+            "{route}: in the refusal's words\n{said}"
+        );
         assert!(
             !destination.join("new.JPG").exists(),
-            "{route}: nothing is listed\n{said}"
+            "{route}: nothing is copied\n{said}"
         );
         assert!(
             destination.join("only.JPG").exists() && destination.join("kept.txt").exists(),
@@ -368,20 +372,15 @@ fn a_list_that_holds_no_name_overrides_the_patterns_at_a_daemon_too() {
     }
 }
 
-/// cr-ecm7-1: a listed name is the same folder and file between two local
-/// folders, pushed to a daemon and pulled from one — however the list
-/// writes its separators — and what the list does not name is not copied.
-/// A name goes to a daemon by its components; it went as the text the
-/// listing machine writes a path in, which another kind of machine reads
-/// as another path.
-///
-/// Where a file may itself be called `sub\name.txt` (not on Windows), the
-/// listed `sub/name.txt` is never that file: it is kept. (This ran as a
-/// mirror, which also must not have deleted what the list does not name;
-/// a mirror takes no list since mirror-list-deletes-unlisted —
-/// `mirror_list_refusal.rs` — so the guard is a copy's.)
+/// cr-ecm7-1, changed by LIST_JOBS slice 2: a listed name is the same
+/// folder and file between two local folders — however the list writes its
+/// separators — and what the list does not name is not copied; where a file
+/// may itself be called `sub\name.txt` (not on Windows), the listed
+/// `sub/name.txt` is never that file: it is kept. Pushed to a daemon or
+/// pulled from one, a list is refused (a daemon resolves none yet), and
+/// nothing is copied. (It was copied by its components on those routes.)
 #[test]
-fn a_listed_name_is_the_same_file_at_a_daemon() {
+fn a_listed_name_is_the_same_file_locally_and_a_daemon_takes_no_list() {
     let ctx = common::TestContext::new();
     let remote = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
     let local = ctx.workspace.join("local");
@@ -420,8 +419,23 @@ fn a_listed_name_is_the_same_file_at_a_daemon() {
         refill(destination, &theirs);
         let (ok, said) = daemon_run(
             &ctx,
-            &["copy", "--files-from", list.to_str().unwrap(), from, to],
+            &[
+                "copy",
+                "--now",
+                "--files-from",
+                list.to_str().unwrap(),
+                from,
+                to,
+            ],
         );
+        if route != "local" {
+            assert!(!ok, "{route}: refused\n{said}");
+            assert!(
+                !destination.join("sub/name.txt").exists(),
+                "{route}: nothing copied\n{said}"
+            );
+            continue;
+        }
         assert!(ok, "{route}\n{said}");
         assert!(
             destination.join("sub/name.txt").exists()
@@ -445,16 +459,16 @@ fn a_listed_name_is_the_same_file_at_a_daemon() {
     }
 }
 
-/// cr-ecm7-1, cr-ecm8-3: a list line that is no relative path of names
-/// (`./dot.txt`, `/abs.txt`, `sub/../up.txt`), or that holds a NUL, names
-/// no file, and the run says so —
-/// between two local folders, pushed to a daemon and pulled from one
-/// alike: the line is reported as a listed name that was not found, the
-/// run ends unsuccessfully, and the names beside it are copied. Such a
-/// line goes to a daemon apart from the names; left out on the way, the
-/// same list ran clean through a daemon and failed locally.
+/// cr-ecm7-1, cr-ecm8-3, changed by LIST_JOBS slice 2 (rules 1, 3, 5, 13):
+/// a line is a path exactly as written, relative to the source or a full
+/// path inside it — `./dot.txt` names `dot.txt`; a full path outside the
+/// source, and one that climbs through a folder that is not there, are
+/// skipped with their line number and why, the rest copied, exit 2; a line
+/// holding a NUL refuses the whole list, nothing saved or copied. Through a
+/// daemon, a list is refused. (It was: each such line named nothing and
+/// failed as a file that did not land, on every route.)
 #[test]
-fn a_list_line_that_names_nothing_is_reported_on_every_route() {
+fn a_list_line_is_a_path_as_written_and_one_that_cannot_be_acted_on_is_skipped() {
     let ctx = common::TestContext::new();
     let remote = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
     let local = ctx.workspace.join("local");
@@ -463,61 +477,66 @@ fn a_list_line_that_names_nothing_is_reported_on_every_route() {
     fs::create_dir_all(&other).unwrap();
     let list = ctx.workspace.join("list.txt");
     let (here, there) = (with_slash(&local), with_slash(&other));
-
-    for line in ["./dot.txt", "/abs.txt", "sub/../up.txt", "nul\0name.txt"] {
+    let run = |from: &str, to: &str| {
+        let mut cmd = std::process::Command::new(&ctx.cli_bin);
+        cmd.arg("--config-dir")
+            .arg(&ctx.config_dir)
+            .args([
+                "copy",
+                "--now",
+                "-y",
+                "--files-from",
+                list.to_str().unwrap(),
+                from,
+                to,
+            ])
+            .stdin(std::process::Stdio::null());
+        let output = run_with_timeout(cmd, Duration::from_secs(90));
+        (
+            output.status.code(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    };
+    for (line, code, copied) in [
+        ("./dot.txt", 0, Some("dot.txt")),
+        ("/abs.txt", 2, None),
+        ("sub/../up.txt", 2, None),
+        ("nul\0name.txt", 1, None),
+    ] {
         fs::write(&list, format!("{line}\nplain.txt\n")).unwrap();
-        // A NUL is not printed as itself; what follows it is.
-        let told = line.rsplit('\0').next().unwrap();
-        for (route, from, to, source, destination) in [
-            ("local", here.as_str(), there.as_str(), &local, &other),
-            (
-                "push",
-                here.as_str(),
-                remote.as_str(),
-                &local,
-                &ctx.module_dir,
-            ),
-            (
-                "pull",
-                remote.as_str(),
-                here.as_str(),
-                &ctx.module_dir,
-                &local,
-            ),
+        refill(&local, &["dot.txt", "abs.txt", "up.txt", "plain.txt"]);
+        refill(&other, &[]);
+        let (status, said) = run(&here, &there);
+        assert_eq!(status, Some(code), "local, {line}\n{said}");
+        assert_eq!(
+            other.join("plain.txt").exists(),
+            code != 1,
+            "local, {line}: the line beside it\n{said}"
+        );
+        for name in ["dot.txt", "abs.txt", "up.txt"] {
+            assert_eq!(
+                other.join(name).exists(),
+                copied == Some(name),
+                "local, {line}: {name}\n{said}"
+            );
+        }
+        if code == 2 {
+            assert!(said.contains("skipped: line 1"), "local, {line}\n{said}");
+        }
+        if code == 1 {
+            assert!(said.contains("the list is not plain text"), "{said}");
+        }
+        for (route, from, to) in [
+            ("push", here.as_str(), remote.as_str()),
+            ("pull", remote.as_str(), here.as_str()),
         ] {
-            refill(source, &["dot.txt", "abs.txt", "up.txt", "plain.txt"]);
-            refill(destination, &[]);
-            let (ok, said) = daemon_run(
-                &ctx,
-                &[
-                    "copy",
-                    "--retries",
-                    "0",
-                    "--files-from",
-                    list.to_str().unwrap(),
-                    from,
-                    to,
-                ],
-            );
-            assert!(
-                !ok,
-                "{route}, {line}: the run must not report success\n{said}"
-            );
-            assert!(
-                said.contains("1 file(s) did not land at the destination")
-                    && said.contains(&format!("{told}: source: missing")),
-                "{route}, {line}: reported, by the text it was written in\n{said}"
-            );
-            assert!(
-                destination.join("plain.txt").exists(),
-                "{route}, {line}: the name beside it is copied\n{said}"
-            );
-            for unnamed in ["dot.txt", "abs.txt", "up.txt"] {
-                assert!(
-                    !destination.join(unnamed).exists(),
-                    "{route}, {line}: {unnamed} was not listed\n{said}"
-                );
-            }
+            refill(&ctx.module_dir, &["plain.txt"]);
+            let (status, said) = run(from, to);
+            assert_eq!(status, Some(1), "{route}, {line}: refused\n{said}");
         }
     }
 }

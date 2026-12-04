@@ -1454,6 +1454,13 @@ fn selection_of(
     let Some(selection) = &args.selection else {
         return Ok(None);
     };
+    // LIST_JOBS "Running": a retry — a pass of this run, or `blit jobs
+    // retry` — sends exactly the files that failed (one file of a listed
+    // folder, not the folder), as a retry is made: its list of exact paths
+    // replaces the selection, as it replaces any list it retries from.
+    if args.retry_only.is_some() || args.retry_only_raw.is_some() {
+        return Ok(None);
+    }
     let entries = selection
         .run_entries()
         .map_err(|refused| eyre::eyre!("{refused}"))?;

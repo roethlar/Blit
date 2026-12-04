@@ -2745,8 +2745,11 @@ async fn assert_scoped_scan_reports_unscanned_requests(carrier: Carrier) {
         if cfg!(unix) {
             files_from.push("sub/unreadable.bin".to_string());
         }
+        // A retry's list, of exact paths (LIST_JOBS slice 2: the only list
+        // a transfer reads).
         open.filter = Some(FilterSpec {
             files_from,
+            files_from_exact: true,
             ..Default::default()
         });
         let source: Arc<dyn TransferSource> = Arc::new(FsTransferSource::new(src_root.clone()));

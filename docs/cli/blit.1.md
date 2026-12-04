@@ -535,7 +535,8 @@ Filtering — see FILTERS: `--exclude PATTERN`, `--include PATTERN`,
 `--include-from FILE`, `--files-from FILE`, `--min-size SIZE`,
 `--max-size SIZE`, `--min-age DURATION`, `--max-age DURATION`.
 
-Jobs — see JOBS: `--save NAME`, `--note TEXT`, `--export FILE`.
+Jobs — see JOBS: `--save NAME`, `--note TEXT`, `--export FILE`, `--now` (with
+`--files-from`: run the job the list is saved as at once).
 
 Performance and debugging:
 
@@ -560,16 +561,19 @@ be given more than once; the others once.
 - `--match-case` — read every pattern exactly as typed. This is the
   default; saying it only silences the note below. The two cannot be given
   together.
-- `--files-from FILE` — take only the files FILE lists. `copy` and `check`
-  only: `mirror` refuses it.
+- `--files-from FILE` — save a job of what FILE lists: `copy` copies nothing
+  until the job is run (`blit jobs run NAME`), or with `--now`. See A LIST OF
+  FILES. `mirror` and `move` refuse it; so does a daemon at either end, for
+  now.
 - `--min-size SIZE`, `--max-size SIZE` — take only files of at least, at
   most, SIZE.
 - `--min-age DURATION`, `--max-age DURATION` — take only files last
   modified at least, at most, DURATION ago.
 
 ### The order
-When `--files-from` is given, it alone decides: `--include`, `--exclude`,
-the sizes and the ages are not applied. Otherwise a file is taken when it
+A list (`--files-from`) decides what a job holds; the other filters then
+apply to what it holds, as to any run — a listed file too. A file is taken
+when it
 fits an `--include` (if any is given), fits no `--exclude`, and its size
 and age are within the limits. A directory an `--exclude` names is not
 read at all. `--include`, sizes and ages apply to files; every directory
@@ -632,26 +636,8 @@ with the spelling that names an entry really called that. A file that
 cannot be read stops the command.
 
 ### --files-from
-For `copy` and `check`. FILE lists files by their paths below the source,
-one per line. Spaces at
-the start and end of a line are dropped; blank lines and lines that begin
-with `#` are skipped. Names are matched exactly; `--ignore-case` does not
-apply to them.
-
-- Only files are taken. A directory in the list takes nothing: list the
-  files in it.
-- A line that begins with `./`, `../` or `/` names nothing.
-- A listed name the source has as a symbolic link is taken as the link it
-  is, as WHAT A TRANSFER CARRIES says. One it has as a FIFO, a socket or a
-  device is not carried: it is said once, with what it is (`Not carried: 2
-  (1 FIFO, 1 socket)`), it is not retried, and the exit status is 2.
-- Each other listed name the source does not have as a file — missing, a
-  directory, or a line of the kind above — is reported as a file that did
-  not land. The run then ends with exit status 2, after the retry passes
-  (`--retries`, waiting `--retry-wait`, 30 seconds by default).
-- An empty list sends nothing.
-- The list is read once, when the command starts. A saved job keeps the
-  list's lines, not the file.
+A list saves a job and copies nothing until the job is run — or at once,
+with `--now`. See A LIST OF FILES.
 
 ### Sizes and ages
 SIZE is a number of bytes, with an optional fraction and suffix: `K`, `M`,
@@ -704,8 +690,8 @@ destination's links are passed over and kept, as before.
 `mirror` does not take `--files-from`: a list chooses files, and a mirror
 would delete what it does not name. It is refused before anything is read
 or changed, under either scope, with or without `-y`; so is a saved job
-that holds a `mirror` and a list. Use `copy --files-from` to copy the
-listed files.
+that holds a `mirror` and a list — of an earlier blit's, or edited by hand.
+Use `copy --files-from` to save a job that copies the listed files.
 
 What stands at the destination at the name of an entry the source does not
 carry (a FIFO, a socket, a device; from a Windows source, a link) is never
@@ -735,6 +721,99 @@ than the run can name, it deletes nothing.
 A SOURCE that is one file, or one symbolic link, has nothing below it:
 `mirror` makes that one entry and removes nothing — and nothing through a
 link standing at the destination's name.
+
+## A LIST OF FILES
+A list saves a job and copies nothing until it is run — with `--now`, at
+once.
+
+`blit copy --files-from LIST SRC DST` reads LIST once, looks every line up
+in SRC, on this machine, saves a job of what it found and copies nothing. It
+says, in this order, what the list became; that the job was saved — `Saved
+as job NAME. Nothing has been copied yet.`; and what to do next — `Run it:
+blit jobs run NAME` and `Saved jobs: blit jobs list`. `blit jobs run NAME`
+copies it, also after LIST is gone. `-v` names each file and link entry, and
+the lines that were duplicates or inside a listed folder. `--json` gives the
+same as fields. Each skipped line is there with its number, its text and the
+kind of its reason (`names_nothing`, `outside_the_source`,
+`climbs_above_the_source`, `inside_the_destination`, `not_carried`,
+`not_one_entry`, `through_a_link`, `not_looked_at`); the list of skipped
+lines keeps the first 1000 and says when it was cut (`skipped_cut`); a
+source that is one entry and no folder is said (`source_is_one`: `file` or
+`link`).
+
+The job's name is the one `--save NAME` gives — the job of that name stays
+as it was until every line is accounted for, and is then replaced — or the
+verb and the local time it was saved, `copy_2026-11-27_15-22-08`, with `_2`
+after it if that is taken. `--note TEXT` gives it a note.
+
+With `--now` the job runs at once: `Saved as job NAME. Running it now:`,
+then the transfer's own report. If a line was skipped, blit asks first — `23
+lines did not match. Show list (l), Abort (A), or Continue (y)`: `l` shows
+the skipped lines and asks again, `y` runs what resolved, anything else
+leaves the job saved and not run (`Saved as job NAME. Not run.`); `-y` runs
+without asking; with nobody to answer, the job is saved, not run, and the
+command fails (exit status 1) naming `-y`.
+
+What a line is:
+
+- A list is text: UTF-8, or UTF-16 or UTF-8 saved with a byte-order mark
+  (Windows PowerShell 5.1's `>`). Anything else — bytes that are not text, a
+  NUL — refuses the whole list: nothing is saved, and blit says how to save
+  it.
+- One path to a line, exactly as written, spaces included. A line starting
+  with `#` is a comment (name a file that starts with `#` as `./#name`); an
+  empty line is passed over. A name that holds a line break cannot be
+  listed.
+- A path relative to the source, or a full path that lies inside it, in this
+  machine's own syntax. `.`, or the source's own path, is the whole source.
+  Where the source is one file, or a link typed with nothing after its name
+  (the link itself, as WHAT A TRANSFER CARRIES says), only the line naming
+  it — its name, `.`, or its full path — is an entry; typed `link/`, the
+  source is what the link points to, and its lines are looked up there.
+
+What it becomes:
+
+- A file; a folder — the folder and everything in it, as it stands when the
+  job runs (a line inside a listed folder is part of it, whichever comes
+  first: listing `Photos` and `Photos/pic.jpg`, `pic2.jpg` in `Photos` is
+  copied too); a symbolic link (Linux, macOS) — the link itself.
+- Two lines that are one entry are one. An entry is kept under the name the
+  source's folder stores for it: `REPORT` and `Report` where the source
+  ignores case are one entry, saved as the folder spells it; two hard-linked
+  names are two.
+- Skipped, each with its line number and why, and the exit status is 2: a
+  line that names nothing in the source; one that lies outside it (a full
+  path outside it, or a Windows path with no drive); one that climbs above
+  it with `..`; one inside the destination (a job never reads what it
+  writes); one whose path goes through a symbolic link (nothing is read
+  through one); one naming a FIFO, a socket or a device (and on Windows a
+  link), which no transfer carries; one that cannot be told to be one
+  directory entry.
+
+When the job runs:
+
+- The entries are the manifest: nothing else of the source is looked at, and
+  only listed folders are walked.
+- Each entry is reached beneath the source's root, a name at a time, never
+  through a link, and taken only as what it was: one gone since, one that is
+  no longer that (a folder where a file was, a file where a folder was, a
+  link where either was), or one with a link now on its way, is skipped and
+  said by its number, the rest is copied, and the exit status is 2.
+- The job's other options apply to its entries as to any run: a filter
+  leaves out what it would leave out of any run, a listed file too; a job
+  saved with `--dry-run` runs as a dry run.
+- `blit jobs retry` of its run sends exactly the files that failed — one
+  file of a listed folder, not the folder — and deletes nothing, whatever a
+  filter says of them by then. `--retry` runs the saved selection again, the
+  folders walked again, writing where the first attempt settled.
+
+For now a list is taken between two local paths only: `copy --files-from`
+with a daemon at either end is refused before anything is read or saved.
+`mirror` and `move` take no list.
+
+A job saved with a list by an earlier blit — which kept the list's lines —
+is refused when it is run, nothing changed: give the list to the command
+again.
 
 ## HOW A FILE IS JUDGED UP TO DATE
 A source file is sent when the destination has no file of its name. When
@@ -872,37 +951,38 @@ Between two local paths, to a daemon and from one:
   nothing it points to is listed, copied or entered. It is taken or left by
   its name as a file is (a size or age limit takes none of them, and
   `--checksum` hashes none), a directory that holds only a link is carried,
-  and a listed name (`--files-from`) that is a link is taken as the link. A
-  link is made once every file of the run has landed, in the directory that
-  holds it, so nothing of the run is written through a link the run carries.
-  One already there holding the same target is up to date. What stands at a
-  link's name decides: a link holding another target, or a file, is replaced
-  by the link — in place: it is removed and the link made at once, in the
-  directory that holds it and only while it is still what the run found
-  there; a run cut between the two leaves the name empty, says so, and the
-  next run makes the link. No file is removed for a link on a filesystem
-  blit knows to make none (FAT, exFAT): it asks what the filesystem is
-  before it removes one, and there that link fails and the file stays. On
-  another filesystem that makes none, the first such file is removed before
-  blit can know: it says so, removes no other, and the exit status is 2. A
-  directory is never replaced: that link fails, is named, and the exit
-  status is 2, under `copy` and `mirror` alike and with `--ignore-existing`
-  too, and the directory stays with all it holds. `--ignore-existing` keeps
-  anything else that stands there. A file `a` and a link `A` on a disk that
-  ignores case are one name there: one is made, the other is said as two
-  names that are one, and neither is made over or written through the other.
-  Links made are counted: `Links made: 3` after the summary, `links_made`
-  with `--json`, in the run's record and `blit jobs`, and in a daemon's
-  record of its job; a dry run says how many it would make. Links are made
-  on Linux destinations only for now. A Windows or macOS destination makes
-  none and says each (`links are not carried to this system yet`), as does a
-  filesystem that makes no links: each is a link that did not land — named,
-  with `(link)` after its name — everything else is copied, and the exit
-  status is 2. A Windows source does not send its links yet: there a link is
-  not carried, as the next entry says. A source that is itself a link, named
-  with nothing after it, is carried so too — the link itself, the run's one
-  entry, made at the destination's name for it; named with a `/` after it,
-  what it points to is the source (The trailing slash).
+  and a list's line (`--files-from`) that names a link makes it an entry of
+  its own: the link. A link is made once every file of the run has landed,
+  in the directory that holds it, so nothing of the run is written through a
+  link the run carries. One already there holding the same target is up to
+  date. What stands at a link's name decides: a link holding another target,
+  or a file, is replaced by the link — in place: it is removed and the link
+  made at once, in the directory that holds it and only while it is still
+  what the run found there; a run cut between the two leaves the name empty,
+  says so, and the next run makes the link. No file is removed for a link on
+  a filesystem blit knows to make none (FAT, exFAT): it asks what the
+  filesystem is before it removes one, and there that link fails and the
+  file stays. On another filesystem that makes none, the first such file is
+  removed before blit can know: it says so, removes no other, and the exit
+  status is 2. A directory is never replaced: that link fails, is named, and
+  the exit status is 2, under `copy` and `mirror` alike and with
+  `--ignore-existing` too, and the directory stays with all it holds.
+  `--ignore-existing` keeps anything else that stands there. A file `a` and
+  a link `A` on a disk that ignores case are one name there: one is made,
+  the other is said as two names that are one, and neither is made over or
+  written through the other. Links made are counted: `Links made: 3` after
+  the summary, `links_made` with `--json`, in the run's record and `blit
+  jobs`, and in a daemon's record of its job; a dry run says how many it
+  would make. Links are made on Linux destinations only for now. A Windows
+  or macOS destination makes none and says each (`links are not carried to
+  this system yet`), as does a filesystem that makes no links: each is a
+  link that did not land — named, with `(link)` after its name — everything
+  else is copied, and the exit status is 2. A Windows source does not send
+  its links yet: there a link is not carried, as the next entry says. A
+  source that is itself a link, named with nothing after it, is carried so
+  too — the link itself, the run's one entry, made at the destination's name
+  for it; named with a `/` after it, what it points to is the source (The
+  trailing slash).
 - What is neither a file, a directory nor a link that is carried is not
   carried: a FIFO, a socket, a device — and, from a Windows source, a
   symbolic link (neither the link nor what it points to) or a junction,
@@ -1026,13 +1106,16 @@ NAME` on the command, or `blit jobs save JOB_ID NAME` for a run already
 made. A name is made of letters, digits, `-`, `_` and `.`. Saving under a
 name that is taken replaces that job. A command refused for what it says
 (a bad pattern, a refused option) is not saved. A job keeps its paths
-absolute, the patterns its pattern files held, and the lines of its
-`--files-from` list, so it runs the same from any directory and after the
-files are gone. A job runs only on the machine it was made on.
+absolute, the patterns its pattern files held, and — made from a list — the
+entries the list resolved to, never its lines, so it runs the same from any
+directory and after the files are gone. A command with a list always saves
+a job (A LIST OF FILES); `blit jobs list` shows, under a job made from a
+list, the list's name, its lines, its entries and how many lines were
+skipped (`list:`; `--json`: `list`). A job runs only on the machine it was made on.
 
 A saved job can have a **note**: one piece of text, your own description
-of the job. `--note TEXT` gives it, with `--save NAME` or with `blit jobs
-save`; given to a command that saves no job, it is refused and nothing is
+of the job. `--note TEXT` gives it, with `--save NAME`, with a list, or with
+`blit jobs save`; given to a command that saves no job, it is refused and nothing is
 done. Saving again under a name keeps the job's note unless `--note` gives
 another; `--note ""` removes it. A note is at most 1000 characters. `blit`
 keeps it, shows it and writes it in the saved job's file; it never acts on
@@ -1315,9 +1398,12 @@ Send every file whose contents differ, whatever its time:
 
     blit copy --checksum ./photos/ ./backup/photos/
 
-Send only the files `list.txt` names:
+Save a job of the files `list.txt` names, then run it — or both at once with
+`--now`:
 
     blit copy --files-from list.txt ./photos/ ./picked/
+    blit jobs run copy_2026-11-28_09-15-02
+    blit copy --now --files-from list.txt ./photos/ ./picked/
 
 Compare the two trees afterwards:
 

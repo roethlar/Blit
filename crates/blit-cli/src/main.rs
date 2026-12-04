@@ -16,6 +16,7 @@ mod diagnostics;
 mod du;
 mod find;
 mod jobs;
+mod list_command;
 mod list_modules;
 mod ls;
 mod profile;
@@ -212,12 +213,7 @@ async fn run_cli(lifecycle_trace: &TransferLifecycleTrace) -> Result<ExitCode> {
             let job = jobs::job_to_run(&args.job).await?;
             let verb = Verb::from_word(&job.verb)
                 .ok_or_else(|| eyre::eyre!("a job of an unknown kind ({})", job.verb))?;
-            let jobs::JobToRun {
-                args,
-                origin,
-                _list,
-                ..
-            } = job;
+            let jobs::JobToRun { args, origin, .. } = job;
             Box::pin(run_command(&ctx, verb, args, lifecycle_trace, origin)).await?
         }
         // JOB_LOGS jl-4: a retry runs as the command that re-sends what
@@ -229,12 +225,7 @@ async fn run_cli(lifecycle_trace: &TransferLifecycleTrace) -> Result<ExitCode> {
             Some(job) => {
                 let verb = Verb::from_word(&job.verb)
                     .ok_or_else(|| eyre::eyre!("a job of an unknown kind ({})", job.verb))?;
-                let jobs::JobToRun {
-                    args,
-                    origin,
-                    _list,
-                    ..
-                } = job;
+                let jobs::JobToRun { args, origin, .. } = job;
                 Box::pin(run_command(&ctx, verb, args, lifecycle_trace, origin)).await?
             }
         },
@@ -288,6 +279,9 @@ async fn run_command(
     // LIST_JOBS rule 12: a note is a saved job's — refused first on a
     // command that saves none, before anything is read, kept or sent.
     crate::jobs::refuse_unkept_note(&args)?;
+    // LIST_JOBS rule 8: and `--now` is a list's — refused on a command that
+    // gives none.
+    crate::jobs::refuse_now_without_a_list(&args)?;
     // EXCLUDE_CASE_MATCHING slice 3b: a pattern file becomes patterns
     // before anything else reads the command — its record included.
     // `move` takes no filter and no pattern file: refused here, files
@@ -322,8 +316,12 @@ async fn run_command(
         Verb::Copy | Verb::Move => TransferKind::Copy,
     };
     crate::transfers::refuse_unrunnable(&args, kind, matches!(verb, Verb::Move))?;
-    // Review cr-jl5-1: the record keeps the list the run starts with.
-    crate::run_log::capture_files_from(&mut args).await;
+    // LIST_JOBS rule 8: a command with a list resolves it, saves a job of
+    // what it resolved to, and runs it only with `--now` — as the saved job
+    // it is. It is no run of its own: none is recorded for it.
+    if args.files_from.is_some() {
+        return Box::pin(run_list(ctx, verb, args, lifecycle_trace)).await;
+    }
     args.run = crate::run_log::CommandRun::start(verb.word(), &args, origin);
     let run = args.run.clone();
     if let Some(name) = &args.save {
@@ -421,6 +419,144 @@ async fn run_command(
         }
     }
     result
+}
+
+/// LIST_JOBS rules 8, 10, 11 (`list_command`): a command given a list, between
+/// two local paths. The list is resolved on this machine and the job saved —
+/// under `--save NAME`, which replaces the job of that name only now that
+/// every line is accounted for, or under the verb and the time — and nothing
+/// is copied unless `--now`: then the job is run as `blit jobs run NAME`
+/// runs it, after the question of rule 10 when a line was skipped. What is
+/// said, in this order: what the list became; what happened; what to do
+/// next. The status is 2 wherever a line was skipped (rule 5), also when
+/// nothing was run; 1 with nobody to answer the question.
+async fn run_list(
+    ctx: &AppContext,
+    verb: Verb,
+    args: TransferArgs,
+    lifecycle_trace: &TransferLifecycleTrace,
+) -> Result<ExitCode> {
+    let list = args.files_from.clone().expect("a command with a list");
+    let (src, _dst, within) = list_command::local_ends(&args)?;
+    let resolution = list_command::resolved(&list, &src, within).await?;
+    let skipped = resolution.report.skipped;
+    let asking = args.now && skipped > 0 && !args.yes;
+    if !args.json {
+        for line in list_command::became(&resolution, asking, args.verbose) {
+            outln!("{line}");
+        }
+    }
+    // The job: the command as typed, its list's entries in place of the
+    // list.
+    let selection = blit_core::list_jobs::Selection::of(&resolution);
+    let mut job = args.clone();
+    job.files_from = None;
+    job.selection = Some(std::sync::Arc::new(selection));
+    let (spec, config_dir) = crate::run_log::list_job_spec(verb.word(), &job).await?;
+    let note = blit_core::job_record::NoteChange::given(args.note.as_deref());
+    let (name, saved) =
+        list_command::save(&config_dir, args.save.as_deref(), verb.word(), spec, note).await?;
+    if let Some(file) = &args.export {
+        list_command::export(&config_dir, &name, file).await?;
+    }
+    let next = |name: &str| {
+        if !args.json {
+            outln!("Run it: blit jobs run {name}");
+            outln!("Saved jobs: blit jobs list");
+        }
+    };
+    let said_saved = |what: &str| {
+        if args.json {
+            return;
+        }
+        outln!("Saved as job {name}. {what}");
+        if saved.replaced {
+            outln!("It replaces the job saved as {name} before.");
+        }
+        for line in crate::jobs::saved_note_lines(&name, &saved, args.note.is_some()) {
+            outln!("{line}");
+        }
+    };
+    let skipped_status = || {
+        if skipped > 0 {
+            ExitCode::from(2)
+        } else {
+            ExitCode::SUCCESS
+        }
+    };
+    if !args.now {
+        if args.json {
+            outln!(
+                "{}",
+                serde_json::to_string_pretty(&list_command::document(
+                    &resolution,
+                    &name,
+                    saved.replaced,
+                    false
+                ))?
+            );
+        }
+        said_saved("Nothing has been copied yet.");
+        next(&name);
+        return Ok(skipped_status());
+    }
+    let go_ahead = if asking {
+        crate::confirm::ask_skipped(
+            skipped,
+            || {
+                for line in list_command::skipped(&resolution.report) {
+                    eprintln!("{line}");
+                }
+            },
+            args.yes,
+        )
+    } else {
+        Ok(true)
+    };
+    let go_ahead = match go_ahead {
+        Ok(go_ahead) => go_ahead,
+        Err(no_answer) => {
+            said_saved("Not run.");
+            next(&name);
+            return Err(no_answer);
+        }
+    };
+    if args.json {
+        outln!(
+            "{}",
+            serde_json::to_string_pretty(&list_command::document(
+                &resolution,
+                &name,
+                saved.replaced,
+                go_ahead
+            ))?
+        );
+    }
+    if !go_ahead {
+        said_saved("Not run.");
+        next(&name);
+        return Ok(skipped_status());
+    }
+    said_saved("Running it now:");
+    // As `blit jobs run NAME` runs it — read back from where it was saved —
+    // shown as the command asked to be shown.
+    let jobs::JobToRun {
+        args: mut run_args,
+        origin,
+        ..
+    } = jobs::job_to_run(&name).await?;
+    run_args.json = args.json;
+    run_args.verbose = args.verbose;
+    run_args.progress = args.progress;
+    run_args.diagnostics_no_retry_wait = args.diagnostics_no_retry_wait;
+    run_args.workers = args.workers;
+    run_args.checkers = args.checkers;
+    let result = Box::pin(run_command(ctx, verb, run_args, lifecycle_trace, origin)).await;
+    next(&name);
+    match result {
+        Ok(code) if skipped > 0 && code == ExitCode::SUCCESS => Ok(ExitCode::from(2)),
+        other => other,
+    }
 }
 
 /// The parts a command runs as: itself, or — a `jobs retry` of an

@@ -492,7 +492,19 @@ pub(crate) fn refuse_a_listed_mirror(mirror: bool, filter: Option<&ProtoFilterSp
             crate::transfer_session::MirrorListRefusal,
         ));
     }
+    // LIST_JOBS slice 2: and a list of names, on any verb — a list is
+    // resolved into a job's entries, and a daemon resolves none yet.
+    if filter.is_some_and(spec_lists_names) {
+        return Err(eyre::Report::new(crate::transfer_session::ListLinesRefusal));
+    }
     Ok(())
+}
+
+/// LIST_JOBS slice 2: whether a wire filter holds a list of NAMES — a
+/// `--files-from` list's lines — and not a retry's exact paths
+/// ([`crate::transfer_session::ListLinesRefusal`]).
+pub fn spec_lists_names(spec: &ProtoFilterSpec) -> bool {
+    spec_holds_a_list(spec) && !spec.files_from_exact
 }
 
 /// cr-ecm7-1: one listed name off the wire, as this host's path. The wire
@@ -862,7 +874,9 @@ mod delegated_spec_tests {
     /// mirror-list-deletes-unlisted: the delegated trigger is never built
     /// for a mirror given a list of files — refused typed, under either
     /// scope, whatever the list holds, before either daemon is contacted.
-    /// A copy with the list, and a mirror with patterns only, are built.
+    /// A mirror with patterns only is built. LIST_JOBS slice 2: a copy with
+    /// a list of names is refused too, typed (`ListLinesRefusal`); a copy
+    /// with a retry's exact paths is built.
     #[test]
     fn a_delegated_mirror_of_a_list_is_never_built() {
         let lists = [
@@ -908,7 +922,18 @@ mod delegated_spec_tests {
                 filter: Some(list.clone()),
                 ..DelegatedSpecOptions::default()
             };
-            delegated_spec_from_options(&module_ep("x"), &copy).expect("a copy of a list");
+            if list.files_from_exact {
+                delegated_spec_from_options(&module_ep("x"), &copy).expect("a retry's copy");
+            } else {
+                let refused = delegated_spec_from_options(&module_ep("x"), &copy)
+                    .expect_err("a copy of a list of names is refused");
+                assert!(
+                    refused
+                        .downcast_ref::<crate::transfer_session::ListLinesRefusal>()
+                        .is_some(),
+                    "{list:?}: {refused:#}"
+                );
+            }
         }
         let patterns = DelegatedSpecOptions {
             mirror_mode: true,
@@ -930,8 +955,9 @@ mod tests {
     /// mirror together with a list of files — as an asker of an earlier
     /// build sends it, or one that calls its list a retry's — is refused at
     /// the gate every delegated request passes (`from_spec`), typed, under
-    /// either scope. The same request as a copy, and a mirror with no list,
-    /// are accepted.
+    /// either scope. A mirror with no list is accepted. LIST_JOBS slice 2:
+    /// the same request as a copy is accepted with a retry's exact paths,
+    /// and refused, typed, with a list of names.
     #[test]
     fn a_spec_that_mirrors_a_list_is_refused() {
         let listed = |exact: bool, root: bool| ProtoFilterSpec {
@@ -967,7 +993,18 @@ mod tests {
                     filter: Some(filter.clone()),
                     ..empty_spec()
                 };
-                NormalizedTransferOperation::from_spec(copy).expect("a copy of a list");
+                if filter.files_from_exact {
+                    NormalizedTransferOperation::from_spec(copy).expect("a retry's copy");
+                } else {
+                    let refused = NormalizedTransferOperation::from_spec(copy)
+                        .expect_err("a copy of a list of names is refused");
+                    assert!(
+                        refused
+                            .downcast_ref::<crate::transfer_session::ListLinesRefusal>()
+                            .is_some(),
+                        "{filter:?}: {refused:#}"
+                    );
+                }
             }
         }
         let mirror = TransferOperationSpec {
@@ -1242,9 +1279,11 @@ mod tests {
     #[test]
     fn a_request_with_the_empty_list_marker_is_version_5_or_later() {
         let mut spec = empty_spec();
+        // LIST_JOBS slice 2: a retry's list — a daemon takes no other.
         spec.filter = Some(ProtoFilterSpec {
             include: vec!["*.jpg".to_string()],
             files_from_set: true,
+            files_from_exact: true,
             ..ProtoFilterSpec::default()
         });
         let accepted =
@@ -1272,8 +1311,10 @@ mod tests {
     fn a_request_that_says_how_its_source_was_typed_is_version_8_or_later() {
         let mut spec = empty_spec();
         spec.source_path = "one.txt/".to_string();
+        // LIST_JOBS slice 2: a retry's list — a daemon takes no other.
         spec.filter = Some(ProtoFilterSpec {
             files_from_root: true,
+            files_from_exact: true,
             ..ProtoFilterSpec::default()
         });
         let accepted =
@@ -1599,6 +1640,17 @@ mod tests {
                 files_from_exact: exact,
                 ..ProtoFilterSpec::default()
             });
+            // LIST_JOBS slice 2: a list of names is refused, typed.
+            if !exact {
+                let refused = NormalizedTransferOperation::from_spec(spec).unwrap_err();
+                assert!(
+                    refused
+                        .downcast_ref::<crate::transfer_session::ListLinesRefusal>()
+                        .is_some(),
+                    "{refused:#}"
+                );
+                continue;
+            }
             let accepted = NormalizedTransferOperation::from_spec(spec).expect("this build's own");
             assert_eq!(accepted.filter.expect("a filter").files_from_exact, exact);
         }
@@ -1660,8 +1712,10 @@ mod tests {
     #[test]
     fn a_request_under_the_name_list_deletion_rule_is_version_6_or_later() {
         let mut spec = empty_spec();
+        // LIST_JOBS slice 2: a retry's list — a daemon takes no other.
         spec.filter = Some(ProtoFilterSpec {
             files_from_set: true,
+            files_from_exact: true,
             ..ProtoFilterSpec::default()
         });
         NormalizedTransferOperation::from_spec(spec.clone()).expect("this build's own version");
@@ -1844,9 +1898,11 @@ mod tests {
     #[test]
     fn a_request_with_names_listed_by_component_is_version_7_or_later() {
         let mut spec = empty_spec();
+        // LIST_JOBS slice 2: a retry's list — a daemon takes no other.
         spec.filter = Some(ProtoFilterSpec {
             files_from: vec!["sub/name.txt".to_string()],
             files_from_set: true,
+            files_from_exact: true,
             ..ProtoFilterSpec::default()
         });
         NormalizedTransferOperation::from_spec(spec.clone()).expect("this build's own version");

@@ -926,6 +926,16 @@ pub fn read_spec(bytes: &[u8]) -> io::Result<JobSpec> {
 /// job is read — a job file is text anyone can edit.
 fn check_selection(spec: &JobSpec) -> io::Result<()> {
     match &spec.selection {
+        // A list's job is a copy (LIST_JOBS slice 2; `mirror` with a list is
+        // slice 4's, and `move` takes none).
+        Some(_) if spec.verb != "copy" => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "its list's selection is refused: a job made from a list is a copy, and this one \
+                 is a {}",
+                spec.verb
+            ),
+        )),
         Some(selection) => selection
             .check()
             .map_err(|refused| io::Error::new(io::ErrorKind::InvalidData, refused)),

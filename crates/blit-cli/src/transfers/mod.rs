@@ -103,13 +103,11 @@ fn filter_inputs<'a>(args: &'a TransferArgs, source_root: Option<&'a Path>) -> F
     FilterInputs {
         include: &args.include,
         exclude: &args.exclude,
-        files_from: args.files_from.as_ref(),
-        // cr-ecm6-4: the list as `run_command` read it before anything
-        // was asked — the one the job's record holds.
-        files_from_read: args.files_from_text.as_deref().map(|read| match read {
-            Ok(text) => Ok(text.as_str()),
-            Err(why) => Err(why.as_str()),
-        }),
+        // LIST_JOBS slice 2: a transfer reads no list's lines — a list is
+        // resolved into a saved job's entries (`args.selection`), and the
+        // old reading of its lines over a walk of the source leaves.
+        files_from: None,
+        files_from_read: None,
         retry_only: args.retry_only.as_ref(),
         retry_left: args.retry_left,
         retry_only_raw: args.retry_only_raw.as_ref(),
@@ -340,6 +338,9 @@ pub(crate) fn reject_move_filters(args: &TransferArgs) -> Result<()> {
         || args.min_age.is_some()
         || args.max_age.is_some()
         || args.files_from.is_some()
+        // LIST_JOBS: and a list's selection (a job file edited to hold
+        // `move` and one).
+        || args.selection.is_some()
         || !args.exclude_from.is_empty()
         || !args.include_from.is_empty();
     if filters_set {
@@ -369,9 +370,25 @@ pub(crate) fn reject_move_filters(args: &TransferArgs) -> Result<()> {
 /// refused. A retry's list is not this option: a mirror's retry runs as a
 /// copy of the files that failed (`retry_only`), never as a mirror.
 pub(crate) fn reject_mirror_list(args: &TransferArgs, mode: TransferKind) -> Result<()> {
-    if mode.is_mirror() && args.files_from.is_some() {
+    // LIST_JOBS slice 2: and a list's selection — a job file edited to hold
+    // `mirror` and one.
+    if mode.is_mirror() && (args.files_from.is_some() || args.selection.is_some()) {
         return Err(eyre::Report::new(
             blit_core::transfer_session::MirrorListRefusal,
+        ));
+    }
+    Ok(())
+}
+
+/// LIST_JOBS slice 2: a list is taken between two local paths only, for
+/// now — resolved on the machine that holds the source, which a daemon does
+/// not do yet (slice 3). Refused, typed, before anything is read or saved;
+/// never read by the old rule.
+pub(crate) fn reject_list_route(args: &TransferArgs, route: &TransferRoute) -> Result<()> {
+    let listed = args.files_from.is_some() || args.selection.is_some();
+    if listed && !matches!(route, TransferRoute::LocalToLocal { .. }) {
+        return Err(eyre::Report::new(
+            blit_core::transfer_session::ListLinesRefusal,
         ));
     }
     Ok(())
@@ -389,6 +406,8 @@ fn reject_transfer_options(
     // mirror-list-deletes-unlisted: before any other refusal, so the words
     // a user meets are always these.
     reject_mirror_list(args, mode)?;
+    // LIST_JOBS slice 2: and a list on a route that does not take one yet.
+    reject_list_route(args, route)?;
     // R54-F1 (data-loss / silent bug): `--null` only works
     // correctly for LOCAL COPY. Outside that envelope it's
     // either destructive or silently ignored:
@@ -2075,8 +2094,8 @@ mod tests {
             max_age: None,
             delete_scope: "subset".into(),
             run: None,
-            files_from_text: None,
             selection: None,
+            now: false,
             exclude_from: Vec::new(),
             include_from: Vec::new(),
             resolved_excludes: None,
@@ -2160,8 +2179,8 @@ mod tests {
             max_age: None,
             delete_scope: "subset".into(),
             run: None,
-            files_from_text: None,
             selection: None,
+            now: false,
             exclude_from: Vec::new(),
             include_from: Vec::new(),
             resolved_excludes: None,
@@ -2251,8 +2270,8 @@ mod tests {
             max_age: None,
             delete_scope: "subset".into(),
             run: None,
-            files_from_text: None,
             selection: None,
+            now: false,
             exclude_from: Vec::new(),
             include_from: Vec::new(),
             resolved_excludes: None,

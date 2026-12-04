@@ -884,30 +884,11 @@ fn finish_record(
     }
 }
 
-/// Review cr-jl5-1: read the command's `--files-from` list once, before
-/// the transfer can write anything, into `args` for the run's spec — the
-/// record is written beside the transfer, which may overwrite its own list
-/// (one kept in its destination). On the command's clock, as the list's
-/// read always was; a command with no list waits on nothing. An unreadable
-/// list is kept as why, in words; the transfer reports it itself.
-pub async fn capture_files_from(args: &mut TransferArgs) {
-    let Some(list) = args.files_from.clone() else {
-        return;
-    };
-    let shown = list.display().to_string();
-    let read = tokio::task::spawn_blocking(move || {
-        std::fs::read_to_string(&list).map_err(|error| format!("{}: {error}", list.display()))
-    })
-    .await
-    .unwrap_or_else(|error| Err(format!("{shown}: {error}")));
-    args.files_from_text = Some(Arc::new(read));
-}
-
 /// The run's job: what to run again. An error, in words, when the command
-/// line cannot be kept exactly (a folder or list name that is not UTF-8, an
-/// unreadable `--files-from` list — the command reports those itself).
-/// The list is the one [`capture_files_from`] read before the transfer
-/// started, never the file as it is now (review cr-jl5-1).
+/// line cannot be kept exactly (a folder name that is not UTF-8 — the
+/// command reports it itself). A list's job holds its selection
+/// (`args.selection`), resolved once when the job was saved (LIST_JOBS rule
+/// 7).
 fn job_spec(verb: &str, args: &TransferArgs, machine: &str) -> Result<JobSpec, String> {
     let cwd = std::env::current_dir().map_err(|error| format!("the current folder: {error}"))?;
     let cwd_text = cwd
@@ -940,19 +921,8 @@ fn job_spec(verb: &str, args: &TransferArgs, machine: &str) -> Result<JobSpec, S
                 .ok_or_else(|| format!("{text}: its full name is not UTF-8")),
         }
     };
-    let files_from = match (&args.files_from, &args.files_from_text) {
-        (Some(_), Some(read)) => {
-            let text = read.as_ref().as_ref().map_err(String::clone)?;
-            Some(text.lines().map(str::to_string).collect())
-        }
-        (Some(list), None) => {
-            return Err(format!(
-                "{}: the list was not read before the run",
-                list.display()
-            ))
-        }
-        (None, _) => None,
-    };
+    // LIST_JOBS rule 7: a job keeps a list's entries, never its lines — no
+    // run is made of a command with a list (it saves a job, `main::run_list`).
     let mut spec = JobSpec::new(
         machine,
         verb,
@@ -960,12 +930,36 @@ fn job_spec(verb: &str, args: &TransferArgs, machine: &str) -> Result<JobSpec, S
         endpoint(&args.source)?,
         endpoint(&args.destination)?,
         spec_options(args),
-        files_from,
+        None,
     );
     // LIST_JOBS rule 7: a list's job keeps its entries — and so does each
     // run of it, for `blit jobs save` and `blit jobs retry`.
     spec.selection = args.selection.as_deref().cloned();
     Ok(spec)
+}
+
+/// LIST_JOBS rule 8: the job a command with a list saves — its spec, made as
+/// a run's is (absolute paths, every option that decides what the transfer
+/// does, the list's selection) — and the per-user folder it is saved in.
+pub(crate) async fn list_job_spec(
+    verb: &str,
+    args: &TransferArgs,
+) -> eyre::Result<(JobSpec, PathBuf)> {
+    let (verb, args) = (verb.to_string(), args.clone());
+    tokio::task::spawn_blocking(move || {
+        let mut warnings = Vec::new();
+        let machine = this_machine(&mut warnings).ok_or_else(|| {
+            eyre::eyre!(
+                "the job cannot be saved: this machine's folder or ID cannot be had ({})",
+                warnings.join("; ")
+            )
+        })?;
+        let spec = job_spec(&verb, &args, &machine.id)
+            .map_err(|what| eyre::eyre!("the job cannot be saved: {what}"))?;
+        Ok((spec, machine.config_dir))
+    })
+    .await
+    .map_err(|error| eyre::eyre!("saving the job: {error}"))?
 }
 
 /// Every option of `args` that changes what the transfer does.
@@ -1424,32 +1418,26 @@ mod tests {
         (warnings, kept)
     }
 
-    /// Review cr-jl5-1: the run's spec keeps the `--files-from` list as the
-    /// command read it before the transfer started — every line, comments
-    /// and blank ones too — not the file as the record's thread finds it:
-    /// the transfer may have overwritten its own list by then.
+    /// LIST_JOBS rule 7: a run of a list's job keeps the job's selection in
+    /// its spec — for `blit jobs save` and `blit jobs retry` — and never a
+    /// list's lines: the list was read once, when the job was saved.
     #[tokio::test]
-    async fn the_spec_keeps_the_list_the_run_started_with() {
-        let dir = tempfile::tempdir().unwrap();
-        let list = dir.path().join("list.txt");
-        std::fs::write(&list, "a.txt\n# kept\n\nlist.txt\n").unwrap();
+    async fn a_runs_spec_keeps_its_lists_selection_and_never_its_lines() {
+        let selection = blit_core::list_jobs::Selection {
+            format: blit_core::list_jobs::selection::SELECTION_FORMAT.into(),
+            version: blit_core::list_jobs::selection::SELECTION_VERSION,
+            list: "list.txt".into(),
+            lines: 2,
+            skipped: 0,
+            entries: Vec::new(),
+        };
         let mut args = TransferArgs::for_tests("src/", "dst/");
-        args.files_from = Some(list.clone());
-        capture_files_from(&mut args).await;
-        // The transfer writes the list before the record is written.
-        std::fs::write(&list, "b.txt\n").unwrap();
+        args.selection = Some(Arc::new(selection.clone()));
         let (warnings, kept) = record_of(&args, now_ms());
         assert_eq!(warnings, Vec::<String>::new());
         let (spec, _) = kept.expect("the job is kept");
-        assert_eq!(
-            spec.files_from,
-            Some(vec![
-                "a.txt".to_string(),
-                "# kept".into(),
-                String::new(),
-                "list.txt".into(),
-            ])
-        );
+        assert_eq!(spec.selection, Some(selection));
+        assert_eq!(spec.files_from, None);
     }
 
     /// EXCLUDE_CASE_MATCHING: the run's spec keeps the case mode as typed,
@@ -1474,27 +1462,6 @@ mod tests {
             assert_eq!(written.contains("match_case"), match_case, "{written}");
             assert_eq!(written.contains("ignore_case"), ignore_case, "{written}");
         }
-    }
-
-    /// Review cr-jl5-1: a list that cannot be read keeps no job and says
-    /// why, as before; the command goes on and reports the list itself.
-    #[tokio::test]
-    async fn an_unreadable_list_keeps_no_job_and_says_why() {
-        let dir = tempfile::tempdir().unwrap();
-        let list = dir.path().join("missing.txt");
-        let mut args = TransferArgs::for_tests("src/", "dst/");
-        args.files_from = Some(list.clone());
-        capture_files_from(&mut args).await;
-        let (warnings, kept) = record_of(&args, now_ms());
-        assert!(kept.is_none());
-        let prefix = format!(
-            "blit: warning: this run's job is not kept: {}: ",
-            list.display()
-        );
-        assert!(
-            warnings.len() == 1 && warnings[0].starts_with(&prefix),
-            "{warnings:?}"
-        );
     }
 
     /// Review cr-jl5-2: the record's start is the command's start, handed

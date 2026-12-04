@@ -874,6 +874,12 @@ pub async fn run_local_session(
     if options.mirror && options.filter.files_from.is_some() {
         return Err(eyre::Report::new(super::MirrorListRefusal));
     }
+    // LIST_JOBS slice 2: the transfer reads no list's lines — a list is
+    // resolved into a job's entries (`options.selection`); only a retry's
+    // exact paths are a list here.
+    if options.filter.files_from.is_some() && !options.filter.files_from_exact {
+        return Err(eyre::Report::new(super::ListLinesRefusal));
+    }
     // A list's selection is a copy's: a mirror would delete what it does not
     // name (slice 4 builds that), and a move takes no list.
     if options.selection.is_some() && options.mirror {
@@ -2898,9 +2904,32 @@ mod tests {
             }
         }
 
-        // A copy takes the list, as before: the one file named, nothing deleted.
+        // LIST_JOBS slice 2: a copy takes no list of names — refused, typed,
+        // nothing changed — and takes a retry's exact paths: the one file
+        // named, nothing deleted.
+        let mut names = FileFilter::default();
+        names.files_from = Some([PathBuf::from("a.txt")].into_iter().collect());
+        let refused = run_local_session(
+            &src_root,
+            &dst_root,
+            LocalMirrorOptions {
+                filter: names,
+                perf_history: false,
+                ..LocalMirrorOptions::default()
+            },
+        )
+        .await
+        .expect_err("a copy of a list of names is refused");
+        assert!(
+            refused
+                .downcast_ref::<super::super::ListLinesRefusal>()
+                .is_some(),
+            "{refused:#}"
+        );
+        assert_eq!(tree_of(&dst_root), dst_before, "the destination");
         let mut filter = FileFilter::default();
         filter.files_from = Some([PathBuf::from("a.txt")].into_iter().collect());
+        filter.files_from_exact = true;
         let copied = run_local_session(
             &src_root,
             &dst_root,
@@ -2913,7 +2942,7 @@ mod tests {
             },
         )
         .await
-        .expect("a copy with a list runs");
+        .expect("a copy of a retry's list runs");
         assert_eq!(copied.copied_files, 1);
         assert_eq!(
             std::fs::read_to_string(dst_root.join("a.txt")).unwrap(),
@@ -4338,9 +4367,12 @@ mod tests {
                 &src_root,
                 &dst_root,
                 LocalMirrorOptions {
+                    // LIST_JOBS slice 2: a retry's list — the only list a
+                    // transfer reads.
                     filter: {
                         let mut filter = FileFilter::default();
                         filter.files_from = Some(names.iter().map(PathBuf::from).collect());
+                        filter.files_from_exact = true;
                         filter
                     },
                     perf_history: false,

@@ -272,6 +272,14 @@ deleted. The bump is what keeps an older peer out: it would ignore the
 field, read the patterns exactly and, on a mirror, delete what the
 initiator was told to keep.
 
+A session whose filter holds a list of NAMES — a `FilterSpec` holding a list
+with `files_from_exact` false — is refused at OPEN, on either role, as a
+`PROTOCOL_VIOLATION`; so is a delegated request holding one, before either
+daemon is contacted, and a client's push and pull refuse one before they
+connect. A retry's exact paths (`files_from_exact` true) are the only list a
+session takes: a list is resolved into a saved job's entries between two
+local paths, and a daemon does not resolve one yet. No version was raised.
+
 In contract v10, `FilterSpec.files_from_set` says a list of exact names is
 in force whatever it holds. `files_from` and `files_from_raw` cannot say so
 for a list with no name in it — empty and absent are one encoding — and a
