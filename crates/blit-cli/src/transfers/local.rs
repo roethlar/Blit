@@ -8,7 +8,7 @@ use blit_core::remote::transfer::{
 };
 use blit_core::run_log::End;
 use blit_core::transfer_session::{LocalMirrorOptions, LocalMirrorSummary, TransferOutcome};
-use eyre::{bail, Result};
+use eyre::Result;
 use indicatif::{ProgressBar, ProgressStyle};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -225,9 +225,7 @@ async fn run_local_transfer_inner(
 ) -> Result<LocalMirrorSummary> {
     // TREE_FIDELITY D3 (`tf-5e`): a link typed as itself is there, wherever
     // it leads.
-    if !blit_core::rooted::RootLink::as_typed(src_path).there(src_path) {
-        bail!("source path does not exist: {}", src_path.display());
-    }
+    super::refuse_a_source_not_as_typed(src_path)?;
 
     let mut options = build_local_options(ctx, args, mirror, move_verb)?;
     // Snapshot the presentation fields before the options value is moved

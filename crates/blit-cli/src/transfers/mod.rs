@@ -171,6 +171,23 @@ fn collapse_slashes(s: &str) -> String {
     out
 }
 
+/// TREE_FIDELITY D3 (`tf-5e`): a source operand on this machine is there as
+/// it was typed — a link typed as itself is there, wherever it leads, to
+/// nothing too; typed with a `/` after it, what it points to must be a
+/// directory. `tf-5j` (ledger F106): one that is not is refused in the
+/// words every route refuses it in ([`blit_core::rooted::not_as_typed`]):
+/// `link-to-file/` was "source path does not exist" here, "Not a directory"
+/// from a daemon.
+pub(crate) fn refuse_a_source_not_as_typed(src: &Path) -> Result<()> {
+    if let Some(why) = blit_core::rooted::RootLink::as_typed(src).not_there(src) {
+        bail!(
+            "{}",
+            blit_core::rooted::not_as_typed(&src.display().to_string(), &why)
+        );
+    }
+    Ok(())
+}
+
 /// audit-19: the source root an absolute `--exclude` is made relative
 /// to — the source path when it is local, `None` when it is remote.
 fn local_source_root(args: &TransferArgs) -> Option<PathBuf> {
@@ -958,9 +975,7 @@ async fn run_transfer_inner(
         TransferRoute::LocalToLocal { src, dst, mirror } => {
             // TREE_FIDELITY D3 (`tf-5e`): a link typed as itself is there,
             // wherever it leads.
-            if !blit_core::rooted::RootLink::as_typed(&src).there(&src) {
-                bail!("source path does not exist: {}", src.display());
-            }
+            refuse_a_source_not_as_typed(&src)?;
             // ssc-6: the main pass defers its output so the retry passes
             // (D-2026-09-28-1/-3) run before the one final summary; a retry
             // pass never mirror-deletes (the main pass planned deletions
@@ -1037,9 +1052,7 @@ async fn run_transfer_inner(
             ))
         }
         TransferRoute::LocalToRemote { src, dst, mirror } => {
-            if !blit_core::rooted::RootLink::as_typed(&src).there(&src) {
-                bail!("source path does not exist: {}", src.display());
-            }
+            refuse_a_source_not_as_typed(&src)?;
             let mut state = remote::run_remote_push_transfer_deferred(
                 args,
                 src.clone(),
@@ -1336,9 +1349,7 @@ async fn run_move_inner(
             dst: dst_path,
             ..
         } => {
-            if !blit_core::rooted::RootLink::as_typed(&src_path).there(&src_path) {
-                bail!("source path does not exist: {}", src_path.display());
-            }
+            refuse_a_source_not_as_typed(&src_path)?;
             // cr-uv2-1, as a move from a daemon refuses it: `link/` is what
             // the link points to to the transfer and a link to the removal,
             // which never goes through one. cr-r46-6: and so is every source
@@ -1594,9 +1605,7 @@ async fn run_move_inner(
             dst: remote,
             ..
         } => {
-            if !blit_core::rooted::RootLink::as_typed(&src_path).there(&src_path) {
-                bail!("source path does not exist: {}", src_path.display());
-            }
+            refuse_a_source_not_as_typed(&src_path)?;
             // cr-uv2-1, cr-r46-6, as on every route: a source the removal
             // cannot take is refused before anything is copied — before the
             // question (move-refusal-late, `refuse_a_local_move_source`).

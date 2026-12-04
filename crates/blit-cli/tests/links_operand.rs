@@ -593,6 +593,45 @@ fn a_modules_link_named_as_the_source_is_never_followed_out_of_it() {
     }
 }
 
+/// `tf-5j` (ledger F106): an operand that is not there as it was typed — a
+/// link to a file typed through (`to-file/`), a link to nothing typed
+/// through (`dangling/`), nothing at all — is refused on every route in one
+/// set of words, the system's own after the operand (`source '…to-file/':
+/// Not a directory`, `… No such file or directory`), exit 1, nothing
+/// copied, and never as an internal error. They were "source path does not
+/// exist" here (of the link to a file too), "Not a directory" from a daemon,
+/// and from a daemon `session INTERNAL … enumeration root does not exist`
+/// with the daemon's own path.
+#[test]
+fn an_operand_not_there_as_it_was_typed_is_refused_alike_on_every_route() {
+    for route in ROUTES {
+        let rig = Rig::new(route);
+        let (src, dst, src_arg, dst_arg) = rig.case("not-as-typed");
+        fs::write(src.join("a.txt"), b"a").unwrap();
+        symlink("a.txt", src.join("to-file")).unwrap();
+        symlink("nothing/here", src.join("dangling")).unwrap();
+        for (operand, why) in [
+            ("to-file/", "Not a directory"),
+            ("dangling/", "No such file or directory"),
+            ("missing/", "No such file or directory"),
+            ("missing", "No such file or directory"),
+        ] {
+            for verb in ["copy", "mirror"] {
+                let output = rig.run(verb, &[], &format!("{src_arg}{operand}"), &dst_arg);
+                let what = format!("{verb} {operand}: {}", rig.said(&output));
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert_eq!(output.status.code(), Some(1), "{what}");
+                assert!(
+                    stderr.contains("source '") && stderr.contains(&format!("{operand}': {why}")),
+                    "{what}"
+                );
+                assert!(!stderr.contains("INTERNAL"), "{what}");
+                assert!(tree(&dst).is_empty(), "{what}: nothing copied");
+            }
+        }
+    }
+}
+
 /// D3 under a dry run (local, where a dry run is had): the link it would
 /// make is said and counted, and nothing is made.
 #[test]

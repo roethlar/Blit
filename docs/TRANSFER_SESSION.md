@@ -660,6 +660,11 @@ size.
   refused at the open, whatever the link points to (`PROTOCOL_VIOLATION`);
   typed with nothing after it, it is the link a move carries (refused only
   by a Windows daemon, whose source carries no links).
+- A SOURCE responder refuses at the open, as `PROTOCOL_VIOLATION`, an operand
+  not there as it was typed — nothing at the name of one typed as itself;
+  nothing, or no directory, where one typed with a `/` after it leads — in
+  the words every route says it in (`source '<path>': <the system's words>`).
+  It was left to the scan (`INTERNAL: enumeration root does not exist`).
 - A peer of contract 41 follows `link` and sends what it points to (or
   refuses it as a move's source), and as a destination takes the root link's
   entry for a directory to hold it: the two are refused each other at HELLO.

@@ -873,6 +873,10 @@ link points to; it now makes the link.
 
 ### Fixes
 
+- A source that is not there as it was typed is refused alike on every route
+  — `source 'link/': Not a directory`, `source 'dangling/': No such file or
+  directory`, exit status 1. It was `source path does not exist` on this
+  machine, of a link to a file too, and from a daemon an internal error.
 - A daemon never answers for what lies outside a module. A path whose way
   leaves the module is refused by a walk that looks at nothing outside it,
   in one set of words that names the path as asked (`path containment: 'x':

@@ -19,7 +19,8 @@
 //!   a fixed `/tmp` path — if the gate were removed, that case could have
 //!   contacted a live daemon and populated a non-temporary destination.
 //! - It gives the adaptive case an unambiguous post-gate signal: reaching
-//!   "source path does not exist" proves the run got PAST the gate on a
+//!   the missing source's own refusal (`source '…does-not-exist/': No such
+//!   file or directory`, `tf-5j`) proves the run got PAST the gate on a
 //!   remote route, which is exactly the property being claimed.
 //!
 //! Ordering is only observable at the process boundary, so it is asserted
@@ -76,7 +77,7 @@ fn a_remote_checker_pin_is_refused_before_any_banner_or_prompt() {
         // Proves the gate beat the dispatch: the missing source is only
         // reported from inside the route arm, below the gate.
         assert!(
-            !combined.contains("source path does not exist"),
+            !combined.contains("does-not-exist/': No such file or directory"),
             "`{subcommand}` got past the gate into the dispatch\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
 
@@ -179,7 +180,7 @@ fn the_adaptive_default_reaches_the_remote_dispatch() {
          gate\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     assert!(
-        combined.contains("source path does not exist"),
+        combined.contains("does-not-exist/': No such file or directory"),
         "the run must reach the remote dispatch arm — that is what proves it \
          passed the gate on a remote route\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );

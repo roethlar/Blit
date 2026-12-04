@@ -68,9 +68,22 @@ impl RootLink {
     /// Whether something stands at `operand` as this says it is taken: the
     /// entry itself (a link to nothing is there), or what it points to.
     pub fn there(self, operand: &Path) -> bool {
+        self.not_there(operand).is_none()
+    }
+
+    /// TREE_FIDELITY D3 (`tf-5j`, ledger F106): why `operand` cannot be
+    /// taken as this says it is taken — `None` where it can: the entry
+    /// itself (a link to nothing is there), or what it points to, which
+    /// typed with a `/` after it must be a directory. Otherwise the system's
+    /// own answer: `No such file or directory` where nothing is (a link
+    /// typed through that points to nothing among them), `Not a directory`
+    /// for what is none typed as one (a link to a file typed `link/`) — the
+    /// one fact every route refuses such an operand by, in
+    /// [`not_as_typed`]'s words.
+    pub fn not_there(self, operand: &Path) -> Option<io::Error> {
         match self {
-            Self::Itself => std::fs::symlink_metadata(operand).is_ok(),
-            Self::Followed => operand.exists(),
+            Self::Itself => std::fs::symlink_metadata(operand).err(),
+            Self::Followed => std::fs::metadata(operand).err(),
         }
     }
 
@@ -87,6 +100,31 @@ impl RootLink {
         } else {
             Self::as_typed(Path::new(path))
         }
+    }
+}
+
+/// TREE_FIDELITY D3 (`tf-5j`, ledger F106): the words a source operand is
+/// refused in, on every route, when it is not what it was typed as
+/// ([`RootLink::not_there`]): the operand as it was given, and the system's
+/// own answer for it — `source 'link/': Not a directory`, `source
+/// 'dangling/': No such file or directory`, as `cp` says them. They were
+/// three: "source path does not exist" here (of a link to a file too), "Not
+/// a directory" from a daemon, and `INTERNAL … enumeration root does not
+/// exist` from a daemon for a link to nothing, or for nothing at all.
+pub fn not_as_typed(operand: &str, why: &io::Error) -> String {
+    format!("source '{operand}': {}", crate::disk_usage::os_reason(why))
+}
+
+/// The system's error for what stands where a directory was typed and is
+/// none — the one a source typed as a directory is refused by.
+pub fn no_directory() -> io::Error {
+    #[cfg(unix)]
+    {
+        io::Error::from_raw_os_error(libc::ENOTDIR)
+    }
+    #[cfg(not(unix))]
+    {
+        io::Error::new(io::ErrorKind::NotADirectory, "Not a directory")
     }
 }
 

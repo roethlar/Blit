@@ -144,6 +144,11 @@ that did not land, exit status 2 — name what it points to instead. (From a
 Windows source, which sends no links yet, SOURCE is what the link points to
 either way.)
 
+A SOURCE that is not there as it was typed — nothing at its name; typed with
+a `/` after it, nothing or no directory where it leads — is refused before
+anything is asked of a peer, on every route alike: `source 'link/': Not a
+directory`, `source 'dangling/': No such file or directory`, exit status 1.
+
 A source and destination that are the same path are refused, and so is a
 destination that holds the source. `copy` and `mirror` into a directory
 below the source are allowed and leave that directory out of the source;

@@ -882,8 +882,13 @@ pub async fn run_local_session(
 
     // TREE_FIDELITY D3 (`tf-5e`): a link typed as itself is there, wherever
     // it leads — to nothing too.
-    if !crate::rooted::RootLink::as_typed(src_root).there(src_root) {
-        return Err(eyre!("source path does not exist: {}", src_root.display()));
+    // TREE_FIDELITY D3 (`tf-5j`, ledger F106): and one that is not what it
+    // was typed as is refused in the words every route refuses it in.
+    if let Some(why) = crate::rooted::RootLink::as_typed(src_root).not_there(src_root) {
+        return Err(eyre!(
+            "{}",
+            crate::rooted::not_as_typed(&src_root.display().to_string(), &why)
+        ));
     }
     let nested_dest_rel =
         crate::transfers::resolution::validate_local_transfer_roots(src_root, dst_root, false)?;

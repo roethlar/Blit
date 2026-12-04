@@ -334,8 +334,12 @@ fn status_to_fault(status: Status) -> SessionFault {
 /// (cr-uv1-1), so everything would be copied and nothing removed. `mv`
 /// refuses the same operand; so does this, before anything is copied.
 ///
-/// A source that is not there is not this function's: the scan says so,
-/// as it does for any path.
+/// TREE_FIDELITY D3 (`tf-5j`, ledger F106): nor is a source that is not
+/// there as it was typed — nothing at the name of one typed as itself;
+/// nothing, or nothing a link there leads to, for one typed as a directory.
+/// It was left to the scan, which said `INTERNAL: enumeration root does not
+/// exist` with this daemon's own path; every route now refuses such an
+/// operand in one set of words ([`blit_core::rooted::not_as_typed`]).
 ///
 /// cr-r46-6: a source to be removed that is itself a link, typed without
 /// the `/` — `alias` — was refused before anything was copied too, while no
@@ -386,6 +390,18 @@ async fn refuse_source_not_as_typed(
                 ),
             ));
         }
+        // TREE_FIDELITY D3 (`tf-5j`, ledger F106): an operand typed as
+        // itself with nothing at its name is refused here, in the words
+        // every route refuses it in. It went on to the scan, which said
+        // `INTERNAL: enumeration root does not exist: <this daemon's path>`.
+        if blit_core::rooted::RootLink::of_wire(wire_path) == blit_core::rooted::RootLink::Itself {
+            if let Err(why) = tokio::fs::symlink_metadata(root).await {
+                return Err(SessionFault::refusal(
+                    Code::ProtocolViolation,
+                    blit_core::rooted::not_as_typed(wire_path, &why),
+                ));
+            }
+        }
         return Ok(());
     }
     // TREE_FIDELITY D3 (`tf-5e`): a move's link typed as a directory first,
@@ -397,16 +413,20 @@ async fn refuse_source_not_as_typed(
             blit_core::moved::a_link_typed_as_a_directory(wire_path),
         ));
     }
-    let Ok(found) = tokio::fs::metadata(root).await else {
-        return Ok(());
-    };
-    if !found.is_dir() {
-        return Err(SessionFault::refusal(
+    // `tf-5j` (ledger F106): and what it points to is a directory, or the
+    // operand is refused in the words every route refuses it in — a link to
+    // nothing, or nothing, among them: it went on to the scan, `INTERNAL`.
+    let refused = |why: std::io::Error| {
+        Err(SessionFault::refusal(
             Code::ProtocolViolation,
-            format!("source '{wire_path}': Not a directory"),
-        ));
+            blit_core::rooted::not_as_typed(wire_path, &why),
+        ))
+    };
+    match tokio::fs::metadata(root).await {
+        Err(why) => refused(why),
+        Ok(found) if !found.is_dir() => refused(blit_core::rooted::no_directory()),
+        Ok(_) => Ok(()),
     }
-    Ok(())
 }
 
 /// TREE_FIDELITY D12 (slice 2): the root a served SOURCE reads, reached
@@ -808,11 +828,61 @@ mod tests {
                 );
             }
         }
-        // What is not there is the scan's to report.
+        // TREE_FIDELITY D3 (`tf-5j`, ledger F106): what is not there as it
+        // was typed is refused here too (it was the scan's, `INTERNAL`).
         let missing = tmp.path().join("missing");
-        assert!(refuse_source_not_as_typed("missing/", &missing, false)
+        let refused = refuse_source_not_as_typed("missing/", &missing, false)
             .await
-            .is_ok());
+            .expect_err("nothing there");
+        assert_eq!(refused.code, Code::ProtocolViolation);
+    }
+
+    /// TREE_FIDELITY D3 (`tf-5j`, ledger F106): a source that is not there
+    /// as it was typed is refused at the open, in the words every route
+    /// says it in — nothing at all, a link typed through that points to
+    /// nothing or to a file; a link to nothing typed as itself is there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_source_not_there_as_it_was_typed_is_refused_in_one_set_of_words() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("single"), b"x").unwrap();
+        let missing = tmp.path().join("missing");
+        std::os::unix::fs::symlink("nothing", tmp.path().join("dangling")).unwrap();
+        std::os::unix::fs::symlink("single", tmp.path().join("to-file")).unwrap();
+        for (wire, root, words) in [
+            (
+                "missing/",
+                &missing,
+                "source 'missing/': No such file or directory",
+            ),
+            (
+                "missing",
+                &missing,
+                "source 'missing': No such file or directory",
+            ),
+            (
+                "dangling/",
+                &tmp.path().join("dangling"),
+                "source 'dangling/': No such file or directory",
+            ),
+            (
+                "to-file/",
+                &tmp.path().join("to-file"),
+                "source 'to-file/': Not a directory",
+            ),
+        ] {
+            let refused = refuse_source_not_as_typed(wire, root, false)
+                .await
+                .expect_err("not there as it was typed");
+            assert_eq!(refused.code, Code::ProtocolViolation, "{wire}");
+            assert_eq!(refused.message, words, "{wire}");
+        }
+        assert!(
+            refuse_source_not_as_typed("dangling", &tmp.path().join("dangling"), false)
+                .await
+                .is_ok(),
+            "a link to nothing typed as itself is there"
+        );
     }
 
     /// TREE_FIDELITY D12 (slice 2): the root a pull reads is the one the
