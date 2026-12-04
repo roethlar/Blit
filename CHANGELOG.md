@@ -873,6 +873,8 @@ link points to; it now makes the link.
 
 ### Fixes
 
+- A dry run says a file and a link that differ only in case, as it says two
+  files.
 - A source that is not there as it was typed is refused alike on every route
   — `source 'link/': Not a directory`, `source 'dangling/': No such file or
   directory`, exit status 1. It was `source path does not exist` on this

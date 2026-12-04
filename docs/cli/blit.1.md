@@ -476,7 +476,8 @@ describes are named here and described there.
   another name's file at the destination is reported as a run reports
   it, exit 2, and what a `mirror` would keep is said. Where nothing
   stands yet it cannot see that two names will be one file: when it would
-  make two names that differ only in case, it says once that only a run
+  make two names — files or links — that differ only in case, it says once
+  that only a run
   finds such a clash.
 - `-v`, `--verbose` — say more, on standard error: the run ID first (see
   JOBS), then each file as it lands (as it is sent, on a push; a source

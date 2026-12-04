@@ -9748,7 +9748,20 @@ fn link_needs(
         }
     };
     let verdict = match stands {
-        Stands::Nothing => NeedVerdict::MakeLink(None),
+        Stands::Nothing => {
+            // TRANSFER_RULINGS T2 (a dry run), ledger F104 (`tf-5k`): a link
+            // it would make where nothing stands is a name it would make, as
+            // a file's is — a file `a` and a link `A` could be one entry
+            // there, which only a run can find. Links were not noted: a run
+            // said the two, a dry run did not.
+            if let Some(folds) = &repair.folds {
+                folds
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .note(name.clone());
+            }
+            NeedVerdict::MakeLink(None)
+        }
         // Accepted: the link the source has, claimed as it is.
         Stands::Link(identity, true) => match repair.claims.claim(identity, &name) {
             Ok(()) => NeedVerdict::Skip,

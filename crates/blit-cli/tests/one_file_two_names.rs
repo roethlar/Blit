@@ -1228,6 +1228,47 @@ fn a_dry_run_says_a_clash_where_nothing_stands_is_found_only_by_a_run() {
     record_guard(&name, Ok(()));
 }
 
+/// Ledger F104 (`tf-5k`): a file `report.txt` and a link `Report.txt`, to an
+/// empty destination — where it folds case, one entry: a dry run says the
+/// two, once, as it says two files (above), where it said nothing of a
+/// link. Links are made on Linux destinations only.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_dry_run_says_a_file_and_a_link_that_differ_only_in_case() {
+    // Local, where a dry run is had.
+    for route in [Route::Local] {
+        let rig = Rig::with_the_source_beside_the_target(route);
+        source(&rig, "report.txt", b"the file's bytes");
+        let name = format!("a_dry_run_says_a_file_and_a_link_that_differ_only_in_case ({route:?})");
+        if std::os::unix::fs::symlink("elsewhere", rig.src_dir.join("Report.txt")).is_err()
+            || fs::read_dir(&rig.src_dir).unwrap().count() != 2
+        {
+            record_guard(&name, Err("the source does not hold both names".into()));
+            continue;
+        }
+        let output = rig.copy(&["--dry-run"]);
+        assert!(output.status.success(), "{}", rig.said(&output));
+        let said = String::from_utf8_lossy(&output.stderr);
+        let notes: Vec<&str> = said
+            .lines()
+            .filter(|line| line.contains("differ only in case"))
+            .collect();
+        assert_eq!(notes.len(), 1, "said once:\n{}", rig.said(&output));
+        assert!(
+            notes[0].contains("Report.txt and report.txt")
+                && notes[0].contains("only a run finds it"),
+            "{}",
+            rig.said(&output)
+        );
+        assert_eq!(
+            fs::read_dir(&rig.dst_dir).unwrap().count(),
+            0,
+            "a dry run writes nothing"
+        );
+        record_guard(&name, Ok(()));
+    }
+}
+
 // ---------------------------------------------------------------------
 // TRANSFER_RULINGS T2: a clash is not said to be settled by running again.
 // ---------------------------------------------------------------------
