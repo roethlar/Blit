@@ -187,7 +187,12 @@ fn put(root: &Path, name: &[u8], bytes: &[u8]) {
     let path = at(root, name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(&path, bytes).unwrap();
-    filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
+    std::fs::set_times(
+        &path,
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_700_000_000)),
+    )
+    .unwrap();
 }
 
 /// Bytes of `len`, a pattern of their own for each `seed`.
@@ -613,8 +618,12 @@ fn two_names_of_one_text_are_one_file_only_where_they_are_one_file() {
         put(&rig.src_dir, b"x\x81", b"the source's x81");
         let first = at(&rig.dst_dir, b"x\x80");
         fs::write(&first, b"old").unwrap();
-        filetime::set_file_mtime(&first, filetime::FileTime::from_unix_time(1_600_000_000, 0))
-            .unwrap();
+        std::fs::set_times(
+            &first,
+            std::fs::FileTimes::new()
+                .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_000)),
+        )
+        .unwrap();
         fs::hard_link(&first, at(&rig.dst_dir, b"x\x81")).unwrap();
         let output = rig.run("copy", &["--json"]);
         assert_eq!(
@@ -678,7 +687,7 @@ fn check_compares_each_name_with_its_own() {
     let mut bytes = fs::read(&changed).unwrap();
     bytes[0] ^= 0xff;
     fs::write(&changed, &bytes).unwrap();
-    filetime::set_file_mtime(&changed, filetime::FileTime::from_system_time(when)).unwrap();
+    std::fs::set_times(&changed, std::fs::FileTimes::new().set_modified(when)).unwrap();
     let (code, doc) = check(&["--checksum"]);
     assert_eq!(code, Some(1), "{doc}");
     assert_eq!(doc["matching"], tree.len() - 1, "{doc}");

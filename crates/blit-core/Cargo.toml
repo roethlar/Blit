@@ -19,7 +19,6 @@ regex-automata = "0.4.18"
 # case folding, read from the regex engine's own table (already in the graph
 # through globset and regex-automata); `unicode-case` is that table.
 regex-syntax = { version = "0.8.11", default-features = false, features = ["std", "unicode-case"] }
-filetime = "0.2"
 once_cell = "1.21"
 rayon = "1.12"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
@@ -91,7 +90,6 @@ tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 # otp-3: deterministic fixture mtimes in the role-parameterized
 # session suite (regular dep already; repeated here for tests/).
-filetime = "0.2"
 # otp-7a: the role suite's fault-injection TransferSource implements
 # the async trait directly (regular dep already; repeated for tests/).
 async-trait = "0.1"

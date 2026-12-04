@@ -4041,11 +4041,10 @@ mod rm_tests {
             let _hook = between_each(move |stage, name| {
                 if stage == "unlinking a name" && !written.get() {
                     let other = tree.join(if name == Path::new("a") { "b" } else { "a" });
-                    let was = filetime::FileTime::from_last_modification_time(
-                        &fs::metadata(&other).unwrap(),
-                    );
+                    let was = fs::metadata(&other).unwrap().modified().unwrap();
                     fs::write(&other, b"two file").unwrap();
-                    filetime::set_file_mtime(&other, was).unwrap();
+                    std::fs::set_times(&other, std::fs::FileTimes::new().set_modified(was))
+                        .unwrap();
                     written.set(true);
                 }
             });
@@ -4083,9 +4082,7 @@ mod rm_tests {
                 }
             }
         }
-        let mtime_of = |path: &Path| {
-            filetime::FileTime::from_last_modification_time(&fs::metadata(path).unwrap())
-        };
+        let mtime_of = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
         for swapped in [true, false] {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path().canonicalize().unwrap();
@@ -4114,7 +4111,11 @@ mod rm_tests {
                                     let file =
                                         fs::OpenOptions::new().write(true).open(&at).unwrap();
                                     file.write_at(b"two", 0).unwrap();
-                                    filetime::set_file_mtime(&at, was).unwrap();
+                                    std::fs::set_times(
+                                        &at,
+                                        std::fs::FileTimes::new().set_modified(was),
+                                    )
+                                    .unwrap();
                                 }
                             }
                         }),
@@ -4133,7 +4134,11 @@ mod rm_tests {
                     *later.lock().unwrap() = Some(at.clone());
                     if swapped && !changed.swap(true, Ordering::SeqCst) {
                         fs::write(&scratch, b"one file").unwrap();
-                        filetime::set_file_mtime(&scratch, mtime_of(&at)).unwrap();
+                        std::fs::set_times(
+                            &scratch,
+                            std::fs::FileTimes::new().set_modified(mtime_of(&at)),
+                        )
+                        .unwrap();
                         fs::rename(&scratch, &at).unwrap();
                     }
                 });

@@ -41,23 +41,31 @@ fn set_attributes(path: &Path, enabled: bool) {
 fn create_metadata_file(path: &Path) {
     fs::write(path, b"x").expect("write primary stream");
     fs::write(named_stream_path(path, "meta"), ADS_CONTENT).expect("write ADS");
-    filetime::set_file_mtime(
+    std::fs::set_times(
         path,
-        filetime::FileTime::from_unix_time(1_700_000_000, SUBSECOND_NANOS),
+        std::fs::FileTimes::new().set_modified(
+            blit_core::wire_metadata::system_time_of(1_700_000_000)
+                + std::time::Duration::from_nanos(u64::from(SUBSECOND_NANOS)),
+        ),
     )
     .expect("set sub-second source mtime");
     set_attributes(path, true);
 }
 
 fn assert_mtime_matches(source: &Path, destination: &Path) {
-    let source_time = filetime::FileTime::from_last_modification_time(
-        &fs::metadata(source).expect("source metadata"),
-    );
-    let destination_time = filetime::FileTime::from_last_modification_time(
-        &fs::metadata(destination).expect("destination metadata"),
-    );
+    let source_time = fs::metadata(source)
+        .expect("source metadata")
+        .modified()
+        .unwrap();
+    let destination_time = fs::metadata(destination)
+        .expect("destination metadata")
+        .modified()
+        .unwrap();
     assert_ne!(
-        source_time.nanoseconds(),
+        source_time
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos(),
         0,
         "source fixture must retain sub-second precision"
     );
@@ -94,10 +102,15 @@ fn assert_attributes(path: &Path) {
 fn erase_metadata_but_match_mtime(source: &Path, destination: &Path) {
     set_attributes(destination, false);
     fs::remove_file(named_stream_path(destination, "meta")).expect("remove destination ADS");
-    let source_time = filetime::FileTime::from_last_modification_time(
-        &fs::metadata(source).expect("source metadata"),
-    );
-    filetime::set_file_mtime(destination, source_time).expect("match destination mtime");
+    let source_time = fs::metadata(source)
+        .expect("source metadata")
+        .modified()
+        .unwrap();
+    std::fs::set_times(
+        destination,
+        std::fs::FileTimes::new().set_modified(source_time),
+    )
+    .expect("match destination mtime");
 }
 
 fn add_oversized_stale_stream_but_match_mtime(source: &Path, destination: &Path) {
@@ -107,10 +120,15 @@ fn add_oversized_stale_stream_but_match_mtime(source: &Path, destination: &Path)
     stale
         .set_len(2 * 1024 * 1024 + 1)
         .expect("make stale destination ADS exceed the contract cap");
-    let source_time = filetime::FileTime::from_last_modification_time(
-        &fs::metadata(source).expect("source metadata"),
-    );
-    filetime::set_file_mtime(destination, source_time).expect("match destination mtime");
+    let source_time = fs::metadata(source)
+        .expect("source metadata")
+        .modified()
+        .unwrap();
+    std::fs::set_times(
+        destination,
+        std::fs::FileTimes::new().set_modified(source_time),
+    )
+    .expect("match destination mtime");
 }
 
 fn create_batch(root: &Path) -> PathBuf {

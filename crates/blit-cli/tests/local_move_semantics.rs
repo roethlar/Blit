@@ -726,10 +726,15 @@ fn local_move_lands_source_bytes_over_same_size_same_mtime_destination() {
     fs::write(src.join("clash.txt"), b"source-bytes").unwrap();
     // Same size, different content, IDENTICAL mtime.
     fs::write(dst.join("clash.txt"), b"dest---bytes").unwrap();
-    let src_mtime = filetime::FileTime::from_last_modification_time(
-        &fs::metadata(src.join("clash.txt")).unwrap(),
-    );
-    filetime::set_file_mtime(dst.join("clash.txt"), src_mtime).unwrap();
+    let src_mtime = fs::metadata(src.join("clash.txt"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    std::fs::set_times(
+        dst.join("clash.txt"),
+        std::fs::FileTimes::new().set_modified(src_mtime),
+    )
+    .unwrap();
 
     let mut cmd = cli_command();
     cmd.arg("move")

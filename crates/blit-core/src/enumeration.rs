@@ -2614,11 +2614,14 @@ pub(crate) mod walk_by_descriptor_tests {
         std::fs::write(path, vec![b'x'; size]).unwrap();
     }
 
+    /// Both times of the entry at `path` ITSELF — a link's own, never
+    /// its target's: `seconds` since 1970 and `nanos` forward from them.
     fn written(path: &Path, seconds: i64, nanos: u32) {
-        filetime::set_symlink_file_times(
+        let at = crate::wire_metadata::system_time_of(seconds)
+            + std::time::Duration::from_nanos(u64::from(nanos));
+        std::fs::set_times_nofollow(
             path,
-            filetime::FileTime::from_unix_time(seconds, nanos),
-            filetime::FileTime::from_unix_time(seconds, nanos),
+            std::fs::FileTimes::new().set_accessed(at).set_modified(at),
         )
         .unwrap();
     }
@@ -2686,7 +2689,7 @@ pub(crate) mod walk_by_descriptor_tests {
             let at = root.join("times").join(name);
             write(&at, 40);
             let then = SystemTime::now() - std::time::Duration::from_secs(days * 86_400);
-            filetime::set_file_mtime(&at, filetime::FileTime::from_system_time(then)).unwrap();
+            std::fs::set_times(&at, std::fs::FileTimes::new().set_modified(then)).unwrap();
         }
         // A file of several names.
         std::fs::hard_link(root.join("target.txt"), root.join("times/second-name.txt")).unwrap();

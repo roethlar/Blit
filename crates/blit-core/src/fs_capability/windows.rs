@@ -68,8 +68,6 @@ impl WindowsCapability {
 
 impl FilesystemCapability for WindowsCapability {
     fn preserve_metadata(&self, src: &Path, dst: &Path) -> Result<MetadataPreserved> {
-        use filetime::{set_file_mtime, FileTime};
-
         let mut preserved = MetadataPreserved {
             mtime: false,
             permissions: false,
@@ -81,8 +79,8 @@ impl FilesystemCapability for WindowsCapability {
         // Preserve mtime
         if let Ok(md) = std::fs::metadata(src) {
             if let Ok(modified) = md.modified() {
-                let ft = FileTime::from_system_time(modified);
-                if set_file_mtime(dst, ft).is_ok() {
+                let times = std::fs::FileTimes::new().set_modified(modified);
+                if std::fs::set_times(dst, times).is_ok() {
                     preserved.mtime = true;
                 }
             }

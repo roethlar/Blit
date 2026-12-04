@@ -1299,7 +1299,7 @@ fn close_interrupted(partial: &Path) -> io::Result<bool> {
     file.write_all(&line)?;
     sync_data(&file)?;
     drop(file);
-    filetime::set_file_mtime(partial, filetime::FileTime::from_system_time(modified))?;
+    fs::set_times(partial, fs::FileTimes::new().set_modified(modified))?;
     Ok(lost_start)
 }
 
@@ -2381,7 +2381,6 @@ mod tests {
             )
         );
     }
-    use filetime::FileTime;
     use tempfile::TempDir;
 
     /// cr-jlr1-1: a `run-start` recovery rebuilt from a log's file name says
@@ -2588,7 +2587,11 @@ mod tests {
     }
 
     fn set_mtime(path: &Path, secs: i64) {
-        filetime::set_file_mtime(path, FileTime::from_unix_time(secs, 0)).unwrap();
+        std::fs::set_times(
+            path,
+            std::fs::FileTimes::new().set_modified(crate::wire_metadata::system_time_of(secs)),
+        )
+        .unwrap();
     }
 
     fn start_tuned(dir: &Path, key: LogKey, tuning: Tuning) -> LogWriter {
@@ -3014,8 +3017,8 @@ mod tests {
         assert_eq!(read.len(), 5);
         // Ordered for pruning by when the run wrote, not by the recovery.
         assert_eq!(
-            FileTime::from_last_modification_time(&fs::metadata(&finished).unwrap()),
-            FileTime::from_unix_time(1_000_000, 0)
+            fs::metadata(&finished).unwrap().modified().unwrap(),
+            crate::wire_metadata::system_time_of(1_000_000)
         );
     }
 

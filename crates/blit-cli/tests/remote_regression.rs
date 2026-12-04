@@ -105,9 +105,14 @@ fn pull_preserves_mtime_end_to_end() {
 
     // 2020-01-15T12:00:00 UTC
     let target_mtime: i64 = 1_579_089_600;
-    let ft = filetime::FileTime::from_unix_time(target_mtime, 0);
-    filetime::set_file_mtime(&server_path, ft).expect("set server mtime");
-    filetime::set_symlink_file_times(&server_path, ft, ft).expect("set server symlink times");
+    let ft = blit_core::wire_metadata::system_time_of(target_mtime);
+    std::fs::set_times(&server_path, std::fs::FileTimes::new().set_modified(ft))
+        .expect("set server mtime");
+    std::fs::set_times_nofollow(
+        &server_path,
+        std::fs::FileTimes::new().set_accessed(ft).set_modified(ft),
+    )
+    .expect("set server symlink times");
 
     // Verify we set it correctly.
     let meta = fs::metadata(&server_path).expect("stat server file");
@@ -195,8 +200,12 @@ fn mtime_only_change_does_not_re_transfer_full_file() {
 
     // Touch the server file's mtime without changing content.
     let new_mtime: i64 = 2_000_000_000;
-    let ft = filetime::FileTime::from_unix_time(new_mtime, 0);
-    filetime::set_file_mtime(ctx.module_dir.join("big.bin"), ft).expect("set mtime");
+    let ft = blit_core::wire_metadata::system_time_of(new_mtime);
+    std::fs::set_times(
+        ctx.module_dir.join("big.bin"),
+        std::fs::FileTimes::new().set_modified(ft),
+    )
+    .expect("set mtime");
 
     // Second mirror: should complete quickly (no full re-transfer).
     let mut cli_cmd = Command::new(&ctx.cli_bin);

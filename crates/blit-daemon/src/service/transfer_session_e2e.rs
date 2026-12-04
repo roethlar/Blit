@@ -290,7 +290,12 @@ pub(crate) fn write_tree(root: &Path, files: &[FileSpec]) {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(&path, content).unwrap();
-        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(*mtime, 0)).unwrap();
+        std::fs::set_times(
+            &path,
+            std::fs::FileTimes::new()
+                .set_modified(blit_core::wire_metadata::system_time_of(*mtime)),
+        )
+        .unwrap();
     }
 }
 
@@ -1246,8 +1251,9 @@ async fn a_same_size_destination_of_another_time_is_copied_newer_or_older() {
         let path = daemon.dest_root.join(name);
         assert_eq!(std::fs::read(&path).unwrap(), bytes, "{name}: bytes");
         assert_eq!(
-            filetime::FileTime::from_last_modification_time(&std::fs::metadata(&path).unwrap())
-                .unix_seconds(),
+            blit_core::wire_metadata::unix_seconds(
+                std::fs::metadata(&path).unwrap().modified().unwrap()
+            ),
             second,
             "{name}: time"
         );
@@ -1354,9 +1360,10 @@ async fn mid_resume_cancel_surfaces_cancelled_over_the_data_plane() {
     let src = tempfile::tempdir().unwrap();
     let content = vec![0xABu8; 4 * 1024 * 1024];
     std::fs::write(src.path().join("big.bin"), &content).unwrap();
-    filetime::set_file_mtime(
+    std::fs::set_times(
         src.path().join("big.bin"),
-        filetime::FileTime::from_unix_time(1_600_000_100, 0),
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_100)),
     )
     .unwrap();
     // An all-stale dest partial, so the file is resume-flagged and the
@@ -1366,9 +1373,10 @@ async fn mid_resume_cancel_surfaces_cancelled_over_the_data_plane() {
         vec![0x11u8; content.len()],
     )
     .unwrap();
-    filetime::set_file_mtime(
+    std::fs::set_times(
         daemon.dest_root.join("big.bin"),
-        filetime::FileTime::from_unix_time(1_600_000_000, 0),
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_000)),
     )
     .unwrap();
 
@@ -1504,9 +1512,10 @@ async fn mid_resume_fault_is_contained_and_named_in_the_summary() {
     let src = tempfile::tempdir().unwrap();
     let content: Vec<u8> = (0..3 * BS).map(|i| (i % 251) as u8).collect();
     std::fs::write(src.path().join("big.bin"), &content).unwrap();
-    filetime::set_file_mtime(
+    std::fs::set_times(
         src.path().join("big.bin"),
-        filetime::FileTime::from_unix_time(1_600_000_100, 0),
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_100)),
     )
     .unwrap();
     // All-stale partial: the source starts sending blocks immediately,
@@ -1516,9 +1525,10 @@ async fn mid_resume_fault_is_contained_and_named_in_the_summary() {
         vec![0x11u8; content.len()],
     )
     .unwrap();
-    filetime::set_file_mtime(
+    std::fs::set_times(
         daemon.dest_root.join("big.bin"),
-        filetime::FileTime::from_unix_time(1_600_000_000, 0),
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_000)),
     )
     .unwrap();
 
@@ -1583,16 +1593,18 @@ async fn push_session_resumes_partial_over_the_data_plane() {
     let src = tempfile::tempdir().unwrap();
     let content: Vec<u8> = (0..6 * BS).map(|i| (i % 251) as u8).collect();
     std::fs::write(src.path().join("big.bin"), &content).unwrap();
-    filetime::set_file_mtime(
+    std::fs::set_times(
         src.path().join("big.bin"),
-        filetime::FileTime::from_unix_time(1_600_000_100, 0),
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_100)),
     )
     .unwrap();
     // Dest partial: the first 4 blocks already landed, older mtime.
     std::fs::write(daemon.dest_root.join("big.bin"), &content[..4 * BS]).unwrap();
-    filetime::set_file_mtime(
+    std::fs::set_times(
         daemon.dest_root.join("big.bin"),
-        filetime::FileTime::from_unix_time(1_600_000_000, 0),
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_000)),
     )
     .unwrap();
 
@@ -1634,16 +1646,18 @@ async fn pull_session_resumes_partial_over_the_data_plane() {
     let content: Vec<u8> = (0..6 * BS).map(|i| (i % 251) as u8).collect();
     // The daemon module tree is the source.
     std::fs::write(daemon.dest_root.join("big.bin"), &content).unwrap();
-    filetime::set_file_mtime(
+    std::fs::set_times(
         daemon.dest_root.join("big.bin"),
-        filetime::FileTime::from_unix_time(1_600_000_100, 0),
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_100)),
     )
     .unwrap();
     let dest = tempfile::tempdir().unwrap();
     std::fs::write(dest.path().join("big.bin"), &content[..4 * BS]).unwrap();
-    filetime::set_file_mtime(
+    std::fs::set_times(
         dest.path().join("big.bin"),
-        filetime::FileTime::from_unix_time(1_600_000_000, 0),
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_000)),
     )
     .unwrap();
 
@@ -1693,16 +1707,18 @@ async fn push_session_resumes_partial_over_in_stream_carrier() {
     let src = tempfile::tempdir().unwrap();
     let content: Vec<u8> = (0..6 * BS).map(|i| (i % 251) as u8).collect();
     std::fs::write(src.path().join("big.bin"), &content).unwrap();
-    filetime::set_file_mtime(
+    std::fs::set_times(
         src.path().join("big.bin"),
-        filetime::FileTime::from_unix_time(1_600_000_100, 0),
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_100)),
     )
     .unwrap();
     // Dest partial: the first 4 blocks already landed, older mtime.
     std::fs::write(daemon.dest_root.join("big.bin"), &content[..4 * BS]).unwrap();
-    filetime::set_file_mtime(
+    std::fs::set_times(
         daemon.dest_root.join("big.bin"),
-        filetime::FileTime::from_unix_time(1_600_000_000, 0),
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_000)),
     )
     .unwrap();
 
@@ -1753,18 +1769,20 @@ async fn pull_session_resume_clamps_oversized_blocks_to_in_stream_ceiling() {
     let content: Vec<u8> = (0..6 * MIB).map(|i| (i % 251) as u8).collect();
     // The daemon module tree is the source.
     std::fs::write(daemon.dest_root.join("big.bin"), &content).unwrap();
-    filetime::set_file_mtime(
+    std::fs::set_times(
         daemon.dest_root.join("big.bin"),
-        filetime::FileTime::from_unix_time(1_600_000_100, 0),
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_100)),
     )
     .unwrap();
     let dest = tempfile::tempdir().unwrap();
     let mut stale = content.clone();
     stale[3 * MIB] ^= 0xFF;
     std::fs::write(dest.path().join("big.bin"), &stale).unwrap();
-    filetime::set_file_mtime(
+    std::fs::set_times(
         dest.path().join("big.bin"),
-        filetime::FileTime::from_unix_time(1_600_000_000, 0),
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_000)),
     )
     .unwrap();
 

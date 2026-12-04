@@ -38,11 +38,12 @@
 //! per-member containment fold the parallel sink writers use.
 
 use std::collections::HashMap;
+use std::fs::FileTimes;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use eyre::{bail, eyre, Context, Result};
-use filetime::{set_file_mtime, FileTime};
 use tar::{Archive, EntryType};
 
 use super::sink::SinkOutcome;
@@ -99,7 +100,7 @@ pub struct ExtractedFile {
     /// mtime to apply, derived from `FileHeader.mtime_seconds` — every
     /// second, 1970's and those before it too (TRANSFER_RULINGS T1).
     /// `None` only where the sink is told not to keep times.
-    pub mtime: Option<FileTime>,
+    pub mtime: Option<SystemTime>,
     /// Unix permissions from `FileHeader.permissions`. `None` when
     /// the header carried no perms (`permissions == 0`).
     pub permissions: Option<u32>,
@@ -250,7 +251,7 @@ pub fn safe_extract_tar_shard(
         // TRANSFER_RULINGS T1: the header's second, whatever it is — at and
         // before 1970 too. Only positive seconds were stamped, and a file
         // of such a time was copied again by every run.
-        let mtime = Some(FileTime::from_unix_time(header.mtime_seconds, 0));
+        let mtime = Some(crate::wire_metadata::system_time_of(header.mtime_seconds));
         let permissions = if header.permissions != 0 {
             Some(header.permissions)
         } else {
@@ -298,7 +299,7 @@ pub fn write_extracted_file(file: &ExtractedFile) -> Result<()> {
     // both died with their drivers at otp-10c, leaving this a
     // convenience wrapper with no production caller).
     if let Some(ft) = file.mtime {
-        if let Err(e) = set_file_mtime(&file.dest_path, ft) {
+        if let Err(e) = std::fs::set_times(&file.dest_path, FileTimes::new().set_modified(ft)) {
             log::warn!("set mtime on {}: {}", file.dest_path.display(), e);
         }
     }
@@ -491,7 +492,7 @@ mod tests {
         assert_eq!(b.contents, b"beta");
         // TRANSFER_RULINGS T1: a header's 0 is 1970 itself, a time like
         // any other, and is stamped — it was taken for "no time".
-        assert_eq!(b.mtime, Some(FileTime::from_unix_time(0, 0)));
+        assert_eq!(b.mtime, Some(crate::wire_metadata::system_time_of(0)));
     }
 
     #[test]
@@ -503,7 +504,7 @@ mod tests {
             dest_path: dest.clone(),
             raw: None,
             contents: b"payload".to_vec(),
-            mtime: Some(FileTime::from_unix_time(1_577_836_800, 0)),
+            mtime: Some(crate::wire_metadata::system_time_of(1_577_836_800)),
             permissions: Some(0o600),
             size: 7,
             windows_metadata: None,
@@ -512,7 +513,7 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"payload");
         let meta = std::fs::metadata(&dest).unwrap();
         assert_eq!(
-            FileTime::from_last_modification_time(&meta).unix_seconds(),
+            crate::wire_metadata::unix_seconds(meta.modified().unwrap()),
             1_577_836_800
         );
         #[cfg(unix)]

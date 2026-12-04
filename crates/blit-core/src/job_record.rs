@@ -1629,7 +1629,11 @@ mod tests {
     }
 
     fn set_mtime(path: &Path, secs: i64) {
-        filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(secs, 0)).unwrap();
+        std::fs::set_times(
+            path,
+            std::fs::FileTimes::new().set_modified(crate::wire_metadata::system_time_of(secs)),
+        )
+        .unwrap();
     }
 
     /// retry-of-unfinished-run-noop: whether a run reached its end, by its

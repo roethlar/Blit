@@ -38,7 +38,12 @@ fn other_bytes() -> Vec<u8> {
 /// the file is sent.
 fn stand(at: &Path, bytes: &[u8]) {
     fs::write(at, bytes).unwrap();
-    filetime::set_file_mtime(at, filetime::FileTime::from_unix_time(1_600_000_000, 0)).unwrap();
+    std::fs::set_times(
+        at,
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_000)),
+    )
+    .unwrap();
 }
 
 fn counted(counters: &Path, event: &str) -> u64 {

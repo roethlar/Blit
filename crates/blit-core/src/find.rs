@@ -962,8 +962,9 @@ mod tests {
         fs::write(&file, b"x").unwrap();
         let second = 1_000_000_000i128;
         // Written at .88 of a second.
-        let written = filetime::FileTime::from_unix_time(1_800_000_000, 880_000_000);
-        filetime::set_file_mtime(&file, written).unwrap();
+        let written = crate::wire_metadata::system_time_of(1_800_000_000)
+            + std::time::Duration::from_nanos(880_000_000);
+        std::fs::set_times(&file, std::fs::FileTimes::new().set_modified(written)).unwrap();
         let kept = fs::metadata(&file)
             .unwrap()
             .modified()

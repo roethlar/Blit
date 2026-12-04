@@ -19,10 +19,11 @@ pub(crate) fn preserve_metadata(src: &Path, dst: &Path) -> Result<()> {
 /// [`preserve_metadata_from_handle`] onto a destination that is HELD
 /// (cr-ecm15-1): its time and mode set through `made`, never by a name.
 pub(crate) fn preserve_metadata_into(src: &std::fs::File, made: &std::fs::File) -> Result<()> {
-    use filetime::{set_file_handle_times, FileTime};
     let md = src.metadata()?;
     if let Ok(modified) = md.modified() {
-        if set_file_handle_times(made, None, Some(FileTime::from_system_time(modified))).is_err() {
+        // Through the handle (futimens, fsetattrlist, SetFileTime on it);
+        // the access time is left as it is.
+        if made.set_modified(modified).is_err() {
             log::debug!("Could not preserve mtime through the destination's handle");
         }
     }
@@ -45,10 +46,11 @@ pub(crate) fn preserve_metadata_into(src: &std::fs::File, made: &std::fs::File) 
 /// the inode that was copied — never from a path re-stat that could
 /// describe a replacement.
 pub(crate) fn preserve_metadata_from_handle(src: &std::fs::File, dst: &Path) -> Result<()> {
-    use filetime::{set_file_mtime, FileTime};
     let md = src.metadata()?;
     if let Ok(modified) = md.modified() {
-        if set_file_mtime(dst, FileTime::from_system_time(modified)).is_err() {
+        // By the path (a link there is followed); the access time is left
+        // as it is.
+        if std::fs::set_times(dst, std::fs::FileTimes::new().set_modified(modified)).is_err() {
             log::debug!("Could not preserve mtime for {}", dst.display());
         }
     }

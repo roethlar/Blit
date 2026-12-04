@@ -53,7 +53,12 @@ fn write_tree(root: &Path, files: &[FileSpec]) {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(&path, content).unwrap();
-        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(*mtime, 0)).unwrap();
+        std::fs::set_times(
+            &path,
+            std::fs::FileTimes::new()
+                .set_modified(blit_core::wire_metadata::system_time_of(*mtime)),
+        )
+        .unwrap();
     }
 }
 
@@ -1167,8 +1172,8 @@ async fn a_partial_changed_between_windows_withdraws_its_hashes() {
             .unwrap();
         file.seek(SeekFrom::Start(40 * RESUME_BS as u64)).unwrap();
         file.write_all(b"written meanwhile").unwrap();
-        let later = filetime::FileTime::from_unix_time(1_600_009_000, 0);
-        filetime::set_file_handle_times(&file, None, Some(later)).unwrap();
+        let later = blit_core::wire_metadata::system_time_of(1_600_009_000);
+        file.set_modified(later).unwrap();
     }
     peer.send(wire(Frame::ResumeWindow(ResumeWindowRequest {
         relative_path: "partial.bin".into(),
@@ -2253,8 +2258,7 @@ fn collect_file_metadata(root: &Path) -> BTreeMap<String, FileMetadataSnapshot> 
             let metadata = std::fs::metadata(root.join(&relative_path)).unwrap();
             let snapshot = FileMetadataSnapshot {
                 len: metadata.len(),
-                mtime_seconds: filetime::FileTime::from_last_modification_time(&metadata)
-                    .unix_seconds(),
+                mtime_seconds: blit_core::wire_metadata::unix_seconds(metadata.modified().unwrap()),
                 readonly: metadata.permissions().readonly(),
                 #[cfg(unix)]
                 mode: {
@@ -2281,9 +2285,11 @@ async fn run_small_file_probe_case(
     for i in 0..FILE_COUNT {
         let path = src_root.join(format!("f{i:04}.bin"));
         std::fs::write(&path, vec![i as u8; 4 * 1024]).unwrap();
-        filetime::set_file_mtime(
+        std::fs::set_times(
             &path,
-            filetime::FileTime::from_unix_time(1_650_000_000 + i as i64, 0),
+            std::fs::FileTimes::new().set_modified(blit_core::wire_metadata::system_time_of(
+                1_650_000_000 + i as i64,
+            )),
         )
         .unwrap();
         #[cfg(unix)]
@@ -2848,8 +2854,8 @@ async fn preserves_mtime_on_streamed_files() {
     dest_result.unwrap();
 
     let meta = std::fs::metadata(dst_root.join("stamped.txt")).unwrap();
-    let mtime = filetime::FileTime::from_last_modification_time(&meta);
-    assert_eq!(mtime.unix_seconds(), 1_555_555_555);
+    let mtime = meta.modified().unwrap();
+    assert_eq!(blit_core::wire_metadata::unix_seconds(mtime), 1_555_555_555);
 }
 
 // ---------------------------------------------------------------------------
@@ -3530,10 +3536,12 @@ async fn a_peer_of_the_comparison_before_contract_35_is_refused() {
             "nothing is written on a refused handshake"
         );
         assert_eq!(
-            filetime::FileTime::from_last_modification_time(
-                &std::fs::metadata(dst_root.join("a.txt")).unwrap()
-            )
-            .unix_seconds(),
+            blit_core::wire_metadata::unix_seconds(
+                std::fs::metadata(dst_root.join("a.txt"))
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+            ),
             1_600_000_100,
             "nor stamped"
         );

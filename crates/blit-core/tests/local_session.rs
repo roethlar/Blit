@@ -800,9 +800,15 @@ async fn checksum_transfers_same_size_same_mtime_content_change() -> Result<()> 
     fs::create_dir_all(&dest)?;
     fs::write(src.join("f.bin"), b"AAAA")?;
     fs::write(dest.join("f.bin"), b"BBBB")?;
-    let mtime = filetime::FileTime::from_unix_time(1_600_000_000, 0);
-    filetime::set_file_mtime(src.join("f.bin"), mtime)?;
-    filetime::set_file_mtime(dest.join("f.bin"), mtime)?;
+    let mtime = blit_core::wire_metadata::system_time_of(1_600_000_000);
+    std::fs::set_times(
+        src.join("f.bin"),
+        std::fs::FileTimes::new().set_modified(mtime),
+    )?;
+    std::fs::set_times(
+        dest.join("f.bin"),
+        std::fs::FileTimes::new().set_modified(mtime),
+    )?;
 
     let summary = run_local_session(
         &src,
@@ -828,9 +834,10 @@ async fn checksum_skips_content_equal_despite_mtime() -> Result<()> {
     fs::create_dir_all(&dest)?;
     fs::write(src.join("f.bin"), b"identical")?;
     fs::write(dest.join("f.bin"), b"identical")?;
-    filetime::set_file_mtime(
+    std::fs::set_times(
         dest.join("f.bin"),
-        filetime::FileTime::from_unix_time(1_500_000_000, 0),
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_500_000_000)),
     )?;
 
     let summary = run_local_session(
@@ -1027,9 +1034,15 @@ async fn size_only_transfers_size_mismatch_same_mtime() -> Result<()> {
     fs::create_dir_all(&dest)?;
     fs::write(src.join("f.txt"), b"longer content")?;
     fs::write(dest.join("f.txt"), b"short")?;
-    let mtime = filetime::FileTime::from_unix_time(1_600_000_000, 0);
-    filetime::set_file_mtime(src.join("f.txt"), mtime)?;
-    filetime::set_file_mtime(dest.join("f.txt"), mtime)?;
+    let mtime = blit_core::wire_metadata::system_time_of(1_600_000_000);
+    std::fs::set_times(
+        src.join("f.txt"),
+        std::fs::FileTimes::new().set_modified(mtime),
+    )?;
+    std::fs::set_times(
+        dest.join("f.txt"),
+        std::fs::FileTimes::new().set_modified(mtime),
+    )?;
 
     let summary = run_local_session(
         &src,
@@ -1298,9 +1311,9 @@ mod metadata_repair {
     }
 
     fn pin_mtimes(files: &[&Path]) -> Result<()> {
-        let mtime = filetime::FileTime::from_unix_time(1_600_000_000, 0);
+        let mtime = blit_core::wire_metadata::system_time_of(1_600_000_000);
         for file in files {
-            filetime::set_file_mtime(file, mtime)?;
+            std::fs::set_times(file, std::fs::FileTimes::new().set_modified(mtime))?;
         }
         Ok(())
     }

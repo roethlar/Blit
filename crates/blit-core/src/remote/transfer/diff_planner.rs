@@ -100,9 +100,9 @@ mod tests {
             .unwrap()
             .modified()
             .unwrap();
-        let _ = filetime::set_file_mtime(
+        let _ = std::fs::set_times(
             dst_root.join(rel),
-            filetime::FileTime::from_system_time(src_mtime),
+            std::fs::FileTimes::new().set_modified(src_mtime),
         );
     }
 

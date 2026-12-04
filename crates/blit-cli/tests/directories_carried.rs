@@ -854,9 +854,17 @@ fn check_compares_directories_by_their_presence() {
     fs::create_dir_all(dst.join("full")).unwrap();
     fs::create_dir_all(dst.join("extra")).unwrap();
     fs::copy(src.join("full/f.txt"), dst.join("full/f.txt")).unwrap();
-    let stamp = filetime::FileTime::from_unix_time(1_700_000_000, 0);
-    filetime::set_file_mtime(src.join("full/f.txt"), stamp).unwrap();
-    filetime::set_file_mtime(dst.join("full/f.txt"), stamp).unwrap();
+    let stamp = blit_core::wire_metadata::system_time_of(1_700_000_000);
+    std::fs::set_times(
+        src.join("full/f.txt"),
+        std::fs::FileTimes::new().set_modified(stamp),
+    )
+    .unwrap();
+    std::fs::set_times(
+        dst.join("full/f.txt"),
+        std::fs::FileTimes::new().set_modified(stamp),
+    )
+    .unwrap();
     let check = |extra: &[&str]| {
         let mut cmd = Command::new(common::cli_bin());
         cmd.arg("--config-dir")

@@ -3,7 +3,6 @@ use blit_core::enumeration::{EntryKind, FileEnumerator};
 use blit_core::fs_enum::{self, CopyJob, FileEntry};
 use blit_core::mirror_planner::{MirrorPlanner, RemoteEntryState};
 use eyre::Result;
-use filetime::{set_file_mtime, FileTime};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::time::UNIX_EPOCH;
@@ -23,9 +22,9 @@ fn planner_skips_identical_files() -> Result<()> {
 
     // TRANSFER_RULINGS T1: identical is the same size and the same second
     // — a destination written later, in another second, is copied.
-    set_file_mtime(
+    std::fs::set_times(
         &dest_file,
-        FileTime::from_last_modification_time(&fs::metadata(&src_file)?),
+        std::fs::FileTimes::new().set_modified(fs::metadata(&src_file)?.modified()?),
     )?;
 
     let entry = FileEntry {
@@ -415,9 +414,12 @@ fn planner_mirror_parity_across_modes() -> Result<()> {
     fs::write(&keep_src, b"same-content")?;
     let keep_dest = dest_root.join("keep.txt");
     fs::write(&keep_dest, b"same-content")?;
-    let keep_time = FileTime::from_unix_time(1_700_000_000, 0);
-    set_file_mtime(&keep_src, keep_time)?;
-    set_file_mtime(&keep_dest, keep_time)?;
+    let keep_time = blit_core::wire_metadata::system_time_of(1_700_000_000);
+    std::fs::set_times(&keep_src, std::fs::FileTimes::new().set_modified(keep_time))?;
+    std::fs::set_times(
+        &keep_dest,
+        std::fs::FileTimes::new().set_modified(keep_time),
+    )?;
 
     // Create file that changed (size+mtime)
     let update_src = src_root.join("subdir").join("update.txt");
@@ -426,13 +428,25 @@ fn planner_mirror_parity_across_modes() -> Result<()> {
     let update_dest = dest_root.join("subdir").join("update.txt");
     fs::create_dir_all(update_dest.parent().unwrap())?;
     fs::write(&update_dest, b"old")?;
-    set_file_mtime(&update_src, FileTime::from_unix_time(1_700_000_020, 0))?;
-    set_file_mtime(&update_dest, FileTime::from_unix_time(1_700_000_000, 0))?;
+    std::fs::set_times(
+        &update_src,
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_700_000_020)),
+    )?;
+    std::fs::set_times(
+        &update_dest,
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_700_000_000)),
+    )?;
 
     // Create file only in source
     let new_src = src_root.join("only_in_source.bin");
     fs::write(&new_src, b"brand new")?;
-    set_file_mtime(&new_src, FileTime::from_unix_time(1_700_000_030, 0))?;
+    std::fs::set_times(
+        &new_src,
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_700_000_030)),
+    )?;
 
     // Create extra file only in destination
     let extra_dest = dest_root.join("obsolete.log");
@@ -636,13 +650,19 @@ fn the_planners_comparisons_are_the_one_comparison() -> Result<()> {
         let name = format!("f{n}.txt");
         fs::write(src_root.join(&name), b"same size")?;
         fs::write(dest_root.join(&name), b"SAME SIZE")?;
-        set_file_mtime(
+        std::fs::set_times(
             src_root.join(&name),
-            FileTime::from_unix_time(src_s, src_ns),
+            std::fs::FileTimes::new().set_modified(
+                blit_core::wire_metadata::system_time_of(src_s)
+                    + std::time::Duration::from_nanos(u64::from(src_ns)),
+            ),
         )?;
-        set_file_mtime(
+        std::fs::set_times(
             dest_root.join(&name),
-            FileTime::from_unix_time(dst_s, dst_ns),
+            std::fs::FileTimes::new().set_modified(
+                blit_core::wire_metadata::system_time_of(dst_s)
+                    + std::time::Duration::from_nanos(u64::from(dst_ns)),
+            ),
         )?;
     }
     let enumerator = FileEnumerator::new(fs_enum::FileFilter::default());

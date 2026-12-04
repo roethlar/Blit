@@ -15499,9 +15499,10 @@ mod tests {
         std::fs::write(src_root.join("f.bin"), &data).unwrap();
         let partial = dst_root.join("f.bin");
         std::fs::write(&partial, &data).unwrap();
-        filetime::set_file_mtime(
+        std::fs::set_times(
             &partial,
-            filetime::FileTime::from_unix_time(1_600_000_000, 0),
+            std::fs::FileTimes::new()
+                .set_modified(crate::wire_metadata::system_time_of(1_600_000_000)),
         )
         .unwrap();
         let first = crate::copy::resume_first_window_blocks(bs) as usize;
@@ -15517,12 +15518,8 @@ mod tests {
                 file.seek(SeekFrom::Start((blocks as u64 - 2) * bs as u64))
                     .unwrap();
                 file.write_all(b"written meanwhile").unwrap();
-                filetime::set_file_handle_times(
-                    &file,
-                    None,
-                    Some(filetime::FileTime::from_unix_time(1_600_000_500, 0)),
-                )
-                .unwrap();
+                file.set_modified(crate::wire_metadata::system_time_of(1_600_000_500))
+                    .unwrap();
             }
         });
         BETWEEN_HASHED_BLOCKS_HOOKS
@@ -17749,8 +17746,12 @@ mod tests {
                 for index in 0..3 {
                     let path = root.join(format!("same-{index}.bin"));
                     std::fs::write(&path, vec![index as u8; 64 * 1024]).unwrap();
-                    filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_000, 0))
-                        .unwrap();
+                    std::fs::set_times(
+                        &path,
+                        std::fs::FileTimes::new()
+                            .set_modified(crate::wire_metadata::system_time_of(1_000)),
+                    )
+                    .unwrap();
                 }
             }
             let open = SessionOpen {
@@ -20022,9 +20023,10 @@ mod own_incomplete_copy_tests {
         let tmp = tempfile::tempdir().unwrap();
         let at = |name: &str, body: &[u8], seconds: i64| {
             std::fs::write(tmp.path().join(name), body).unwrap();
-            filetime::set_file_mtime(
+            std::fs::set_times(
                 tmp.path().join(name),
-                filetime::FileTime::from_unix_time(seconds, 0),
+                std::fs::FileTimes::new()
+                    .set_modified(crate::wire_metadata::system_time_of(seconds)),
             )
             .unwrap();
         };
@@ -20263,17 +20265,23 @@ mod own_incomplete_copy_tests {
         // wherever that time is kept coarsely.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         let written = |name: &str| {
-            filetime::FileTime::from_last_modification_time(
-                &std::fs::metadata(root.join(name)).unwrap(),
-            )
+            std::fs::metadata(root.join(name))
+                .unwrap()
+                .modified()
+                .unwrap()
         };
         let was = written("rewritten");
         std::fs::write(root.join("rewritten"), b"4321").unwrap();
-        filetime::set_file_mtime(root.join("rewritten"), was).unwrap();
+        std::fs::set_times(
+            root.join("rewritten"),
+            std::fs::FileTimes::new().set_modified(was),
+        )
+        .unwrap();
         std::fs::write(root.join("grown"), b"12345").unwrap();
-        filetime::set_file_mtime(
+        std::fs::set_times(
             root.join("touched"),
-            filetime::FileTime::from_unix_time(1_000_000_000, 0),
+            std::fs::FileTimes::new()
+                .set_modified(crate::wire_metadata::system_time_of(1_000_000_000)),
         )
         .unwrap();
         std::fs::remove_file(root.join("gone")).unwrap();
@@ -20281,7 +20289,11 @@ mod own_incomplete_copy_tests {
         std::os::unix::fs::symlink("same", root.join("linked")).unwrap();
         let was = written("replaced");
         std::fs::write(root.join("another"), b"1234").unwrap();
-        filetime::set_file_mtime(root.join("another"), was).unwrap();
+        std::fs::set_times(
+            root.join("another"),
+            std::fs::FileTimes::new().set_modified(was),
+        )
+        .unwrap();
         std::fs::rename(root.join("another"), root.join("replaced")).unwrap();
 
         let account = sightings.account(&root, &listed);
@@ -21022,15 +21034,14 @@ mod own_incomplete_copy_tests {
                 at.clone(),
                 Arc::new(move |_: &Path| {
                     if !written.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                        let was = filetime::FileTime::from_last_modification_time(
-                            &std::fs::metadata(&target).unwrap(),
-                        );
+                        let was = std::fs::metadata(&target).unwrap().modified().unwrap();
                         let file = std::fs::OpenOptions::new()
                             .write(true)
                             .open(&target)
                             .unwrap();
                         file.write_at(&[9u8; 16], 0).unwrap();
-                        filetime::set_file_mtime(&target, was).unwrap();
+                        std::fs::set_times(&target, std::fs::FileTimes::new().set_modified(was))
+                            .unwrap();
                     }
                 }),
             ));
@@ -21061,9 +21072,7 @@ mod own_incomplete_copy_tests {
                 }
             }
         }
-        let mtime_of = |path: &Path| {
-            filetime::FileTime::from_last_modification_time(&std::fs::metadata(path).unwrap())
-        };
+        let mtime_of = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
         let tmp = tempfile::tempdir().expect("tempdir");
         let top = tmp.path().canonicalize().unwrap();
         let root = top.join("src");
@@ -21082,7 +21091,11 @@ mod own_incomplete_copy_tests {
                 swapped.clone(),
                 Arc::new(move |at: &Path| {
                     std::fs::write(&scratch, b"one file").unwrap();
-                    filetime::set_file_mtime(&scratch, mtime_of(at)).unwrap();
+                    std::fs::set_times(
+                        &scratch,
+                        std::fs::FileTimes::new().set_modified(mtime_of(at)),
+                    )
+                    .unwrap();
                     std::fs::rename(&scratch, at).unwrap();
                     once.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }),
@@ -21093,7 +21106,7 @@ mod own_incomplete_copy_tests {
                 Arc::new(move |at: &Path| {
                     let was = mtime_of(at);
                     std::fs::write(at, b"two file").unwrap();
-                    filetime::set_file_mtime(at, was).unwrap();
+                    std::fs::set_times(at, std::fs::FileTimes::new().set_modified(was)).unwrap();
                     once.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 }),
             ));

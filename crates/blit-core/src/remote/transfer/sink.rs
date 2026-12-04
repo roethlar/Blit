@@ -5,10 +5,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use async_trait::async_trait;
 use eyre::{Context, Result};
-use filetime::FileTime;
 
 use crate::buffer::BufferSizer;
 use crate::checksum::ChecksumType;
@@ -6008,19 +6008,18 @@ fn copy_and_stamp_opened(
         // header's whole second where that cannot be read — any second,
         // at and before 1970 too (TRANSFER_RULINGS T1).
         let fallback = Some(header_file_time(header.mtime_seconds));
-        let ft = src_meta
-            .modified()
-            .map(FileTime::from_system_time)
-            .ok()
-            .or(fallback);
+        let ft = src_meta.modified().ok().or(fallback);
         if let Some(ft) = ft {
             #[cfg(all(unix, not(target_os = "macos")))]
             let opened = partial.held_file();
             #[cfg(not(all(unix, not(target_os = "macos"))))]
             let opened: Option<&std::fs::File> = None;
+            // Through the handle written where there is one, by the name
+            // (a link there followed) where there is none; the modified
+            // time alone either way.
             let stamped = match made.as_ref().or(resumed.as_ref()).or(opened) {
-                Some(written) => filetime::set_file_handle_times(written, None, Some(ft)),
-                None => filetime::set_file_mtime(dst, ft),
+                Some(written) => written.set_modified(ft),
+                None => std::fs::set_times(dst, std::fs::FileTimes::new().set_modified(ft)),
             };
             if let Err(e) = stamped {
                 log::warn!("set mtime on {}: {}", dst.display(), e);
@@ -6094,7 +6093,7 @@ fn stamp_streamed_metadata_via_handle(
         // destinations can refuse mtime updates. Surface via
         // `log::warn!` so the failure is visible without making
         // it a hard transfer error. POST_REVIEW_FIXES §1.1.
-        if let Err(e) = filetime::set_file_handle_times(file, None, Some(ft)) {
+        if let Err(e) = file.set_modified(ft) {
             log::warn!("set mtime on {}: {}", dst.display(), e);
         }
     }
@@ -6119,17 +6118,16 @@ fn stamp_streamed_metadata_via_handle(
 /// The time a header's whole second stamps on a file: the start of that
 /// second, before 1970 as after (TRANSFER_RULINGS T1) — the one conversion
 /// read back, so the file stamped is compared as the source's second.
-fn header_file_time(mtime_seconds: i64) -> FileTime {
-    FileTime::from_unix_time(mtime_seconds, 0)
+fn header_file_time(mtime_seconds: i64) -> SystemTime {
+    crate::wire_metadata::system_time_of(mtime_seconds)
 }
 
 /// Read the local source timestamp at apply time so local copies retain the
 /// precision that the second-granularity wire header cannot represent. The
 /// header value remains a fallback when the source timestamp cannot be read.
-fn source_file_mtime(source: &Path, fallback: Option<FileTime>) -> Option<FileTime> {
+fn source_file_mtime(source: &Path, fallback: Option<SystemTime>) -> Option<SystemTime> {
     std::fs::metadata(source)
         .and_then(|metadata| metadata.modified())
-        .map(FileTime::from_system_time)
         .ok()
         .or(fallback)
 }
@@ -6479,8 +6477,8 @@ fn stamp_shard_member_metadata(
         crate::windows_metadata::replace_streams(&file.dest_path, file.windows_metadata.as_ref())?;
     if let Some(ft) = file.mtime {
         let stamped = match held {
-            Some(held) => filetime::set_file_handle_times(held, None, Some(ft)),
-            None => filetime::set_file_mtime(&file.dest_path, ft),
+            Some(held) => held.set_modified(ft),
+            None => std::fs::set_times(&file.dest_path, std::fs::FileTimes::new().set_modified(ft)),
         };
         if let Err(e) = stamped {
             log::warn!("set mtime on {}: {}", file.dest_path.display(), e);
@@ -6691,7 +6689,7 @@ fn stamp_resumed_metadata_via_handle(
         let ft = header_file_time(mtime_seconds);
         // Best-effort, same as the streamed path: cross-fs, root-owned or
         // ACL-protected destinations can refuse the update.
-        if let Err(e) = filetime::set_file_handle_times(file, None, Some(ft)) {
+        if let Err(e) = file.set_modified(ft) {
             log::warn!("set mtime on {}: {}", dst.display(), e);
         }
     }
@@ -7511,14 +7509,24 @@ mod tests {
         let tmp = tempdir().unwrap();
         let source = tmp.path().join("source.bin");
         std::fs::write(&source, b"x").unwrap();
-        let requested = FileTime::from_unix_time(1_700_000_000, 123_456_700);
-        filetime::set_file_mtime(&source, requested).unwrap();
-        let expected = FileTime::from_last_modification_time(&std::fs::metadata(&source).unwrap());
-        assert_ne!(expected.nanoseconds(), 0, "fixture lost sub-second mtime");
+        let requested = crate::wire_metadata::system_time_of(1_700_000_000)
+            + std::time::Duration::from_nanos(123_456_700);
+        std::fs::set_times(&source, std::fs::FileTimes::new().set_modified(requested)).unwrap();
+        let expected = std::fs::metadata(&source).unwrap().modified().unwrap();
+        assert_ne!(
+            expected
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos(),
+            0,
+            "fixture lost sub-second mtime"
+        );
 
         let actual = source_file_mtime(
             &source,
-            Some(FileTime::from_unix_time(expected.unix_seconds(), 0)),
+            Some(crate::wire_metadata::system_time_of(
+                crate::wire_metadata::unix_seconds(expected),
+            )),
         )
         .unwrap();
 
@@ -7807,13 +7815,14 @@ mod tests {
         for index in 0..8 {
             let path = dst.join(format!("file-{index}.txt"));
             let metadata = std::fs::metadata(&path).unwrap();
-            let mtime = filetime::FileTime::from_last_modification_time(&metadata);
-            // `.unix_seconds()`, never `.seconds()`: the latter is
-            // 1601-epoch-based on Windows, so comparing it to a unix wire
-            // value fails by exactly 11644473600 there while the stamped
-            // mtime is in fact correct (CI runs 31961332122/32084669325).
+            let mtime = metadata.modified().unwrap();
+            // Unix seconds, by the crate's own conversion: filetime's
+            // `.seconds()` was 1601-epoch-based on Windows, and compared
+            // to a unix wire value it failed by exactly 11644473600 there
+            // while the stamped mtime was correct (CI runs
+            // 31961332122/32084669325).
             assert_eq!(
-                mtime.unix_seconds(),
+                crate::wire_metadata::unix_seconds(mtime),
                 mtime_seconds,
                 "handle-based stamp must still set the wire mtime"
             );
@@ -8664,12 +8673,12 @@ mod tests {
         for index in 0..4 {
             let path = dst.join(format!("resumed-{index}.bin"));
             let metadata = std::fs::metadata(&path).unwrap();
-            // `.unix_seconds()`, never `.seconds()`: the latter is
-            // 1601-epoch-based on Windows, so comparing it to a unix wire
-            // value fails there by exactly 11644473600 while the stamped
-            // mtime is in fact correct.
+            // Unix seconds, by the crate's own conversion: filetime's
+            // `.seconds()` was 1601-epoch-based on Windows, and compared
+            // to a unix wire value it failed there by exactly 11644473600
+            // while the stamped mtime was correct.
             assert_eq!(
-                FileTime::from_last_modification_time(&metadata).unix_seconds(),
+                crate::wire_metadata::unix_seconds(metadata.modified().unwrap()),
                 mtime_seconds,
                 "handle-based stamp must still set the wire mtime"
             );
@@ -8792,15 +8801,20 @@ mod tests {
         let content = b"timestamped tar member";
         let source = src.join("member.bin");
         std::fs::write(&source, content).unwrap();
-        filetime::set_file_mtime(
+        std::fs::set_times(
             &source,
-            FileTime::from_unix_time(1_700_000_000, 123_456_700),
+            std::fs::FileTimes::new().set_modified(
+                crate::wire_metadata::system_time_of(1_700_000_000)
+                    + std::time::Duration::from_nanos(123_456_700),
+            ),
         )
         .unwrap();
-        let source_time =
-            FileTime::from_last_modification_time(&std::fs::metadata(&source).unwrap());
+        let source_time = std::fs::metadata(&source).unwrap().modified().unwrap();
         assert_ne!(
-            source_time.nanoseconds(),
+            source_time
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos(),
             0,
             "fixture lost sub-second mtime"
         );
@@ -8816,7 +8830,7 @@ mod tests {
         let data = builder.into_inner().unwrap();
 
         let mut file_header = make_file_header("member.bin", content.len() as u64);
-        file_header.mtime_seconds = source_time.unix_seconds();
+        file_header.mtime_seconds = crate::wire_metadata::unix_seconds(source_time);
         let sink = FsTransferSink::new(src, dst.clone(), FsSinkConfig::default());
         sink.write_payload(PreparedPayload::TarShard {
             headers: vec![file_header],
@@ -8826,9 +8840,10 @@ mod tests {
         .await
         .unwrap();
 
-        let destination_time = FileTime::from_last_modification_time(
-            &std::fs::metadata(dst.join("member.bin")).unwrap(),
-        );
+        let destination_time = std::fs::metadata(dst.join("member.bin"))
+            .unwrap()
+            .modified()
+            .unwrap();
         assert_eq!(destination_time, source_time);
     }
 
@@ -13805,9 +13820,9 @@ mod cr_win_1_tests {
         // Changed after it was hashed: as many bytes, its time put back.
         let baseline = hashed("changed.bin");
         let at = dst.join("changed.bin");
-        let was = FileTime::from_last_modification_time(&std::fs::metadata(&at).unwrap());
+        let was = std::fs::metadata(&at).unwrap().modified().unwrap();
         std::fs::write(&at, b"abcdefghij").unwrap();
-        filetime::set_file_mtime(&at, was).unwrap();
+        std::fs::set_times(&at, std::fs::FileTimes::new().set_modified(was)).unwrap();
         sink.note_resume_baseline(&EntryName::from("changed.bin"), baseline);
         sink.hold_resume_partial(&EntryName::from("changed.bin"), 10)
             .await
@@ -14050,9 +14065,10 @@ mod cr_win_1_tests {
         std::fs::create_dir_all(&src).unwrap();
         std::fs::create_dir_all(&dst).unwrap();
         std::fs::write(src.join("r.bin"), b"0123456789").unwrap();
-        filetime::set_file_mtime(
+        std::fs::set_times(
             src.join("r.bin"),
-            FileTime::from_unix_time(1_600_000_000, 0),
+            std::fs::FileTimes::new()
+                .set_modified(crate::wire_metadata::system_time_of(1_600_000_000)),
         )
         .unwrap();
         std::fs::write(dst.join("r.bin"), b"01234abcde").unwrap();
@@ -14060,7 +14076,12 @@ mod cr_win_1_tests {
             .unwrap();
         let theirs = tmp.path().join("theirs");
         std::fs::write(&theirs, b"somebody's").unwrap();
-        filetime::set_file_mtime(&theirs, FileTime::from_unix_time(1_500_000_000, 0)).unwrap();
+        std::fs::set_times(
+            &theirs,
+            std::fs::FileTimes::new()
+                .set_modified(crate::wire_metadata::system_time_of(1_500_000_000)),
+        )
+        .unwrap();
         let _hooked = {
             let (theirs, at) = (theirs.clone(), dst.join("r.bin"));
             let seen = std::sync::atomic::AtomicUsize::new(0);
@@ -14095,8 +14116,11 @@ mod cr_win_1_tests {
         );
         assert_eq!(std::fs::read(dst.join("r.bin")).unwrap(), b"somebody's");
         assert_eq!(
-            FileTime::from_last_modification_time(&std::fs::metadata(dst.join("r.bin")).unwrap()),
-            FileTime::from_unix_time(1_500_000_000, 0),
+            std::fs::metadata(dst.join("r.bin"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            crate::wire_metadata::system_time_of(1_500_000_000),
             "not given the copy's time"
         );
     }
@@ -14406,9 +14430,10 @@ mod cr_win_1_tests {
             std::fs::create_dir_all(&dst).unwrap();
             for name in ["taken.bin", "free.bin"] {
                 std::fs::write(src.join(name), b"0123456789").unwrap();
-                filetime::set_file_mtime(
+                std::fs::set_times(
                     src.join(name),
-                    FileTime::from_unix_time(1_600_000_000, 0),
+                    std::fs::FileTimes::new()
+                        .set_modified(crate::wire_metadata::system_time_of(1_600_000_000)),
                 )
                 .unwrap();
             }
@@ -14461,8 +14486,8 @@ mod cr_win_1_tests {
             let landed = std::fs::metadata(dst.join("free.bin")).unwrap();
             assert_eq!(std::fs::read(dst.join("free.bin")).unwrap(), b"0123456789");
             assert_eq!(
-                FileTime::from_last_modification_time(&landed),
-                FileTime::from_unix_time(1_600_000_000, 0)
+                landed.modified().unwrap(),
+                crate::wire_metadata::system_time_of(1_600_000_000)
             );
         }
     }
@@ -14558,7 +14583,7 @@ mod cr_win_1_tests {
             dest_path: tmp.path().join(name),
             raw: None,
             contents: b"new".to_vec(),
-            mtime: Some(FileTime::from_unix_time(1_600_000_000, 0)),
+            mtime: Some(crate::wire_metadata::system_time_of(1_600_000_000)),
             permissions: Some(0o600),
             size: 3,
             windows_metadata: None,
@@ -14578,8 +14603,8 @@ mod cr_win_1_tests {
         let landed = std::fs::metadata(tmp.path().join("free")).unwrap();
         assert_eq!(landed.permissions().mode() & 0o777, 0o600);
         assert_eq!(
-            FileTime::from_last_modification_time(&landed),
-            FileTime::from_unix_time(1_600_000_000, 0)
+            landed.modified().unwrap(),
+            crate::wire_metadata::system_time_of(1_600_000_000)
         );
 
         // Another file moved over the name once the member has made it;
@@ -15104,7 +15129,7 @@ mod cr_win_1_tests {
             dest_path: dest.clone(),
             raw: None,
             contents: b"new".to_vec(),
-            mtime: Some(FileTime::from_unix_time(1_600_000_000, 0)),
+            mtime: Some(crate::wire_metadata::system_time_of(1_600_000_000)),
             permissions: Some(0o600),
             size: 3,
             windows_metadata: None,

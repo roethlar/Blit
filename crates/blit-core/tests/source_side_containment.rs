@@ -61,7 +61,12 @@ fn write_tree(root: &Path, files: &[(&str, Vec<u8>, i64)]) {
             std::fs::create_dir_all(parent).unwrap();
         }
         std::fs::write(&path, content).unwrap();
-        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(*mtime, 0)).unwrap();
+        std::fs::set_times(
+            &path,
+            std::fs::FileTimes::new()
+                .set_modified(blit_core::wire_metadata::system_time_of(*mtime)),
+        )
+        .unwrap();
     }
 }
 
@@ -2606,9 +2611,10 @@ mod raw_round_trip {
         std::fs::create_dir_all(&dst_root).unwrap();
         let content = patterned(BIG, 12);
         std::fs::write(raw_path(&src_root), &content).unwrap();
-        filetime::set_file_mtime(
+        std::fs::set_times(
             raw_path(&src_root),
-            filetime::FileTime::from_unix_time(1_600_000_031, 0),
+            std::fs::FileTimes::new()
+                .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_031)),
         )
         .unwrap();
         write_tree(&src_root, &[("ok.bin", patterned(BIG, 13), 1_600_000_032)]);

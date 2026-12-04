@@ -999,7 +999,7 @@ fn sized_and_aged(root: &Path) {
     fs::write(t.join("sub/deep/keep.txt"), b"x").unwrap();
     std::os::unix::fs::symlink("sub", t.join("link.tmp")).unwrap();
     let hour = 60 * 60;
-    let now = filetime::FileTime::now().unix_seconds();
+    let now = blit_core::wire_metadata::unix_seconds(std::time::SystemTime::now());
     for (name, ago) in [
         ("now", 0),
         ("h23", 23 * hour),
@@ -1011,7 +1011,12 @@ fn sized_and_aged(root: &Path) {
     ] {
         let path = t.join("sub").join(name);
         fs::write(&path, b"x").unwrap();
-        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(now - ago, 0)).unwrap();
+        std::fs::set_times(
+            &path,
+            std::fs::FileTimes::new()
+                .set_modified(blit_core::wire_metadata::system_time_of(now - ago)),
+        )
+        .unwrap();
     }
 }
 

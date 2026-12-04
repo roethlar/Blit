@@ -184,9 +184,9 @@ mod tests {
         let there = std::fs::metadata(&dir).unwrap();
         let src = tmp.path().join("source");
         std::fs::write(&src, vec![b'x'; there.len() as usize]).unwrap();
-        filetime::set_file_mtime(
+        std::fs::set_times(
             &src,
-            filetime::FileTime::from_last_modification_time(&there),
+            std::fs::FileTimes::new().set_modified(there.modified().unwrap()),
         )
         .unwrap();
         let here = std::fs::metadata(&src).unwrap();
@@ -219,9 +219,9 @@ mod tests {
         // A regular file of that size and time is the same, as ever.
         let copy = tmp.path().join("copy");
         std::fs::copy(&src, &copy).unwrap();
-        filetime::set_file_mtime(
+        std::fs::set_times(
             &copy,
-            filetime::FileTime::from_last_modification_time(&there),
+            std::fs::FileTimes::new().set_modified(there.modified().unwrap()),
         )
         .unwrap();
         assert!(!file_needs_copy_with_mode(&src, &copy, ComparisonMode::SizeMtime).unwrap());
@@ -246,9 +246,9 @@ mod tests {
         std::fs::write(&src, b"the source's bytes").unwrap();
         std::fs::write(&other, b"THE SOURCE'S BYTES").unwrap();
         std::fs::write(&same, b"the source's bytes").unwrap();
-        let second = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        let second = crate::wire_metadata::system_time_of(1_700_000_000);
         for path in [&src, &other, &same] {
-            filetime::set_file_mtime(path, second).unwrap();
+            std::fs::set_times(path, std::fs::FileTimes::new().set_modified(second)).unwrap();
         }
         assert_eq!(
             std::fs::metadata(&src).unwrap().len(),

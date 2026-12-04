@@ -344,15 +344,22 @@ fn move_shaped_push_transfers_what_the_default_calls_up_to_date() {
 
     // Same size, different content, the source's very second.
     fs::write(ctx.module_dir.join("data.bin"), b"dest---bytes").expect("seed dest");
-    let second = filetime::FileTime::from_unix_time(
-        filetime::FileTime::from_last_modification_time(
-            &fs::metadata(src.join("data.bin")).expect("meta"),
-        )
-        .unix_seconds(),
-        0,
-    );
-    filetime::set_file_mtime(src.join("data.bin"), second).expect("source on a whole second");
-    filetime::set_file_mtime(ctx.module_dir.join("data.bin"), second).expect("set dest mtime");
+    let second = blit_core::wire_metadata::system_time_of(blit_core::wire_metadata::unix_seconds(
+        fs::metadata(src.join("data.bin"))
+            .expect("meta")
+            .modified()
+            .unwrap(),
+    ));
+    std::fs::set_times(
+        src.join("data.bin"),
+        std::fs::FileTimes::new().set_modified(second),
+    )
+    .expect("source on a whole second");
+    std::fs::set_times(
+        ctx.module_dir.join("data.bin"),
+        std::fs::FileTimes::new().set_modified(second),
+    )
+    .expect("set dest mtime");
 
     runtime().block_on(async {
         let execution = PushExecution {
@@ -422,15 +429,19 @@ fn push_verb_resume_patches_changed_partials_blockwise() {
         *b ^= 0xFF;
     }
     fs::write(src.join("patch.bin"), &v2).expect("write v2");
-    let bumped = filetime::FileTime::from_unix_time(
-        filetime::FileTime::from_last_modification_time(
-            &fs::metadata(src.join("patch.bin")).expect("meta"),
-        )
-        .unix_seconds()
-            + 5,
-        0,
+    let bumped = blit_core::wire_metadata::system_time_of(
+        blit_core::wire_metadata::unix_seconds(
+            fs::metadata(src.join("patch.bin"))
+                .expect("meta")
+                .modified()
+                .unwrap(),
+        ) + 5,
     );
-    filetime::set_file_mtime(src.join("patch.bin"), bumped).expect("bump mtime");
+    std::fs::set_times(
+        src.join("patch.bin"),
+        std::fs::FileTimes::new().set_modified(bumped),
+    )
+    .expect("bump mtime");
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProgressEvent>();
     let summary = runtime()
@@ -481,8 +492,14 @@ fn push_verb_resume_patches_changed_partials_blockwise() {
         *b ^= 0xAA;
     }
     fs::write(src.join("patch.bin"), &v3).expect("write v3");
-    let bumped_again = filetime::FileTime::from_unix_time(bumped.unix_seconds() + 5, 0);
-    filetime::set_file_mtime(src.join("patch.bin"), bumped_again).expect("bump mtime again");
+    let bumped_again = blit_core::wire_metadata::system_time_of(
+        blit_core::wire_metadata::unix_seconds(bumped) + 5,
+    );
+    std::fs::set_times(
+        src.join("patch.bin"),
+        std::fs::FileTimes::new().set_modified(bumped_again),
+    )
+    .expect("bump mtime again");
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProgressEvent>();
     let summary = runtime()

@@ -1968,15 +1968,17 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         let file = tmp.path().join("f");
         std::fs::write(&file, b"1234").unwrap();
-        let at = filetime::FileTime::from_unix_time(1_800_000_000, 100_000_000);
-        filetime::set_file_mtime(&file, at).unwrap();
+        let at = crate::wire_metadata::system_time_of(1_800_000_000)
+            + std::time::Duration::from_nanos(100_000_000);
+        std::fs::set_times(&file, std::fs::FileTimes::new().set_modified(at)).unwrap();
         let first = Version::of(&std::fs::metadata(&file).unwrap());
         assert_eq!(first.size, 4);
         assert_eq!(first.mtime_nanos / SECOND, 1_800_000_000);
         // Other contents of the same length, 800 ms later in that second.
         std::fs::write(&file, b"abcd").unwrap();
-        let later = filetime::FileTime::from_unix_time(1_800_000_000, 900_000_000);
-        filetime::set_file_mtime(&file, later).unwrap();
+        let later = crate::wire_metadata::system_time_of(1_800_000_000)
+            + std::time::Duration::from_nanos(900_000_000);
+        std::fs::set_times(&file, std::fs::FileTimes::new().set_modified(later)).unwrap();
         let second = Version::of(&std::fs::metadata(&file).unwrap());
         assert_eq!(second.size, first.size);
         assert_eq!(second.mtime_nanos / SECOND, first.mtime_nanos / SECOND);
@@ -1989,7 +1991,7 @@ mod tests {
         {
             // And its time put back, the change time has still moved.
             std::thread::sleep(Duration::from_millis(20));
-            filetime::set_file_mtime(&file, at).unwrap();
+            std::fs::set_times(&file, std::fs::FileTimes::new().set_modified(at)).unwrap();
             let put_back = Version::of(&std::fs::metadata(&file).unwrap());
             assert_eq!(put_back.mtime_nanos, first.mtime_nanos);
             assert_eq!(put_back.inode, first.inode);
@@ -2080,8 +2082,8 @@ mod content_tests {
         Version::of(&std::fs::symlink_metadata(path).unwrap())
     }
 
-    fn mtime_of(path: &Path) -> filetime::FileTime {
-        filetime::FileTime::from_last_modification_time(&std::fs::metadata(path).unwrap())
+    fn mtime_of(path: &Path) -> std::time::SystemTime {
+        std::fs::metadata(path).unwrap().modified().unwrap()
     }
 
     /// Unchanged, its digest. Written to once read — its first bytes,
@@ -2109,7 +2111,8 @@ mod content_tests {
                         .open(&target)
                         .unwrap();
                     file.write_at(b"two", 0).unwrap();
-                    filetime::set_file_mtime(&target, was).unwrap();
+                    std::fs::set_times(&target, std::fs::FileTimes::new().set_modified(was))
+                        .unwrap();
                 }
             });
             assert!(content_of(&std::fs::File::open(&path).unwrap(), &version).is_err());
@@ -2119,7 +2122,11 @@ mod content_tests {
         let version = seen(&path);
         let other = tmp.path().join("other");
         std::fs::write(&other, b"two file").unwrap();
-        filetime::set_file_mtime(&other, mtime_of(&path)).unwrap();
+        std::fs::set_times(
+            &other,
+            std::fs::FileTimes::new().set_modified(mtime_of(&path)),
+        )
+        .unwrap();
         assert_eq!(seen(&other).mtime_nanos, version.mtime_nanos);
         assert!(content_of(&std::fs::File::open(&other).unwrap(), &version).is_err());
         assert!(content_of(&std::fs::File::open(&path).unwrap(), &version).is_ok());
@@ -2137,14 +2144,18 @@ mod content_tests {
         let version = seen(&path);
         let other = tmp.path().join("other");
         std::fs::write(&other, vec![1u8; 70_000]).unwrap();
-        filetime::set_file_mtime(&other, mtime_of(&path)).unwrap();
+        std::fs::set_times(
+            &other,
+            std::fs::FileTimes::new().set_modified(mtime_of(&path)),
+        )
+        .unwrap();
         let mut file = std::fs::File::open(&other).unwrap();
         assert!(content_of(&file, &version).is_err());
         assert_eq!(file.stream_position().unwrap(), 0, "another file");
 
         let was = mtime_of(&path);
         std::fs::write(&path, vec![2u8; 70_000]).unwrap();
-        filetime::set_file_mtime(&path, was).unwrap();
+        std::fs::set_times(&path, std::fs::FileTimes::new().set_modified(was)).unwrap();
         let mut file = std::fs::File::open(&path).unwrap();
         assert!(content_of(&file, &version).is_err());
         assert_eq!(file.stream_position().unwrap(), 0, "the file changed");

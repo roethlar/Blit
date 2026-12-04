@@ -848,8 +848,12 @@ fn an_ignore_existing_run_leaves_no_partial_for_a_retry_to_write_over() {
         }
         if put == "a file with a time of 1985" {
             // The time cr-ecm12-2 stamped an incomplete copy with.
-            filetime::set_file_mtime(&left, filetime::FileTime::from_unix_time(487_368_674, 0))
-                .unwrap();
+            std::fs::set_times(
+                &left,
+                std::fs::FileTimes::new()
+                    .set_modified(blit_core::wire_metadata::system_time_of(487_368_674)),
+            )
+            .unwrap();
         }
         let retried = blit(&ctx, &["jobs", "retry", &run_id]);
         let said = format!("{}{}", text(&retried.stdout), text(&retried.stderr));

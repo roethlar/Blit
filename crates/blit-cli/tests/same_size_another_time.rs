@@ -17,10 +17,10 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
+use blit_core::wire_metadata::{system_time_of, unix_seconds};
 use common::{run_with_timeout, DaemonOptions, SpawnedDaemon, TestContext};
-use filetime::FileTime;
 
 const B: i64 = 1_700_000_000;
 const YEAR: i64 = 365 * 86_400;
@@ -211,18 +211,28 @@ impl Rig {
     }
 }
 
-fn write_at(path: &Path, bytes: &[u8], (seconds, nanos): (i64, u32)) {
-    fs::write(path, bytes).unwrap();
-    filetime::set_file_mtime(path, FileTime::from_unix_time(seconds, nanos)).unwrap();
+/// The time `seconds` since 1970 and `nanos` past it: the nanoseconds
+/// count forward, before 1970 as after.
+fn time_at(seconds: i64, nanos: u32) -> SystemTime {
+    system_time_of(seconds) + Duration::from_nanos(u64::from(nanos))
 }
 
-fn time_of(path: &Path) -> FileTime {
-    FileTime::from_last_modification_time(&fs::metadata(path).unwrap())
+fn write_at(path: &Path, bytes: &[u8], (seconds, nanos): (i64, u32)) {
+    fs::write(path, bytes).unwrap();
+    fs::set_times(
+        path,
+        fs::FileTimes::new().set_modified(time_at(seconds, nanos)),
+    )
+    .unwrap();
+}
+
+fn time_of(path: &Path) -> SystemTime {
+    fs::metadata(path).unwrap().modified().unwrap()
 }
 
 /// The second a file time falls in — the floor, before 1970 as after.
-fn second_of(time: FileTime) -> i64 {
-    time.unix_seconds()
+fn second_of(time: SystemTime) -> i64 {
+    unix_seconds(time)
 }
 
 /// One entry of the fixture: its name, the source's bytes and time, and
@@ -362,7 +372,7 @@ fn the_default_comparison_on(route: Route) {
         let dst = rig.dst_dir.join(entry.name);
         let landed = time_of(&dst);
         let (src_s, src_ns) = entry.src.1;
-        let src_time = FileTime::from_unix_time(src_s, src_ns);
+        let src_time = time_at(src_s, src_ns);
         if LEFT_ALONE.contains(&entry.name) {
             let (bytes, (s, ns)) = entry.dst.as_ref().unwrap();
             assert!(
@@ -372,7 +382,7 @@ fn the_default_comparison_on(route: Route) {
             );
             assert_eq!(
                 landed,
-                FileTime::from_unix_time(*s, *ns),
+                time_at(*s, *ns),
                 "{route:?}: {} keeps its time",
                 entry.name
             );
@@ -481,7 +491,7 @@ fn the_default_comparison_on(route: Route) {
             "big_half_before.bin",
             big(b'x'),
             big(b'h'),
-            second_of(FileTime::from_unix_time(-2, 500_000_000)),
+            second_of(time_at(-2, 500_000_000)),
         ),
     ];
     for (name, theirs, _, _) in &resumed {

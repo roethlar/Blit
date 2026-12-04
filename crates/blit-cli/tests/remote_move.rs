@@ -66,15 +66,16 @@ fn move_lands_source_bytes_over_same_size_newer_destination() {
     // Same size, different content, newer mtime at the destination.
     let dest_file = ctx.module_dir.join("clash.txt");
     fs::write(&dest_file, "dest---bytes").expect("seed dest");
-    let newer = filetime::FileTime::from_unix_time(
-        filetime::FileTime::from_last_modification_time(
-            &fs::metadata(&src_file).expect("src meta"),
-        )
-        .unix_seconds()
-            + 60,
-        0,
+    let newer = blit_core::wire_metadata::system_time_of(
+        blit_core::wire_metadata::unix_seconds(
+            fs::metadata(&src_file)
+                .expect("src meta")
+                .modified()
+                .unwrap(),
+        ) + 60,
     );
-    filetime::set_file_mtime(&dest_file, newer).expect("bump dest mtime");
+    std::fs::set_times(&dest_file, std::fs::FileTimes::new().set_modified(newer))
+        .expect("bump dest mtime");
 
     let src_arg = format!("{}/", src_dir.display());
     let dest_remote = format!("127.0.0.1:{}:/test/", ctx.daemon_port);
@@ -124,15 +125,16 @@ fn pull_move_lands_source_bytes_over_same_size_newer_destination() {
     fs::create_dir_all(&dest_dir).expect("dest dir");
     let dest_file = dest_dir.join("clash.txt");
     fs::write(&dest_file, "dest---bytes").expect("seed dest");
-    let newer = filetime::FileTime::from_unix_time(
-        filetime::FileTime::from_last_modification_time(
-            &fs::metadata(&remote_file).expect("remote meta"),
-        )
-        .unix_seconds()
-            + 60,
-        0,
+    let newer = blit_core::wire_metadata::system_time_of(
+        blit_core::wire_metadata::unix_seconds(
+            fs::metadata(&remote_file)
+                .expect("remote meta")
+                .modified()
+                .unwrap(),
+        ) + 60,
     );
-    filetime::set_file_mtime(&dest_file, newer).expect("bump dest mtime");
+    std::fs::set_times(&dest_file, std::fs::FileTimes::new().set_modified(newer))
+        .expect("bump dest mtime");
 
     // A single-file remote source (a module-root move cannot delete
     // the module root itself); the rsync rule drops it into dest_dir.
@@ -1392,13 +1394,14 @@ fn a_move_never_removes_bytes_nobody_was_sent() {
     }
     // Another time at the destination: only the checksum says the two are
     // one file.
-    filetime::set_file_mtime(
+    std::fs::set_times(
         landed.join("a-small.txt"),
-        filetime::FileTime::from_unix_time(1_000_000_000, 0),
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_000_000_000)),
     )
     .unwrap();
     let small = tree.join("a-small.txt");
-    let written = filetime::FileTime::from_last_modification_time(&fs::metadata(&small).unwrap());
+    let written = fs::metadata(&small).unwrap().modified().unwrap();
 
     let mover = {
         let (cli, config) = (ctx.cli_bin.clone(), ctx.config_dir.clone());
@@ -1417,7 +1420,7 @@ fn a_move_never_removes_bytes_nobody_was_sent() {
     std::thread::sleep(Duration::from_millis(250));
     // Another hand: as many bytes, and the time put back.
     fs::write(&small, b"4321").unwrap();
-    filetime::set_file_mtime(&small, written).unwrap();
+    std::fs::set_times(&small, std::fs::FileTimes::new().set_modified(written)).unwrap();
     let output = mover.join().expect("the move");
     let said = format!(
         "exit {:?}\n{}{}",

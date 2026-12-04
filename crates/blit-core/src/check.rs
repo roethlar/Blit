@@ -531,9 +531,9 @@ mod equivalence_tests {
             .unwrap()
             .modified()
             .unwrap();
-        filetime::set_file_mtime(
+        std::fs::set_times(
             dst.join("a.txt"),
-            filetime::FileTime::from_system_time(mtime),
+            std::fs::FileTimes::new().set_modified(mtime),
         )
         .unwrap();
 
@@ -703,9 +703,9 @@ mod equivalence_tests {
             .unwrap();
         write(&dst.join("a.txt"), b"x");
         write(&dst.join("extra.txt"), b"y");
-        filetime::set_file_mtime(
+        std::fs::set_times(
             dst.join("a.txt"),
-            filetime::FileTime::from_system_time(mtime),
+            std::fs::FileTimes::new().set_modified(mtime),
         )
         .unwrap();
 
@@ -750,9 +750,20 @@ mod tests {
             fs::create_dir_all(&dst).unwrap();
             fs::write(src.join("f.txt"), b"same size").unwrap();
             fs::write(dst.join("f.txt"), b"SAME SIZE").unwrap();
-            let at = |s, ns| filetime::FileTime::from_unix_time(s, ns);
-            filetime::set_file_mtime(src.join("f.txt"), at(src_s, src_ns)).unwrap();
-            filetime::set_file_mtime(dst.join("f.txt"), at(dst_s, dst_ns)).unwrap();
+            let at = |s, ns| {
+                crate::wire_metadata::system_time_of(s)
+                    + std::time::Duration::from_nanos(u64::from(ns))
+            };
+            std::fs::set_times(
+                src.join("f.txt"),
+                std::fs::FileTimes::new().set_modified(at(src_s, src_ns)),
+            )
+            .unwrap();
+            std::fs::set_times(
+                dst.join("f.txt"),
+                std::fs::FileTimes::new().set_modified(at(dst_s, dst_ns)),
+            )
+            .unwrap();
             let copies = compare_file(
                 &FileFacts::of_metadata(&fs::metadata(src.join("f.txt")).unwrap()),
                 &FileFacts::of_metadata(&fs::metadata(dst.join("f.txt")).unwrap()),

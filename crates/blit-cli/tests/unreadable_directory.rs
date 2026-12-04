@@ -882,8 +882,12 @@ fn two_trees_to_check(root: &Path) -> (PathBuf, PathBuf) {
             let path = tree.join(rel);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, body).unwrap();
-            filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_700_000_000, 0))
-                .unwrap();
+            std::fs::set_times(
+                &path,
+                std::fs::FileTimes::new()
+                    .set_modified(blit_core::wire_metadata::system_time_of(1_700_000_000)),
+            )
+            .unwrap();
         }
     }
     (src, dst)
@@ -1118,8 +1122,12 @@ fn check_one_way_asks_nothing_of_an_unreadable_directory_only_the_destination_ha
     ] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, body).unwrap();
-        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_700_000_000, 0))
-            .unwrap();
+        std::fs::set_times(
+            &path,
+            std::fs::FileTimes::new()
+                .set_modified(blit_core::wire_metadata::system_time_of(1_700_000_000)),
+        )
+        .unwrap();
     }
     let Some(_unlock) = lock(&[dst.join("extra")]) else {
         return;

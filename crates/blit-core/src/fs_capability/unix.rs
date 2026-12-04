@@ -34,7 +34,6 @@ impl Default for UnixCapability {
 
 impl FilesystemCapability for UnixCapability {
     fn preserve_metadata(&self, src: &Path, dst: &Path) -> Result<MetadataPreserved> {
-        use filetime::{set_file_mtime, FileTime};
         use std::os::unix::fs::PermissionsExt;
 
         let mut preserved = MetadataPreserved {
@@ -49,8 +48,8 @@ impl FilesystemCapability for UnixCapability {
 
         // Preserve mtime
         if let Ok(modified) = md.modified() {
-            let ft = FileTime::from_system_time(modified);
-            if set_file_mtime(dst, ft).is_ok() {
+            let times = std::fs::FileTimes::new().set_modified(modified);
+            if std::fs::set_times(dst, times).is_ok() {
                 preserved.mtime = true;
             }
         }

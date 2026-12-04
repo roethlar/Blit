@@ -307,22 +307,31 @@ fn pull_verb_reports_w6_1_progress_events() {
 fn move_shaped_pull_transfers_what_the_default_calls_up_to_date() {
     let ctx = TestContext::new();
     fs::write(ctx.module_dir.join("data.bin"), b"source-bytes").expect("write source");
-    let source_second = filetime::FileTime::from_unix_time(
-        filetime::FileTime::from_last_modification_time(
-            &fs::metadata(ctx.module_dir.join("data.bin")).expect("meta"),
-        )
-        .unix_seconds(),
-        0,
-    );
-    filetime::set_file_mtime(ctx.module_dir.join("data.bin"), source_second)
-        .expect("source on a whole second");
+    let source_second =
+        blit_core::wire_metadata::system_time_of(blit_core::wire_metadata::unix_seconds(
+            fs::metadata(ctx.module_dir.join("data.bin"))
+                .expect("meta")
+                .modified()
+                .unwrap(),
+        ));
+    std::fs::set_times(
+        ctx.module_dir.join("data.bin"),
+        std::fs::FileTimes::new().set_modified(source_second),
+    )
+    .expect("source on a whole second");
 
     let seed_dest = |dest: &Path, offset: i64| {
         fs::create_dir_all(dest).expect("dest dir");
         // Same size, different content, at the source's second + offset.
         fs::write(dest.join("data.bin"), b"dest---bytes").expect("seed dest");
-        let at = filetime::FileTime::from_unix_time(source_second.unix_seconds() + offset, 0);
-        filetime::set_file_mtime(dest.join("data.bin"), at).expect("set dest mtime");
+        let at = blit_core::wire_metadata::system_time_of(
+            blit_core::wire_metadata::unix_seconds(source_second) + offset,
+        );
+        std::fs::set_times(
+            dest.join("data.bin"),
+            std::fs::FileTimes::new().set_modified(at),
+        )
+        .expect("set dest mtime");
     };
 
     let move_dest = ctx.workspace.join("move_dest");
@@ -388,9 +397,10 @@ fn checksum_pull_skips_content_equal_files_regardless_of_mtime() {
         fs::create_dir_all(dest).expect("dest dir");
         // Same content, mtime pushed far from the source's.
         fs::write(dest.join("same.bin"), b"identical-content").expect("seed dest");
-        filetime::set_file_mtime(
+        std::fs::set_times(
             dest.join("same.bin"),
-            filetime::FileTime::from_unix_time(1_000_000, 0),
+            std::fs::FileTimes::new()
+                .set_modified(blit_core::wire_metadata::system_time_of(1_000_000)),
         )
         .expect("skew dest mtime");
     };
@@ -555,15 +565,19 @@ fn pull_verb_resume_patches_changed_partials_blockwise() {
         *b ^= 0xFF;
     }
     fs::write(ctx.module_dir.join("patch.bin"), &v2).expect("write v2");
-    let bumped = filetime::FileTime::from_unix_time(
-        filetime::FileTime::from_last_modification_time(
-            &fs::metadata(ctx.module_dir.join("patch.bin")).expect("meta"),
-        )
-        .unix_seconds()
-            + 5,
-        0,
+    let bumped = blit_core::wire_metadata::system_time_of(
+        blit_core::wire_metadata::unix_seconds(
+            fs::metadata(ctx.module_dir.join("patch.bin"))
+                .expect("meta")
+                .modified()
+                .unwrap(),
+        ) + 5,
     );
-    filetime::set_file_mtime(ctx.module_dir.join("patch.bin"), bumped).expect("bump mtime");
+    std::fs::set_times(
+        ctx.module_dir.join("patch.bin"),
+        std::fs::FileTimes::new().set_modified(bumped),
+    )
+    .expect("bump mtime");
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProgressEvent>();
     let summary = runtime()
@@ -610,9 +624,14 @@ fn pull_verb_resume_patches_changed_partials_blockwise() {
         *b ^= 0xAA;
     }
     fs::write(ctx.module_dir.join("patch.bin"), &v3).expect("write v3");
-    let bumped_again = filetime::FileTime::from_unix_time(bumped.unix_seconds() + 5, 0);
-    filetime::set_file_mtime(ctx.module_dir.join("patch.bin"), bumped_again)
-        .expect("bump mtime again");
+    let bumped_again = blit_core::wire_metadata::system_time_of(
+        blit_core::wire_metadata::unix_seconds(bumped) + 5,
+    );
+    std::fs::set_times(
+        ctx.module_dir.join("patch.bin"),
+        std::fs::FileTimes::new().set_modified(bumped_again),
+    )
+    .expect("bump mtime again");
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ProgressEvent>();
     let summary = runtime()

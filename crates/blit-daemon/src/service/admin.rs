@@ -1625,8 +1625,13 @@ mod rm_tests {
             ticket
         };
         // Written at a tenth of a second, and sent so.
-        let tenth = filetime::FileTime::from_unix_time(1_800_000_000, 100_000_000);
-        filetime::set_file_mtime(src.join("same.txt"), tenth).unwrap();
+        let tenth = blit_core::wire_metadata::system_time_of(1_800_000_000)
+            + std::time::Duration::from_nanos(100_000_000);
+        std::fs::set_times(
+            src.join("same.txt"),
+            std::fs::FileTimes::new().set_modified(tenth),
+        )
+        .unwrap();
         let mut first = Account::of(&src);
         for name in ["a.txt", "sub/c.txt", "same.txt"] {
             first.record(name.as_bytes(), &as_it_is(name));
@@ -1665,8 +1670,13 @@ mod rm_tests {
             fs::metadata(src.join("same.txt")).unwrap().len(),
             "sent, as these very bytes".len() as u64
         );
-        let later = filetime::FileTime::from_unix_time(1_800_000_000, 900_000_000);
-        filetime::set_file_mtime(src.join("same.txt"), later).unwrap();
+        let later = blit_core::wire_metadata::system_time_of(1_800_000_000)
+            + std::time::Duration::from_nanos(900_000_000);
+        std::fs::set_times(
+            src.join("same.txt"),
+            std::fs::FileTimes::new().set_modified(later),
+        )
+        .unwrap();
         // local-move-loses-uncarried: an empty directory put at the source
         // after it was read, and one put in place of one that was read.
         fs::create_dir(src.join("arrived")).unwrap();

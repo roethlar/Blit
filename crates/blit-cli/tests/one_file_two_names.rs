@@ -263,7 +263,12 @@ fn source(rig: &Rig, name: &str, bytes: &[u8]) {
     let path = rig.src_dir.join(name);
     fs::write(&path, bytes).unwrap();
     fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
-    filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(1_700_000_000, 0)).unwrap();
+    std::fs::set_times(
+        &path,
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_700_000_000)),
+    )
+    .unwrap();
 }
 
 /// A destination name `name` that is a hard link to `other`, which holds
@@ -271,7 +276,12 @@ fn source(rig: &Rig, name: &str, bytes: &[u8]) {
 fn linked(rig: &Rig, name: &str, other: &str, bytes: &[u8]) {
     let other = rig.dst_dir.join(other);
     fs::write(&other, bytes).unwrap();
-    filetime::set_file_mtime(&other, filetime::FileTime::from_unix_time(1_600_000_000, 0)).unwrap();
+    std::fs::set_times(
+        &other,
+        std::fs::FileTimes::new()
+            .set_modified(blit_core::wire_metadata::system_time_of(1_600_000_000)),
+    )
+    .unwrap();
     fs::hard_link(&other, rig.dst_dir.join(name)).unwrap();
 }
 

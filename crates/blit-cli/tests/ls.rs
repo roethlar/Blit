@@ -80,8 +80,10 @@ fn remote(ctx: &TestContext, below: &str) -> String {
 /// never made there.
 #[cfg(unix)]
 fn tree(root: &Path) -> Made {
-    use filetime::FileTime;
     use std::os::unix::ffi::OsStrExt;
+    use std::time::SystemTime;
+
+    use blit_core::wire_metadata::{system_time_of, unix_seconds};
 
     let t = root.join("t");
     for dir in ["sub", "one", "Empty"] {
@@ -131,13 +133,18 @@ fn tree(root: &Path) -> Made {
         .success());
 
     let hour = 60 * 60;
-    let now = FileTime::now().unix_seconds();
-    let recent = FileTime::from_unix_time(now - hour, 0);
+    let now = unix_seconds(SystemTime::now());
+    let recent = system_time_of(now - hour);
     let times = |path: &Path| match path.file_name().and_then(|name| name.to_str()) {
         // 2025-01-02T03:04:05Z — on `Z`, which every filesystem holds.
-        Some("Z") => FileTime::from_unix_time(1_735_787_045, 0),
-        Some("b") => FileTime::from_unix_time(now + 200 * 24 * hour, 0),
+        Some("Z") => system_time_of(1_735_787_045),
+        Some("b") => system_time_of(now + 200 * 24 * hour),
         _ => recent,
+    };
+    // Set on each entry itself — a link's own times, never its target's.
+    let stamp = |path: &Path, at: SystemTime| {
+        fs::set_times_nofollow(path, fs::FileTimes::new().set_accessed(at).set_modified(at))
+            .unwrap()
     };
     // Entries before the directories that hold them: writing an entry's
     // time does not touch its directory's, creating one did.
@@ -146,16 +153,15 @@ fn tree(root: &Path) -> Made {
         let path = entry.path();
         if entry.file_type().unwrap().is_dir() {
             for inner in fs::read_dir(&path).unwrap().flatten() {
-                filetime::set_symlink_file_times(inner.path(), recent, recent).unwrap();
+                stamp(&inner.path(), recent);
             }
             dirs.push(path);
         } else {
-            let at = times(&path);
-            filetime::set_symlink_file_times(&path, at, at).unwrap();
+            stamp(&path, times(&path));
         }
     }
     for dir in dirs {
-        filetime::set_symlink_file_times(&dir, recent, recent).unwrap();
+        stamp(&dir, recent);
     }
     Made { twins, raw_name }
 }
@@ -336,9 +342,14 @@ fn ls_equals_the_system_ls() {
                 .unwrap()
                 .modified()
                 .unwrap();
-            let recent = filetime::FileTime::from_system_time(recent);
             for path in ["t/sub/to-below", "t/sub/locked", "t/sub"] {
-                filetime::set_symlink_file_times(root.join(path), recent, recent).unwrap();
+                fs::set_times_nofollow(
+                    root.join(path),
+                    fs::FileTimes::new()
+                        .set_accessed(recent)
+                        .set_modified(recent),
+                )
+                .unwrap();
             }
         }
         operands.extend([

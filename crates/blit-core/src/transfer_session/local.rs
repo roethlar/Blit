@@ -1491,10 +1491,14 @@ mod tests {
             }
         }
         // Converged: every file of the source's size and second.
-        let stamp = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        let stamp = crate::wire_metadata::system_time_of(1_700_000_000);
         for at in 0..30 {
             for root in [&src_root, &dst_root] {
-                filetime::set_file_mtime(root.join(format!("d{at:02}/f")), stamp).expect("time");
+                std::fs::set_times(
+                    root.join(format!("d{at:02}/f")),
+                    std::fs::FileTimes::new().set_modified(stamp),
+                )
+                .expect("time");
             }
         }
         let sink = Arc::new(FsTransferSink::new(
@@ -3792,9 +3796,9 @@ mod tests {
         std::fs::write(dst_root.join("untimed.txt"), b"theirs").expect("write");
         std::fs::write(dst_root.join("extra.txt"), b"extraneous").expect("write");
         // The destination's copy at 1970 itself, the second a zero passes for.
-        filetime::set_file_mtime(
+        std::fs::set_times(
             dst_root.join("untimed.txt"),
-            filetime::FileTime::from_unix_time(0, 0),
+            std::fs::FileTimes::new().set_modified(crate::wire_metadata::system_time_of(0)),
         )
         .expect("set mtime");
         let _unread =
