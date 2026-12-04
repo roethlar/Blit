@@ -551,6 +551,16 @@ The third pass is made (Intake 4). Owed before the sweep is called made: Windows
 | F103 | (open, from before) a retry of a link honours only the other-name clash its run found: mending it means the file's rule for a retried place applied to links, which first needs said what a link's own entry is | LOW; with the next work on retries |
 | F108 | (open, from before) a failed entry that is the source itself is named two ways and called a file: the code that says it does not know the destination's name; about eight places to carry it through, no wire change | LOW; scheduled with the words' last reading |
 
+### Met while a list's job was checked and landed (2026-12-04)
+
+| # | What | Becomes |
+|---|---|---|
+| C120 | two jobs built side by side met when the second was stacked on master: `check --files-from` and `check link other` both rewrote the start of one function, and a new test aged a file with a crate master had since dropped | merged by the working agent (a link named as the source keeps its early return, then the list's body; the standard library's call in the test), each on the stack before its lint and suite ran |
+| C121 | the working agent's check sent three things back before the slice landed: `--json --now` printed two documents; a bare-word source with a list met the daemon route's refusal where the hint belongs; a list's case pair to a folding destination had no guard | mended as `lj-2c-mends`; a fourth — a guard of `--retry` keeping the first attempt's destination — was not built, the agent being stopped before it (F113) |
+| F111 | a job of 100,000 lines: its file is 18.8 MB and a run takes about three times the memory of the same files copied with no list (265 MiB against 87) | LOW; measured, not built: where the bytes go, and the cheapest halving, with slice 3 — which sends the selection over the wire and must bound it anyway |
+| F112 | `blit check --files-from` says of a listed folder "(and everything in it, as it stands when the job runs)": `check` saves no job | LOW; the words, with slice 6's last reading |
+| F113 | the plan's AC-8 clause for `--retry` with a list — a fresh run of the saved selection that keeps the destination the first attempt settled on — has no guard: by reading only | with slice 3, where `--retry` can first arise (a connection lost) |
+
 ## For the owner — the batch (drafted; not yet asked; none blocks work in hand)
 
 In plain words, each with what the program does today and a recommendation. What is a fault is not here: it is fixed.
