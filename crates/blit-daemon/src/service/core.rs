@@ -1076,13 +1076,18 @@ impl Blit for BlitService {
 
         let (dir_rel, display_prefix, leaf_prefix) =
             split_completion_prefix(req.path_prefix.as_str())?;
-        let search_root = resolve_contained_path(&module, &dir_rel)?;
+        // F2: the path judged to lie in the module before anything is read;
+        // TREE_FIDELITY D12 (`tf-5g`): and what is read, read beneath the
+        // module's root held — never by this path again.
+        resolve_contained_path(&module, &dir_rel)?;
+        let module_root = module.path.clone();
         let include_files = req.include_files;
         let include_dirs = req.include_directories;
 
         let entries = tokio::task::spawn_blocking(move || {
             list_completions(
-                &search_root,
+                &module_root,
+                &dir_rel,
                 &display_prefix,
                 &leaf_prefix,
                 include_files,

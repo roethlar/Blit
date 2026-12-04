@@ -1371,3 +1371,151 @@ fn a_directory_exchanged_for_a_link_out_between_the_walk_and_the_read_is_not_fol
         }
     }
 }
+
+/// Two names in a module exchanged, over and over until stopped — a
+/// directory of the module and a link out of it, each at the other's name in
+/// turn, in one call each time (`renameat2`, `RENAME_EXCHANGE`), as fast as
+/// the system makes them: a name a request looks at and then uses is, at
+/// any moment, either.
+struct Exchanging {
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<u64>>,
+}
+
+impl Exchanging {
+    fn start(one: &Path, other: &Path) -> Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (one, other) = (
+            CString::new(one.as_os_str().as_bytes()).unwrap(),
+            CString::new(other.as_os_str().as_bytes()).unwrap(),
+        );
+        let stopping = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let exchange = || {
+                // SAFETY: both names are NUL-terminated and outlive the call.
+                let done = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        libc::AT_FDCWD,
+                        one.as_ptr(),
+                        libc::AT_FDCWD,
+                        other.as_ptr(),
+                        libc::RENAME_EXCHANGE,
+                    )
+                };
+                assert_eq!(done, 0, "exchange: {}", std::io::Error::last_os_error());
+            };
+            let mut exchanges = 0u64;
+            while !stopping.load(std::sync::atomic::Ordering::Relaxed) {
+                exchange();
+                exchanges += 1;
+            }
+            // Each name left as it was.
+            if exchanges % 2 == 1 {
+                exchange();
+            }
+            exchanges
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Stopped, each name as it was; how many exchanges were made.
+    fn stop(mut self) -> u64 {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.thread.take().unwrap().join().expect("the exchanges")
+    }
+}
+
+impl Drop for Exchanging {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// How many times each request is made while its name is exchanged.
+const ATTEMPTS: usize = 80;
+
+/// A case `race` of daemon A's module: `flip/`, a directory holding
+/// `inside-name.txt`, and `flip-out`, a link out of the module to `target`
+/// that a transfer made.
+fn a_name_to_exchange(served: &Served, target: &Path) -> (PathBuf, PathBuf) {
+    let case = served.module(End::A).join("race");
+    fs::create_dir_all(case.join("flip")).unwrap();
+    fs::write(case.join("flip/inside-name.txt"), INSIDE).unwrap();
+    let src = served.local("flip-out");
+    symlink(target, src.join("flip-out")).unwrap();
+    let pushed = served.blit(&[
+        "copy",
+        "--yes",
+        "--retries",
+        "0",
+        &format!("{}/", src.display()),
+        &format!("{}race/", served.at(End::A)),
+    ]);
+    assert_eq!(
+        pushed.status.code(),
+        Some(0),
+        "{}",
+        said("flip-out", &pushed)
+    );
+    assert!(link_at(&case.join("flip-out")).is_some());
+    (case.join("flip"), case.join("flip-out"))
+}
+
+/// AC-10 (5), a real race through the real binaries, for every listing a
+/// daemon makes for a client: `ls`, `find`, `du -a` and the completion of a
+/// path, each asked again and again of `HOST:/m/race/flip/` while that name
+/// is exchanged with a link out of the module, as fast as the system
+/// exchanges names — so that between a request's look at the name and its
+/// use of it, the other stands there. Nothing outside may be listed: no
+/// name the directory outside holds is answered, and the system tells of
+/// no open of it.
+#[test]
+fn a_listing_of_a_name_exchanged_for_a_link_out_lists_nothing_outside() {
+    let served = Served::new(false);
+    let (flip, flip_out) = a_name_to_exchange(&served, &served.outside.join("dir"));
+    let start = format!("{}race/flip/", served.at(End::A));
+    let watch = served.watch_outside();
+    let exchanging = Exchanging::start(&flip, &flip_out);
+    let mut answered_outside = Vec::new();
+    let (mut answered_inside, mut refused) = (0, 0);
+    'asked: for attempt in 0..ATTEMPTS {
+        for args in [
+            vec!["completions", "remote", start.as_str()],
+            vec!["ls", start.as_str()],
+            vec!["find", start.as_str()],
+            vec!["du", "-a", start.as_str()],
+        ] {
+            let output = served.blit(&args);
+            let text = String::from_utf8_lossy(&output.stdout);
+            // `g.txt` and `deep` are what the directory outside holds.
+            if text.contains("g.txt") || text.contains("deep") {
+                answered_outside.push(said(&format!("attempt {attempt}: {args:?}"), &output));
+                break 'asked;
+            }
+            answered_inside += usize::from(text.contains("inside-name.txt"));
+            refused += usize::from(!output.status.success());
+        }
+    }
+    let exchanges = exchanging.stop();
+    assert!(exchanges > 0, "the names were exchanged");
+    eprintln!("{exchanges} exchanges: {answered_inside} answered inside, {refused} refused");
+    assert!(
+        answered_outside.is_empty(),
+        "a listing answered with what lies outside the module ({exchanges} exchanges): \
+         {answered_outside:#?}"
+    );
+    watch.assert_nothing("listings of a name exchanged for a link out");
+    // And the race was met both ways: a request found the module's
+    // directory at the name, and one found the link there.
+    assert!(
+        answered_inside > 0 && refused > 0,
+        "{answered_inside} answered inside, {refused} refused"
+    );
+}

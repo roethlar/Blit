@@ -540,46 +540,60 @@ pub(crate) fn split_completion_prefix(raw: &str) -> Result<(PathBuf, String, Str
     Ok((dir_rel, display_prefix, leaf_part))
 }
 
+/// The completions of `leaf_prefix` among what the directory `dir_rel`
+/// names below the module holds — `module_root`, a path with no link in it.
+///
+/// TREE_FIDELITY D12 (`tf-5g`): that directory is listed as `ls` lists one
+/// ([`blit_core::listing::list`]): reached by one walk beneath the module's
+/// root held, every link on the way followed there and never out of it, and
+/// read through what holds it — never by a path looked up again. It was read
+/// by its path once the path had been judged to lie in the module: a name on
+/// the way exchanged for a link out of the module between the two had the
+/// names a directory outside the module holds answered as the module's.
 pub(crate) fn list_completions(
-    search_root: &Path,
+    module_root: &Path,
+    dir_rel: &Path,
     display_prefix: &str,
     leaf_prefix: &str,
     include_files: bool,
     include_dirs: bool,
 ) -> Result<Vec<String>, Status> {
+    use blit_core::listing::{list, Kind, ListEvent, ListOptions};
+    let start = TypedOperand {
+        rel: dir_rel.to_path_buf(),
+        as_directory: true,
+    }
+    .below(module_root);
     let mut results = Vec::new();
-    let entries = fs::read_dir(search_root)
-        .map_err(|err| io_to_status(format!("read_dir {}", search_root.display()), err))?;
-
-    for entry in entries {
-        let entry = entry.map_err(|err| {
-            io_to_status(format!("read_dir entry {}", search_root.display()), err)
-        })?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !leaf_prefix.is_empty() && !name.starts_with(leaf_prefix) {
-            continue;
-        }
-
-        let metadata = match entry.metadata() {
-            Ok(meta) => meta,
-            Err(err) => {
+    let mut each = |event: ListEvent| -> Result<(), Stopped> {
+        let entry = match event {
+            ListEvent::Entry(entry) => entry,
+            ListEvent::Failure { name, error } => {
                 log::warn!(
                     "failed to stat completion candidate {}: {}",
-                    entry.path().display(),
-                    err
+                    start.join(name).display(),
+                    error
                 );
-                continue;
+                return Ok(());
             }
+            ListEvent::Itself(_) | ListEvent::Directory => return Ok(()),
         };
-
-        let is_dir = metadata.is_dir();
-        if is_dir && !include_dirs {
-            continue;
+        if entry.name == "." || entry.name == ".." {
+            return Ok(());
         }
-        if !is_dir && !include_files {
-            continue;
+        let name = entry.name.to_string_lossy().into_owned();
+        if !leaf_prefix.is_empty() && !name.starts_with(leaf_prefix) {
+            return Ok(());
         }
-
+        // One that could not be looked at is passed over, as before.
+        let Some(facts) = entry.facts else {
+            return Ok(());
+        };
+        // The entry itself, a link being a link.
+        let is_dir = facts.kind == Kind::Directory;
+        if (is_dir && !include_dirs) || (!is_dir && !include_files) {
+            return Ok(());
+        }
         let mut completion = String::new();
         if !display_prefix.is_empty() {
             completion.push_str(display_prefix);
@@ -592,8 +606,26 @@ pub(crate) fn list_completions(
             completion.push('/');
         }
         results.push(completion);
+        Ok(())
+    };
+    let listed = list(
+        &start,
+        Some(module_root),
+        ListOptions {
+            all: true,
+            facts: true,
+            link_itself: false,
+        },
+        &mut each,
+    );
+    if let Err(end) = listed {
+        if let Some((_, error)) = end.told() {
+            return Err(io_to_status(
+                format!("read_dir {}", start.display()),
+                std::io::Error::new(error.kind(), error.to_string()),
+            ));
+        }
     }
-
     results.sort();
     results.dedup();
     Ok(results)
@@ -2485,6 +2517,45 @@ mod disk_usage_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod completion_tests {
+    use super::*;
+
+    /// TREE_FIDELITY D12 (`tf-5g`): the directory a completion lists is
+    /// the one beneath the module's root held, reached by one walk there
+    /// — a directory of the module exchanged for a link out of it after its
+    /// path was judged to lie in the module (as the request's handler
+    /// judges it) is not listed through: nothing the directory outside
+    /// holds is answered. The control, nothing exchanged, lists the
+    /// module's. Read by its path, the names outside were answered.
+    #[test]
+    fn a_completion_lists_nothing_through_a_directory_exchanged_after_it_was_judged() {
+        for exchanged in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let base = std::fs::canonicalize(tmp.path()).unwrap();
+            let (module, outside) = (base.join("module"), base.join("outside"));
+            std::fs::create_dir_all(module.join("d")).unwrap();
+            std::fs::create_dir_all(&outside).unwrap();
+            std::fs::write(module.join("d/inside.txt"), b"in").unwrap();
+            std::fs::write(outside.join("secret.txt"), b"out").unwrap();
+            // As the handler judges it.
+            blit_core::path_safety::verify_contained(&module, &module.join("d"))
+                .expect("judged to lie in the module");
+            if exchanged {
+                std::fs::rename(module.join("d"), base.join("d.saved")).unwrap();
+                std::os::unix::fs::symlink(&outside, module.join("d")).unwrap();
+            }
+            let answered = list_completions(&module, Path::new("d"), "d", "", true, true);
+            if exchanged {
+                let refused = answered.expect_err("a way out is refused");
+                assert_eq!(refused.code(), tonic::Code::PermissionDenied, "{refused:?}");
+            } else {
+                assert_eq!(answered.unwrap(), ["d/inside.txt"]);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod status_mapping_tests {
     use super::*;
@@ -2496,8 +2567,9 @@ mod status_mapping_tests {
         let temp = tempdir().expect("tempdir");
         let missing = temp.path().join("missing");
 
-        let completion_error =
-            list_completions(&missing, "", "", true, true).expect_err("missing completion root");
+        let root = std::fs::canonicalize(temp.path()).expect("canonical tempdir");
+        let completion_error = list_completions(&root, Path::new("missing"), "", "", true, true)
+            .expect_err("missing completion root");
         assert_eq!(completion_error.code(), Code::NotFound);
 
         let space_error =
