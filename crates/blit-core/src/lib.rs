@@ -27,6 +27,7 @@ pub(crate) mod held;
 pub mod job_log;
 pub mod job_record;
 pub mod link;
+pub mod list_jobs;
 pub mod listing;
 pub mod manifest;
 pub mod mdns;
