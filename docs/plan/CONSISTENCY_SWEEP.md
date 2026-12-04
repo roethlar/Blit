@@ -541,6 +541,16 @@ The third pass is made (Intake 4). Owed before the sweep is called made: Windows
 | C118 | the machine locked up (2026-12-04 01:19) with six agents and the working agent's own check building at once on 29 GB of memory; an agent's break-it mutation was left applied in the MAIN checkout and found the next morning | every cargo command runs one at a time under a lock; the mutation undone exactly; each brief says to work in a session of its own, by absolute paths |
 | F109 | `[[:alpha:]]`: the pattern library now reads a POSIX class; blit's own reader of a bracket class, which widens it for `--ignore-case`, does not — the pattern copies `a` and `A` with `--match-case` and `a]` and `p]` with `--ignore-case`, and as an exclude under `mirror` that deletes what the typed pattern keeps | `ci-glob-posix-class`: admitted, MEDIUM; its own job, next |
 
+### Met while a module's guards were built and checked (2026-12-04)
+
+| # | What | Becomes |
+|---|---|---|
+| C119 | guards written to prove a module stays a module found three holes in what had been taken for proved — a path's completion and `df` reading by path after the check, and every request but `rm` telling whether a path outside the module exists | fixed as `tf-5g`, `tf-5h`, `tf-5i`, each HIGH; the ledger's F104 to F107 closed with them (`tf-5k`, `tf-5l`, `tf-5j`, `tf-5m`) |
+| F110 | **`dest-comparison-by-path`, HIGH, open**: a destination writes beneath the root it holds and COMPARES by path after the path was judged — its directory's sweep, each entry's look, the hash under `--checksum`. At a daemon, a name in the module exchanged for a link out between the two has it list, stat and read what lies outside the module (seen at the first try; nothing is written there); and with no race, an entry pushed through a link out is refused in words that tell whether the place exists and name the daemon's paths | its own job, next: the comparison made beneath the held root by descriptor, as the writers resolve — measured, since it is the hottest code there is |
+| F102 | (open, from before) a file `a` written through a destination link `A`, where case folds, and then the source's link `A` accepted: mending it means claiming the link's own identity during the comparison — a look more on the hot path | waits for F110's work in the same code, and its measure |
+| F103 | (open, from before) a retry of a link honours only the other-name clash its run found: mending it means the file's rule for a retried place applied to links, which first needs said what a link's own entry is | LOW; with the next work on retries |
+| F108 | (open, from before) a failed entry that is the source itself is named two ways and called a file: the code that says it does not know the destination's name; about eight places to carry it through, no wire change | LOW; scheduled with the words' last reading |
+
 ## For the owner — the batch (drafted; not yet asked; none blocks work in hand)
 
 In plain words, each with what the program does today and a recommendation. What is a fault is not here: it is fixed.
