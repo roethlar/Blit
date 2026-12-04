@@ -432,10 +432,15 @@ pub struct DestinationClaims {
     /// and asked of a writer only while any is set.
     rules: Mutex<HashMap<EntryName, PlaceRule>>,
     any_rule: AtomicBool,
-    /// TREE_FIDELITY D5 (slice 5): the run found that its destination's
-    /// filesystem makes no links — asked once a run, by the first link it
-    /// would make: every later one fails in that kind, unasked.
-    links_refused: AtomicBool,
+    /// TREE_FIDELITY D5 (slice 5): the filesystems the run found to make no
+    /// links — each asked once a run, by the first link it would make there:
+    /// every later one there fails in that kind, unasked. Ledger F105
+    /// (`tf-5l`): each known by the device of the directory a making was
+    /// refused in — a fact of that filesystem, as the asking before a file
+    /// is removed already is — so that a destination spanning filesystems
+    /// gets its links on the others; `None`, a refusal whose device could
+    /// not be told, holds for the whole run, as every refusal once did.
+    links_refused: Mutex<std::collections::HashSet<Option<u64>>>,
 }
 
 impl DestinationClaims {
@@ -443,17 +448,29 @@ impl DestinationClaims {
         Self::default()
     }
 
-    /// TREE_FIDELITY D5 (slice 5): whether the run has found that its
-    /// destination makes no links.
+    /// TREE_FIDELITY D5 (slice 5): whether the run has found any filesystem
+    /// of its destination to make no links.
     pub fn refuses_links(&self) -> bool {
-        self.links_refused
-            .load(std::sync::atomic::Ordering::Acquire)
+        !self.links_refused().is_empty()
     }
 
-    /// The run has found that its destination makes no links.
-    pub fn note_links_refused(&self) {
+    /// The filesystems the run has found to make no links, by device
+    /// (`tf-5l`; `None`: one whose device could not be told).
+    pub fn links_refused(&self) -> std::collections::HashSet<Option<u64>> {
         self.links_refused
-            .store(true, std::sync::atomic::Ordering::Release);
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The run has found that the filesystem of `device` makes no links
+    /// (`None`: whose device could not be told — then none of its
+    /// destination's, for the rest of the run).
+    pub fn note_links_refused_on(&self, device: Option<u64>) {
+        self.links_refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(device);
     }
 
     /// Note that a session of the run is using them now.

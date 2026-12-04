@@ -588,7 +588,8 @@ size.
   held beneath the root (`symlinkat`), never looking at where it leads.
 - A link's entry at a Windows or macOS destination, one whose target the
   other family stored (D6's translation waits for a Windows host), and one a
-  filesystem does not make (asked once a run) fail in a kind of their own —
+  filesystem does not make (asked once a run of each filesystem, by the device
+  of the directory that holds the link) fail in a kind of their own —
   `FileFailure.link_failure` (13): `NOT_ON_THIS_SYSTEM`, `OTHER_FAMILY`,
   `NOT_ON_THIS_FILESYSTEM` — and nothing at the name is touched.
 - `TransferSummary.failed_paths_kind` (24; `DelegatedPullSummary` 25)
@@ -608,8 +609,9 @@ size.
   held directory is asked what it is (`fstatfs`) — one known to make no
   links (FAT, exFAT) fails that entry as `NOT_ON_THIS_FILESYSTEM`, nothing
   removed, and the next is asked of its own directory. A file removed whose
-  link the filesystem then refuses stops the session's later replacements
-  and the run's retry passes. A directory there fails the entry as a link's
+  link the filesystem then refuses stops the session's later replacements,
+  and the run's retry passes, on that filesystem; links elsewhere in the
+  destination are made. A directory there fails the entry as a link's
   and is protected, with all it holds, from a mirror's deletion;
   `ignore_existing` keeps anything else. Every link a run makes, replaces,
   accepts or passes over is claimed by what it is under its exact name (D8):

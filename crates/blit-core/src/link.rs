@@ -318,10 +318,14 @@ pub(crate) enum NotMade {
     Emptied(std::io::Error),
     /// tf-5a mend 2: that cut, where the making was refused as the
     /// filesystem's "none" ([`filesystem_makes_none`]): the file is removed,
-    /// and the run makes no other link and removes nothing more.
-    EmptiedNoLinksHere(std::io::Error),
-    /// The destination's filesystem makes no links.
-    NoLinksHere,
+    /// and the run makes no other link on that filesystem — the device of
+    /// the directory that holds it (`tf-5l`; `None` where it could not be
+    /// told: then none at all) — and removes nothing more for one there.
+    EmptiedNoLinksHere(std::io::Error, Option<u64>),
+    /// The filesystem of the directory that holds the link makes no links —
+    /// that directory's device (`tf-5l`, ledger F105; `None` where it could
+    /// not be told): found by this making, or by an earlier one there.
+    NoLinksHere(Option<u64>),
     /// tf-5a mend 3: the filesystem of the directory that holds the link is
     /// one known to make none ([`filesystem_makes_no_links`]): that link
     /// fails, the file at its name not removed; the run goes on, asking of

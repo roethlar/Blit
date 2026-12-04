@@ -1958,9 +1958,10 @@ pub struct FsTransferSink {
     containment: Arc<crate::path_safety::ContainedPathCache>,
     /// TREE_FIDELITY D9 (slice 5): the links this sink has made.
     links_made: std::sync::atomic::AtomicU64,
-    /// TREE_FIDELITY D5 (slice 5): this sink found its destination makes no
-    /// links — where it holds no run's claims to note it on.
-    links_refused: std::sync::atomic::AtomicBool,
+    /// TREE_FIDELITY D5 (slice 5): the filesystems this sink found to make
+    /// no links — where it holds no run's claims to note them on — each by
+    /// the device of the directory a making was refused in (`tf-5l`).
+    links_refused: std::sync::Mutex<std::collections::HashSet<Option<u64>>>,
     /// Test-only proxy for the parent-directory syscall cost. Incremented
     /// immediately before each `create_dir_all` attempt so the sf-3b guard
     /// can pin one readiness check per shared parent without depending on
@@ -2034,7 +2035,7 @@ impl FsTransferSink {
             ready_parents: std::sync::Mutex::new(std::collections::HashMap::new()),
             containment,
             links_made: std::sync::atomic::AtomicU64::new(0),
-            links_refused: std::sync::atomic::AtomicBool::new(false),
+            links_refused: std::sync::Mutex::new(std::collections::HashSet::new()),
             #[cfg(test)]
             parent_create_attempts: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -2627,8 +2628,9 @@ impl TransferSink for FsTransferSink {
         }
         // TREE_FIDELITY D5: each made in its held parent, never by a path
         // looked up again. A filesystem that makes no links is asked once a
-        // run — by the first link the run would make — and every later one
-        // fails in that kind unasked. D8: each made claimed by what it is,
+        // run — by the first link the run would make there — and every later
+        // one there fails in that kind unasked (`tf-5l`: there, by the held
+        // directory's device; elsewhere links are made). D8: each made claimed by what it is,
         // under its own name; one that meets an entry another name of this
         // run holds is that clash, and nothing is made over it.
         //
@@ -2649,19 +2651,26 @@ impl TransferSink for FsTransferSink {
         });
         let within = self.within.clone();
         let claims = self.config.claims.clone();
-        let refused_before = self
+        // Ledger F105 (`tf-5l`): what is known is a fact of one filesystem —
+        // the held parent's device — as the asking before a file is removed
+        // already is: a making refused at an empty name on one stops the
+        // links on that one, and the rest of the destination gets its links.
+        // It was one fact of the run: every later link failed, on every
+        // filesystem the destination spans.
+        let mut refused_before = self
             .links_refused
-            .load(std::sync::atomic::Ordering::Acquire)
-            || claims.as_ref().is_some_and(|claims| claims.refuses_links());
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(claims) = &claims {
+            refused_before.extend(claims.links_refused());
+        }
         let made = tokio::task::spawn_blocking(move || {
             use crate::link::NotMade;
             let mut refused = refused_before;
             places
                 .into_iter()
                 .map(|(name, dst, target, replacing)| {
-                    if refused {
-                        return (name, Err(NotMade::NoLinksHere));
-                    }
                     let made = crate::copy::make_link_within(
                         &dst,
                         &target,
@@ -2669,6 +2678,7 @@ impl TransferSink for FsTransferSink {
                         replacing,
                         claims.as_deref(),
                         &name,
+                        &refused,
                     );
                     let made = match (made, claims.as_deref()) {
                         (Ok(identity), Some(claims)) => {
@@ -2678,11 +2688,9 @@ impl TransferSink for FsTransferSink {
                             Ok(())
                         }
                         (Ok(_), None) => Ok(()),
-                        (Err(NotMade::Emptied(error)), _)
-                            if crate::link::filesystem_makes_none(&error) =>
-                        {
-                            refused = true;
-                            Err(NotMade::EmptiedNoLinksHere(error))
+                        (Err(NotMade::EmptiedNoLinksHere(error, device)), _) => {
+                            refused.insert(device);
+                            Err(NotMade::EmptiedNoLinksHere(error, device))
                         }
                         (Err(NotMade::Stands(Some(identity))), Some(claims)) => {
                             match claims.holder(identity) {
@@ -2695,9 +2703,9 @@ impl TransferSink for FsTransferSink {
                                 _ => Err(NotMade::Stands(Some(identity))),
                             }
                         }
-                        (Err(NotMade::NoLinksHere), _) => {
-                            refused = true;
-                            Err(NotMade::NoLinksHere)
+                        (Err(NotMade::NoLinksHere(device)), _) => {
+                            refused.insert(device);
+                            Err(NotMade::NoLinksHere(device))
                         }
                         (Err(not_made), _) => Err(not_made),
                     };
@@ -2710,11 +2718,13 @@ impl TransferSink for FsTransferSink {
         for (name, made) in made {
             use crate::link::NotMade;
             let none = crate::generated::LinkFailure::None;
-            let refused_here = |sink: &Self| {
+            let refused_here = |sink: &Self, device: Option<u64>| {
                 sink.links_refused
-                    .store(true, std::sync::atomic::Ordering::Release);
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(device);
                 if let Some(claims) = &sink.config.claims {
-                    claims.note_links_refused();
+                    claims.note_links_refused_on(device);
                 }
             };
             match made {
@@ -2722,8 +2732,8 @@ impl TransferSink for FsTransferSink {
                     self.links_made
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                Err(NotMade::NoLinksHere) => {
-                    refused_here(self);
+                Err(NotMade::NoLinksHere(device)) => {
+                    refused_here(self, device);
                     let failure = crate::generated::LinkFailure::NotOnThisFilesystem;
                     outcome.record_link_failure(name, failure, crate::link::reason(failure));
                 }
@@ -2733,8 +2743,8 @@ impl TransferSink for FsTransferSink {
                     let failure = crate::generated::LinkFailure::NotOnThisFilesystem;
                     outcome.record_link_failure(name, failure, crate::link::reason(failure));
                 }
-                Err(NotMade::EmptiedNoLinksHere(error)) => {
-                    refused_here(self);
+                Err(NotMade::EmptiedNoLinksHere(error, device)) => {
+                    refused_here(self, device);
                     outcome.record_link_failure(
                         name,
                         crate::generated::LinkFailure::NotOnThisFilesystem,
@@ -16567,5 +16577,76 @@ mod link_making_tests {
             later.failures[0].link_failure,
             crate::generated::LinkFailure::NotOnThisFilesystem
         );
+    }
+
+    /// Ledger F105 (`tf-5l`): a destination that spans two filesystems, one
+    /// of which makes no links (here two folders the seam puts on two
+    /// devices; the system's `EPERM` for the one, as FAT's): the one is asked
+    /// once a run and every later link there fails in that kind, unasked —
+    /// and the other's links are all made, in this session and a later one
+    /// of the same run. Known for the run as one fact, the refusal at the
+    /// first folder failed every link of the second too.
+    #[tokio::test]
+    async fn a_filesystem_that_makes_no_links_stops_its_own_links_and_no_others() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dst = std::fs::canonicalize(tmp.path()).unwrap().join("dst");
+        for folder in ["fat", "ext"] {
+            std::fs::create_dir_all(dst.join(folder)).unwrap();
+        }
+        crate::copy::DEVICE_SAYS
+            .lock()
+            .unwrap()
+            .extend([(dst.join("fat"), 1_000_001), (dst.join("ext"), 1_000_002)]);
+        let refused = crate::copy::LinkMakingRefused::new("spanned-", libc::EPERM);
+        let claims = Arc::new(crate::claims::DestinationClaims::new());
+        let config = FsSinkConfig {
+            claims: Some(Arc::clone(&claims)),
+            ..FsSinkConfig::default()
+        };
+        let sink = FsTransferSink::new(tmp.path().join("src"), dst.clone(), config.clone());
+        let outcome = sink
+            .make_links(vec![
+                a_link(b"fat/spanned-0", b"x"),
+                a_link(b"fat/spanned-1", b"x"),
+                a_link(b"ext/ok-0", b"x"),
+                a_link(b"ext/ok-1", b"x"),
+            ])
+            .await
+            .unwrap();
+        let again = FsTransferSink::new(tmp.path().join("src"), dst.clone(), config);
+        let later = again
+            .make_links(vec![
+                a_link(b"fat/spanned-later", b"x"),
+                a_link(b"ext/ok-later", b"x"),
+            ])
+            .await
+            .unwrap();
+        crate::copy::DEVICE_SAYS
+            .lock()
+            .unwrap()
+            .retain(|(under, _)| !under.starts_with(&dst));
+        assert_eq!(refused.asked(), 1, "the one filesystem asked once a run");
+        let failed: Vec<&str> = outcome
+            .failures
+            .iter()
+            .chain(&later.failures)
+            .map(|failure| {
+                assert_eq!(
+                    failure.link_failure,
+                    crate::generated::LinkFailure::NotOnThisFilesystem,
+                    "{failure:?}"
+                );
+                failure.relative_path.as_str()
+            })
+            .collect();
+        assert_eq!(
+            failed,
+            ["fat/spanned-0", "fat/spanned-1", "fat/spanned-later"],
+            "the links of that filesystem, and no others"
+        );
+        for made in ["ok-0", "ok-1", "ok-later"] {
+            assert_eq!(held(&dst.join("ext").join(made)), b"x", "{made} is made");
+        }
+        assert_eq!(std::fs::read_dir(dst.join("fat")).unwrap().count(), 0);
     }
 }

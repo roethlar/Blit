@@ -54,6 +54,8 @@ pub(crate) use file_copy::{
 #[cfg(unix)]
 pub use file_copy::{fresh_partial, fresh_partial_ready, make_partial_private};
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) use file_copy::{LinkMakingRefused, BEFORE_A_LINK_IS_MADE, FILESYSTEM_SAYS};
+pub(crate) use file_copy::{
+    LinkMakingRefused, BEFORE_A_LINK_IS_MADE, DEVICE_SAYS, FILESYSTEM_SAYS,
+};
 #[cfg(windows)]
 pub use windows::windows_copyfile;

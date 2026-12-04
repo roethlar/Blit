@@ -1402,6 +1402,13 @@ pub fn create_dirs_within(directory: &Path, within: Option<&Within>) -> std::io:
 /// ([`crate::link::filesystem_makes_no_links`]) refuses that link as
 /// [`NotMade::FilesystemMakesNone`](crate::link::NotMade::FilesystemMakesNone),
 /// nothing removed.
+///
+/// Ledger F105 (`tf-5l`): `refused` holds the filesystems the run has found
+/// to make no links, by the device of the directory a making was refused in
+/// (`None`: one whose device could not be told, which holds for every
+/// directory). A link whose held directory is on one of them is refused
+/// unasked, nothing at its name touched; a making refused as the
+/// filesystem's "none" says the device it was refused on.
 #[cfg(unix)]
 pub(crate) fn make_link_within(
     dst: &Path,
@@ -1410,6 +1417,7 @@ pub(crate) fn make_link_within(
     replacing: Option<crate::link::Replaced>,
     claims: Option<&crate::claims::DestinationClaims>,
     name: &crate::claims::EntryName,
+    refused: &std::collections::HashSet<Option<u64>>,
 ) -> std::result::Result<Option<crate::claims::FileIdentity>, crate::link::NotMade> {
     use crate::link::NotMade;
     let target = std::ffi::CString::new(target)
@@ -1429,6 +1437,12 @@ pub(crate) fn make_link_within(
         },
     };
     before_a_link_is_made(dst);
+    // `tf-5l`: the filesystem of the directory held — by its device — known
+    // already to make no links: refused unasked, nothing touched.
+    let device = device_seam(dst).or_else(|| resolved.device());
+    if refused.contains(&None) || device.is_some_and(|device| refused.contains(&Some(device))) {
+        return Err(NotMade::NoLinksHere(device));
+    }
     let mut emptied = false;
     if let Some(replacing) = replacing {
         match resolved.look().map_err(NotMade::Failed)? {
@@ -1463,8 +1477,13 @@ pub(crate) fn make_link_within(
     }
     match resolved.make_link(&target) {
         Ok(()) => Ok(resolved.look().ok().flatten().map(|made| made.identity)),
+        Err(error) if emptied && crate::link::filesystem_makes_none(&error) => {
+            Err(NotMade::EmptiedNoLinksHere(error, device))
+        }
         Err(error) if emptied => Err(NotMade::Emptied(error)),
-        Err(error) if crate::link::filesystem_makes_none(&error) => Err(NotMade::NoLinksHere),
+        Err(error) if crate::link::filesystem_makes_none(&error) => {
+            Err(NotMade::NoLinksHere(device))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(NotMade::Stands(
             resolved.look().ok().flatten().map(|stands| stands.identity),
         )),
@@ -1493,6 +1512,26 @@ fn filesystem_of(resolved: &resume::Resolved) -> Option<i64> {
 #[cfg(all(test, unix))]
 pub(crate) static FILESYSTEM_SAYS: std::sync::Mutex<Vec<(std::path::PathBuf, i64, usize)>> =
     std::sync::Mutex::new(Vec::new());
+
+/// Test seam (`tf-5l`): the device a link's held directory at or beneath a
+/// path is on, in place of its own — for a guard to put two folders of one
+/// filesystem on two. Production never sets it.
+#[cfg(all(test, unix))]
+pub(crate) static DEVICE_SAYS: std::sync::Mutex<Vec<(std::path::PathBuf, u64)>> =
+    std::sync::Mutex::new(Vec::new());
+
+#[cfg(unix)]
+fn device_seam(_dst: &Path) -> Option<u64> {
+    #[cfg(test)]
+    {
+        if let Ok(says) = DEVICE_SAYS.lock() {
+            if let Some((_, device)) = says.iter().find(|(under, _)| _dst.starts_with(under)) {
+                return Some(*device);
+            }
+        }
+    }
+    None
+}
 
 #[cfg(unix)]
 fn filesystem_seam(_dst: &Path) -> Option<i64> {
@@ -1603,6 +1642,7 @@ pub(crate) fn make_link_within(
     _replacing: Option<crate::link::Replaced>,
     _claims: Option<&crate::claims::DestinationClaims>,
     _name: &crate::claims::EntryName,
+    _refused: &std::collections::HashSet<Option<u64>>,
 ) -> std::result::Result<Option<crate::claims::FileIdentity>, crate::link::NotMade> {
     Err(crate::link::NotMade::Failed(std::io::Error::from(
         std::io::ErrorKind::Unsupported,

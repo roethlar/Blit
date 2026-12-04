@@ -873,6 +873,8 @@ link points to; it now makes the link.
 
 ### Fixes
 
+- A filesystem that makes no links stops only its own links: a destination
+  that spans filesystems gets its links on the others.
 - A dry run says a file and a link that differ only in case, as it says two
   files.
 - A source that is not there as it was typed is refused alike on every route

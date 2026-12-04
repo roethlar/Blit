@@ -2166,6 +2166,22 @@ impl Resolved {
         entry_at(self.directory.as_raw_fd(), &self.name)
     }
 
+    /// `tf-5l` (ledger F105): the device the held directory is on — which
+    /// filesystem it is, of those the destination may span (`fstat`'s
+    /// `st_dev`).
+    pub(crate) fn device(&self) -> Option<u64> {
+        use std::os::unix::io::AsRawFd as _;
+        let mut found = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: the held directory is open for the call, and `found` a
+        // writable `stat` the call fills on success.
+        if unsafe { libc::fstat(self.directory.as_raw_fd(), found.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: the call succeeded, so the record is filled in.
+        #[allow(clippy::unnecessary_cast, clippy::useless_conversion)]
+        Some(unsafe { found.assume_init() }.st_dev as u64)
+    }
+
     /// tf-5a mend 2: which filesystem the held directory is on — its own
     /// number (`fstatfs`'s `f_type`) — where the system says (Linux).
     #[cfg(target_os = "linux")]
