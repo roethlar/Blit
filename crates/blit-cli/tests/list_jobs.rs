@@ -432,7 +432,7 @@ fn a_line_that_cannot_be_acted_on_is_skipped_with_its_number_and_exits_2() {
     assert_eq!(json.status.code(), Some(2), "{}", said(&json));
     let document: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
     assert_eq!(document["job"]["saved"], true, "{document}");
-    assert_eq!(document["ran"], false, "{document}");
+    assert_eq!(document["job"]["ran"], false, "{document}");
     assert_eq!(document["list"]["entries"], 1, "{document}");
     assert_eq!(document["list"]["skipped"], 3, "{document}");
     let reasons: Vec<(u64, String)> = document["list"]["skipped_lines"]
@@ -811,7 +811,6 @@ fn the_help_says_a_list_saves_a_job_and_offers_now_on_copy_only() {
 }
 
 /// The newest run's record, from `blit jobs list --json`.
-#[cfg_attr(not(unix), allow(dead_code))]
 fn newest_run(ctx: &TestContext) -> serde_json::Value {
     let listed = blit_in(ctx, &ctx.workspace, &["jobs", "list", "--json"]);
     let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
@@ -1081,5 +1080,189 @@ fn a_list_given_with_a_source_typed_as_a_link_is_of_the_link_itself() {
     assert_eq!(
         fs::read_link(ws.join("dst3/dangling")).unwrap(),
         Path::new("nowhere")
+    );
+}
+
+/// Standard output as exactly ONE JSON value — a script that reads one must
+/// never meet a second.
+fn one_document(output: &Output) -> serde_json::Value {
+    let documents: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap_or_else(|error| panic!("JSON ({error}): {}", said(output)));
+    assert_eq!(documents.len(), 1, "one document: {}", said(output));
+    documents.into_iter().next().unwrap()
+}
+
+/// Rule 11, `--json`: ONE document on standard output, as every transfer
+/// prints. Run by `--now`, it is the run's own, with what the list became
+/// (`list`) and the job it was saved as (`job`: its name, that it was saved,
+/// that it ran) inside it; not run — no `--now`, an answer that is not `y`,
+/// nobody to answer — the list's and the job's.
+#[test]
+fn json_is_one_document_whether_the_job_runs_or_not() {
+    let ctx = TestContext::new();
+    tree(&ctx);
+    let ws = &ctx.workspace;
+    fs::write(ws.join("list.txt"), "a.txt\nnope.txt\n").unwrap();
+    let list = ["--json", "--files-from", "list.txt", "src/"];
+    let with = |extra: &[&'static str], dst: &'static str| -> Vec<&'static str> {
+        let mut all = vec!["copy"];
+        all.extend(list);
+        all.extend(extra);
+        all.push(dst);
+        all
+    };
+
+    let ran = blit_answering(&ctx, ws, &with(&["--now", "-y"], "ran/"), None);
+    assert_eq!(ran.status.code(), Some(2), "{}", said(&ran));
+    let document = one_document(&ran);
+    assert_eq!(document["job"]["ran"], true, "{document}");
+    assert_eq!(document["job"]["saved"], true, "{document}");
+    assert!(document["job"]["name"].is_string(), "{document}");
+    assert_eq!(document["list"]["skipped"], 1, "{document}");
+    assert_eq!(document["files_transferred"], 1, "{document}");
+    assert_eq!(document["selection"]["entries"], 1, "{document}");
+    assert_eq!(landed(&ws.join("ran")), ["a.txt"]);
+
+    let declined = blit_answering(&ctx, ws, &with(&["--now"], "declined/"), Some("n\n"));
+    assert_eq!(declined.status.code(), Some(2), "{}", said(&declined));
+    let document = one_document(&declined);
+    assert_eq!(document["job"]["ran"], false, "{document}");
+    assert!(document.get("files_transferred").is_none(), "{document}");
+    assert!(landed(&ws.join("declined")).is_empty());
+
+    let unanswered = blit_answering(&ctx, ws, &with(&["--now"], "unanswered/"), None);
+    assert_eq!(unanswered.status.code(), Some(1), "{}", said(&unanswered));
+    assert_eq!(one_document(&unanswered)["job"]["ran"], false);
+
+    let saved = blit_answering(&ctx, ws, &with(&[], "saved/"), None);
+    assert_eq!(saved.status.code(), Some(2), "{}", said(&saved));
+    let document = one_document(&saved);
+    assert_eq!(document["job"]["ran"], false, "{document}");
+    assert_eq!(document["list"]["entries"], 1, "{document}");
+}
+
+/// A bare word that names a local file or folder (`src`, parsed as a
+/// daemon's name, as the owner ruled on 2026-07-12) meets the same refusal
+/// with a list as without one — the words that say `did you mean ./src?` —
+/// never the list's refusal of a daemon; nothing is saved, nothing copied.
+#[test]
+fn a_bare_word_source_meets_did_you_mean_with_a_list_as_without() {
+    let ctx = TestContext::new();
+    tree(&ctx);
+    let ws = &ctx.workspace;
+    fs::write(ws.join("a-file"), b"f").unwrap();
+    fs::write(ws.join("list.txt"), "a.txt\n").unwrap();
+    for (word, kind) in [("src", "folder"), ("a-file", "file")] {
+        let hint = format!("'{word}' exists here as a {kind} — did you mean ./{word}?");
+        let plain = blit_in(&ctx, ws, &["copy", word, "dst/"]);
+        assert_eq!(plain.status.code(), Some(1), "{}", said(&plain));
+        assert!(text(&plain.stderr).contains(&hint), "{}", said(&plain));
+        let listed = blit_in(
+            &ctx,
+            ws,
+            &["copy", "--files-from", "list.txt", word, "dst/"],
+        );
+        assert_eq!(listed.status.code(), Some(1), "{}", said(&listed));
+        assert!(text(&listed.stderr).contains(&hint), "{}", said(&listed));
+        assert!(
+            !text(&listed.stderr).contains("a daemon does not resolve one yet"),
+            "{}",
+            said(&listed)
+        );
+    }
+    assert!(saved_names(&ctx).is_empty(), "nothing saved");
+    assert!(landed(&ws.join("dst")).is_empty());
+}
+
+/// AC-7 (TRANSFER_RULINGS T2), with a list: a list naming `Report.txt` and
+/// `report.txt` — a source that holds both — to a destination that folds
+/// case. The job's run writes one and reports the other in T2's words with
+/// both names, exit 2, the file holding the written one's bytes; `blit jobs
+/// retry` of that run writes nothing over it, says why, exit 2, and the
+/// winner's bytes stand. The source sits beside the target directory and
+/// the destination under `TMPDIR`: the guard runs only where the first keeps
+/// case apart and the second folds it (`scripts/linux/fold-run.sh`), and
+/// says on standard error when its folding case was NOT run.
+#[test]
+fn a_list_of_a_case_pair_to_a_folding_destination_writes_one_and_reports_the_other() {
+    let ctx = TestContext::new();
+    let near = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("beside the target");
+    let src = near.path().join("src");
+    fs::create_dir_all(&src).unwrap();
+    fs::write(src.join("Report.txt"), b"the capital one's bytes").unwrap();
+    fs::write(src.join("report.txt"), b"the small one's, not the same").unwrap();
+    let held = fs::read_dir(&src).unwrap().count();
+    let dst = ctx.workspace.join("dst");
+    fs::create_dir_all(&dst).unwrap();
+    let folds = fs::write(dst.join("Probe"), b"1").is_ok() && dst.join("PROBE").exists();
+    let _ = fs::remove_file(dst.join("Probe"));
+    if held != 2 || !folds {
+        eprintln!(
+            "a_list_of_a_case_pair_to_a_folding_destination_writes_one_and_reports_the_other: \
+             the source holds {held} of the two names and the destination {} case; the \
+             folding case was NOT run here (run it under scripts/linux/fold-run.sh)",
+            if folds { "folds" } else { "keeps" }
+        );
+        return;
+    }
+    fs::write(ctx.workspace.join("pair.txt"), "Report.txt\nreport.txt\n").unwrap();
+    let src_arg = format!("{}/", src.display());
+    let ran = blit_in(
+        &ctx,
+        &ctx.workspace,
+        &[
+            "copy",
+            "--json",
+            "--now",
+            "--files-from",
+            "pair.txt",
+            &src_arg,
+            "dst/",
+        ],
+    );
+    assert_eq!(ran.status.code(), Some(2), "{}", said(&ran));
+    let document = one_document(&ran);
+    assert_eq!(document["list"]["entries"], 2, "{document}");
+    let clashes: Vec<(String, String)> = document["clashes"]["entries"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a clash list in {document}"))
+        .iter()
+        .map(|entry| {
+            (
+                entry["relative_path"]["path"].as_str().unwrap().to_string(),
+                entry["same_file_as"]["path"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(clashes.len(), 1, "{document}");
+    let (reported, written) = clashes[0].clone();
+    let words = format!("not copied: {reported} is the same file as {written} at the destination");
+    assert!(
+        document["failures"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|failure| failure["relative_path"] == reported.as_str()
+                && failure["reason"] == words.as_str()),
+        "{words}: {document}"
+    );
+    let won = fs::read(src.join(&written)).unwrap();
+    assert_eq!(fs::read(dst.join("report.txt")).unwrap(), won, "{document}");
+
+    let run = newest_run(&ctx);
+    let run_id = run["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a run in {run}"));
+    let retried = blit_in(&ctx, &ctx.workspace, &["jobs", "retry", run_id]);
+    assert_eq!(retried.status.code(), Some(2), "{}", said(&retried));
+    let all = format!("{}{}", text(&retried.stdout), text(&retried.stderr));
+    assert!(all.contains(&words), "{}", said(&retried));
+    assert_eq!(
+        fs::read(dst.join("report.txt")).unwrap(),
+        won,
+        "the winner's bytes stand: {}",
+        said(&retried)
     );
 }

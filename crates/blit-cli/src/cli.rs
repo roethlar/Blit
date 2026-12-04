@@ -680,6 +680,11 @@ pub struct TransferArgs {
     /// job, never by a flag.
     #[arg(skip)]
     pub selection: Option<std::sync::Arc<blit_core::list_jobs::Selection>>,
+    /// LIST_JOBS internal: under `--json --now`, what the list became and
+    /// the job it was saved as (`list`, `job`), carried into the run's own
+    /// one document. Never a flag.
+    #[arg(skip)]
+    pub list_and_job: Option<std::sync::Arc<serde_json::Value>>,
     /// Re-run the WHOLE transfer up to N times on a transient failure
     /// (network drop, stall timeout). Each retry re-runs destination
     /// comparison, so normal comparison skips files now complete; flags that

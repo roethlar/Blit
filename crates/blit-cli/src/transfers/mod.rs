@@ -401,8 +401,6 @@ fn reject_transfer_options(
     // mirror-list-deletes-unlisted: before any other refusal, so the words
     // a user meets are always these.
     reject_mirror_list(args, mode)?;
-    // LIST_JOBS slice 2: and a list on a route that does not take one yet.
-    reject_list_route(args, route)?;
     // R54-F1 (data-loss / silent bug): `--null` only works
     // correctly for LOCAL COPY. Outside that envelope it's
     // either destructive or silently ignored:
@@ -470,6 +468,11 @@ fn reject_transfer_options(
     // failed on the flag.
     reject_unsupported_checker_pin(args, route)?;
     reject_unsupported_for_route(args, route)?;
+    // LIST_JOBS slice 2: and a list on a route that does not take one yet —
+    // after what the route itself refuses, so that a bare word naming a
+    // local file or folder (`link`, parsed as a daemon's name) meets the
+    // words that say `did you mean ./link?`, list or not.
+    reject_list_route(args, route)?;
     // EXCLUDE_CASE_MATCHING slice 1b (AC-10): and so does a filter that
     // cannot be used. It is built at dispatch, after the question below.
     reject_unusable_filter(args)?;
@@ -2090,6 +2093,7 @@ mod tests {
             delete_scope: "subset".into(),
             run: None,
             selection: None,
+            list_and_job: None,
             now: false,
             exclude_from: Vec::new(),
             include_from: Vec::new(),
@@ -2175,6 +2179,7 @@ mod tests {
             delete_scope: "subset".into(),
             run: None,
             selection: None,
+            list_and_job: None,
             now: false,
             exclude_from: Vec::new(),
             include_from: Vec::new(),
@@ -2266,6 +2271,7 @@ mod tests {
             delete_scope: "subset".into(),
             run: None,
             selection: None,
+            list_and_job: None,
             now: false,
             exclude_from: Vec::new(),
             include_from: Vec::new(),

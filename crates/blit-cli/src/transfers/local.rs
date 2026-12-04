@@ -97,6 +97,7 @@ pub fn print_local_transfer_summary(
         move_fields,
         super::retry::nothing_left_to_send(args),
         super::failed_files_log(args, None).as_deref(),
+        args.list_and_job.as_deref(),
     );
     Ok(())
 }
@@ -130,6 +131,9 @@ fn emit_summary(
     // failure-block-names-no-log-command: the command that lists every
     // file the run failed.
     log: Option<&str>,
+    // LIST_JOBS: under `--json --now`, the list and its job, put into the
+    // run's one document.
+    list_and_job: Option<&serde_json::Value>,
 ) {
     if json_output {
         print_summary_json(
@@ -141,6 +145,7 @@ fn emit_summary(
             unretried,
             move_fields,
             nothing_left.is_some(),
+            list_and_job,
         );
     } else if let Some(clashes) = nothing_left {
         outln!("{}", super::retry::nothing_left_line(clashes));
@@ -346,6 +351,7 @@ async fn run_local_transfer_inner(
                     None,
                     None,
                     super::failed_files_log(args, None).as_deref(),
+                    args.list_and_job.as_deref(),
                 );
                 Ok(())
             },
@@ -1774,6 +1780,7 @@ fn print_summary_json(
     unretried: u64,
     move_fields: Option<&serde_json::Map<String, serde_json::Value>>,
     nothing_left: bool,
+    list_and_job: Option<&serde_json::Value>,
 ) {
     use serde_json::json;
     let duration = if summary.duration.is_zero() {
@@ -1816,6 +1823,9 @@ fn print_summary_json(
     if let (Some(selection), Some(document)) = (&summary.selection, output.as_object_mut()) {
         document.insert("selection".into(), selection_json(selection));
     }
+    // LIST_JOBS rule 11: and, run by `--now`, what the list became and the
+    // job it was saved as — one document, never two.
+    crate::list_command::into_the_runs_document(&mut output, list_and_job);
     outln!("{}", serde_json::to_string_pretty(&output).unwrap());
 }
 

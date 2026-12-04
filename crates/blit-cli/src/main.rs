@@ -513,26 +513,33 @@ async fn run_list(
     } else {
         Ok(true)
     };
+    // `--json`: ONE document on standard output. Not run, it is the list's
+    // and the job's; run, the run's own, which carries them.
+    let not_run_document = || -> Result<()> {
+        if args.json {
+            outln!(
+                "{}",
+                serde_json::to_string_pretty(&list_command::document(
+                    &resolution,
+                    &name,
+                    saved.replaced,
+                    false
+                ))?
+            );
+        }
+        Ok(())
+    };
     let go_ahead = match go_ahead {
         Ok(go_ahead) => go_ahead,
         Err(no_answer) => {
+            not_run_document()?;
             said_saved("Not run.");
             next(&name);
             return Err(no_answer);
         }
     };
-    if args.json {
-        outln!(
-            "{}",
-            serde_json::to_string_pretty(&list_command::document(
-                &resolution,
-                &name,
-                saved.replaced,
-                go_ahead
-            ))?
-        );
-    }
     if !go_ahead {
+        not_run_document()?;
         said_saved("Not run.");
         next(&name);
         return Ok(skipped_status());
@@ -551,6 +558,14 @@ async fn run_list(
     run_args.diagnostics_no_retry_wait = args.diagnostics_no_retry_wait;
     run_args.workers = args.workers;
     run_args.checkers = args.checkers;
+    if args.json {
+        run_args.list_and_job = Some(std::sync::Arc::new(list_command::document(
+            &resolution,
+            &name,
+            saved.replaced,
+            true,
+        )));
+    }
     let result = Box::pin(run_command(ctx, verb, run_args, lifecycle_trace, origin)).await;
     next(&name);
     match result {

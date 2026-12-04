@@ -752,7 +752,9 @@ lines did not match. Show list (l), Abort (A), or Continue (y)`: `l` shows
 the skipped lines and asks again, `y` runs what resolved, anything else
 leaves the job saved and not run (`Saved as job NAME. Not run.`); `-y` runs
 without asking; with nobody to answer, the job is saved, not run, and the
-command fails (exit status 1) naming `-y`.
+command fails (exit status 1) naming `-y`. `--json` prints one document:
+run, the run's own with `list` and `job` inside it; not run, the list's and
+the job's (`job.ran` says which).
 
 What a line is:
 

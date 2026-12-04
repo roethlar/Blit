@@ -440,16 +440,12 @@ fn a_listed_link_is_taken_as_the_link_it_is_on_every_route() {
             "{what}"
         );
         assert!(!dst.join("b.txt").exists(), "not followed: {what}");
-        // `--json --now`: what the list became, then the run's own summary.
-        let documents: Vec<serde_json::Value> =
-            serde_json::Deserializer::from_slice(&output.stdout)
-                .into_iter()
-                .collect::<Result<_, _>>()
-                .unwrap_or_else(|error| panic!("JSON documents ({error}): {what}"));
-        assert_eq!(documents.len(), 2, "{what}");
-        assert_eq!(documents[0]["list"]["links"], 1, "{what}");
-        assert_eq!(documents[0]["ran"], true, "{what}");
-        let summary = &documents[1];
+        // `--json --now`: the run's one document, the list and its job
+        // inside it.
+        let summary: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|error| panic!("one JSON document ({error}): {what}"));
+        assert_eq!(summary["list"]["links"], 1, "{what}");
+        assert_eq!(summary["job"]["ran"], true, "{what}");
         assert_eq!(summary["links_made"], 1, "{what}");
         assert_eq!(summary["files_failed"], 0, "{what}");
     }

@@ -239,10 +239,13 @@ pub(crate) fn skipped(report: &Report) -> Vec<String> {
     lines
 }
 
-/// What happened to the job, for `--json` (rule 11): that it was saved, its
-/// name, whether it ran — and what the list became, each skipped line with
-/// its number and the kind of its reason; the list kept bounded, and said so
-/// when cut.
+/// What happened to the job, for `--json` (rule 11): what the list became,
+/// each skipped line with its number and the kind of its reason (the list
+/// kept bounded, and said so when cut) — `list`; and the job: that it was
+/// saved, its name, whether it ran and the commands that run and list it —
+/// `job`. A command that runs it prints these two inside the run's own one
+/// document ([`into_the_runs_document`]); one that does not, as a document
+/// of their own. Either way standard output holds ONE JSON value.
 pub(crate) fn document(
     resolution: &Resolution,
     name: &str,
@@ -255,11 +258,26 @@ pub(crate) fn document(
             "saved": true,
             "name": name,
             "replaced": replaced,
+            "ran": ran,
+            "run_it": format!("blit jobs run {name}"),
+            "saved_jobs": "blit jobs list",
         },
-        "ran": ran,
-        "run_it": format!("blit jobs run {name}"),
-        "saved_jobs": "blit jobs list",
     })
+}
+
+/// The list's and the job's fields ([`document`]) put into the run's own
+/// `--json` document, beside what the run says of itself.
+pub(crate) fn into_the_runs_document(
+    run: &mut serde_json::Value,
+    list_and_job: Option<&serde_json::Value>,
+) {
+    let (Some(run), Some(serde_json::Value::Object(given))) = (run.as_object_mut(), list_and_job)
+    else {
+        return;
+    };
+    for (field, value) in given {
+        run.insert(field.clone(), value.clone());
+    }
 }
 
 /// What the list became, as fields (`--json`): its counts, and each skipped
