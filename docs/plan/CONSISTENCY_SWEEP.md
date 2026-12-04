@@ -532,6 +532,15 @@ The third pass is made (Intake 4). Owed before the sweep is called made: Windows
 | F107 | `check link other` follows a link named as an operand, on both sides — a dangling one "does not exist", exit 1 — and `check link-to-file its-own-target` says "Missing on source: link"; `copy` now takes such an operand as the link | LOW; with slice 5's last job: `check` reads its operands as `copy` does |
 | F108 | a failed entry that is the source itself is named `<destination root>` in the warning and `<the transfer root file>` in the list of what did not land — two names for one entry, and "file" of a link (older than this work; a link named as the source now shows it) | LOW; with slice 5's last job |
 
+### Met when CI first saw the work (2026-12-04)
+
+| # | What | Becomes |
+|---|---|---|
+| C116 | two hundred commits had run on one machine only — Linux, 32 cores, tmpfs and Btrfs — and were pushed: CI failed on every system (Linux 5 tests, macOS 18, Windows 8 and a stack overflow), and the owner's `Cargo.lock` update then added a lint refusal and seven tests | each failure read to its cause from CI's own log by an agent (`ci-*` findings); for Windows and macOS the proof is the next push; the local gate was never evidence for them and is not called so |
+| C117 | a file watcher (the session's shell tool, and a second of the owner's, home-wide) opens every new directory beneath the repository and between them held all 524,288 inotify watches: guards that look with inotify failed for no watch, and a guard that nothing outside a module is opened saw the watcher's own look | the working agent removed 700,000 directories of its own old scratch; the gate's Btrfs directory is `/var/tmp/blit-btrfs-gate`, outside the repository; the guard settles first and says another process read where one did |
+| C118 | the machine locked up (2026-12-04 01:19) with six agents and the working agent's own check building at once on 29 GB of memory; an agent's break-it mutation was left applied in the MAIN checkout and found the next morning | every cargo command runs one at a time under a lock; the mutation undone exactly; each brief says to work in a session of its own, by absolute paths |
+| F109 | `[[:alpha:]]`: the pattern library now reads a POSIX class; blit's own reader of a bracket class, which widens it for `--ignore-case`, does not — the pattern copies `a` and `A` with `--match-case` and `a]` and `p]` with `--ignore-case`, and as an exclude under `mirror` that deletes what the typed pattern keeps | `ci-glob-posix-class`: admitted, MEDIUM; its own job, next |
+
 ## For the owner — the batch (drafted; not yet asked; none blocks work in hand)
 
 In plain words, each with what the program does today and a recommendation. What is a fault is not here: it is fixed.
