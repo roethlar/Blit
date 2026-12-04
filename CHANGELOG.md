@@ -936,6 +936,11 @@ gives the same as fields.
 
 ### Fixes
 
+- On Windows, under `--resume`, a write cut while bytes were still on their
+  way — cancelled, the connection lost, a stall — could leave its partial
+  file unmarked, so that a later run had nothing to tell it from a finished
+  file. The partial is now marked through a handle to the very file the
+  write made. (Argued from CI's log; Windows CI is its proof.)
 - `check link other` takes the link itself, as `copy` does, compared by the
   target it holds; `check link/ other` what it points to.
 - A filesystem that makes no links stops only its own links: a destination

@@ -2304,7 +2304,12 @@ impl FsTransferSink {
             async move {
                 tokio::task::spawn_blocking(move || -> std::io::Result<Made> {
                     let file = create_to_write(&dst, new_only, resume, within.as_deref(), &claim)?;
-                    let identity = file.metadata().ok().as_ref().and_then(file_identity);
+                    let identity = file
+                        .metadata()
+                        .ok()
+                        .as_ref()
+                        .and_then(file_identity)
+                        .filter(|_| !as_a_system_that_says_no_files_identity(&dst));
                     let made = Made {
                         file: Some(file),
                         dst,
@@ -3423,10 +3428,17 @@ impl TransferSink for FsTransferSink {
         // file it is (cr-ecm17-1: a record cancelled while it noted that
         // left an empty file).
         let mut own = None;
+        let mut spare = None;
         let mode = match prepared {
             Ok(made) => {
                 let (file, identity) = made.claim();
                 own = identity;
+                // ci-win-resume-partial: a write that keeps what it wrote holds
+                // a second handle to the very file it made, to mark it through
+                // when the record is dropped with a write in flight.
+                if keeps_unfinished {
+                    spare = file.try_clone().ok();
+                }
                 FsRecordMode::Real {
                     file: Some(tokio::fs::File::from_std(file)),
                 }
@@ -3441,6 +3453,7 @@ impl TransferSink for FsTransferSink {
         let mut writer = FsRecordWriter::new(self, header.clone(), dst, mode);
         writer.own = own;
         writer.keeps_unfinished = keeps_unfinished;
+        writer.spare = spare;
         Ok(Box::new(writer))
     }
 
@@ -3506,6 +3519,13 @@ struct FsRecordWriter<'a> {
     /// and as a resumed record's partial is kept. Every other write removes
     /// what it made, as before.
     keeps_unfinished: bool,
+    /// ci-win-resume-partial: for a write that keeps what it wrote, a second
+    /// handle to the very file it made. A record dropped with a write still
+    /// in flight cannot have its own handle back (`Drop` cannot wait for
+    /// the write), and where the system says no file's identity (Windows)
+    /// the name cannot be shown to hold the file made: the partial is marked
+    /// through this one. It was left as the write left it, unmarked.
+    spare: Option<std::fs::File>,
 }
 
 impl<'a> FsRecordWriter<'a> {
@@ -3521,6 +3541,7 @@ impl<'a> FsRecordWriter<'a> {
             guard_armed,
             own: None,
             keeps_unfinished: false,
+            spare: None,
         }
     }
 
@@ -3536,6 +3557,10 @@ impl<'a> FsRecordWriter<'a> {
             FsRecordMode::Real { file } => file.take().and_then(|file| file.try_into_std().ok()),
             _ => None,
         };
+        // ci-win-resume-partial: a write still in flight keeps the write's own
+        // handle; its second handle is the same file.
+        let spare = self.spare.take();
+        let handle = handle.or(spare);
         // Kept as a resume keeps it: no warning — the failure, where one is
         // reported, says what was left.
         keep_own_partial(
@@ -3818,6 +3843,8 @@ impl RecordWriter for FsRecordWriter<'_> {
             Ok(std_file) => std_file,
             Err(file) => file.into_std().await,
         };
+        // The write's own handle is back: its second one is not needed.
+        self.spare = None;
         self.guard_armed = false;
         let own = self.own;
         let keeps_unfinished = self.keeps_unfinished;
@@ -4528,6 +4555,27 @@ fn while_a_file_is_made(dst: &Path) {
 #[cfg(not(test))]
 #[inline]
 fn while_a_file_is_made(_dst: &Path) {}
+
+/// Test seam (ci-win-resume-partial): a record's file made beneath one of
+/// these prefixes is made as on a system that says no file's identity
+/// (Windows: [`file_identity`] is `None` there), so that what a write does
+/// without one runs here. Production never sets it.
+#[cfg(test)]
+pub(super) static NO_FILE_IDENTITY_BENEATH: std::sync::Mutex<Vec<std::path::PathBuf>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn as_a_system_that_says_no_files_identity(_dst: &Path) -> bool {
+    #[cfg(test)]
+    {
+        NO_FILE_IDENTITY_BENEATH
+            .lock()
+            .is_ok_and(|prefixes| prefixes.iter().any(|prefix| _dst.starts_with(prefix)))
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
 
 /// cr-ecm16-2: the handle a shard member was written through, kept for
 /// its metadata tail where the tail can go through it (Unix: its time and
@@ -15579,17 +15627,51 @@ mod resume_cut_tests {
         let mut writer = sink.begin_record(&header()).await.unwrap();
         writer.write(&half()).await.unwrap();
         drop(writer);
-        // A write the file's handle still had in flight lands on its own.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let left = loop {
-            let left = std::fs::read(dst.join("big.bin")).expect("the partial stays");
-            if left[..half().len()] == half()[..] || std::time::Instant::now() > deadline {
-                break left;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        };
+        let left = the_partial_once_its_write_lands(&dst).await;
         assert_eq!(left.len() as u64, SIZE + 1, "marked unfinished");
         assert_eq!(&left[..half().len()], &half()[..], "what it wrote");
+    }
+
+    /// ci-win-resume-partial: the same where the system says no file's
+    /// identity, as Windows says none (a seam holds this system to it): the
+    /// record is dropped with its last write in flight, so its own handle
+    /// cannot be had back, and the name cannot be shown to hold the file it
+    /// made — the partial is marked through the second handle the write
+    /// holds to that file. It was left as the write left it, half the
+    /// source's length and unmarked (Windows CI, run 46295765580).
+    #[tokio::test]
+    async fn a_resumed_write_ended_early_is_marked_where_no_file_has_an_identity() {
+        let tmp = tempdir().unwrap();
+        let dst = tmp.path().join("dst");
+        std::fs::create_dir_all(&dst).unwrap();
+        NO_FILE_IDENTITY_BENEATH.lock().unwrap().push(dst.clone());
+        let sink = sink(&dst, true, false);
+        let mut writer = sink.begin_record(&header()).await.unwrap();
+        writer.write(&half()).await.unwrap();
+        drop(writer);
+        NO_FILE_IDENTITY_BENEATH
+            .lock()
+            .unwrap()
+            .retain(|prefix| prefix != &dst);
+        let left = the_partial_once_its_write_lands(&dst).await;
+        assert_eq!(left.len() as u64, SIZE + 1, "marked unfinished");
+        assert_eq!(&left[..half().len()], &half()[..], "what it wrote");
+    }
+
+    /// What stands at the partial's name once the write its handle still had
+    /// in flight has landed, as it lands on its own — or after five seconds,
+    /// whatever stands there then. A file not written yet is waited for: on
+    /// Windows the first look found it empty (the write was still in flight).
+    async fn the_partial_once_its_write_lands(dst: &std::path::Path) -> Vec<u8> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let left = std::fs::read(dst.join("big.bin")).expect("the partial stays");
+            if left.get(..half().len()) == Some(&half()[..]) || std::time::Instant::now() > deadline
+            {
+                return left;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
     }
 
     /// The source fails the file in mid-record (its read failed): under
