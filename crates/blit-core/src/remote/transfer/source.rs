@@ -3202,17 +3202,35 @@ mod scan_opens_tests {
             use std::os::unix::io::FromRawFd as _;
             // SAFETY: plain calls; the descriptor is owned at once.
             let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-            assert!(fd >= 0, "inotify: {}", std::io::Error::last_os_error());
+            // A guard that cannot look has proved nothing: it fails, and
+            // says why — a user's instances or watches all held by others
+            // as that, never as a disk with no room.
+            if fd < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::EMFILE) {
+                    panic!(
+                        "no inotify instance left for this user \
+                         (fs.inotify.max_user_instances): this guard cannot run ({error})"
+                    );
+                }
+                panic!("inotify: {error}");
+            }
             // SAFETY: `fd` is open and nothing else owns it.
             let owned = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(fd) };
             let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).expect("a path");
             // SAFETY: `fd` is open; `name` is NUL-terminated and outlives it.
             let watch = unsafe { libc::inotify_add_watch(fd, name.as_ptr(), libc::IN_OPEN) };
-            assert!(
-                watch >= 0,
-                "inotify watch: {}",
-                std::io::Error::last_os_error()
-            );
+            if watch < 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(libc::ENOSPC) {
+                    panic!(
+                        "no inotify watch left for this user (fs.inotify.max_user_watches): this \
+                         guard cannot run — watching {}",
+                        path.display()
+                    );
+                }
+                panic!("inotify watch: {error}");
+            }
             Self(owned)
         }
 
